@@ -6,14 +6,15 @@
 
 use std::mem::size_of;
 use std::path::PathBuf;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use std::sync::OnceLock;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::Security::{
     EqualSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
     IsValidSid, PSID, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     TokenElevation, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::core::PWSTR;
@@ -29,6 +30,7 @@ pub struct LoopbackPeerInfo {
     pub is_low_integrity: bool,
     pub is_elevated: bool,
     pub exe_path: Option<PathBuf>,
+    pub creation_time_100ns: Option<u64>,
 }
 
 struct HandleGuard(HANDLE);
@@ -92,15 +94,43 @@ fn copy_sid_bytes(psid: PSID) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn current_process_user_sid() -> Option<Vec<u8>> {
-    let mut tok = HANDLE::default();
-    // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for this process.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) }.ok()?;
-    let _tok_guard = HandleGuard(tok);
-    let words = query_token_info_words(tok, TokenUser)?;
-    // SAFETY: `words` is `Vec<u64>` populated by `GetTokenInformation(TokenUser)`.
-    let tu = unsafe { &*(words.as_ptr().cast::<TOKEN_USER>()) };
-    copy_sid_bytes(tu.User.Sid)
+fn current_process_user_sid() -> Option<&'static [u8]> {
+    static SELF_USER_SID: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    SELF_USER_SID
+        .get_or_init(|| {
+            let mut tok = HANDLE::default();
+            // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for this process.
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) }.ok()?;
+            let _tok_guard = HandleGuard(tok);
+            let words = query_token_info_words(tok, TokenUser)?;
+            // SAFETY: `words` is `Vec<u64>` populated by `GetTokenInformation(TokenUser)`.
+            let tu = unsafe { &*(words.as_ptr().cast::<TOKEN_USER>()) };
+            copy_sid_bytes(tu.User.Sid)
+        })
+        .as_deref()
+}
+
+fn query_handle_creation_time(proc_handle: HANDLE) -> Option<u64> {
+    let mut ct = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `proc_handle` has `PROCESS_QUERY_LIMITED_INFORMATION` and pointers reference valid stack `FILETIME`s.
+    unsafe { GetProcessTimes(proc_handle, &mut ct, &mut exit, &mut kernel, &mut user) }.ok()?;
+    Some((u64::from(ct.dwHighDateTime) << 32) | u64::from(ct.dwLowDateTime))
+}
+
+/// Queries the process creation timestamp in 100-nanosecond intervals since 1601-01-01 UTC
+/// for PID-reuse validation in loopback peer verdict caches.
+pub fn query_process_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Opens read-only metadata handle; wrapped in `HandleGuard`.
+    let proc_handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _proc_guard = HandleGuard(proc_handle);
+    query_handle_creation_time(proc_handle)
 }
 
 fn query_process_exe_path(proc_handle: HANDLE) -> Option<PathBuf> {
@@ -134,6 +164,7 @@ pub fn inspect_process_identity(pid: u32) -> Option<LoopbackPeerInfo> {
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let _proc_guard = HandleGuard(proc_handle);
 
+    let creation_time_100ns = query_handle_creation_time(proc_handle);
     let exe_path = query_process_exe_path(proc_handle);
 
     let mut tok = HANDLE::default();
@@ -217,6 +248,7 @@ pub fn inspect_process_identity(pid: u32) -> Option<LoopbackPeerInfo> {
         is_low_integrity,
         is_elevated,
         exe_path,
+        creation_time_100ns,
     })
 }
 
@@ -240,5 +272,20 @@ mod tests {
             crate::game_settings::is_process_elevated()
         );
         assert!(info.exe_path.is_some());
+    }
+
+    #[test]
+    fn query_process_creation_time_returns_stable_nonzero_timestamp_for_self() {
+        assert_eq!(query_process_creation_time(0), None);
+        assert_eq!(query_process_creation_time(u32::MAX), None);
+
+        let self_pid = std::process::id();
+        let t1 = query_process_creation_time(self_pid).expect("self process creation time");
+        let t2 = query_process_creation_time(self_pid).expect("repeated creation time");
+        assert!(t1 > 0);
+        assert_eq!(t1, t2);
+
+        let info = inspect_process_identity(self_pid).expect("self identity");
+        assert_eq!(info.creation_time_100ns, Some(t1));
     }
 }

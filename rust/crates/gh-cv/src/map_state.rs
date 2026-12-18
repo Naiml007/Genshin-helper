@@ -1,16 +1,15 @@
 //! Visual 3-Anchor Map (M) detector, 4-state FSM, and RGB64 Bhattacharyya scene-cut (`src/map_state.py`).
 
 use crate::ops::color::{
-    bhattacharyya_distance as ops_bhattacharyya_distance, bgr_to_gray,
-    frame_view_as_bgr_or_bgra, frame_view_to_bgr, rgb_hist64_sampled,
+    bhattacharyya_distance as ops_bhattacharyya_distance, frame_view_as_bgr_or_bgra,
+    frame_view_to_bgr, rgb_hist64_sampled,
 };
 use crate::ops::ncc::{
     PreparedTemplateHwcFft, match_template_u8_hwc,
     match_template_u8_hwc_ccoeff_prepared_argmax, min_max_loc_f32,
     prepare_ccoeff_template_fft_u8_hwc,
 };
-use crate::ops::resize::resize_u8_hwc;
-use crate::ops::resize::resize_u8;
+use crate::ops::resize::{bgr_crop_to_gray_area_u8, resize_u8_hwc, resize_u8_hwc_area_to_bgr3};
 use crate::ops::{Interpolation, TemplateMatchMode};
 use crate::zoom_slider::{ZoomSliderDetector, ZoomSliderResult};
 use gh_core::assets::resolve_data_asset;
@@ -95,6 +94,9 @@ impl CachedAnchorTpl {
         }
         let prep = prepare_ccoeff_template_fft_u8_hwc(self.tpl.view(), ih, iw).ok()?;
         if let Ok(mut guard) = self.fft_cache.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
             guard.insert(key, Arc::clone(&prep));
         }
         Some(prep)
@@ -303,6 +305,9 @@ impl MapScreenStateMachine {
             };
             Some(CachedAnchorTpl::new(scaled))
         });
+        if self.scaled_cache.len() >= 16 {
+            self.scaled_cache.clear();
+        }
         self.scaled_cache.insert(
             sz,
             ScaledAnchorPair {
@@ -422,17 +427,7 @@ impl MapScreenStateMachine {
             return (false, 0.0);
         };
         let (th, tw, _) = tpl_close.tpl.dim();
-        let roi_3 = if rc > 3 {
-            roi.slice(s![.., .., 0..3])
-        } else {
-            roi
-        };
-        let Ok(ch) = resize_u8_hwc(
-            roi_3,
-            (rw / 2).max(tw),
-            (rh / 2).max(th),
-            Interpolation::Area,
-        ) else {
+        let Ok(ch) = resize_u8_hwc_area_to_bgr3(roi, (rw / 2).max(tw), (rh / 2).max(th)) else {
             return (false, 0.0);
         };
         let Some(score) = match_anchor_argmax(ch.view(), &tpl_close) else {
@@ -477,8 +472,7 @@ impl MapScreenStateMachine {
             return None;
         }
         let crop = frame.slice(s![y0..y1, x0..x1, ..]);
-        let gray = bgr_to_gray(crop).ok()?;
-        resize_u8(gray.view(), 64, 36, Interpolation::Area).ok()
+        bgr_crop_to_gray_area_u8(crop, 64, 36).ok()
     }
 
     fn compute_hud_thumb(frame: ArrayView3<'_, u8>) -> Option<Vec<u8>> {
@@ -496,10 +490,8 @@ impl MapScreenStateMachine {
         if br_y1 <= br_y0 || br_x1 <= br_x0 || rt_y1 <= rt_y0 || rt_x1 <= rt_x0 {
             return None;
         }
-        let br_g = bgr_to_gray(frame.slice(s![br_y0..br_y1, br_x0..br_x1, ..])).ok()?;
-        let br = resize_u8(br_g.view(), 48, 16, Interpolation::Area).ok()?;
-        let rt_g = bgr_to_gray(frame.slice(s![rt_y0..rt_y1, rt_x0..rt_x1, ..])).ok()?;
-        let rt = resize_u8(rt_g.view(), 16, 48, Interpolation::Area).ok()?;
+        let br = bgr_crop_to_gray_area_u8(frame.slice(s![br_y0..br_y1, br_x0..br_x1, ..]), 48, 16).ok()?;
+        let rt = bgr_crop_to_gray_area_u8(frame.slice(s![rt_y0..rt_y1, rt_x0..rt_x1, ..]), 16, 48).ok()?;
 
         let mut out = Vec::with_capacity(br.len() + rt.len());
         out.extend(br.iter().copied());
@@ -559,17 +551,11 @@ impl MapScreenStateMachine {
                 let gear_roi = frame.slice(s![gy0..gy1, gx0..gx1, ..]);
                 let (gh, gw, gc) = gear_roi.dim();
                 if gh >= 4 && gw >= 4 && gc >= 3 {
-                    let roi_3 = if gc > 3 {
-                        gear_roi.slice(s![.., .., 0..3])
-                    } else {
-                        gear_roi
-                    };
                     let (th, tw, _) = tg.tpl.dim();
-                    if let Ok(resized) = resize_u8_hwc(
-                        roi_3,
+                    if let Ok(resized) = resize_u8_hwc_area_to_bgr3(
+                        gear_roi,
                         (gw / 2).max(tw),
                         (gh / 2).max(th),
-                        Interpolation::Area,
                     ) && let Some(score) = match_anchor_argmax(resized.view(), &tg)
                     {
                         gear_score = score;
@@ -743,7 +729,7 @@ impl MapScreenStateMachine {
             (Some(ht), Some(pht)) => mean_absdiff_slice(ht, pht),
             _ => 0.0,
         };
-        self.prev_thumb = thumb.clone();
+        self.prev_thumb = thumb;
         self.prev_hud = hud_thumb;
 
         if self.state == MapState::Settling {
@@ -773,7 +759,7 @@ impl MapScreenStateMachine {
 
             if self.stable_frames >= 2 {
                 self.state = MapState::SyncedIdle;
-                self.synced_thumb = thumb;
+                self.synced_thumb = self.prev_thumb.clone();
                 return MapStepResult {
                     state: self.state,
                     should_auto_sync: true,

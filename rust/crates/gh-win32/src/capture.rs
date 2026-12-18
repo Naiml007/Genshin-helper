@@ -231,6 +231,11 @@ fn is_browser_process_name(proc_name: &str) -> bool {
 }
 
 pub fn is_ignored_game_window(title: &str, class_name: &str) -> bool {
+    let tl = title.to_lowercase();
+    is_ignored_game_window_lower(&tl, class_name)
+}
+
+fn is_ignored_game_window_lower(title_lower: &str, class_name: &str) -> bool {
     if GAME_IGNORED_CLASSES.contains(&class_name) {
         return true;
     }
@@ -240,19 +245,39 @@ pub fn is_ignored_game_window(title: &str, class_name: &str) -> bool {
     {
         return true;
     }
-    let tl = title.to_lowercase();
     GAME_IGNORED_TITLE_SUBSTRINGS
         .iter()
-        .any(|sub| tl.contains(sub))
-        || BROWSER_KEYWORDS.iter().any(|kw| tl.contains(kw))
+        .any(|sub| title_lower.contains(sub))
+        || BROWSER_KEYWORDS.iter().any(|kw| title_lower.contains(kw))
+}
+
+fn matches_game_window_prelower(
+    trimmed_title: &str,
+    title_lower: &str,
+    class_name: &str,
+    titles: &[&str],
+    titles_lower: &[String],
+) -> bool {
+    if is_ignored_game_window_lower(title_lower, class_name) {
+        return false;
+    }
+    if titles
+        .iter()
+        .zip(titles_lower.iter())
+        .any(|(t, tl)| *t == trimmed_title || tl == title_lower)
+    {
+        return true;
+    }
+    titles_lower.iter().any(|tl| title_lower.contains(tl.as_str()))
+        && !title_lower.contains("hoyoplay")
 }
 
 pub fn matches_game_window(title: &str, class_name: &str, titles: &[&str]) -> bool {
-    if is_ignored_game_window(title, class_name) {
-        return false;
-    }
     let trimmed = title.trim();
     let tl = trimmed.to_lowercase();
+    if is_ignored_game_window_lower(&tl, class_name) {
+        return false;
+    }
     if titles
         .iter()
         .any(|t| *t == trimmed || t.to_lowercase() == tl)
@@ -348,6 +373,70 @@ pub fn provider_browser_keywords(provider: &str) -> &'static [&'static str] {
     }
 }
 
+fn browser_window_precheck(
+    title_lower: &str,
+    cls_lower: &str,
+    preferred_provider: Option<&str>,
+    specific_only: bool,
+) -> bool {
+    if title_lower.is_empty() {
+        return false;
+    }
+    if let Some(prov) = preferred_provider {
+        let p_kws = provider_browser_keywords(prov);
+        if !p_kws.is_empty() && p_kws.iter().any(|kw| title_lower.contains(kw)) {
+            return true;
+        }
+    }
+    if BROWSER_KEYWORDS.iter().any(|kw| title_lower.contains(kw)) {
+        return true;
+    }
+    !specific_only
+        && (BROWSER_CLASSES.iter().any(|bc| cls_lower.contains(bc))
+            || BROWSER_FALLBACK_TITLE_NAMES
+                .iter()
+                .any(|bn| title_lower.contains(bn)))
+}
+
+fn classify_browser_window_prelower(
+    title_lower: &str,
+    cls_lower: &str,
+    proc_name: &str,
+    preferred_provider: Option<&str>,
+    specific_only: bool,
+) -> Option<BrowserMatch> {
+    if title_lower.is_empty() {
+        return None;
+    }
+    if let Some(prov) = preferred_provider {
+        let p_kws = provider_browser_keywords(prov);
+        if !p_kws.is_empty()
+            && p_kws.iter().any(|kw| title_lower.contains(kw))
+            && is_browser_window_from_meta(proc_name, title_lower, true)
+        {
+            return Some(BrowserMatch::PreferredProvider);
+        }
+    }
+    if BROWSER_KEYWORDS.iter().any(|kw| title_lower.contains(kw))
+        && is_browser_window_from_meta(proc_name, title_lower, true)
+    {
+        return Some(BrowserMatch::Specific);
+    }
+    if specific_only {
+        return None;
+    }
+    if (BROWSER_CLASSES.iter().any(|bc| cls_lower.contains(bc))
+        || BROWSER_FALLBACK_TITLE_NAMES
+            .iter()
+            .any(|bn| title_lower.contains(bn)))
+        && is_browser_window_from_meta(proc_name, title_lower, false)
+    {
+        return Some(BrowserMatch::Generic);
+    }
+    None
+}
+
+#[cfg(test)]
 fn classify_browser_window_for_provider(
     raw_title: &str,
     raw_class: &str,
@@ -356,38 +445,11 @@ fn classify_browser_window_for_provider(
     specific_only: bool,
 ) -> Option<BrowserMatch> {
     let title = raw_title.to_lowercase();
-    if title.is_empty() {
-        return None;
-    }
-    if let Some(prov) = preferred_provider {
-        let p_kws = provider_browser_keywords(prov);
-        if !p_kws.is_empty()
-            && p_kws.iter().any(|kw| title.contains(kw))
-            && is_browser_window_from_meta(proc_name, &title, true)
-        {
-            return Some(BrowserMatch::PreferredProvider);
-        }
-    }
-    if BROWSER_KEYWORDS.iter().any(|kw| title.contains(kw))
-        && is_browser_window_from_meta(proc_name, &title, true)
-    {
-        return Some(BrowserMatch::Specific);
-    }
-    if specific_only {
-        return None;
-    }
     let cls = raw_class.to_ascii_lowercase();
-    if (BROWSER_CLASSES.iter().any(|bc| cls.contains(bc))
-        || BROWSER_FALLBACK_TITLE_NAMES
-            .iter()
-            .any(|bn| title.contains(bn)))
-        && is_browser_window_from_meta(proc_name, &title, false)
-    {
-        return Some(BrowserMatch::Generic);
-    }
-    None
+    classify_browser_window_prelower(&title, &cls, proc_name, preferred_provider, specific_only)
 }
 
+#[cfg(test)]
 fn classify_browser_window(
     raw_title: &str,
     raw_class: &str,
@@ -442,13 +504,27 @@ fn get_class_name(hwnd: HWND) -> String {
 fn get_window_text_trimmed(hwnd: HWND) -> String {
     // SAFETY: `GetWindowTextLengthW` queries length for `hwnd`.
     let approx = unsafe { GetWindowTextLengthW(hwnd) };
-    let cap = (approx.max(0) as usize).saturating_add(2).max(256);
-    let mut buf = vec![0u16; cap];
-    // SAFETY: `buf` holds at least 256 UTF-16 code units.
-    let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..len.min(buf.len())])
-        .trim()
-        .to_owned()
+    if approx <= 0 {
+        return String::new();
+    }
+    let needed = (approx as usize).saturating_add(2);
+    let raw = if needed <= 256 {
+        let mut buf = [0u16; 256];
+        // SAFETY: `buf` holds 256 UTF-16 code units.
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+        String::from_utf16_lossy(&buf[..len.min(buf.len())])
+    } else {
+        let mut buf = vec![0u16; needed];
+        // SAFETY: `buf` holds `needed` UTF-16 code units.
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+        String::from_utf16_lossy(&buf[..len.min(buf.len())])
+    };
+    let trimmed = raw.trim();
+    if trimmed.len() == raw.len() {
+        raw
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn get_hwnd_process_basename(hwnd: HWND) -> String {
@@ -484,13 +560,14 @@ fn get_hwnd_process_basename(hwnd: HWND) -> String {
     if ok.is_err() || len == 0 {
         return String::new();
     }
-    let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-    let normalized = full.replace('/', "\\");
-    normalized
-        .rsplit('\\')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    let slice = &buf[..(len as usize).min(buf.len())];
+    let start = slice
+        .iter()
+        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+        .map_or(0, |i| i + 1);
+    let mut base = String::from_utf16_lossy(&slice[start..]);
+    base.make_ascii_lowercase();
+    base
 }
 
 fn get_rect_min(hwnd: HWND, min_w: i32, min_h: i32) -> Option<(i32, i32, i32, i32)> {
@@ -582,23 +659,28 @@ impl WindowFinder {
         allow_screen_fallback: bool,
     ) -> Option<(isize, i32, i32, i32, i32)> {
         ensure_default_desktop();
+        let titles_lower: Vec<String> = titles.iter().map(|t| t.to_lowercase()).collect();
 
         // Step 1: Foreground fast-path
         // SAFETY: Querying current foreground window.
         let fg = unsafe { GetForegroundWindow() };
         if !fg.0.is_null() && unsafe { IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() } {
-            let cls = get_class_name(fg);
             let title = get_window_text_trimmed(fg);
-            let proc_name = get_hwnd_process_basename(fg);
-            let title_lower = title.to_lowercase();
-            if !is_browser_process_name(&proc_name)
-                && !is_ignored_game_window(&title, &cls)
-                && titles
-                    .iter()
-                    .any(|t| *t == title || t.to_lowercase() == title_lower)
-                && let Some((l, t, w, h)) = get_rect_min(fg, 1000, 600)
-            {
-                return Some((fg.0 as isize, l, t, w, h));
+            if !title.is_empty() {
+                let title_lower = title.to_lowercase();
+                let cls = get_class_name(fg);
+                if !is_ignored_game_window_lower(&title_lower, &cls)
+                    && titles
+                        .iter()
+                        .zip(titles_lower.iter())
+                        .any(|(t, tl)| *t == title || tl == &title_lower)
+                    && let Some((l, t, w, h)) = get_rect_min(fg, 1000, 600)
+                {
+                    let proc_name = get_hwnd_process_basename(fg);
+                    if !is_browser_process_name(&proc_name) {
+                        return Some((fg.0 as isize, l, t, w, h));
+                    }
+                }
             }
         }
 
@@ -609,13 +691,20 @@ impl WindowFinder {
             if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
                 continue;
             }
-            let cls = get_class_name(hwnd);
             let title = get_window_text_trimmed(hwnd);
-            let proc_name = get_hwnd_process_basename(hwnd);
-            if !matches_game_window_with_proc(&title, &cls, &proc_name, titles) {
+            if title.is_empty() {
+                continue;
+            }
+            let title_lower = title.to_lowercase();
+            let cls = get_class_name(hwnd);
+            if !matches_game_window_prelower(&title, &title_lower, &cls, titles, &titles_lower) {
                 continue;
             }
             if let Some((l, t, w, h)) = get_rect_min(hwnd, 1000, 600) {
+                let proc_name = get_hwnd_process_basename(hwnd);
+                if is_browser_process_name(&proc_name) {
+                    continue;
+                }
                 let is_unity = cls == "UnityWndClass";
                 let area = (w as i64).saturating_mul(h as i64);
                 let cand_rank = (is_unity, area);
@@ -662,10 +751,13 @@ impl WindowFinder {
         if own_hwnds.contains(&(fg.0 as isize)) {
             return true;
         }
-        let cls = get_class_name(fg);
         let title = get_window_text_trimmed(fg);
+        let cls = get_class_name(fg);
+        if !matches_game_window(&title, &cls, titles) {
+            return false;
+        }
         let proc_name = get_hwnd_process_basename(fg);
-        matches_game_window_with_proc(&title, &cls, &proc_name, titles)
+        !is_browser_process_name(&proc_name)
     }
 
     /// Returns true if the current foreground window is an interactive map browser window.
@@ -679,12 +771,18 @@ impl WindowFinder {
         if title.is_empty() {
             return false;
         }
-        let cls = get_class_name(fg);
-        let proc_name = get_hwnd_process_basename(fg);
         let pref = preferred_provider
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        classify_browser_window_for_provider(&title, &cls, &proc_name, pref, true).is_some()
+        let title_lower = title.to_lowercase();
+        let cls = get_class_name(fg);
+        let cls_lower = cls.to_ascii_lowercase();
+        if !browser_window_precheck(&title_lower, &cls_lower, pref, true) {
+            return false;
+        }
+        let proc_name = get_hwnd_process_basename(fg);
+        classify_browser_window_prelower(&title_lower, &cls_lower, &proc_name, pref, true)
+            .is_some()
     }
 
     pub fn foreground_covers_game(
@@ -765,6 +863,12 @@ impl WindowFinder {
             if title.is_empty() {
                 continue;
             }
+            let title_lower = title.to_lowercase();
+            let cls = get_class_name(hwnd);
+            let cls_lower = cls.to_ascii_lowercase();
+            if !browser_window_precheck(&title_lower, &cls_lower, None, false) {
+                continue;
+            }
             let rect = match get_rect_min(hwnd, 1000, 600) {
                 Some(r) if r.2 >= 500 && r.3 >= 400 => r,
                 _ => match get_rect_window_only(hwnd, 500, 400) {
@@ -773,11 +877,11 @@ impl WindowFinder {
                 },
             };
 
-            let cls = get_class_name(hwnd);
             let proc_name = get_hwnd_process_basename(hwnd);
             let area = (rect.2 as i64).saturating_mul(rect.3 as i64);
 
-            match classify_browser_window(&title, &cls, &proc_name, false) {
+            match classify_browser_window_prelower(&title_lower, &cls_lower, &proc_name, None, false)
+            {
                 Some(BrowserMatch::Specific) if specific.as_ref().is_none_or(|b| area > b.0) => {
                     specific = Some((area, hwnd.0 as isize, rect.0, rect.1, rect.2, rect.3));
                 }
@@ -798,31 +902,70 @@ impl WindowFinder {
     }
 
     pub fn find_game_window_any_state(titles: &[&str]) -> Option<isize> {
-        if let Some((hwnd, _, _, _, _)) = Self::get_game_window(titles, false) {
-            return Some(hwnd);
-        }
         ensure_default_desktop();
+        let titles_lower: Vec<String> = titles.iter().map(|t| t.to_lowercase()).collect();
 
-        let mut best: Option<(bool, i64, isize)> = None;
+        // Foreground fast-path matching `get_game_window` Step 1.
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() && unsafe { IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() } {
+            let title = get_window_text_trimmed(fg);
+            if !title.is_empty() {
+                let title_lower = title.to_lowercase();
+                let cls = get_class_name(fg);
+                if !is_ignored_game_window_lower(&title_lower, &cls)
+                    && titles
+                        .iter()
+                        .zip(titles_lower.iter())
+                        .any(|(t, tl)| *t == title || tl == &title_lower)
+                    && get_rect_min(fg, 1000, 600).is_some()
+                {
+                    let proc_name = get_hwnd_process_basename(fg);
+                    if !is_browser_process_name(&proc_name) {
+                        return Some(fg.0 as isize);
+                    }
+                }
+            }
+        }
+
+        let mut best_visible: Option<(bool, i64, isize)> = None;
+        let mut best_any: Option<(bool, i64, isize)> = None;
         for hwnd in enumerate_top_level_windows() {
             // SAFETY: Includes minimized windows (`IsIconic`) as long as `IsWindowVisible` holds.
             if unsafe { !IsWindowVisible(hwnd).as_bool() } {
                 continue;
             }
-            let cls = get_class_name(hwnd);
             let title = get_window_text_trimmed(hwnd);
+            if title.is_empty() {
+                continue;
+            }
+            let title_lower = title.to_lowercase();
+            let cls = get_class_name(hwnd);
+            if !matches_game_window_prelower(&title, &title_lower, &cls, titles, &titles_lower) {
+                continue;
+            }
             let proc_name = get_hwnd_process_basename(hwnd);
-            if !matches_game_window_with_proc(&title, &cls, &proc_name, titles) {
+            if is_browser_process_name(&proc_name) {
                 continue;
             }
             let is_unity = cls == "UnityWndClass";
-            let area = normal_window_area(hwnd);
-            let cand_rank = (is_unity, area);
-            if best.as_ref().is_none_or(|b| cand_rank > (b.0, b.1)) {
-                best = Some((is_unity, area, hwnd.0 as isize));
+            if unsafe { !IsIconic(hwnd).as_bool() }
+                && let Some((_, _, w, h)) = get_rect_min(hwnd, 1000, 600)
+            {
+                let vis_area = (w as i64).saturating_mul(h as i64);
+                let vis_rank = (is_unity, vis_area);
+                if best_visible.as_ref().is_none_or(|b| vis_rank > (b.0, b.1)) {
+                    best_visible = Some((is_unity, vis_area, hwnd.0 as isize));
+                }
+            }
+            if best_visible.is_none() {
+                let area = normal_window_area(hwnd);
+                let cand_rank = (is_unity, area);
+                if best_any.as_ref().is_none_or(|b| cand_rank > (b.0, b.1)) {
+                    best_any = Some((is_unity, area, hwnd.0 as isize));
+                }
             }
         }
-        best.map(|(_, _, hwnd)| hwnd)
+        best_visible.or(best_any).map(|(_, _, hwnd)| hwnd)
     }
 
     pub fn find_browser_window_any_state(specific_only: bool) -> Option<isize> {
@@ -836,25 +979,15 @@ impl WindowFinder {
         let pref = preferred_provider
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if pref.is_none()
-            && let Some((hwnd, _, _, _, _)) = Self::get_browser_window()
-        {
-            if !specific_only {
-                return Some(hwnd);
-            }
-            if let Some(hw) = to_hwnd(hwnd) {
-                let tl = get_window_text_trimmed(hw).to_lowercase();
-                if BROWSER_KEYWORDS.iter().any(|kw| tl.contains(kw)) {
-                    return Some(hwnd);
-                }
-            }
-        }
 
         ensure_default_desktop();
 
+        let mut vis_specific: Option<(i64, isize)> = None;
+        let mut vis_generic: Option<(i64, isize)> = None;
         let mut preferred: Option<(i64, isize)> = None;
         let mut specific: Option<(i64, isize)> = None;
         let mut generic: Option<(i64, isize)> = None;
+
         for hwnd in enumerate_top_level_windows() {
             // SAFETY: Includes minimized windows.
             if unsafe { !IsWindowVisible(hwnd).as_bool() } {
@@ -864,27 +997,81 @@ impl WindowFinder {
             if title.is_empty() {
                 continue;
             }
-            let area = normal_window_area(hwnd);
-            if area < (500 * 400) {
+            let title_lower = title.to_lowercase();
+            let cls = get_class_name(hwnd);
+            let cls_lower = cls.to_ascii_lowercase();
+            if !browser_window_precheck(&title_lower, &cls_lower, pref, specific_only) {
                 continue;
             }
-            let cls = get_class_name(hwnd);
-            let proc_name = get_hwnd_process_basename(hwnd);
+            let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+            let vis_area = if pref.is_none() && !is_iconic {
+                match get_rect_min(hwnd, 1000, 600) {
+                    Some(r) if r.2 >= 500 && r.3 >= 400 => {
+                        Some((r.2 as i64).saturating_mul(r.3 as i64))
+                    }
+                    _ => get_rect_window_only(hwnd, 500, 400)
+                        .map(|r| (r.2 as i64).saturating_mul(r.3 as i64)),
+                }
+            } else {
+                None
+            };
+            let area = normal_window_area(hwnd);
+            let need_any = area >= (500 * 400);
+            if vis_area.is_none() && !need_any {
+                continue;
+            }
 
-            match classify_browser_window_for_provider(&title, &cls, &proc_name, pref, specific_only)
+            let proc_name = get_hwnd_process_basename(hwnd);
+            let matched = classify_browser_window_prelower(
+                &title_lower,
+                &cls_lower,
+                &proc_name,
+                pref,
+                specific_only,
+            );
+            if let Some(va) = vis_area {
+                match matched {
+                    Some(BrowserMatch::Specific)
+                        if vis_specific.as_ref().is_none_or(|b| va > b.0) =>
+                    {
+                        vis_specific = Some((va, hwnd.0 as isize));
+                    }
+                    Some(BrowserMatch::Generic)
+                        if !specific_only && vis_generic.as_ref().is_none_or(|b| va > b.0) =>
+                    {
+                        vis_generic = Some((va, hwnd.0 as isize));
+                    }
+                    _ => {}
+                }
+            }
+            if need_any {
+                match matched {
+                    Some(BrowserMatch::PreferredProvider)
+                        if preferred.as_ref().is_none_or(|b| area > b.0) =>
+                    {
+                        preferred = Some((area, hwnd.0 as isize));
+                    }
+                    Some(BrowserMatch::Specific)
+                        if specific.as_ref().is_none_or(|b| area > b.0) =>
+                    {
+                        specific = Some((area, hwnd.0 as isize));
+                    }
+                    Some(BrowserMatch::Generic) if generic.as_ref().is_none_or(|b| area > b.0) => {
+                        generic = Some((area, hwnd.0 as isize));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if pref.is_none() {
+            if let Some((_, hwnd)) = vis_specific {
+                return Some(hwnd);
+            }
+            if !specific_only
+                && let Some((_, hwnd)) = vis_generic
             {
-                Some(BrowserMatch::PreferredProvider)
-                    if preferred.as_ref().is_none_or(|b| area > b.0) =>
-                {
-                    preferred = Some((area, hwnd.0 as isize));
-                }
-                Some(BrowserMatch::Specific) if specific.as_ref().is_none_or(|b| area > b.0) => {
-                    specific = Some((area, hwnd.0 as isize));
-                }
-                Some(BrowserMatch::Generic) if generic.as_ref().is_none_or(|b| area > b.0) => {
-                    generic = Some((area, hwnd.0 as isize));
-                }
-                _ => {}
+                return Some(hwnd);
             }
         }
 
@@ -1034,9 +1221,14 @@ impl GdiSession {
         }
         let key = (width, height);
         if let Some(pos) = self.slots.iter().position(|(k, _)| *k == key) {
-            let entry = self.slots.remove(pos);
-            let dib = entry.1.dib;
-            self.slots.push(entry);
+            let dib = if pos + 1 < self.slots.len() {
+                let entry = self.slots.remove(pos);
+                let d = entry.1.dib;
+                self.slots.push(entry);
+                d
+            } else {
+                self.slots[pos].1.dib
+            };
             if self.active_size != Some(key) {
                 // SAFETY: Select cached DIB into `memdc`.
                 let prev = unsafe { SelectObject(self.memdc, HGDIOBJ(dib.0)) };
@@ -1146,25 +1338,72 @@ impl GdiSession {
         Some(idx)
     }
 
-    fn grab_bgr(&mut self, left: i32, top: i32, width: i32, height: i32) -> Option<FrameBuf> {
-        let idx = self.bitblt_into_slot(left, top, width, height)?;
+    fn grab_bgr_into(
+        &mut self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        let Some(idx) = self.bitblt_into_slot(left, top, width, height) else {
+            return false;
+        };
         let slot = &self.slots[idx].1;
         // SAFETY: `slot.bits` points to `slot.byte_len` valid DIB bytes owned by `self`.
         let bgra = unsafe { std::slice::from_raw_parts(slot.bits, slot.byte_len) };
         let w = width as u32;
         let h = height as u32;
-        let mut out = FrameBuf::new_zeroed(w, h, PixelFormat::Bgr8);
-        for (src_px, dst_px) in bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(out.data.as_chunks_mut::<3>().0.iter_mut())
-        {
-            dst_px[0] = src_px[0];
-            dst_px[1] = src_px[1];
-            dst_px[2] = src_px[2];
+        let out_len = (w as usize) * (h as usize) * 3;
+        dst.width = w;
+        dst.height = h;
+        dst.stride = (w as usize) * 3;
+        dst.format = PixelFormat::Bgr8;
+        if dst.data.capacity() < out_len {
+            dst.data.clear();
+            dst.data.reserve(out_len);
         }
-        Some(out)
+        // SAFETY: `dst.data` has capacity >= `out_len`; `bgra_to_bgr_raw` writes all `out_len`
+        // bytes before `set_len(out_len)` without forming `&mut [u8]` over uninitialized bytes.
+        unsafe {
+            bgra_to_bgr_raw(bgra.as_ptr(), dst.data.as_mut_ptr(), (w as usize) * (h as usize));
+            dst.data.set_len(out_len);
+        }
+        true
+    }
+
+    fn grab_bgr(&mut self, left: i32, top: i32, width: i32, height: i32) -> Option<FrameBuf> {
+        let mut out = FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8);
+        if self.grab_bgr_into(left, top, width, height, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn grab_bgra_into(
+        &mut self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        let Some(idx) = self.bitblt_into_slot(left, top, width, height) else {
+            return false;
+        };
+        let slot = &self.slots[idx].1;
+        // SAFETY: `slot.bits` points to `slot.byte_len` valid DIB bytes owned by `self`.
+        let bgra = unsafe { std::slice::from_raw_parts(slot.bits, slot.byte_len) };
+        let w = width as u32;
+        let h = height as u32;
+        dst.width = w;
+        dst.height = h;
+        dst.stride = (w as usize) * 4;
+        dst.format = PixelFormat::Bgra8;
+        dst.data.clear();
+        dst.data.extend_from_slice(bgra);
+        true
     }
 
     fn grab_bgra(&mut self, left: i32, top: i32, width: i32, height: i32) -> Option<FrameBuf> {
@@ -1174,9 +1413,13 @@ impl GdiSession {
         let bgra = unsafe { std::slice::from_raw_parts(slot.bits, slot.byte_len) };
         let w = width as u32;
         let h = height as u32;
-        let mut out = FrameBuf::new_zeroed(w, h, PixelFormat::Bgra8);
-        out.data.copy_from_slice(bgra);
-        Some(out)
+        Some(FrameBuf {
+            width: w,
+            height: h,
+            stride: (w as usize) * 4,
+            format: PixelFormat::Bgra8,
+            data: bgra.to_vec(),
+        })
     }
 
     fn close(&mut self) {
@@ -1347,6 +1590,95 @@ impl ScreenCapturer {
         Some(arc)
     }
 
+    fn capture_with_recovery_into(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        bgra: bool,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        if self.hdr_wgc_enabled
+            && self
+                .wgc_hdr
+                .try_capture_hdr_region_into(left, top, width, height, bgra, dst)
+        {
+            return true;
+        }
+        let tid = std::thread::current().id();
+        let existing = {
+            let Ok(map) = self.sessions.lock() else {
+                return false;
+            };
+            map.get(&tid).cloned()
+        };
+        let session_arc = if let Some(arc) = existing {
+            let fast_res = arc.lock().ok().map(|mut session| {
+                if session.closed {
+                    Err(())
+                } else if bgra {
+                    Ok(session.grab_bgra_into(left, top, width, height, dst))
+                } else {
+                    Ok(session.grab_bgr_into(left, top, width, height, dst))
+                }
+            });
+            match fast_res {
+                Some(Ok(true)) => return true,
+                Some(Ok(false)) => arc,
+                _ => {
+                    let Some(fresh) = self.get_or_create_session(tid) else {
+                        return false;
+                    };
+                    let ok = match fresh.lock() {
+                        Ok(mut session) => {
+                            if bgra {
+                                session.grab_bgra_into(left, top, width, height, dst)
+                            } else {
+                                session.grab_bgr_into(left, top, width, height, dst)
+                            }
+                        }
+                        Err(_) => false,
+                    };
+                    if ok {
+                        return true;
+                    }
+                    fresh
+                }
+            }
+        } else {
+            let Some(fresh) = self.get_or_create_session(tid) else {
+                return false;
+            };
+            let ok = match fresh.lock() {
+                Ok(mut session) => {
+                    if bgra {
+                        session.grab_bgra_into(left, top, width, height, dst)
+                    } else {
+                        session.grab_bgr_into(left, top, width, height, dst)
+                    }
+                }
+                Err(_) => false,
+            };
+            if ok {
+                return true;
+            }
+            fresh
+        };
+
+        // Recovery: drop broken thread session so next capture starts fresh.
+        if let Ok(mut map) = self.sessions.lock() {
+            map.remove(&tid);
+        }
+        if let Ok(mut session) = session_arc.lock() {
+            session.close();
+        }
+        false
+    }
+
     fn capture_with_recovery(
         &self,
         left: i32,
@@ -1366,20 +1698,62 @@ impl ScreenCapturer {
             return Some(frame);
         }
         let tid = std::thread::current().id();
-        let session_arc = self.get_or_create_session(tid)?;
-        let captured = match session_arc.lock() {
-            Ok(mut session) => {
-                if bgra {
-                    session.grab_bgra(left, top, width, height)
+        let existing = {
+            let map = self.sessions.lock().ok()?;
+            map.get(&tid).cloned()
+        };
+        let session_arc = if let Some(arc) = existing {
+            let fast_res = arc.lock().ok().map(|mut session| {
+                if session.closed {
+                    Err(())
+                } else if bgra {
+                    Ok(session.grab_bgra(left, top, width, height))
                 } else {
-                    session.grab_bgr(left, top, width, height)
+                    Ok(session.grab_bgr(left, top, width, height))
+                }
+            });
+            match fast_res {
+                Some(Ok(captured)) => {
+                    if captured.is_some() {
+                        return captured;
+                    }
+                    arc
+                }
+                _ => {
+                    let fresh = self.get_or_create_session(tid)?;
+                    let captured = match fresh.lock() {
+                        Ok(mut session) => {
+                            if bgra {
+                                session.grab_bgra(left, top, width, height)
+                            } else {
+                                session.grab_bgr(left, top, width, height)
+                            }
+                        }
+                        Err(_) => None,
+                    };
+                    if captured.is_some() {
+                        return captured;
+                    }
+                    fresh
                 }
             }
-            Err(_) => None,
+        } else {
+            let fresh = self.get_or_create_session(tid)?;
+            let captured = match fresh.lock() {
+                Ok(mut session) => {
+                    if bgra {
+                        session.grab_bgra(left, top, width, height)
+                    } else {
+                        session.grab_bgr(left, top, width, height)
+                    }
+                }
+                Err(_) => None,
+            };
+            if captured.is_some() {
+                return captured;
+            }
+            fresh
         };
-        if captured.is_some() {
-            return captured;
-        }
 
         // Recovery: drop broken thread session so next capture starts fresh.
         if let Ok(mut map) = self.sessions.lock() {
@@ -1395,6 +1769,17 @@ impl ScreenCapturer {
         self.capture_with_recovery(left, top, width, height, false)
     }
 
+    pub fn capture_region_into(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        self.capture_with_recovery_into(left, top, width, height, false, dst)
+    }
+
     pub fn capture_region_bgra(
         &self,
         left: i32,
@@ -1403,6 +1788,17 @@ impl ScreenCapturer {
         height: i32,
     ) -> Option<FrameBuf> {
         self.capture_with_recovery(left, top, width, height, true)
+    }
+
+    pub fn capture_region_bgra_into(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        self.capture_with_recovery_into(left, top, width, height, true, dst)
     }
 
     /// Captures the `(width, height)` client area directly from `hwnd` via borderless WGC
@@ -1419,6 +1815,20 @@ impl ScreenCapturer {
     ) -> WgcWindowCaptureOutcome {
         self.wgc_window
             .try_capture_window_client_outcome(hwnd, left, top, width, height, false)
+    }
+
+    pub fn capture_window_client_outcome_into(
+        &self,
+        hwnd: isize,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> WgcWindowCaptureOutcome {
+        self.wgc_window.try_capture_window_client_outcome_into(
+            hwnd, left, top, width, height, false, dst,
+        )
     }
 
     /// Convenience wrapper returning `Some(frame)` only when an overlay-free WGC window frame is ready.
@@ -1443,6 +1853,22 @@ impl ScreenCapturer {
     /// is closed or capture-visible overlay mode is off).
     pub fn release_window_capture(&self) {
         self.wgc_window.close();
+    }
+
+    /// Tears down live WGC monitor/window sessions and pooled GDI DIB sections while idle/standby
+    /// (freeing DWM composition overhead, GPU staging textures, and large DIB allocations).
+    pub fn release_idle_captures(&self) {
+        self.wgc_hdr.close_if_active();
+        self.wgc_window.close_if_active();
+        let drained: Vec<Arc<Mutex<GdiSession>>> = match self.sessions.lock() {
+            Ok(mut map) => map.drain().map(|(_, v)| v).collect(),
+            Err(_) => Vec::new(),
+        };
+        for sess in drained {
+            if let Ok(mut guard) = sess.lock() {
+                guard.close();
+            }
+        }
     }
 
     pub fn session_count(&self) -> usize {
@@ -1491,6 +1917,100 @@ impl ScreenCapturer {
 impl Drop for ScreenCapturer {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[inline]
+unsafe fn bgra_to_bgr_scalar_ptr(mut src: *const u8, mut dst: *mut u8, pixels: usize) {
+    let mut i = 0usize;
+    while i < pixels {
+        unsafe {
+            *dst = *src;
+            *dst.add(1) = *src.add(1);
+            *dst.add(2) = *src.add(2);
+            src = src.add(4);
+            dst = dst.add(3);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn bgra_to_bgr_ssse3_ptr(src: *const u8, dst: *mut u8, pixels: usize) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m128i, _mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+
+    let mask = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    let mut px = 0usize;
+
+    // Unrolled 16 px (64B BGRA -> 48B BGR); stop with >= 18 px remaining so 52B store window stays in-bounds.
+    while px + 18 <= pixels {
+        unsafe {
+            let s = src.add(px * 4);
+            let d = dst.add(px * 3);
+            let v0 = _mm_shuffle_epi8(_mm_loadu_si128(s.cast::<__m128i>()), mask);
+            let v1 = _mm_shuffle_epi8(_mm_loadu_si128(s.add(16).cast::<__m128i>()), mask);
+            let v2 = _mm_shuffle_epi8(_mm_loadu_si128(s.add(32).cast::<__m128i>()), mask);
+            let v3 = _mm_shuffle_epi8(_mm_loadu_si128(s.add(48).cast::<__m128i>()), mask);
+            _mm_storeu_si128(d.cast::<__m128i>(), v0);
+            _mm_storeu_si128(d.add(12).cast::<__m128i>(), v1);
+            _mm_storeu_si128(d.add(24).cast::<__m128i>(), v2);
+            _mm_storeu_si128(d.add(36).cast::<__m128i>(), v3);
+        }
+        px += 16;
+    }
+
+    // 4-px SIMD loop; stop with >= 6 px remaining so 16B store stays strictly within `(pixels - px) * 3 >= 18`.
+    while px + 6 <= pixels {
+        unsafe {
+            let v = _mm_shuffle_epi8(_mm_loadu_si128(src.add(px * 4).cast::<__m128i>()), mask);
+            _mm_storeu_si128(dst.add(px * 3).cast::<__m128i>(), v);
+        }
+        px += 4;
+    }
+
+    if px < pixels {
+        unsafe {
+            bgra_to_bgr_scalar_ptr(src.add(px * 4), dst.add(px * 3), pixels - px);
+        }
+    }
+}
+
+/// SAFETY: `src` must be valid to read `pixels * 4` bytes and `dst` valid to write `pixels * 3`
+/// bytes without aliasing (`dst` may point to uninitialized `Vec` spare capacity).
+unsafe fn bgra_to_bgr_raw(src: *const u8, dst: *mut u8, pixels: usize) {
+    if pixels == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 runtime-verified and caller guarantees buffer bounds.
+            unsafe {
+                bgra_to_bgr_ssse3_ptr(src, dst, pixels);
+            }
+            return;
+        }
+    }
+    // SAFETY: Caller guarantees buffer bounds.
+    unsafe {
+        bgra_to_bgr_scalar_ptr(src, dst, pixels);
+    }
+}
+
+/// Converts packed `BGRA` pixels into packed `BGR` pixels bit-exactly (SSSE3 when available).
+pub(crate) fn bgra_to_bgr_into(src: &[u8], dst: &mut [u8]) {
+    let pixels = (src.len() / 4).min(dst.len() / 3);
+    // SAFETY: `pixels * 4 <= src.len()` and `pixels * 3 <= dst.len()`.
+    unsafe {
+        bgra_to_bgr_raw(src.as_ptr(), dst.as_mut_ptr(), pixels);
     }
 }
 
@@ -2007,6 +2527,28 @@ mod tests {
                     "expected reject for excluded title={excluded_title:?} proc={proc_name:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bgra_to_bgr_into_matches_scalar_across_all_tail_widths() {
+        for pixels in [0usize, 1, 3, 15, 16, 17, 63, 64, 65, 129] {
+            let mut src = Vec::with_capacity(pixels * 4);
+            for i in 0..pixels {
+                src.push((i.wrapping_mul(37)) as u8);
+                src.push((i.wrapping_mul(73) + 11) as u8);
+                src.push((i.wrapping_mul(19) + 5) as u8);
+                src.push((i.wrapping_mul(11)) as u8);
+            }
+            let expected: Vec<u8> = src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .collect();
+            let mut dst = vec![0xAAu8; pixels * 3];
+            bgra_to_bgr_into(&src, &mut dst);
+            assert_eq!(dst, expected, "mismatch at pixels={pixels}");
         }
     }
 }

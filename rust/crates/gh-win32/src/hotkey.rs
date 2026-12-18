@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_APP_REARM_HOOK: u32 = WM_APP + 0x20;
-const HOTKEY_DISPATCH_WORKERS: usize = 4;
+const HOTKEY_DISPATCH_WORKERS: usize = 2;
 const HOOK_JOIN_TIMEOUT_MS: u64 = 1000;
 const WORKER_JOIN_TIMEOUT_MS: u64 = 1000;
 const REARM_COOLDOWN_MS: u64 = 30_000;
@@ -195,6 +195,7 @@ struct SharedHookState {
     should_suppress: RwLock<Option<ShouldSuppressFn>>,
     callback_tx: Mutex<Option<Sender<HotkeyCallback>>>,
     kb_vk_mask: [AtomicU64; 4],
+    kb_mod_mask: [AtomicU8; 256],
     mouse_mask: AtomicU8,
 }
 
@@ -230,6 +231,8 @@ static ACTIVE_KB_VK_MASK: [AtomicU64; 4] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+/// Bitmask of valid `(alt | ctrl<<1 | shift<<2)` modifier combinations per trigger VK (`0..256`).
+static ACTIVE_KB_VK_MOD_MASK: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 static ACTIVE_MOUSE_MASK: AtomicU8 = AtomicU8::new(0);
 static LAST_KB_EVENT_MS: AtomicU64 = AtomicU64::new(0);
 static KB_EVENTS_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -244,12 +247,53 @@ fn store_kb_mask(dst: &[AtomicU64; 4], words: [u64; 4]) {
     }
 }
 
+fn store_kb_mod_mask(dst: &[AtomicU8; 256], masks: &[u8; 256]) {
+    for (slot, mask) in dst.iter().zip(masks.iter()) {
+        slot.store(*mask, Ordering::Release);
+    }
+}
+
+#[inline]
+fn kb_mod_combo_index(alt_pressed: bool, ctrl_pressed: bool, shift_pressed: bool) -> u8 {
+    u8::from(alt_pressed) | (u8::from(ctrl_pressed) << 1) | (u8::from(shift_pressed) << 2)
+}
+
+fn build_kb_masks(snaps: &[BindingSnapshot]) -> ([u64; 4], [u8; 256]) {
+    let mut words = [0u64; 4];
+    let mut mod_masks = [0u8; 256];
+    for s in snaps {
+        if s.enabled
+            && s.use_ll_kb
+            && let Some(vk) = s.vk
+            && vk < 256
+        {
+            words[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+            let base = kb_mod_combo_index(s.has_alt, s.has_ctrl, s.has_shift);
+            let idx = vk as usize;
+            mod_masks[idx] |= 1u8 << base;
+            // Preserve `Alt+Shift` sprint takeover for `Alt` bindings (`evaluate_kb_event`).
+            if s.has_alt && !s.has_shift {
+                mod_masks[idx] |= 1u8 << (base | 0b100);
+            }
+        }
+    }
+    (words, mod_masks)
+}
+
 fn vk_in_active_mask(vk: u32) -> bool {
     if vk >= 256 {
         return false;
     }
     let word = ACTIVE_KB_VK_MASK[(vk >> 6) as usize].load(Ordering::Acquire);
     ((word >> (vk & 63)) & 1) != 0
+}
+
+fn vk_mod_in_active_mask(vk: u32, mod_idx: u8) -> bool {
+    if vk >= 256 {
+        return false;
+    }
+    let bits = ACTIVE_KB_VK_MOD_MASK[vk as usize].load(Ordering::Acquire);
+    (bits & (1u8 << mod_idx)) != 0
 }
 
 fn kb_state_slot() -> &'static RwLock<Option<Arc<SharedHookState>>> {
@@ -400,6 +444,10 @@ impl SuppressedKeyTracker {
         self.vks.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.vks.len()
+    }
+
     pub fn contains(&self, vk: u32) -> bool {
         self.vks.contains(&vk)
     }
@@ -509,6 +557,12 @@ pub fn evaluate_kb_event_tracked(
 thread_local! {
     static HOOK_SUPPRESSED_KEYS: std::cell::RefCell<SuppressedKeyTracker> =
         std::cell::RefCell::new(SuppressedKeyTracker::default());
+    static HOOK_SUPPRESSED_COUNT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn set_suppressed_count(count: usize) {
+    HOOK_SUPPRESSED_COUNT.with(|c| c.set(count.min(u8::MAX as usize) as u8));
 }
 
 unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
@@ -530,83 +584,99 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
             let msg = w_param.0 as u32;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-            let was_suppressed = HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(vk));
+            let was_suppressed = if HOOK_SUPPRESSED_COUNT.with(|c| c.get()) > 0 {
+                HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(vk))
+            } else {
+                false
+            };
 
             // Clear & swallow paired/orphaned KEYUP BEFORE `try_read()` so `KB_TRY_READ_SKIPS`
             // lock contention can never leave `vk` permanently trapped suppressed.
             if is_up && was_suppressed {
                 HOOK_SUPPRESSED_KEYS.with(|c| {
-                    c.borrow_mut().release(vk);
+                    let mut tracker = c.borrow_mut();
+                    tracker.release(vk);
+                    set_suppressed_count(tracker.len());
                 });
                 return LRESULT(1);
             }
 
-            if was_suppressed || vk_in_active_mask(vk) {
+            if was_suppressed || (is_down && vk_in_active_mask(vk)) {
                 let alt_pressed =
                     (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
                 let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
                 let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
-                let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+                let mod_idx = kb_mod_combo_index(alt_pressed, ctrl_pressed, shift_pressed);
+                let mod_matches = is_down && vk_mod_in_active_mask(vk, mod_idx);
 
-                let still_suppressed = if is_down && was_suppressed {
-                    !HOOK_SUPPRESSED_KEYS.with(|c| {
-                        c.borrow_mut().prune_stale_on_down(
-                            vk,
-                            now_ms,
-                            fg_hwnd,
-                            alt_pressed,
-                            ctrl_pressed,
-                            shift_pressed,
-                        )
-                    })
-                } else {
-                    was_suppressed
-                };
+                if was_suppressed || mod_matches {
+                    let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
 
-                if still_suppressed || vk_in_active_mask(vk) {
-                    if let Some(state) = kb_state_slot()
-                        .try_read()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(Arc::clone))
-                    {
-                        if let Ok(bindings_guard) = state.bindings.try_read() {
-                            let bindings = Arc::clone(&*bindings_guard);
-                            drop(bindings_guard);
-                            let suppress_fn = state
-                                .should_suppress
-                                .try_read()
-                                .ok()
-                                .and_then(|g| g.as_ref().map(Arc::clone));
+                    let still_suppressed = if is_down && was_suppressed {
+                        !HOOK_SUPPRESSED_KEYS.with(|c| {
+                            let mut tracker = c.borrow_mut();
+                            let pruned = tracker.prune_stale_on_down(
+                                vk,
+                                now_ms,
+                                fg_hwnd,
+                                alt_pressed,
+                                ctrl_pressed,
+                                shift_pressed,
+                            );
+                            set_suppressed_count(tracker.len());
+                            pruned
+                        })
+                    } else {
+                        was_suppressed
+                    };
 
-                            let decision = HOOK_SUPPRESSED_KEYS.with(|cell| {
-                                let mut tracker = cell.borrow_mut();
-                                evaluate_kb_event_tracked(
-                                    &bindings,
-                                    &mut tracker,
-                                    vk,
-                                    is_down,
-                                    is_up,
-                                    alt_pressed,
-                                    ctrl_pressed,
-                                    shift_pressed,
-                                    now_ms,
-                                    fg_hwnd,
-                                    suppress_fn.as_ref(),
-                                )
-                            });
+                    if still_suppressed || mod_matches {
+                        if let Some(state) = kb_state_slot()
+                            .try_read()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(Arc::clone))
+                        {
+                            if let Ok(bindings_guard) = state.bindings.try_read() {
+                                let bindings = Arc::clone(&*bindings_guard);
+                                drop(bindings_guard);
+                                let suppress_fn = state
+                                    .should_suppress
+                                    .try_read()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().map(Arc::clone));
 
-                            for cb in decision.callbacks {
-                                state.dispatch_callback(cb);
-                            }
+                                let decision = HOOK_SUPPRESSED_KEYS.with(|cell| {
+                                    let mut tracker = cell.borrow_mut();
+                                    let out = evaluate_kb_event_tracked(
+                                        &bindings,
+                                        &mut tracker,
+                                        vk,
+                                        is_down,
+                                        is_up,
+                                        alt_pressed,
+                                        ctrl_pressed,
+                                        shift_pressed,
+                                        now_ms,
+                                        fg_hwnd,
+                                        suppress_fn.as_ref(),
+                                    );
+                                    set_suppressed_count(tracker.len());
+                                    out
+                                });
 
-                            if decision.action == KbHookAction::SuppressTrigger {
-                                return LRESULT(1);
+                                for cb in decision.callbacks {
+                                    state.dispatch_callback(cb);
+                                }
+
+                                if decision.action == KbHookAction::SuppressTrigger {
+                                    return LRESULT(1);
+                                }
+                            } else {
+                                KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
                             }
                         } else {
                             KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
                         }
-                    } else {
-                        KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -707,6 +777,9 @@ fn sync_active_masks_from_shared(is_keyboard: bool, shared: &SharedHookState) {
             shared.kb_vk_mask[3].load(Ordering::Acquire),
         ];
         store_kb_mask(&ACTIVE_KB_VK_MASK, words);
+        for (dst, src) in ACTIVE_KB_VK_MOD_MASK.iter().zip(shared.kb_mod_mask.iter()) {
+            dst.store(src.load(Ordering::Acquire), Ordering::Release);
+        }
     } else {
         ACTIVE_MOUSE_MASK.store(shared.mouse_mask.load(Ordering::Acquire), Ordering::Release);
     }
@@ -799,6 +872,7 @@ fn start_hook_thread(
                     let any_suppressed = HOOK_SUPPRESSED_KEYS.with(|c| {
                         let mut tracker = c.borrow_mut();
                         tracker.prune_all_stale(now_ms, fg_hwnd);
+                        set_suppressed_count(tracker.len());
                         !tracker.is_empty()
                     });
                     if !modifiers_down && !any_suppressed {
@@ -815,7 +889,10 @@ fn start_hook_thread(
                             }
                             hhook = new_hhook;
                             raw = new_raw;
-                            HOOK_SUPPRESSED_KEYS.with(|c| c.borrow_mut().clear());
+                            HOOK_SUPPRESSED_KEYS.with(|c| {
+                                c.borrow_mut().clear();
+                                set_suppressed_count(0);
+                            });
                             KB_REARM_COUNT.fetch_add(1, Ordering::Relaxed);
                             LAST_KB_EVENT_MS.store(monotonic_ms(), Ordering::Release);
                         }
@@ -835,7 +912,10 @@ fn start_hook_thread(
             }
             // Clear the slot only if it still holds this hook (a newer hook may already own it).
             if is_keyboard {
-                HOOK_SUPPRESSED_KEYS.with(|c| c.borrow_mut().clear());
+                HOOK_SUPPRESSED_KEYS.with(|c| {
+                    c.borrow_mut().clear();
+                    set_suppressed_count(0);
+                });
                 let _ = kb_hhook_slot().compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
             } else {
                 let _ = mouse_hhook_slot().compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -867,6 +947,7 @@ fn clear_hook_state_slot(is_keyboard: bool, shared: &Arc<SharedHookState>) {
         {
             *slot = None;
             store_kb_mask(&ACTIVE_KB_VK_MASK, [0; 4]);
+            store_kb_mod_mask(&ACTIVE_KB_VK_MOD_MASK, &[0u8; 256]);
         }
     } else if let Ok(mut slot) = mouse_state_slot().write()
         && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, shared))
@@ -983,6 +1064,7 @@ impl UnifiedHotkeyManager {
                     AtomicU64::new(0),
                     AtomicU64::new(0),
                 ],
+                kb_mod_mask: std::array::from_fn(|_| AtomicU8::new(0)),
                 mouse_mask: AtomicU8::new(0),
             }),
             inner: Mutex::new(InnerManager {
@@ -1000,29 +1082,23 @@ impl UnifiedHotkeyManager {
     }
 
     fn refresh_snapshot_locked(&self, inner: &InnerManager) {
-        let mut kb_words = [0u64; 4];
         let mut m_mask = 0u8;
         let snaps: Vec<BindingSnapshot> = inner
             .binding_order
             .iter()
             .filter_map(|name| inner.bindings.get(name))
             .map(|entry| {
-                if entry.enabled {
-                    if entry.parsed.is_mouse {
-                        if let Some(ref btn) = entry.parsed.mouse_btn {
-                            m_mask |= mouse_btn_bit(btn);
-                        }
-                    } else if entry.use_ll_kb
-                        && let Some(vk) = entry.vk
-                        && vk < 256
-                    {
-                        kb_words[(vk >> 6) as usize] |= 1u64 << (vk & 63);
-                    }
+                if entry.enabled && entry.parsed.is_mouse
+                    && let Some(ref btn) = entry.parsed.mouse_btn
+                {
+                    m_mask |= mouse_btn_bit(btn);
                 }
                 BindingSnapshot::from(entry)
             })
             .collect();
+        let (kb_words, kb_mod_masks) = build_kb_masks(&snaps);
         store_kb_mask(&self.shared.kb_vk_mask, kb_words);
+        store_kb_mod_mask(&self.shared.kb_mod_mask, &kb_mod_masks);
         self.shared.mouse_mask.store(m_mask, Ordering::Release);
         if let Ok(mut g) = self.shared.bindings.write() {
             *g = Arc::new(snaps);
@@ -1031,6 +1107,7 @@ impl UnifiedHotkeyManager {
             && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.shared))
         {
             store_kb_mask(&ACTIVE_KB_VK_MASK, kb_words);
+            store_kb_mod_mask(&ACTIVE_KB_VK_MOD_MASK, &kb_mod_masks);
         }
         if let Ok(slot) = mouse_state_slot().read()
             && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.shared))
@@ -2085,5 +2162,52 @@ mod tests {
         drop(_held);
 
         mgr.stop();
+    }
+
+    #[test]
+    fn build_kb_masks_tracks_modifiers_and_alt_shift_takeover() {
+        let mgr = UnifiedHotkeyManager::with_os_hooks(true, None, false);
+        mgr.register("nav_next", "alt+e", Arc::new(|| {}), true, None);
+        mgr.register("combo_f", "ctrl+shift+f", Arc::new(|| {}), true, None);
+
+        let e_vk = 0x45usize;
+        let f_vk = 0x46usize;
+        let e_mods = mgr.shared.kb_mod_mask[e_vk].load(Ordering::Acquire);
+        let f_mods = mgr.shared.kb_mod_mask[f_vk].load(Ordering::Acquire);
+
+        let bit = |alt: bool, ctrl: bool, shift: bool| -> u8 {
+            1u8 << kb_mod_combo_index(alt, ctrl, shift)
+        };
+
+        // Alt+E matches Alt+E AND Alt+Shift+E (sprint takeover), rejects bare/Ctrl/Shift/Ctrl+Shift/Ctrl+Alt.
+        assert_ne!(e_mods & bit(true, false, false), 0);
+        assert_ne!(e_mods & bit(true, false, true), 0);
+        assert_eq!(e_mods & bit(false, false, false), 0);
+        assert_eq!(e_mods & bit(false, true, false), 0);
+        assert_eq!(e_mods & bit(false, false, true), 0);
+        assert_eq!(e_mods & bit(false, true, true), 0);
+        assert_eq!(e_mods & bit(true, true, false), 0);
+
+        // Ctrl+Shift+F matches only Ctrl+Shift+F.
+        assert_ne!(f_mods & bit(false, true, true), 0);
+        assert_eq!(f_mods & bit(false, true, false), 0);
+        assert_eq!(f_mods & bit(true, true, true), 0);
+
+        // Disabling clears both VK word bit and modifier mask byte.
+        assert!(mgr.set_enabled("nav_next", false));
+        assert_eq!(mgr.shared.kb_mod_mask[e_vk].load(Ordering::Acquire), 0);
+        let word = mgr.shared.kb_vk_mask[e_vk >> 6].load(Ordering::Acquire);
+        assert_eq!((word >> (e_vk & 63)) & 1, 0);
+
+        // Re-enabling restores bits; rebinding to Alt+G clears E and sets G; disabling clears completely.
+        assert!(mgr.set_enabled("nav_next", true));
+        assert_ne!(mgr.shared.kb_mod_mask[e_vk].load(Ordering::Acquire), 0);
+        assert!(mgr.update_binding("nav_next", "alt+g"));
+        assert_eq!(mgr.shared.kb_mod_mask[e_vk].load(Ordering::Acquire), 0);
+        assert_ne!(mgr.shared.kb_mod_mask[0x47].load(Ordering::Acquire), 0);
+        assert!(mgr.set_enabled("nav_next", false));
+        assert!(mgr.set_enabled("combo_f", false));
+        assert_eq!(mgr.shared.kb_mod_mask[0x47].load(Ordering::Acquire), 0);
+        assert_eq!(mgr.shared.kb_mod_mask[f_vk].load(Ordering::Acquire), 0);
     }
 }

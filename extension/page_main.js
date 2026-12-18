@@ -136,6 +136,7 @@
     let routeLoadSeq = 0;
     let routeDomClickHandler = null;
     let routeDetailObserver = null;
+    let routeDetailObserverTimer = null;
     let routeDetailTimers = [];
     let routeHashChangeHandler = null;
     let lastObservedRouteDomFp = '';
@@ -1832,7 +1833,26 @@
     // =========================================================================
     // 2. Deep Map Context & Native MarkerList Resolver
     // =========================================================================
+    let cachedMapCtx = null;
     function findMapContext() {
+        if (
+            cachedMapCtx &&
+            cachedMapCtx.container &&
+            cachedMapCtx.container.isConnected &&
+            cachedMapCtx.map &&
+            (!cachedMapCtx.map._container || cachedMapCtx.map._container === cachedMapCtx.container) &&
+            (!cachedMapCtx.container._leaflet_map || cachedMapCtx.container._leaflet_map === cachedMapCtx.map) &&
+            (!cachedMapCtx.vm || cachedMapCtx.vm.map === cachedMapCtx.map) &&
+            (cachedMapCtx.ciLayer || (Array.isArray(cachedMapCtx.markerList) && cachedMapCtx.markerList.length > 0))
+        ) {
+            return {
+                map: cachedMapCtx.map,
+                ciLayer: cachedMapCtx.ciLayer,
+                markerList: cachedMapCtx.markerList,
+                vm: cachedMapCtx.vm
+            };
+        }
+
         let map = null;
         let ciLayer = null;
         let markerList = null;
@@ -1857,7 +1877,7 @@
             }
         }
 
-        if (!markerList || !map) {
+        if (!map || (!ciLayer && !markerList)) {
             const all = document.querySelectorAll('*');
             for (let i = 0; i < all.length; i++) {
                 const v = all[i].__vue__;
@@ -1865,7 +1885,7 @@
                     if (!map && v.map && v.map._layers) map = v.map;
                     if (!ciLayer && v.ciLayer) ciLayer = v.ciLayer;
                     if (!markerList && Array.isArray(v.markerList) && v.markerList.length > 0) markerList = v.markerList;
-                    if (map && markerList) {
+                    if (map && (ciLayer || markerList)) {
                         vm = v;
                         break;
                     }
@@ -1875,6 +1895,11 @@
 
         if (!map && window.map && window.map._layers) map = window.map;
 
+        if (container && map && (ciLayer || (Array.isArray(markerList) && markerList.length > 0))) {
+            cachedMapCtx = { container, map, ciLayer, markerList, vm };
+        } else {
+            cachedMapCtx = null;
+        }
         return { map, ciLayer, markerList, vm };
     }
 
@@ -3602,6 +3627,36 @@
     const tabVisibilityTimer = setInterval(() => reportTabVisibility(false), 5000);
     reportTabVisibility(false);
 
+    function countRbushItems(tree) {
+        if (!tree) return 0;
+        if (tree.data && Array.isArray(tree.data.children)) {
+            let total = 0;
+            const stack = [tree.data];
+            while (stack.length > 0) {
+                const node = stack.pop();
+                if (!node || !Array.isArray(node.children)) continue;
+                const isLeaf = node.leaf === true || (
+                    node.leaf !== false &&
+                    !(node.children.length > 0 && node.children[0] && Array.isArray(node.children[0].children))
+                );
+                if (isLeaf) {
+                    total += node.children.length;
+                } else {
+                    for (let i = 0; i < node.children.length; i++) {
+                        stack.push(node.children[i]);
+                    }
+                }
+            }
+            return total;
+        }
+        if (typeof tree.all === 'function') {
+            return tree.all().length;
+        }
+        return 0;
+    }
+
+    let lastReportStateFp = '';
+    let lastReportStateTs = 0;
     function reportState() {
         try {
             const ctx = findMapContext();
@@ -3613,25 +3668,37 @@
             }
             const center = ctx.map.getCenter();
             const zoom = ctx.map.getZoom();
-            const markersCount = (ctx.markerList && ctx.markerList.length) || (ctx.ciLayer && ctx.ciLayer._latlngMarkers && ctx.ciLayer._latlngMarkers.all ? ctx.ciLayer._latlngMarkers.all().length : 0);
+            const markersCount = (ctx.markerList && ctx.markerList.length) || countRbushItems(ctx.ciLayer && ctx.ciLayer._latlngMarkers);
             const gisVm = resolveGisVm(ctx);
             const st = gisVm && gisVm.$store && gisVm.$store.state ? gisVm.$store.state : {};
             const areaInfo = st.areaInfo || {};
             const layerInfo = st.layeredExplorationInfo || null;
+            const tabVisible = !document.hidden;
+            const tabFocused = typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false;
+            const areaIdVal = areaInfo.id !== undefined ? areaInfo.id : null;
+            const layerGroupVal = layerInfo && layerInfo.id !== undefined ? layerInfo.id : null;
+            const layerFloorVal = layerInfo && layerInfo.activeFloorId !== undefined ? layerInfo.activeFloorId : null;
+            const fp = `${tabVisible ? 1 : 0}|${tabFocused ? 1 : 0}|${Number(center.lat).toFixed(1)}|${Number(center.lng).toFixed(1)}|${zoom}|${markersCount}|${areaIdVal}|${layerGroupVal}|${layerFloorVal}`;
+            const nowTs = Date.now();
+            if (document.hidden && fp === lastReportStateFp && (nowTs - lastReportStateTs) < 15000) {
+                return;
+            }
+            lastReportStateFp = fp;
+            lastReportStateTs = nowTs;
             apiRequest('/report_state', {
                 method: 'POST',
                 body: {
                     tab_id: GH_TAB_ID,
                     provider_id: 'hoyolab',
-                    tab_visible: !document.hidden,
-                    tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
+                    tab_visible: tabVisible,
+                    tab_focused: tabFocused,
                     center: [center.lat, center.lng],
                     zoom: zoom,
                     markersCount: markersCount,
-                    activeAreaId: areaInfo.id !== undefined ? areaInfo.id : null,
+                    activeAreaId: areaIdVal,
                     activeAreaName: areaInfo.name || null,
-                    layeredGroupId: layerInfo && layerInfo.id !== undefined ? layerInfo.id : null,
-                    layeredFloorId: layerInfo && layerInfo.activeFloorId !== undefined ? layerInfo.activeFloorId : null,
+                    layeredGroupId: layerGroupVal,
+                    layeredFloorId: layerFloorVal,
                     scriptVersion: SCRIPT_VERSION,
                     scriptBuild: SCRIPT_BUILD,
                     runtimeMode: 'extension'
@@ -4410,9 +4477,17 @@
                 const targetZoom = (typeof preSwitchZoom === 'number' && Number.isFinite(preSwitchZoom))
                     ? preSwitchZoom
                     : ctx.map.getZoom();
-                if (distFromCur > 250 || document.hidden || areaChanged || shouldTriggerLayerTransition) {
+                const hiddenSetViewDue = Boolean(
+                    document.hidden &&
+                    distFromCur > 4 &&
+                    (distFromCur > 60 || (now - (handleContinuousMinimapUpdate._lastHiddenSetViewTs || 0)) >= 1000)
+                );
+                if (distFromCur > 250 || areaChanged || shouldTriggerLayerTransition || hiddenSetViewDue) {
                     ctx.map.setView([data.lat, data.lng], targetZoom, { animate: false });
-                } else if (distFromCur > 4) {
+                    if (document.hidden) {
+                        handleContinuousMinimapUpdate._lastHiddenSetViewTs = now;
+                    }
+                } else if (!document.hidden && distFromCur > 4) {
                     ctx.map.panTo([data.lat, data.lng], { animate: true, duration: 0.16 });
                 }
                 lastSyncedView = {
@@ -5704,6 +5779,39 @@
         }
     }
 
+    function _hasNonGhElementMutation(mutations, checkRemoved = false) {
+        if (!Array.isArray(mutations)) return true;
+        const isIgnoredEl = (node) => {
+            if (!node || node.nodeType !== 1) return true;
+            const id = typeof node.id === 'string' ? node.id : '';
+            if (id.startsWith('gh-')) return true;
+            const cl = node.classList;
+            if (cl) {
+                if (cl.contains('leaflet-tile') || cl.contains('leaflet-tile-container')) return true;
+                for (let k = 0; k < cl.length; k++) {
+                    if (cl[k].startsWith('gh-')) return true;
+                }
+            }
+            return false;
+        };
+        for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i];
+            if (!m) continue;
+            const added = m.addedNodes;
+            if (added) {
+                for (let j = 0; j < added.length; j++) {
+                    if (!isIgnoredEl(added[j])) return true;
+                }
+            }
+            if (checkRemoved && m.removedNodes) {
+                for (let j = 0; j < m.removedNodes.length; j++) {
+                    if (!isIgnoredEl(m.removedNodes[j])) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     function installPopupNavigateObserver() {
         try {
             if (popupNavObserver || typeof MutationObserver !== 'function') return;
@@ -5711,7 +5819,8 @@
             // <-> Chasm) that tear down and recreate `.leaflet-popup-pane`.
             const root = document.body || document.documentElement;
             if (!root) return;
-            popupNavObserver = new MutationObserver(() => {
+            popupNavObserver = new MutationObserver((mutations) => {
+                if (!_hasNonGhElementMutation(mutations, false)) return;
                 // Fast O(1) bailout when no map popup is open or our button is already mounted.
                 const hasPopup = document.querySelector('.map-popup, .expand-popup, .leaflet-popup:not(.leaflet-popup-pane)');
                 if (!hasPopup) return;
@@ -7050,18 +7159,18 @@
         }
     }
 
-    function queryNearbyUncollectedPins(lat, lng, radius = 150, limit = 25) {
+    function queryNearbyUncollectedPins(lat, lng, radius = 150, limit = 25, preCollected = null) {
         try {
             if (typeof lat !== 'number' || !Number.isFinite(lat) || typeof lng !== 'number' || !Number.isFinite(lng)) {
                 return [];
             }
             const r = (typeof radius === 'number' && radius > 0) ? radius : 150;
             const maxItems = (typeof limit === 'number' && limit > 0) ? Math.floor(limit) : 25;
-            const ctx = findMapContext();
+            const ctx = (preCollected && preCollected.ctx) ? preCollected.ctx : findMapContext();
             if (!ctx) return [];
 
-            const markedSet = _collectMarkedPinIds(ctx);
-            const lookup = _getMarkerMetaLookup(ctx);
+            const markedSet = (preCollected && preCollected.markedSet) ? preCollected.markedSet : _collectMarkedPinIds(ctx);
+            const lookup = (preCollected && preCollected.lookup) ? preCollected.lookup : _getMarkerMetaLookup(ctx);
             const results = [];
             const seenKeys = new Set();
 
@@ -7110,7 +7219,9 @@
 
             // HoYoLAB clusters pins (MarkerCluster): the icon-layer tree holds CLUSTERS at low zoom,
             // whose centroid is not a real pin. Read the individual markers from the cluster group.
-            const individual = _collectIndividualMarkers(ctx);
+            const individual = (preCollected && Array.isArray(preCollected.individual))
+                ? preCollected.individual
+                : _collectIndividualMarkers(ctx);
             const curMapId = getCurrentWebMapId();
             if (individual.length > 0) {
                 for (const m of individual) {
@@ -7230,9 +7341,22 @@
             const filterChanged = Boolean(((opts && opts.filterChanged) && !inRouteDetail) || autoFilterChanged);
 
             const bridge = window.__GH_BRIDGE__;
+            const canReuseCollected = Boolean(
+                curCtxForSig &&
+                curCtxForSig.map &&
+                (!bridge || typeof bridge.queryNearbyUncollectedPins !== 'function' || bridge.queryNearbyUncollectedPins === queryNearbyUncollectedPins)
+            );
+            const preCollected = canReuseCollected
+                ? {
+                    ctx: curCtxForSig,
+                    markedSet: _collectMarkedPinIds(curCtxForSig),
+                    lookup: _getMarkerMetaLookup(curCtxForSig),
+                    individual: _collectIndividualMarkers(curCtxForSig)
+                }
+                : null;
             const nearbyRaw = (bridge && typeof bridge.queryNearbyUncollectedPins === 'function')
                 ? bridge.queryNearbyUncollectedPins(lat, lng, NEARBY_QUERY_RADIUS, NEARBY_QUERY_LIMIT)
-                : queryNearbyUncollectedPins(lat, lng, NEARBY_QUERY_RADIUS, NEARBY_QUERY_LIMIT);
+                : queryNearbyUncollectedPins(lat, lng, NEARBY_QUERY_RADIUS, NEARBY_QUERY_LIMIT, preCollected);
 
             const nearbyList = Array.isArray(nearbyRaw) ? nearbyRaw.slice(0, NEARBY_QUERY_LIMIT) : [];
             // Radius actually covered: a full list stops at its farthest pin, not at the query radius
@@ -7280,7 +7404,7 @@
                     pins
                 }
             }).catch(() => {});
-            pushLanPinsSnapshot(curCtxForSig, resolvedMapId, force || filterChanged, userInitiated);
+            pushLanPinsSnapshot(curCtxForSig, resolvedMapId, force || filterChanged, userInitiated, preCollected);
             return true;
         } catch (e) {
             return false;
@@ -7361,7 +7485,7 @@
         }
     }
 
-    function pushLanPinsSnapshot(ctx, mapId = null, force = false, userInitiated = false) {
+    function pushLanPinsSnapshot(ctx, mapId = null, force = false, userInitiated = false, preCollected = null) {
         try {
             const curCtx = ctx || findMapContext();
             if (!curCtx || !curCtx.map) return false;
@@ -7376,19 +7500,19 @@
             const inRouteDetail = _isHoyolabRouteDetailActive(curCtx);
             const fpVm = resolveFilterPanelVm(curCtx);
             const hasAuthoritativeFlatCfg = Boolean(fpVm && _getFilterPanelFlatConfig(fpVm));
-            let markers = _collectIndividualMarkers(curCtx);
+            const hasPre = Boolean(preCollected && preCollected.ctx === curCtx);
+            let markers = hasPre ? preCollected.individual : _collectIndividualMarkers(curCtx);
             if (!hasAuthoritativeFlatCfg && markers.length === 0) {
                 markers = _collectAllCandidateMarkers(curCtx);
             }
 
-            const markedSet = _collectMarkedPinIds(curCtx);
+            const markedSet = hasPre ? preCollected.markedSet : _collectMarkedPinIds(curCtx);
             let entries = null;
+            let hasFreshRawMarkers = false;
             if (markers && markers.length > 0) {
-                const lookup = _getMarkerMetaLookup(curCtx);
+                const lookup = hasPre ? preCollected.lookup : _getMarkerMetaLookup(curCtx);
                 entries = _extractRichMarkerEntries(curCtx, markers, markedSet, lookup);
-                if (!inRouteDetail && entries.length > 0) {
-                    preRoutePinSnapshotByMap.set(resolvedMapId, entries.map((item) => ({ ...item })));
-                }
+                hasFreshRawMarkers = true;
             } else if (inRouteDetail) {
                 const snap = preRoutePinSnapshotByMap.get(resolvedMapId);
                 if (Array.isArray(snap) && snap.length > 0) {
@@ -7419,14 +7543,39 @@
                 const center = hasPlayer
                     ? playerLastState
                     : ((typeof curCtx.map.getCenter === 'function' && curCtx.map.getCenter()) || { lat: 0, lng: 0 });
-                entries.sort((a, b) =>
-                    Math.hypot(a.lat - center.lat, a.lng - center.lng) -
-                    Math.hypot(b.lat - center.lat, b.lng - center.lng)
-                );
-                entries.length = 2000;
+                const cLat = center.lat;
+                const cLng = center.lng;
+                const ranked = new Array(entries.length);
+                for (let i = 0; i < entries.length; i++) {
+                    const e = entries[i];
+                    ranked[i] = { e, d2: (e.lat - cLat) ** 2 + (e.lng - cLng) ** 2 };
+                }
+                ranked.sort((a, b) => a.d2 - b.d2);
+                entries = new Array(2000);
+                for (let i = 0; i < 2000; i++) {
+                    entries[i] = ranked[i].e;
+                }
             }
 
             let markedCount = 0;
+            for (let i = 0; i < entries.length; i++) {
+                if (entries[i].marked) markedCount++;
+            }
+            const firstId = entries.length > 0 ? entries[0].id : '';
+            const lastId = entries.length > 0 ? entries[entries.length - 1].id : '';
+            const langTag = typeof _ghHoyolabApiLang === 'function' ? _ghHoyolabApiLang() : '';
+            const fp = `${langTag}:${resolvedMapId}:${entries.length}:${markedCount}:${firstId}:${lastId}`;
+            if (!force && fp === lastLanPinsFp) {
+                if (hasFreshRawMarkers && !inRouteDetail && entries.length > 0 && !preRoutePinSnapshotByMap.has(resolvedMapId)) {
+                    preRoutePinSnapshotByMap.set(resolvedMapId, entries.map((item) => ({ ...item })));
+                }
+                lastLanPinsTs = now;
+                return false;
+            }
+            if (hasFreshRawMarkers && !inRouteDetail && entries.length > 0) {
+                preRoutePinSnapshotByMap.set(resolvedMapId, entries.map((item) => ({ ...item })));
+            }
+
             const names = [];
             const nameIdxMap = new Map();
             const iconUrls = [];
@@ -7436,7 +7585,6 @@
 
             for (let i = 0; i < entries.length; i++) {
                 const e = entries[i];
-                if (e.marked) markedCount++;
                 let nIdx = nameIdxMap.get(e.name);
                 if (nIdx === undefined) {
                     nIdx = names.length;
@@ -7464,16 +7612,6 @@
                 pins[i] = [e.id, e.lat, e.lng, e.labelId, e.floorId, e.marked, nIdx, e.isUg, e.iconSign, e.zLevel, iIdx];
             }
 
-            const firstId = entries.length > 0 ? entries[0].id : '';
-            const lastId = entries.length > 0 ? entries[entries.length - 1].id : '';
-            const langTag = typeof _ghHoyolabApiLang === 'function' ? _ghHoyolabApiLang() : '';
-            const fp = `${langTag}:${resolvedMapId}:${entries.length}:${markedCount}:${firstId}:${lastId}`;
-            if (!force && fp === lastLanPinsFp) {
-                lastLanPinsTs = now;
-                return false;
-            }
-
-            lastLanPinsFp = fp;
             lastLanPinsTs = now;
             const categories = Array.from(catMap.values()).sort((a, b) => b.count - a.count || a.id - b.id);
             extRequest('/lan_pins', {
@@ -10086,7 +10224,7 @@
         if (!routeDetailObserver && typeof MutationObserver === 'function') {
             const root = document.body || document.documentElement;
             if (root) {
-                routeDetailObserver = new MutationObserver(() => {
+                const syncRouteDetailDom = () => {
                     try {
                         const detailEl = document.querySelector('.route-detail');
                         if (!detailEl) {
@@ -10115,6 +10253,14 @@
                             scheduleRouteDomCapture({ force: false, silent: true });
                         }
                     } catch (e) {}
+                };
+                routeDetailObserver = new MutationObserver((mutations) => {
+                    if (!_hasNonGhElementMutation(mutations, true)) return;
+                    if (routeDetailObserverTimer) clearTimeout(routeDetailObserverTimer);
+                    routeDetailObserverTimer = setTimeout(() => {
+                        routeDetailObserverTimer = null;
+                        syncRouteDetailDom();
+                    }, 60);
                 });
                 routeDetailObserver.observe(root, { childList: true, subtree: true });
             }
@@ -10494,6 +10640,7 @@
     document.addEventListener('click', onDocClick, true);
     window.__gh_teardown = () => {
         try { window.__ghOnHoyolabRouteApi = null; } catch (e) {}
+        cachedMapCtx = null;
         lastOpenedPopupRef = null;
         lastEnabledCatSig = null;
         preRoutePinSnapshotByMap.clear();
@@ -10527,6 +10674,10 @@
             if (routeDetailObserver) {
                 routeDetailObserver.disconnect();
                 routeDetailObserver = null;
+            }
+            if (routeDetailObserverTimer) {
+                clearTimeout(routeDetailObserverTimer);
+                routeDetailObserverTimer = null;
             }
             if (routeHashChangeHandler) {
                 window.removeEventListener('hashchange', routeHashChangeHandler);

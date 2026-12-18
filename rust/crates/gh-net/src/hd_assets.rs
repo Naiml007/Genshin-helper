@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub use gh_core::multimap::{load_multimap_db, resolve_multimap_json_path};
@@ -223,10 +223,11 @@ impl HoyolabHdTileProvider {
         if !(-2..=0).contains(&zoom) || tx < 0 || ty < 0 {
             return None;
         }
+        let effective_async = async_override.unwrap_or(self.inner.async_fetch);
         let key = (map_id, zoom, tx, ty);
         {
             let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.missing.contains(&key) {
+            if st.missing.contains(&key) || (effective_async && st.inflight.contains(&key)) {
                 return None;
             }
         }
@@ -258,7 +259,6 @@ impl HoyolabHdTileProvider {
             return None;
         }
 
-        let effective_async = async_override.unwrap_or(self.inner.async_fetch);
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed {
@@ -312,10 +312,11 @@ impl HoyolabHdTileProvider {
             return None;
         }
 
+        let effective_async = async_override.unwrap_or(self.inner.async_fetch);
         let key = (map_id, zoom, tx, ty);
         {
             let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.missing.contains(&key) {
+            if st.missing.contains(&key) || (effective_async && st.inflight.contains(&key)) {
                 return None;
             }
         }
@@ -339,7 +340,6 @@ impl HoyolabHdTileProvider {
             return None;
         }
 
-        let effective_async = async_override.unwrap_or(self.inner.async_fetch);
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed {
@@ -948,12 +948,16 @@ impl UndergroundOverlayProvider {
             .clone();
 
         let gid = rec.group_id;
+        let effective_async = async_override.unwrap_or(self.inner.async_fetch);
         let ckey = (map_id, gid, floor_id);
 
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = st.get_cached(&ckey) {
                 return Some(cached);
+            }
+            if !local_only && effective_async && st.inflight.contains(&ckey) {
+                return None;
             }
         }
 
@@ -978,7 +982,6 @@ impl UndergroundOverlayProvider {
             return None;
         }
 
-        let effective_async = async_override.unwrap_or(self.inner.async_fetch);
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed {
@@ -1008,6 +1011,54 @@ impl UndergroundOverlayProvider {
             let http = build_blocking_client(inner.timeout);
             inner.fetch_and_cache_overlay(http.as_ref(), ckey, &local_png, rec)
         })
+    }
+
+    /// Non-blocking async prefetch of an underground floor overlay without copying PNG bytes.
+    pub fn prefetch_overlay_async(&self, map_id: i32, group_id: Option<i32>, floor_id: i32) {
+        if self.inner.offline {
+            return;
+        }
+        let Some(rec) = group_id
+            .and_then(|gid| self.inner.by_group_floor.get(&(map_id, gid, floor_id)))
+            .or_else(|| self.inner.by_floor_id.get(&(map_id, floor_id)))
+            .cloned()
+        else {
+            return;
+        };
+        let gid = rec.group_id;
+        let ckey = (map_id, gid, floor_id);
+        let local_png = self
+            .inner
+            .disk_dir
+            .join(format!("{map_id}_g{gid}_f{floor_id}.png"));
+        {
+            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed
+                || st.mem_cache.iter().any(|(k, _)| *k == ckey)
+                || st.inflight.contains(&ckey)
+            {
+                return;
+            }
+        }
+        if local_png.is_file() {
+            return;
+        }
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed || st.inflight.contains(&ckey) {
+                return;
+            }
+            if let Some(until) = st.net_backoff_until
+                && Instant::now() < until
+            {
+                return;
+            }
+            st.inflight.insert(ckey);
+        }
+        if self.enqueue_job((ckey, local_png, rec)).is_err() {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.inflight.remove(&ckey);
+        }
     }
 
     pub fn close(&self) {
@@ -1221,8 +1272,10 @@ where
     }
 }
 
-fn build_blocking_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
-    let allow_loopback = cfg!(test);
+fn build_blocking_client_inner(
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Option<reqwest::blocking::Client> {
     let policy = redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 3 {
             return attempt.error("too many redirects");
@@ -1236,11 +1289,26 @@ fn build_blocking_client(timeout: Duration) -> Option<reqwest::blocking::Client>
     let mut builder = reqwest::blocking::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
+        .pool_max_idle_per_host(6)
         .redirect(policy);
     if allow_loopback {
         builder = builder.no_proxy();
     }
     builder.build().ok()
+}
+
+fn shared_prod_blocking_client() -> Option<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_blocking_client_inner(Duration::from_secs(5), false))
+        .as_ref()
+}
+
+fn build_blocking_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
+    if !cfg!(test) {
+        return shared_prod_blocking_client().cloned();
+    }
+    build_blocking_client_inner(timeout, true)
 }
 
 fn read_limited_blocking_response(

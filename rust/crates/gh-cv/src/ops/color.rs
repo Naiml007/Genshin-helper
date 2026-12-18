@@ -364,6 +364,56 @@ const RECIP_U32_SHIFT32: [u64; 256] = {
     t
 };
 
+/// Exact OpenCV `COLOR_BGR2HSV` S & V channels (`S, V in [0, 255]`) for a single BGR pixel.
+#[inline(always)]
+pub(crate) fn bgr_px_to_sv(b: u8, g: u8, r: u8) -> (u8, u8) {
+    let vmax = b.max(g).max(r);
+    let vmin = b.min(g).min(r);
+    let diff = vmax - vmin;
+    let s = if vmax == 0 {
+        0u8
+    } else {
+        let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+        ((num * RECIP_U32_SHIFT32[vmax as usize]) >> 32).min(255) as u8
+    };
+    (s, vmax)
+}
+
+/// Exact OpenCV `COLOR_BGR2HSV` (`H in [0, 179]`, `S, V in [0, 255]`) for a single BGR pixel.
+#[inline(always)]
+pub(crate) fn bgr_px_to_hsv(b: u8, g: u8, r: u8) -> [u8; 3] {
+    let vmax = b.max(g).max(r);
+    let vmin = b.min(g).min(r);
+    let diff = vmax - vmin;
+    let v = vmax;
+    let s = if vmax == 0 {
+        0u8
+    } else {
+        let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+        ((num * RECIP_U32_SHIFT32[vmax as usize]) >> 32).min(255) as u8
+    };
+    let h_val = if diff == 0 {
+        0u8
+    } else {
+        let inv = INV_30_F32[diff as usize];
+        let (base, delta) = if vmax == r {
+            (180.0f32, (g as i32 - b as i32) as f32)
+        } else if vmax == g {
+            (240.0f32, (b as i32 - r as i32) as f32)
+        } else {
+            (300.0f32, (r as i32 - g as i32) as f32)
+        };
+        // base + delta * inv is in [150.0, 330.0], strictly positive
+        let h_shifted = (base + delta * inv + 0.5) as i32;
+        (if h_shifted >= 180 {
+            h_shifted - 180
+        } else {
+            h_shifted
+        }) as u8
+    };
+    [h_val, s, v]
+}
+
 /// Exact OpenCV `COLOR_BGR2HSV` (`H in [0, 179]`, `S, V in [0, 255]`). Accepts 3- or 4-ch BGR/BGRA.
 pub fn bgr_to_hsv(src: ArrayView3<'_, u8>) -> CvResult<Array3<u8>> {
     let (h, w, c) = src.dim();
@@ -373,43 +423,10 @@ pub fn bgr_to_hsv(src: ArrayView3<'_, u8>) -> CvResult<Array3<u8>> {
         )));
     }
     let mut out = Array3::<u8>::zeros((h, w, 3));
-    #[inline(always)]
-    fn process(b: u8, g: u8, r: u8) -> [u8; 3] {
-        let vmax = b.max(g).max(r);
-        let vmin = b.min(g).min(r);
-        let diff = vmax - vmin;
-        let v = vmax;
-        let s = if vmax == 0 {
-            0u8
-        } else {
-            let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
-            ((num * RECIP_U32_SHIFT32[vmax as usize]) >> 32).min(255) as u8
-        };
-        let h_val = if diff == 0 {
-            0u8
-        } else {
-            let inv = INV_30_F32[diff as usize];
-            let (base, delta) = if vmax == r {
-                (180.0f32, (g as i32 - b as i32) as f32)
-            } else if vmax == g {
-                (240.0f32, (b as i32 - r as i32) as f32)
-            } else {
-                (300.0f32, (r as i32 - g as i32) as f32)
-            };
-            // base + delta * inv is in [150.0, 330.0], strictly positive
-            let h_shifted = (base + delta * inv + 0.5) as i32;
-            (if h_shifted >= 180 {
-                h_shifted - 180
-            } else {
-                h_shifted
-            }) as u8
-        };
-        [h_val, s, v]
-    }
 
     if let (Some(s), Some(d)) = (src.as_slice(), out.as_slice_mut()) {
         for (dst, px) in d.as_chunks_mut::<3>().0.iter_mut().zip(s.chunks_exact(c)) {
-            let hsv = process(px[0], px[1], px[2]);
+            let hsv = bgr_px_to_hsv(px[0], px[1], px[2]);
             dst[0] = hsv[0];
             dst[1] = hsv[1];
             dst[2] = hsv[2];
@@ -417,7 +434,7 @@ pub fn bgr_to_hsv(src: ArrayView3<'_, u8>) -> CvResult<Array3<u8>> {
     } else {
         for y in 0..h {
             for x in 0..w {
-                let hsv = process(src[[y, x, 0]], src[[y, x, 1]], src[[y, x, 2]]);
+                let hsv = bgr_px_to_hsv(src[[y, x, 0]], src[[y, x, 1]], src[[y, x, 2]]);
                 out[[y, x, 0]] = hsv[0];
                 out[[y, x, 1]] = hsv[1];
                 out[[y, x, 2]] = hsv[2];
@@ -828,25 +845,70 @@ pub fn rgb_hist64_sampled(frame: ArrayView3<'_, u8>) -> [f32; 64] {
     if h == 0 || w == 0 || c == 0 {
         return hist;
     }
-    let mut count = 0.0f32;
+    let mut counts = [0u32; 64];
+    let mut total = 0u32;
     for y in (0..h).step_by(8) {
-        for x in (0..w).step_by(8) {
-            let idx = if c >= 3 {
-                let b = frame[[y, x, 0]] as usize >> 6;
-                let g = frame[[y, x, 1]] as usize >> 6;
-                let r = frame[[y, x, 2]] as usize >> 6;
-                (r << 4) | (g << 2) | b
-            } else {
-                let q = frame[[y, x, 0]] as usize >> 6;
-                (q << 4) | (q << 2) | q
-            };
-            hist[idx] += 1.0;
-            count += 1.0;
+        let row = frame.index_axis(ndarray::Axis(0), y);
+        if let Some(rs) = row.as_slice() {
+            match c {
+                3 => {
+                    for x in (0..w).step_by(8) {
+                        let off = x * 3;
+                        let b = rs[off] as usize >> 6;
+                        let g = rs[off + 1] as usize >> 6;
+                        let r = rs[off + 2] as usize >> 6;
+                        counts[(r << 4) | (g << 2) | b] += 1;
+                        total += 1;
+                    }
+                }
+                4 => {
+                    for x in (0..w).step_by(8) {
+                        let off = x * 4;
+                        let b = rs[off] as usize >> 6;
+                        let g = rs[off + 1] as usize >> 6;
+                        let r = rs[off + 2] as usize >> 6;
+                        counts[(r << 4) | (g << 2) | b] += 1;
+                        total += 1;
+                    }
+                }
+                _ if c > 4 => {
+                    for x in (0..w).step_by(8) {
+                        let off = x * c;
+                        let b = rs[off] as usize >> 6;
+                        let g = rs[off + 1] as usize >> 6;
+                        let r = rs[off + 2] as usize >> 6;
+                        counts[(r << 4) | (g << 2) | b] += 1;
+                        total += 1;
+                    }
+                }
+                _ => {
+                    for x in (0..w).step_by(8) {
+                        let q = rs[x * c] as usize >> 6;
+                        counts[(q << 4) | (q << 2) | q] += 1;
+                        total += 1;
+                    }
+                }
+            }
+        } else {
+            for x in (0..w).step_by(8) {
+                let idx = if c >= 3 {
+                    let b = row[[x, 0]] as usize >> 6;
+                    let g = row[[x, 1]] as usize >> 6;
+                    let r = row[[x, 2]] as usize >> 6;
+                    (r << 4) | (g << 2) | b
+                } else {
+                    let q = row[[x, 0]] as usize >> 6;
+                    (q << 4) | (q << 2) | q
+                };
+                counts[idx] += 1;
+                total += 1;
+            }
         }
     }
-    if count > 0.0 {
-        for v in &mut hist {
-            *v /= count;
+    if total > 0 {
+        let count_f = total as f32;
+        for (dst, &cnt) in hist.iter_mut().zip(counts.iter()) {
+            *dst = cnt as f32 / count_f;
         }
     }
     hist

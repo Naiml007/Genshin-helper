@@ -6,9 +6,12 @@
 //! `terrain_n2_v4.npz` changes.
 
 use crate::locator::TerrainRaster;
-use crate::ops::color::{bgr_to_gray, bgr_to_hsv, frame_view_to_bgr, frame_view_to_gray_array};
+use crate::ops::color::{
+    bgr_px_to_sv, bgr_to_gray, frame_view_as_bgr_or_bgra, frame_view_to_bgr,
+    frame_view_to_gray_array,
+};
 use crate::ops::flann::KdTreeIndexU8;
-use crate::ops::resize::{resize_u8, resize_u8_hwc};
+use crate::ops::resize::{resize_u8, resize_u8_hwc_area_to_bgr3};
 use crate::ops::sift::{SiftExtractor, quantize_rootsift_u8, to_rootsift};
 use crate::ops::{CvError, CvResult, Interpolation};
 use gh_core::assets::resolve_data_asset;
@@ -287,8 +290,9 @@ fn build_map_global_index(
         })
         .collect();
 
-    let mut all_des: Vec<[u8; 128]> = Vec::new();
-    let mut all_pts: Vec<[f32; 2]> = Vec::new();
+    let total_des: usize = per_tile.iter().flatten().map(|(d, _)| d.len()).sum();
+    let mut all_des: Vec<[u8; 128]> = Vec::with_capacity(total_des);
+    let mut all_pts: Vec<[f32; 2]> = Vec::with_capacity(total_des);
     for (d, p) in per_tile.into_iter().flatten() {
         all_des.extend(d);
         all_pts.extend(p);
@@ -347,9 +351,13 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     if !path.is_file() {
         return None;
     }
-    let archive = NpzArchive::read_file(path).ok()?;
-    let ver_arr = archive.get("index_version")?;
-    let ver = match &ver_arr.data {
+    let meta_keys: &[&str] = if expected_fingerprint.is_some() {
+        &["index_version", "scale_factor", "terrain_fingerprint"]
+    } else {
+        &["index_version", "scale_factor"]
+    };
+    let meta_arrs = NpzArchive::read_many_from_file(path, meta_keys).ok()?;
+    let ver = match &meta_arrs[0].data {
         NpyData::I32(v) if !v.is_empty() => v[0],
         NpyData::I64(v) if !v.is_empty() => v[0] as i32,
         _ => return None,
@@ -357,9 +365,12 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     if ver != INDEX_VERSION {
         return None;
     }
+    let scale_factor = match &meta_arrs[1].data {
+        NpyData::F32(v) if !v.is_empty() && v[0].is_finite() && v[0] > 0.0 => v[0],
+        _ => return None,
+    };
     if let Some(expected_fp) = expected_fingerprint {
-        let fp_arr = archive.get("terrain_fingerprint")?;
-        let NpyData::I64(v) = &fp_arr.data else {
+        let NpyData::I64(v) = &meta_arrs[2].data else {
             return None;
         };
         if v.is_empty() || v[0] != expected_fp {
@@ -367,7 +378,7 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
         }
     }
 
-    let des_arr = archive.get("des_u8")?;
+    let des_arr = NpzArchive::read_single_from_file(path, "des_u8").ok()?;
     if des_arr.shape.len() != 2 || des_arr.shape[1] != 128 || des_arr.shape[0] < 2 {
         return None;
     }
@@ -378,8 +389,13 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     if des_raw.len() != n * 128 {
         return None;
     }
+    let mut des_u8 = Vec::with_capacity(n);
+    for chunk in des_raw.as_chunks::<128>().0 {
+        des_u8.push(*chunk);
+    }
+    drop(des_arr);
 
-    let pts_arr = archive.get("pts_world")?;
+    let pts_arr = NpzArchive::read_single_from_file(path, "pts_world").ok()?;
     if pts_arr.shape != [n, 2] {
         return None;
     }
@@ -388,16 +404,6 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     };
     if pts_raw.len() != n * 2 || !pts_raw.iter().all(|v| v.is_finite()) {
         return None;
-    }
-
-    let scale_factor = match &archive.get("scale_factor")?.data {
-        NpyData::F32(v) if !v.is_empty() && v[0].is_finite() && v[0] > 0.0 => v[0],
-        _ => return None,
-    };
-
-    let mut des_u8 = Vec::with_capacity(n);
-    for chunk in des_raw.as_chunks::<128>().0 {
-        des_u8.push(*chunk);
     }
     let mut pts_world = Vec::with_capacity(n);
     for chunk in pts_raw.as_chunks::<2>().0 {
@@ -417,8 +423,12 @@ pub fn load_map_raster_from_npz(path: &Path, map_id: i32) -> Option<Arc<TerrainR
     }
     let gray_key = format!("map_{map_id}_gray");
     let meta_key = format!("map_{map_id}_meta");
-    let gray_arr = NpzArchive::read_single_from_file(path, &gray_key).ok()?;
-    let meta_arr = NpzArchive::read_single_from_file(path, &meta_key).ok()?;
+    let mut arrays = NpzArchive::read_many_from_file(path, &[&gray_key, &meta_key]).ok()?;
+    if arrays.len() != 2 {
+        return None;
+    }
+    let meta_arr = arrays.pop()?;
+    let gray_arr = arrays.pop()?;
     if gray_arr.shape.len() != 2 {
         return None;
     }
@@ -916,51 +926,55 @@ impl TeyvatGlobalRelocator {
         };
 
         let base_mask = self.get_annulus_mask(use_sz);
-        let mut mask = (*base_mask).clone();
+        let mut custom_mask: Option<Array2<u8>> = None;
 
         if let Some(bgr_view) = bgr {
             let (bh, bw, bc) = bgr_view.dim();
             if bc >= 3 {
-                let bgr3 = bgr_view.slice(s![.., .., 0..3]);
-                let sq_bgr = if bh == use_sz && bw == use_sz {
-                    bgr3.to_owned()
+                let sq_resized = if bh == use_sz && bw == use_sz {
+                    None
                 } else {
-                    resize_u8_hwc(bgr3, use_sz, use_sz, Interpolation::Area).ok()?
+                    Some(resize_u8_hwc_area_to_bgr3(bgr_view, use_sz, use_sz).ok()?)
                 };
-                if let Ok(hsv) = bgr_to_hsv(sq_bgr.view()) {
-                    let mut active_px = 0usize;
-                    let mut white_in_mask = 0usize;
-                    let mut white_flags = vec![false; use_sz * use_sz];
-                    for y in 0..use_sz {
-                        for x in 0..use_sz {
-                            if mask[[y, x]] > 0 {
-                                active_px += 1;
-                                if sq_g[[y, x]] >= 238 && hsv[[y, x, 1]] <= 38 {
-                                    white_in_mask += 1;
-                                    white_flags[y * use_sz + x] = true;
-                                }
-                            }
-                        }
-                    }
-                    if active_px > 0
-                        && (active_px - white_in_mask) as f64 >= 0.4 * (active_px as f64)
-                    {
-                        for y in 0..use_sz {
-                            for x in 0..use_sz {
-                                if white_flags[y * use_sz + x] {
-                                    mask[[y, x]] = 0;
+                let bgr_sq = sq_resized.as_ref().map_or(bgr_view, |a| a.view());
+                let mut active_px = 0usize;
+                let mut white_coords: Vec<(usize, usize)> = Vec::new();
+                for y in 0..use_sz {
+                    for x in 0..use_sz {
+                        if base_mask[[y, x]] > 0 {
+                            active_px += 1;
+                            if sq_g[[y, x]] >= 238 {
+                                let (sat, _) = bgr_px_to_sv(
+                                    bgr_sq[[y, x, 0]],
+                                    bgr_sq[[y, x, 1]],
+                                    bgr_sq[[y, x, 2]],
+                                );
+                                if sat <= 38 {
+                                    white_coords.push((y, x));
                                 }
                             }
                         }
                     }
                 }
+                let white_in_mask = white_coords.len();
+                if white_in_mask > 0
+                    && active_px > 0
+                    && (active_px - white_in_mask) as f64 >= 0.4 * (active_px as f64)
+                {
+                    let mut m = (*base_mask).clone();
+                    for (y, x) in white_coords {
+                        m[[y, x]] = 0;
+                    }
+                    custom_mask = Some(m);
+                }
             }
         }
 
+        let mask_view = custom_mask.as_ref().map_or(base_mask.view(), |m| m.view());
         let (kps, des) = self
             .inner
             .sift_q
-            .detect_and_compute(sq_g.view(), Some(mask.view()))
+            .detect_and_compute(sq_g.view(), Some(mask_view))
             .ok()?;
         if kps.len() < 4 || des.is_empty() {
             return None;
@@ -988,27 +1002,30 @@ impl TeyvatGlobalRelocator {
             return Vec::new();
         };
 
-        let mut all_rdes: Vec<[f32; 128]> = Vec::new();
-        for sz in [90usize, 60, 44] {
-            if let Some(mut rdes) = self.extract_query_rootsift(gray, bgr, sz) {
-                all_rdes.append(&mut rdes);
-            }
+        let scale_rdes: Vec<Option<Vec<[f32; 128]>>> = [90usize, 60, 44]
+            .par_iter()
+            .map(|&sz| self.extract_query_rootsift(gray, bgr, sz))
+            .collect();
+        let total_rdes: usize = scale_rdes.iter().flatten().map(Vec::len).sum();
+        let mut all_rdes: Vec<[f32; 128]> = Vec::with_capacity(total_rdes);
+        for mut rdes in scale_rdes.into_iter().flatten() {
+            all_rdes.append(&mut rdes);
         }
         if all_rdes.is_empty() {
             return Vec::new();
         }
 
-        let pairs = index.kd_tree.knn_match(&all_rdes, 2);
+        let pairs = index.kd_tree.knn_match_2(&all_rdes);
 
         let mut local_bins = VoteBins::new();
         let bins = vote_bins.unwrap_or(&mut local_bins);
 
-        for pair in pairs {
-            if pair.len() < 2 {
+        for pair_opt in pairs {
+            let Some([m0, m1]) = pair_opt else {
                 continue;
-            }
-            let d0 = pair[0].distance as f64;
-            let d1 = pair[1].distance as f64;
+            };
+            let d0 = m0.distance as f64;
+            let d1 = m1.distance as f64;
             if d1 <= 1e-6 {
                 continue;
             }
@@ -1017,7 +1034,7 @@ impl TeyvatGlobalRelocator {
                 continue;
             }
             let w_vote = 1.0 / (ratio + 0.15);
-            let p = index.pts_world[pair[0].train_idx];
+            let p = index.pts_world[m0.train_idx];
             let wx = p[0] as f64;
             let wy = p[1] as f64;
             let bx = (wx / BIN_WORLD).floor() as i32;
@@ -1178,6 +1195,19 @@ impl TeyvatGlobalRelocator {
                 self.query_candidates_internal(2, gray.view(), None, vote_bins, top_k, min_bin_score)
             }
             PixelFormat::Bgr8 | PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                if let Some(view_arr) = frame_view_as_bgr_or_bgra(minimap_frame) {
+                    let Ok(gray) = bgr_to_gray(view_arr) else {
+                        return Vec::new();
+                    };
+                    return self.query_candidates_internal(
+                        2,
+                        gray.view(),
+                        Some(view_arr),
+                        vote_bins,
+                        top_k,
+                        min_bin_score,
+                    );
+                }
                 let Ok(bgr) = frame_view_to_bgr(minimap_frame) else {
                     return Vec::new();
                 };

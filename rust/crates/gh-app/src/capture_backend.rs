@@ -12,6 +12,23 @@ use gh_win32::wgc_hdr::{MonitorHdrInfo, WgcWindowCaptureOutcome};
 pub trait FrameCapturer: Send + Sync {
     fn capture_region(&self, left: i32, top: i32, width: i32, height: i32) -> Option<FrameBuf>;
 
+    fn capture_region_into(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        match self.capture_region(left, top, width, height) {
+            Some(frame) => {
+                *dst = frame;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn capture_region_bgra(
         &self,
         left: i32,
@@ -19,6 +36,23 @@ pub trait FrameCapturer: Send + Sync {
         width: i32,
         height: i32,
     ) -> Option<FrameBuf>;
+
+    fn capture_region_bgra_into(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        match self.capture_region_bgra(left, top, width, height) {
+            Some(frame) => {
+                *dst = frame;
+                true
+            }
+            None => false,
+        }
+    }
 
     fn capture_window_client_outcome(
         &self,
@@ -28,6 +62,18 @@ pub trait FrameCapturer: Send + Sync {
         width: i32,
         height: i32,
     ) -> WgcWindowCaptureOutcome;
+
+    fn capture_window_client_outcome_into(
+        &self,
+        hwnd: isize,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        _dst: &mut FrameBuf,
+    ) -> WgcWindowCaptureOutcome {
+        self.capture_window_client_outcome(hwnd, left, top, width, height)
+    }
 
     fn capture_window_client(
         &self,
@@ -46,6 +92,8 @@ pub trait FrameCapturer: Send + Sync {
     fn window_capture_status(&self) -> String;
 
     fn release_window_capture(&self);
+
+    fn release_idle_captures(&self) {}
 
     fn close(&self);
 
@@ -76,6 +124,17 @@ impl FrameCapturer for ScreenCapturer {
         ScreenCapturer::capture_region(self, left, top, width, height)
     }
 
+    fn capture_region_into(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        ScreenCapturer::capture_region_into(self, left, top, width, height, dst)
+    }
+
     fn capture_region_bgra(
         &self,
         left: i32,
@@ -84,6 +143,17 @@ impl FrameCapturer for ScreenCapturer {
         height: i32,
     ) -> Option<FrameBuf> {
         ScreenCapturer::capture_region_bgra(self, left, top, width, height)
+    }
+
+    fn capture_region_bgra_into(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        ScreenCapturer::capture_region_bgra_into(self, left, top, width, height, dst)
     }
 
     fn capture_window_client_outcome(
@@ -95,6 +165,18 @@ impl FrameCapturer for ScreenCapturer {
         height: i32,
     ) -> WgcWindowCaptureOutcome {
         ScreenCapturer::capture_window_client_outcome(self, hwnd, left, top, width, height)
+    }
+
+    fn capture_window_client_outcome_into(
+        &self,
+        hwnd: isize,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        dst: &mut FrameBuf,
+    ) -> WgcWindowCaptureOutcome {
+        ScreenCapturer::capture_window_client_outcome_into(self, hwnd, left, top, width, height, dst)
     }
 
     fn capture_window_client(
@@ -114,6 +196,10 @@ impl FrameCapturer for ScreenCapturer {
 
     fn release_window_capture(&self) {
         ScreenCapturer::release_window_capture(self)
+    }
+
+    fn release_idle_captures(&self) {
+        ScreenCapturer::release_idle_captures(self)
     }
 
     fn close(&self) {

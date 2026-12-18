@@ -703,7 +703,14 @@ impl GenericHidDescriptor {
         }
 
         let phid = PHIDP_PREPARSED_DATA(self.preparsed_data.as_ptr() as isize);
-        let mut usages = vec![0u16; self.max_usages];
+        let mut usages_stack = [0u16; 128];
+        let mut usages_heap: Vec<u16>;
+        let usages: &mut [u16] = if self.max_usages <= usages_stack.len() {
+            &mut usages_stack[..self.max_usages]
+        } else {
+            usages_heap = vec![0u16; self.max_usages];
+            &mut usages_heap
+        };
         let mut usage_count = usages.len() as u32;
         let st = unsafe {
             HidP_GetUsages(
@@ -722,7 +729,8 @@ impl GenericHidDescriptor {
                 .saturating_add(1)
                 .clamp(16, 64),
         );
-        let mut buttons = vec![false; btn_count];
+        let mut buttons = [false; 64];
+        let buttons = &mut buttons[..btn_count];
         if st == HIDP_STATUS_SUCCESS {
             for &u in usages.iter().take(usage_count as usize) {
                 if u >= self.button_min_usage {
@@ -789,7 +797,7 @@ impl GenericHidDescriptor {
 
         if let Some(entry) = db.lookup(vid, pid) {
             let (mask, lt, rt) = entry.evaluate_inputs(
-                &buttons,
+                buttons,
                 &hats,
                 &axes_signed,
                 &axes_unsigned,

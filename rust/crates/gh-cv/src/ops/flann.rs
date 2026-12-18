@@ -763,6 +763,269 @@ impl KdTreeIndexU8 {
             .map(|(qi, q)| self.knn_query_one(q, k, qi))
             .collect()
     }
+
+    /// Allocation-free `k = 2` parallel batch lookup sharing per-worker scratch buffers.
+    pub fn knn_match_2(&self, queries: &[[f32; 128]]) -> Vec<Option<[DMatch; 2]>> {
+        struct WorkerScratch {
+            pq: BinaryHeap<QueueEntry>,
+            seen_ht: Vec<u32>,
+            seen_gen: Vec<u32>,
+            stamp: u32,
+            seen_count: usize,
+            spill_bitset: Vec<u64>,
+            spilled: bool,
+        }
+
+        #[inline]
+        fn mark_seen_u32(
+            sc: &mut WorkerScratch,
+            n_train: usize,
+            val: u32,
+        ) -> bool {
+            if sc.spilled {
+                let idx = val as usize;
+                let word = idx >> 6;
+                let mask = 1u64 << (idx & 63);
+                if (sc.spill_bitset[word] & mask) != 0 {
+                    return false;
+                }
+                sc.spill_bitset[word] |= mask;
+                return true;
+            }
+            let mut slot =
+                (((val as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize) & HT_MASK;
+            let stamp = sc.stamp;
+            for _ in 0..HT_SIZE {
+                if sc.seen_gen[slot] != stamp {
+                    if sc.seen_count >= HT_SPILL_THRESHOLD {
+                        let words = n_train.div_ceil(64);
+                        if sc.spill_bitset.len() < words {
+                            sc.spill_bitset.resize(words, 0);
+                        }
+                        for (s_val, &s_gen) in sc.seen_ht.iter().zip(sc.seen_gen.iter()) {
+                            if s_gen == stamp {
+                                let idx = *s_val as usize;
+                                sc.spill_bitset[idx >> 6] |= 1u64 << (idx & 63);
+                            }
+                        }
+                        let idx = val as usize;
+                        sc.spill_bitset[idx >> 6] |= 1u64 << (idx & 63);
+                        sc.spilled = true;
+                        return true;
+                    }
+                    sc.seen_gen[slot] = stamp;
+                    sc.seen_ht[slot] = val;
+                    sc.seen_count += 1;
+                    return true;
+                }
+                if sc.seen_ht[slot] == val {
+                    return false;
+                }
+                slot = (slot + 1) & HT_MASK;
+            }
+            let words = n_train.div_ceil(64);
+            if sc.spill_bitset.len() < words {
+                sc.spill_bitset.resize(words, 0);
+            }
+            for (s_val, &s_gen) in sc.seen_ht.iter().zip(sc.seen_gen.iter()) {
+                if s_gen == stamp {
+                    let idx = *s_val as usize;
+                    sc.spill_bitset[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            let idx = val as usize;
+            let word = idx >> 6;
+            let mask = 1u64 << (idx & 63);
+            let inserted = (sc.spill_bitset[word] & mask) == 0;
+            sc.spill_bitset[word] |= mask;
+            sc.spilled = true;
+            inserted
+        }
+
+        if self.descriptors.len() < 2 {
+            return vec![None; queries.len()];
+        }
+        let n_train = self.descriptors.len();
+        let inv_scale = 1.0f32 / self.scale_factor;
+
+        queries
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || WorkerScratch {
+                    pq: BinaryHeap::with_capacity(64),
+                    seen_ht: vec![0; HT_SIZE],
+                    seen_gen: vec![0; HT_SIZE],
+                    stamp: 0,
+                    seen_count: 0,
+                    spill_bitset: Vec::new(),
+                    spilled: false,
+                },
+                |sc, (qi, query)| {
+                    let mut q_scaled = [0.0f32; 128];
+                    for (dst, &src) in q_scaled.iter_mut().zip(query.iter()) {
+                        *dst = src * self.scale_factor;
+                    }
+                    sc.pq.clear();
+                    sc.stamp = sc.stamp.wrapping_add(1);
+                    if sc.stamp == 0 {
+                        sc.seen_gen.fill(0);
+                        sc.stamp = 1;
+                    }
+                    sc.seen_count = 0;
+                    if sc.spilled {
+                        sc.spill_bitset.fill(0);
+                        sc.spilled = false;
+                    }
+
+                    let mut leaf_count = 0usize;
+                    let mut found = 0u8;
+                    let mut b0_d2 = f32::INFINITY;
+                    let mut b0_idx = 0usize;
+                    let mut b1_d2 = f32::INFINITY;
+                    let mut b1_idx = 0usize;
+
+                    let desc_down = |tree: &KdTreeU8,
+                                       tree_id: usize,
+                                       mut node_id: usize,
+                                       sc: &mut WorkerScratch,
+                                       found: &mut u8,
+                                       b0_d2: &mut f32,
+                                       b0_idx: &mut usize,
+                                       b1_d2: &mut f32,
+                                       b1_idx: &mut usize,
+                                       leaf_count: &mut usize| {
+                        loop {
+                            match tree.nodes[node_id] {
+                                KdNodeU8::Internal {
+                                    split_dim,
+                                    split_val,
+                                    left,
+                                    right,
+                                } => {
+                                    let diff = q_scaled[split_dim as usize] - (split_val as f32);
+                                    let (near, far) = if diff < 0.0 {
+                                        (left as usize, right as usize)
+                                    } else {
+                                        (right as usize, left as usize)
+                                    };
+                                    let bound_sq = diff * diff;
+                                    let worst_sq = if *found == 2 { *b1_d2 } else { f32::INFINITY };
+                                    if bound_sq < worst_sq {
+                                        sc.pq.push(QueueEntry {
+                                            dist_sq: OrdF32(bound_sq),
+                                            tree_id,
+                                            node_id: far,
+                                        });
+                                    }
+                                    node_id = near;
+                                }
+                                KdNodeU8::Leaf { start, end } => {
+                                    *leaf_count += 1;
+                                    for &tidx_u32 in
+                                        &tree.ordered_indices[start as usize..end as usize]
+                                    {
+                                        if !mark_seen_u32(sc, n_train, tidx_u32) {
+                                            continue;
+                                        }
+                                        let tidx = tidx_u32 as usize;
+                                        let d2 = l2_sq_128_f32_u8(&q_scaled, &self.descriptors[tidx]);
+                                        match *found {
+                                            0 => {
+                                                *b0_d2 = d2;
+                                                *b0_idx = tidx;
+                                                *found = 1;
+                                            }
+                                            1 => {
+                                                if d2.total_cmp(b0_d2) == Ordering::Less {
+                                                    *b1_d2 = *b0_d2;
+                                                    *b1_idx = *b0_idx;
+                                                    *b0_d2 = d2;
+                                                    *b0_idx = tidx;
+                                                } else {
+                                                    *b1_d2 = d2;
+                                                    *b1_idx = tidx;
+                                                }
+                                                *found = 2;
+                                            }
+                                            _ => {
+                                                if d2 < *b1_d2 {
+                                                    if d2.total_cmp(b0_d2) == Ordering::Less {
+                                                        *b1_d2 = *b0_d2;
+                                                        *b1_idx = *b0_idx;
+                                                        *b0_d2 = d2;
+                                                        *b0_idx = tidx;
+                                                    } else {
+                                                        *b1_d2 = d2;
+                                                        *b1_idx = tidx;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    for (t_id, tree) in self.trees.iter().enumerate() {
+                        desc_down(
+                            tree,
+                            t_id,
+                            0,
+                            sc,
+                            &mut found,
+                            &mut b0_d2,
+                            &mut b0_idx,
+                            &mut b1_d2,
+                            &mut b1_idx,
+                            &mut leaf_count,
+                        );
+                    }
+
+                    while leaf_count < self.checks {
+                        let Some(entry) = sc.pq.pop() else {
+                            break;
+                        };
+                        let worst_sq = if found == 2 { b1_d2 } else { f32::INFINITY };
+                        if entry.dist_sq.0 >= worst_sq {
+                            break;
+                        }
+                        desc_down(
+                            &self.trees[entry.tree_id],
+                            entry.tree_id,
+                            entry.node_id,
+                            sc,
+                            &mut found,
+                            &mut b0_d2,
+                            &mut b0_idx,
+                            &mut b1_d2,
+                            &mut b1_idx,
+                            &mut leaf_count,
+                        );
+                    }
+
+                    if found == 2 {
+                        Some([
+                            DMatch {
+                                query_idx: qi,
+                                train_idx: b0_idx,
+                                distance: b0_d2.sqrt() * inv_scale,
+                            },
+                            DMatch {
+                                query_idx: qi,
+                                train_idx: b1_idx,
+                                distance: b1_d2.sqrt() * inv_scale,
+                            },
+                        ])
+                    } else {
+                        None
+                    }
+                },
+            )
+            .collect()
+    }
 }
 
 /// Brute-force L2 k-NN matcher (`cv2.BFMatcher(NORM_L2).knnMatch`) on 128-D `f32` descriptors.
@@ -947,6 +1210,26 @@ mod tests {
             assert_eq!(res_u8[i][1].train_idx, res_f32[i][1].train_idx);
             assert!((res_u8[i][0].distance - res_bf[i][0].distance).abs() < 1e-5);
             assert!((res_u8[i][1].distance - res_bf[i][1].distance).abs() < 1e-5);
+        }
+
+        // Exact parity between knn_match_2 and knn_match(..., 2) on distinct + 3000-dup sets
+        let res_u8_2 = idx_u8.knn_match_2(&queries);
+        assert_eq!(res_u8_2.len(), res_u8.len());
+        for (opt_pair, vec_pair) in res_u8_2.iter().zip(res_u8.iter()) {
+            let pair = opt_pair.expect("expected 2 matches");
+            assert_eq!(pair[0], vec_pair[0]);
+            assert_eq!(pair[1], vec_pair[1]);
+        }
+
+        let dup_u8 = vec![[64u8; 128]; 3000];
+        let dup_idx_u8 = KdTreeIndexU8::build(dup_u8, scale_factor, 4, 48).unwrap();
+        let dup_q = [64.0f32 / scale_factor; 128];
+        let dup_ref = dup_idx_u8.knn_match(&[dup_q; 3], 2);
+        let dup_fast = dup_idx_u8.knn_match_2(&[dup_q; 3]);
+        for (opt_pair, vec_pair) in dup_fast.iter().zip(dup_ref.iter()) {
+            let pair = opt_pair.expect("expected 2 dup matches");
+            assert_eq!(pair[0], vec_pair[0]);
+            assert_eq!(pair[1], vec_pair[1]);
         }
     }
 }

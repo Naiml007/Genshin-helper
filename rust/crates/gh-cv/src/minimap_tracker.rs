@@ -4,24 +4,23 @@
 use crate::global_relocator::{TeyvatGlobalRelocator, VoteBins};
 use crate::heading360::{
     CONE_STATIC_SECTOR_TOP3_THRESH, CameraHeadingFuser, CircularAngleSmoother, FuserSource,
-    InnerConeSectorGrid, extract_camera_view_cone_with_prior, extract_player_arrow_360,
+    InnerConeSectorGrid, extract_camera_view_cone_with_prior_with_alpha, extract_player_arrow_360,
     has_non_opaque_alpha, inner_cone_sector_profile, inner_cone_sector_top3_diff,
     shortest_angle_delta, wrap_angle_360,
 };
 use crate::image_io::DecodedImage;
 use crate::minimap_clean::{
-    compute_minimap_icon_mask_with_halo, compute_radial_cave_interior_mask,
-    deblend_camera_cone_and_vignette_u8,
+    compute_minimap_icon_and_cave_masks, deblend_camera_cone_and_vignette_u8,
 };
-use crate::ops::color::{bgr_px_to_gray, bgr_to_gray, bgr_to_hsv, frame_view_to_array3};
+use crate::ops::color::{
+    bgr_px_to_gray, bgr_px_to_sv, bgr_to_gray, frame_view_as_bgr_or_bgra, frame_view_to_array3,
+};
 use crate::ops::filters::clahe_u8;
 use crate::ops::flann::{bf_knn_match_l2, lowe_ratio_filter};
-use crate::ops::morph::{
-    draw_filled_circle_f32, draw_filled_ellipse_sector_f32, draw_filled_ellipse_sector_u8,
-};
+use crate::ops::morph::angle_in_arc;
 use crate::ops::ncc::{
-    fft2d_c64, match_template_f32, match_template_masked_f32, match_template_masked_u8,
-    min_max_loc_f32, next_smooth_fft_len, plan_fft_pair_f64,
+    match_template_f32, match_template_masked_f32, match_template_masked_u8, min_max_loc_f32,
+    next_smooth_fft_len, plan_fft_pair_f64, process_rows_fft_with_scratch, transpose_blocked,
 };
 use crate::ops::orb::{OrbExtractor, OrbParams, bf_knn_match_hamming};
 use crate::ops::phase_correlate::create_hanning_window;
@@ -41,13 +40,14 @@ use gh_core::multimap::{FloorOverlayRecord, MultimapDb};
 use gh_core::npz::{NpyArray, NpyData, NpzArchive};
 use gh_core::traits::UndergroundOverlaySource;
 use gh_core::ui_layout::{GAMEPAD_HUD_SCALE, UiLayout, compute_ui_layout, detect_hdr_clipping};
-use ndarray::{Array2, Array3, ArrayView2, ArrayView3, s};
+use ndarray::{Array2, Array3, ArrayView2, ArrayView3, ShapeBuilder, s};
 use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,52 @@ fn patch_mean_std_f32(patch: ArrayView2<'_, f32>) -> Option<(f64, f64)> {
     Some((mean, var.sqrt()))
 }
 
+const MAX_TRACKER_SCRATCH_CAP: usize = 512 * 1024;
+
+#[derive(Default)]
+struct PhaseCorrScratch {
+    fa: Vec<Complex<f64>>,
+    fb: Vec<Complex<f64>>,
+    fat: Vec<Complex<f64>>,
+    fbt: Vec<Complex<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
+    shifted: Vec<f64>,
+    mags: Vec<f64>,
+}
+
+impl PhaseCorrScratch {
+    fn trim_if_huge(&mut self) {
+        if self.fa.capacity() > MAX_TRACKER_SCRATCH_CAP {
+            self.fa = Vec::new();
+        }
+        if self.fb.capacity() > MAX_TRACKER_SCRATCH_CAP {
+            self.fb = Vec::new();
+        }
+        if self.fat.capacity() > MAX_TRACKER_SCRATCH_CAP {
+            self.fat = Vec::new();
+        }
+        if self.fbt.capacity() > MAX_TRACKER_SCRATCH_CAP {
+            self.fbt = Vec::new();
+        }
+        if self.fft_scratch.capacity() > MAX_TRACKER_SCRATCH_CAP {
+            self.fft_scratch = Vec::new();
+        }
+        if self.shifted.capacity() > MAX_TRACKER_SCRATCH_CAP {
+            self.shifted = Vec::new();
+        }
+        if self.mags.capacity() > MAX_TRACKER_SCRATCH_CAP {
+            self.mags = Vec::new();
+        }
+    }
+}
+
+type GateSobelScratch = (Vec<(usize, usize)>, Vec<f64>);
+
+thread_local! {
+    static PHASE_CORR_SCRATCH: RefCell<PhaseCorrScratch> = RefCell::new(PhaseCorrScratch::default());
+    static GATE_SOBEL_SCRATCH: RefCell<GateSobelScratch> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// Zero-mean windowed 2D FFT phase correlation with peak sharpness metrics (PSR + 2x2
 /// peak-to-second-peak ratio) so flat, noisy, periodic, or multi-modal shifts are vetoed.
 fn phase_correlate_with_peak_quality(
@@ -159,181 +205,211 @@ fn phase_correlate_with_peak_quality(
 
     let fh = next_smooth_fft_len(h);
     let fw = next_smooth_fft_len(w);
+    let n_fft = fh * fw;
     let (row_fwd, row_inv) = plan_fft_pair_f64(fw);
     let (col_fwd, col_inv) = plan_fft_pair_f64(fh);
 
-    let mut fa = vec![Complex::new(0.0, 0.0); fh * fw];
-    let mut fb = vec![Complex::new(0.0, 0.0); fh * fw];
-    for y in 0..h {
-        let fa_r = &mut fa[y * fw..y * fw + w];
-        let fb_r = &mut fb[y * fw..y * fw + w];
-        for x in 0..w {
-            let wt = window.map_or(1.0, |win| win[[y, x]] as f64);
-            fa_r[x].re = (src1[[y, x]] as f64 - m1) * wt;
-            fb_r[x].re = (src2[[y, x]] as f64 - m2) * wt;
-        }
-    }
+    PHASE_CORR_SCRATCH.with(|cell| {
+        let sc = &mut *cell.borrow_mut();
+        let zero = Complex::new(0.0, 0.0);
+        sc.fa.resize(n_fft, zero);
+        sc.fb.resize(n_fft, zero);
+        sc.fat.resize(n_fft, zero);
+        sc.fbt.resize(n_fft, zero);
+        sc.shifted.resize(n_fft, 0.0);
+        sc.mags.resize(n_fft, 0.0);
 
-    fft2d_c64(&mut fa, fh, fw, &row_fwd, &col_fwd);
-    fft2d_c64(&mut fb, fh, fw, &row_fwd, &col_fwd);
+        let PhaseCorrScratch {
+            fa,
+            fb,
+            fat,
+            fbt,
+            fft_scratch,
+            shifted,
+            mags,
+        } = sc;
 
-    let mut max_mag = 0.0f64;
-    let mut mag_sq_sum = 0.0f64;
-    for (va, vb) in fa.iter_mut().zip(fb.iter()) {
-        let p = *vb * va.conj();
-        let mag = p.norm();
-        if !mag.is_finite() {
-            return None;
+        for y in 0..h {
+            let fa_r = &mut fa[y * fw..(y + 1) * fw];
+            let fb_r = &mut fb[y * fw..(y + 1) * fw];
+            for x in 0..w {
+                let wt = window.map_or(1.0, |win| win[[y, x]] as f64);
+                fa_r[x] = Complex::new((src1[[y, x]] as f64 - m1) * wt, 0.0);
+                fb_r[x] = Complex::new((src2[[y, x]] as f64 - m2) * wt, 0.0);
+            }
+            fa_r[w..].fill(zero);
+            fb_r[w..].fill(zero);
         }
-        *va = p;
-        if mag > max_mag {
-            max_mag = mag;
-        }
-        mag_sq_sum += mag * mag;
-    }
-    if max_mag <= 1e-15 {
-        return None;
-    }
-    // Wiener-regularized phase whitening (`GCC-PHAT` with RMS spectral floor): preserves sharp
-    // broadband correlation peaks on real terrain while preventing tiny Hann-window spectral
-    // leakage tails (~1e-4..1e-6 * max) between discrete harmonics of periodic patterns from
-    // being amplified to unit magnitude and fabricating a false unique peak.
-    let rms_mag = (mag_sq_sum / ((fh * fw) as f64)).sqrt();
-    let reg = (0.10 * rms_mag).max(1e-15);
-    let mut weight_sum = 0.0f64;
-    for va in &mut fa {
-        let mag = va.norm();
-        if mag > 1e-15 {
-            let denom = mag + reg;
-            *va /= denom;
-            weight_sum += mag / denom;
-        } else {
-            *va = Complex::new(0.0, 0.0);
-        }
-    }
-    if !weight_sum.is_finite() || weight_sum <= 1.0 {
-        return None;
-    }
+        fa[h * fw..n_fft].fill(zero);
+        fb[h * fw..n_fft].fill(zero);
 
-    fft2d_c64(&mut fa, fh, fw, &row_inv, &col_inv);
+        process_rows_fft_with_scratch(&mut fa[..n_fft], fw, &row_fwd, fft_scratch);
+        process_rows_fft_with_scratch(&mut fb[..n_fft], fw, &row_fwd, fft_scratch);
+        transpose_blocked(&fa[..n_fft], &mut fat[..n_fft], fh, fw);
+        transpose_blocked(&fb[..n_fft], &mut fbt[..n_fft], fh, fw);
+        process_rows_fft_with_scratch(&mut fat[..n_fft], fh, &col_fwd, fft_scratch);
+        process_rows_fft_with_scratch(&mut fbt[..n_fft], fh, &col_fwd, fft_scratch);
 
-    // Normalize by active spectral weight so true in-band phase coherence stays on the [0, 1]
-    // scale for both smooth and broadband terrain while keeping PSR and peak_to_second_ratio
-    // exact for periodic-pattern ambiguity vetoing.
-    let norm = 1.0 / (weight_sum + 16.0);
-    let hy = fh / 2;
-    let hx = fw / 2;
-    let mut shifted = vec![0.0f64; fh * fw];
-    let mut max_val = f64::NEG_INFINITY;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    for y in 0..fh {
-        let sy = (y + hy) % fh;
-        for x in 0..fw {
-            let sx = (x + hx) % fw;
-            let v = fa[y * fw + x].re * norm;
-            if !v.is_finite() {
+        let mut max_mag = 0.0f64;
+        let mut mag_sq_sum = 0.0f64;
+        for ((va, vb), mag_slot) in fat[..n_fft]
+            .iter_mut()
+            .zip(fbt[..n_fft].iter())
+            .zip(mags[..n_fft].iter_mut())
+        {
+            let p = *vb * va.conj();
+            let mag = p.norm();
+            if !mag.is_finite() {
                 return None;
             }
-            shifted[sy * fw + sx] = v;
-            if v > max_val {
-                max_val = v;
-                max_x = sx;
-                max_y = sy;
+            *va = p;
+            *mag_slot = mag;
+            if mag > max_mag {
+                max_mag = mag;
+            }
+            mag_sq_sum += mag * mag;
+        }
+        if max_mag <= 1e-15 {
+            return None;
+        }
+        // Wiener-regularized phase whitening (`GCC-PHAT` with RMS spectral floor).
+        let rms_mag = (mag_sq_sum / (n_fft as f64)).sqrt();
+        let reg = (0.10 * rms_mag).max(1e-15);
+        let mut weight_sum = 0.0f64;
+        for (va, &mag) in fat[..n_fft].iter_mut().zip(mags[..n_fft].iter()) {
+            if mag > 1e-15 {
+                let denom = mag + reg;
+                *va /= denom;
+                weight_sum += mag / denom;
+            } else {
+                *va = zero;
             }
         }
-    }
-    if !max_val.is_finite() || max_val <= 0.0 {
-        return None;
-    }
-
-    let x0 = max_x.saturating_sub(2);
-    let x1 = (max_x + 2).min(fw - 1);
-    let y0 = max_y.saturating_sub(2);
-    let y1 = (max_y + 2).min(fh - 1);
-    let mut m00 = 0.0f64;
-    let mut m10 = 0.0f64;
-    let mut m01 = 0.0f64;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let v = shifted[y * fw + x];
-            m00 += v;
-            m10 += (x as f64) * v;
-            m01 += (y as f64) * v;
+        if !weight_sum.is_finite() || weight_sum <= 1.0 {
+            return None;
         }
-    }
-    if !m00.is_finite() || m00 <= 1e-12 {
-        return None;
-    }
-    let dx = m10 / m00 - hx as f64;
-    let dy = m01 / m00 - hy as f64;
-    if !dx.is_finite() || !dy.is_finite() {
-        return None;
-    }
 
-    let box2x2 = |bx: usize, by: usize| -> f64 {
-        let bx1 = (bx + 1) % fw;
-        let by1 = (by + 1) % fh;
-        shifted[by * fw + bx]
-            + shifted[by * fw + bx1]
-            + shifted[by1 * fw + bx]
-            + shifted[by1 * fw + bx1]
-    };
-    let mx_prev = (max_x + fw - 1) % fw;
-    let my_prev = (max_y + fh - 1) % fh;
-    let main_2x2 = box2x2(mx_prev, my_prev)
-        .max(box2x2(max_x, my_prev))
-        .max(box2x2(mx_prev, max_y))
-        .max(box2x2(max_x, max_y));
+        process_rows_fft_with_scratch(&mut fat[..n_fft], fh, &col_inv, fft_scratch);
+        transpose_blocked(&fat[..n_fft], &mut fa[..n_fft], fw, fh);
+        process_rows_fft_with_scratch(&mut fa[..n_fft], fw, &row_inv, fft_scratch);
 
-    let mut side_sum = 0.0f64;
-    let mut side_sq = 0.0f64;
-    let mut side_cnt = 0usize;
-    let mut second_2x2 = f64::NEG_INFINITY;
-    for y in 0..fh {
-        let dy_lin = y.abs_diff(max_y);
-        let dy_tor = dy_lin.min(fh - dy_lin);
-        for x in 0..fw {
-            let dx_lin = x.abs_diff(max_x);
-            let dx_tor = dx_lin.min(fw - dx_lin);
-            if dx_tor <= PHASE_PEAK_EXCLUSION_RADIUS && dy_tor <= PHASE_PEAK_EXCLUSION_RADIUS {
-                continue;
-            }
-            let v = shifted[y * fw + x];
-            side_sum += v;
-            side_sq += v * v;
-            side_cnt += 1;
-            let b2 = box2x2(x, y);
-            if b2 > second_2x2 {
-                second_2x2 = b2;
+        let norm = 1.0 / (weight_sum + 16.0);
+        let hy = fh / 2;
+        let hx = fw / 2;
+        let mut max_val = f64::NEG_INFINITY;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for y in 0..fh {
+            let sy = (y + hy) % fh;
+            let src_row = &fa[y * fw..(y + 1) * fw];
+            let dst_row = &mut shifted[sy * fw..(sy + 1) * fw];
+            for (x, c) in src_row.iter().enumerate().take(fw) {
+                let sx = (x + hx) % fw;
+                let v = c.re * norm;
+                if !v.is_finite() {
+                    return None;
+                }
+                dst_row[sx] = v;
+                if v > max_val {
+                    max_val = v;
+                    max_x = sx;
+                    max_y = sy;
+                }
             }
         }
-    }
-    if side_cnt < 16 {
-        return None;
-    }
-    let side_n = side_cnt as f64;
-    let mu_side = side_sum / side_n;
-    let sigma_side = (side_sq / side_n - mu_side * mu_side).max(0.0).sqrt();
-    let psr = if sigma_side > 1e-12 {
-        (max_val - mu_side) / sigma_side
-    } else {
-        f64::INFINITY
-    };
-    let peak_to_second_ratio = if second_2x2 > 1e-12 {
-        main_2x2 / second_2x2
-    } else if main_2x2 > 1e-12 {
-        f64::INFINITY
-    } else {
-        0.0
-    };
+        if !max_val.is_finite() || max_val <= 0.0 {
+            return None;
+        }
 
-    Some(PhaseCorrelatePeak {
-        dx,
-        dy,
-        response: m00,
-        psr,
-        peak_to_second_ratio,
+        let x0 = max_x.saturating_sub(2);
+        let x1 = (max_x + 2).min(fw - 1);
+        let y0 = max_y.saturating_sub(2);
+        let y1 = (max_y + 2).min(fh - 1);
+        let mut m00 = 0.0f64;
+        let mut m10 = 0.0f64;
+        let mut m01 = 0.0f64;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let v = shifted[y * fw + x];
+                m00 += v;
+                m10 += (x as f64) * v;
+                m01 += (y as f64) * v;
+            }
+        }
+        if !m00.is_finite() || m00 <= 1e-12 {
+            return None;
+        }
+        let dx = m10 / m00 - hx as f64;
+        let dy = m01 / m00 - hy as f64;
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+
+        let box2x2 = |bx: usize, by: usize| -> f64 {
+            let bx1 = (bx + 1) % fw;
+            let by1 = (by + 1) % fh;
+            shifted[by * fw + bx]
+                + shifted[by * fw + bx1]
+                + shifted[by1 * fw + bx]
+                + shifted[by1 * fw + bx1]
+        };
+        let mx_prev = (max_x + fw - 1) % fw;
+        let my_prev = (max_y + fh - 1) % fh;
+        let main_2x2 = box2x2(mx_prev, my_prev)
+            .max(box2x2(max_x, my_prev))
+            .max(box2x2(mx_prev, max_y))
+            .max(box2x2(max_x, max_y));
+
+        let mut side_sum = 0.0f64;
+        let mut side_sq = 0.0f64;
+        let mut side_cnt = 0usize;
+        let mut second_2x2 = f64::NEG_INFINITY;
+        for y in 0..fh {
+            let dy_lin = y.abs_diff(max_y);
+            let dy_tor = dy_lin.min(fh - dy_lin);
+            for x in 0..fw {
+                let dx_lin = x.abs_diff(max_x);
+                let dx_tor = dx_lin.min(fw - dx_lin);
+                if dx_tor <= PHASE_PEAK_EXCLUSION_RADIUS && dy_tor <= PHASE_PEAK_EXCLUSION_RADIUS {
+                    continue;
+                }
+                let v = shifted[y * fw + x];
+                side_sum += v;
+                side_sq += v * v;
+                side_cnt += 1;
+                let b2 = box2x2(x, y);
+                if b2 > second_2x2 {
+                    second_2x2 = b2;
+                }
+            }
+        }
+        sc.trim_if_huge();
+        if side_cnt < 16 {
+            return None;
+        }
+        let side_n = side_cnt as f64;
+        let mu_side = side_sum / side_n;
+        let sigma_side = (side_sq / side_n - mu_side * mu_side).max(0.0).sqrt();
+        let psr = if sigma_side > 1e-12 {
+            (max_val - mu_side) / sigma_side
+        } else {
+            f64::INFINITY
+        };
+        let peak_to_second_ratio = if second_2x2 > 1e-12 {
+            main_2x2 / second_2x2
+        } else if main_2x2 > 1e-12 {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+
+        Some(PhaseCorrelatePeak {
+            dx,
+            dy,
+            response: m00,
+            psr,
+            peak_to_second_ratio,
+        })
     })
 }
 
@@ -694,12 +770,15 @@ struct PaimonModeCheck {
     sc_meta: Option<(i32, i32, bool)>,
 }
 
-fn mean_f64_u8(vals: &[u8]) -> f64 {
-    if vals.is_empty() {
-        return 0.0;
+#[inline]
+fn mean_std_u64(sum: u64, sum_sq: u64, count: usize) -> (f64, f64) {
+    if count == 0 {
+        return (0.0, 0.0);
     }
-    let sum: u64 = vals.iter().map(|&v| v as u64).sum();
-    sum as f64 / vals.len() as f64
+    let n = count as f64;
+    let m = sum as f64 / n;
+    let std = (sum_sq as f64 / n - m * m).max(0.0).sqrt();
+    (m, std)
 }
 
 fn std_f64_u8(vals: &[u8]) -> f64 {
@@ -927,15 +1006,21 @@ impl MinimapGate {
         let sz = Self::SZ;
         match view.format {
             PixelFormat::Gray8 => {
-                let mut g = Array2::<u8>::zeros((h, w));
-                for y in 0..h {
-                    let row = &view.data[y * view.stride..y * view.stride + w];
-                    g.row_mut(y).as_slice_mut().unwrap().copy_from_slice(row);
+                if view.stride < w || view.data.len() < (h - 1) * view.stride + w {
+                    return None;
                 }
-                let gray = resize_u8(g.view(), sz, sz, Interpolation::Linear).ok()?;
+                let src_view = ArrayView2::from_shape(
+                    (h, w).strides((view.stride, 1)),
+                    &view.data[..(h - 1) * view.stride + w],
+                )
+                .ok()?;
+                let gray = resize_u8(src_view, sz, sz, Interpolation::Linear).ok()?;
                 Some((gray, None))
             }
             PixelFormat::Bgr8 | PixelFormat::Bgra8 => {
+                if let Some(bv) = frame_view_as_bgr_or_bgra(view) {
+                    return Self::downscale_64_array3(bv);
+                }
                 let arr = frame_view_to_array3(view).ok()?;
                 Self::downscale_64_array3(arr.view())
             }
@@ -1024,9 +1109,14 @@ impl MinimapGate {
         });
 
         let full_std = std_f64_u8(g_slice);
-        let inner_vals: Vec<u8> = self.disk_indices.iter().map(|&i| g_slice[i]).collect();
-        let inner_std = std_f64_u8(&inner_vals);
-        let inner_mean = mean_f64_u8(&inner_vals);
+        let mut inner_s = 0u64;
+        let mut inner_s2 = 0u64;
+        for &i in &self.disk_indices {
+            let v = g_slice[i] as u64;
+            inner_s += v;
+            inner_s2 += v * v;
+        }
+        let (inner_mean, inner_std) = mean_std_u64(inner_s, inner_s2, self.disk_indices.len());
 
         if full_std < self.min_std
             || inner_std < self.min_std
@@ -1065,14 +1155,17 @@ impl MinimapGate {
             };
         }
 
-        let curr_annulus: Vec<u8> = self.annulus_indices.iter().map(|&i| g_slice[i]).collect();
+        let mut curr_annulus = self.last_annulus.take().unwrap_or_default();
+        curr_annulus.clear();
+        curr_annulus.extend(self.annulus_indices.iter().map(|&i| g_slice[i]));
         let frame_diff = match &self.keyframe_annulus {
             Some(kf) if kf.len() == curr_annulus.len() => mean_abs_diff_u8(&curr_annulus, kf),
             _ => 255.0,
         };
-        self.last_annulus = Some(curr_annulus.clone());
 
-        let curr_center: Vec<u8> = self.center_indices.iter().map(|&i| g_slice[i]).collect();
+        let mut curr_center = self.last_center.take().unwrap_or_default();
+        curr_center.clear();
+        curr_center.extend(self.center_indices.iter().map(|&i| g_slice[i]));
         let center_diff = match &self.keyframe_center {
             Some(kc) if kc.len() == curr_center.len() => mean_abs_diff_u8(&curr_center, kc),
             _ => 255.0,
@@ -1080,7 +1173,10 @@ impl MinimapGate {
 
         let curr_alpha: Option<Vec<u8>> = alpha64.as_ref().map(|a| {
             let a_slice = a.as_slice().expect("contiguous alpha64");
-            self.annulus_indices.iter().map(|&i| a_slice[i]).collect()
+            let mut buf = self.last_alpha.take().unwrap_or_default();
+            buf.clear();
+            buf.extend(self.annulus_indices.iter().map(|&i| a_slice[i]));
+            buf
         });
         let alpha_diff = match (&curr_alpha, &self.keyframe_alpha) {
             (Some(ca), Some(ka)) if ca.len() == ka.len() => mean_abs_diff_u8(ca, ka),
@@ -1088,8 +1184,23 @@ impl MinimapGate {
             _ => 0.0,
         };
 
-        self.last_center = Some(curr_center.clone());
-        self.last_alpha = curr_alpha.clone();
+        let stationary = !low_border_coherence && frame_diff < self.stationary_diff;
+        if !low_border_coherence && update_keyframe && !stationary {
+            self.keyframe_annulus
+                .get_or_insert_with(Vec::new)
+                .clone_from(&curr_annulus);
+            self.keyframe_center
+                .get_or_insert_with(Vec::new)
+                .clone_from(&curr_center);
+            match curr_alpha.as_ref() {
+                Some(ca) => self.keyframe_alpha.get_or_insert_with(Vec::new).clone_from(ca),
+                None => self.keyframe_alpha = None,
+            }
+        }
+
+        self.last_annulus = Some(curr_annulus);
+        self.last_center = Some(curr_center);
+        self.last_alpha = curr_alpha;
 
         if low_border_coherence {
             return MinimapGateResult {
@@ -1103,13 +1214,6 @@ impl MinimapGate {
                 hdr_clipped: hdr_rep.clipped,
                 reason: Some("no_circular_minimap_border".to_owned()),
             };
-        }
-
-        let stationary = frame_diff < self.stationary_diff;
-        if update_keyframe && !stationary {
-            self.keyframe_annulus = Some(curr_annulus);
-            self.keyframe_center = Some(curr_center);
-            self.keyframe_alpha = curr_alpha;
         }
 
         MinimapGateResult {
@@ -1211,9 +1315,14 @@ impl MinimapGate {
         };
         let g_slice = g64.as_slice().expect("contiguous gray64");
         let full_std = std_f64_u8(g_slice);
-        let inner_vals: Vec<u8> = self.disk_indices.iter().map(|&i| g_slice[i]).collect();
-        let inner_std = std_f64_u8(&inner_vals);
-        let inner_mean = mean_f64_u8(&inner_vals);
+        let mut inner_s = 0u64;
+        let mut inner_s2 = 0u64;
+        for &i in &self.disk_indices {
+            let v = g_slice[i] as u64;
+            inner_s += v;
+            inner_s2 += v * v;
+        }
+        let (inner_mean, inner_std) = mean_std_u64(inner_s, inner_s2, self.disk_indices.len());
         if full_std < self.min_std
             || inner_std < self.min_std
             || inner_mean < 6.0
@@ -1262,10 +1371,17 @@ impl MinimapGate {
         img: ArrayView3<'_, u8>,
         cam_deg: Option<f64>,
     ) {
-        if let (Some(ann), Some(ctr)) = (self.last_annulus.clone(), self.last_center.clone()) {
-            self.keyframe_annulus = Some(ann);
-            self.keyframe_center = Some(ctr);
-            self.keyframe_alpha = self.last_alpha.clone();
+        if let (Some(ann), Some(ctr)) = (self.last_annulus.as_ref(), self.last_center.as_ref()) {
+            self.keyframe_annulus
+                .get_or_insert_with(Vec::new)
+                .clone_from(ann);
+            self.keyframe_center
+                .get_or_insert_with(Vec::new)
+                .clone_from(ctr);
+            match self.last_alpha.as_ref() {
+                Some(a) => self.keyframe_alpha.get_or_insert_with(Vec::new).clone_from(a),
+                None => self.keyframe_alpha = None,
+            }
             self.keyframe_cam_deg = cam_deg.map(wrap_angle_360);
         } else {
             self.commit_keyframe_array3(img, cam_deg);
@@ -1277,10 +1393,17 @@ impl MinimapGate {
         img: ArrayView2<'_, u8>,
         cam_deg: Option<f64>,
     ) {
-        if let (Some(ann), Some(ctr)) = (self.last_annulus.clone(), self.last_center.clone()) {
-            self.keyframe_annulus = Some(ann);
-            self.keyframe_center = Some(ctr);
-            self.keyframe_alpha = self.last_alpha.clone();
+        if let (Some(ann), Some(ctr)) = (self.last_annulus.as_ref(), self.last_center.as_ref()) {
+            self.keyframe_annulus
+                .get_or_insert_with(Vec::new)
+                .clone_from(ann);
+            self.keyframe_center
+                .get_or_insert_with(Vec::new)
+                .clone_from(ctr);
+            match self.last_alpha.as_ref() {
+                Some(a) => self.keyframe_alpha.get_or_insert_with(Vec::new).clone_from(a),
+                None => self.keyframe_alpha = None,
+            }
             self.keyframe_cam_deg = cam_deg.map(wrap_angle_360);
         } else {
             self.commit_keyframe_gray(img, cam_deg);
@@ -1392,6 +1515,7 @@ impl MinimapGate {
     }
 
     /// Translucent-background-invariant stationary check using a 3x3 zero-mean ZNCC peak over
+    /// Evaluates translation-stabilized (`+-1 px`, early-out on `z0`) Sobel edge correlation on
     /// 96x96 Sobel edge magnitudes, masking only the thin cone boundary rays (`34..=54 deg`).
     pub fn is_terrain_stationary_sobel96(
         &self,
@@ -1409,48 +1533,48 @@ impl MinimapGate {
             return false;
         };
 
-        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(self.sobel96_annulus.len());
-        let mut kf_sum = 0.0f64;
-        for &(yb, xb, ang) in &self.sobel96_annulus {
-            let ang_f = ang as f64;
-            if let Some(c) = curr_cam_deg
-                && (34.0..=54.0).contains(&shortest_angle_delta(c, ang_f).abs())
-            {
-                continue;
+        GATE_SOBEL_SCRATCH.with(|cell| {
+            let (kept, kf_zm) = &mut *cell.borrow_mut();
+            kept.clear();
+            kf_zm.clear();
+            let mut kf_sum = 0.0f64;
+            for &(yb, xb, ang) in &self.sobel96_annulus {
+                let ang_f = ang as f64;
+                if let Some(c) = curr_cam_deg
+                    && (34.0..=54.0).contains(&shortest_angle_delta(c, ang_f).abs())
+                {
+                    continue;
+                }
+                if let Some(k) = self.keyframe_cam_deg
+                    && (34.0..=54.0).contains(&shortest_angle_delta(k, ang_f).abs())
+                {
+                    continue;
+                }
+                let y = yb as usize;
+                let x = xb as usize;
+                kept.push((y, x));
+                kf_sum += kf_s[y * sz + x] as f64;
             }
-            if let Some(k) = self.keyframe_cam_deg
-                && (34.0..=54.0).contains(&shortest_angle_delta(k, ang_f).abs())
-            {
-                continue;
+            if kept.len() < 200 {
+                return false;
             }
-            let y = yb as usize;
-            let x = xb as usize;
-            kept.push((y, x));
-            kf_sum += kf_s[y * sz + x] as f64;
-        }
-        if kept.len() < 200 {
-            return false;
-        }
-        let n = kept.len() as f64;
-        let kf_mean = kf_sum / n;
-        let mut kf_zm: Vec<f64> = Vec::with_capacity(kept.len());
-        let mut kf_var_sum = 0.0f64;
-        for &(y, x) in &kept {
-            let d = kf_s[y * sz + x] as f64 - kf_mean;
-            kf_zm.push(d);
-            kf_var_sum += d * d;
-        }
-        let kf_std = (kf_var_sum / n).max(0.0).sqrt();
-        let na = kf_var_sum.max(0.0).sqrt();
-        if kf_std < 4.0 || na < 1e-6 {
-            return false;
-        }
+            let n = kept.len() as f64;
+            let kf_mean = kf_sum / n;
+            let mut kf_var_sum = 0.0f64;
+            for &(y, x) in kept.iter() {
+                let d = kf_s[y * sz + x] as f64 - kf_mean;
+                kf_zm.push(d);
+                kf_var_sum += d * d;
+            }
+            let kf_std = (kf_var_sum / n).max(0.0).sqrt();
+            let na = kf_var_sum.max(0.0).sqrt();
+            if kf_std < 4.0 || na < 1e-6 {
+                return false;
+            }
 
-        let mut zmap = [[0.0f64; 3]; 3];
-        for (j, oy) in (-1isize..=1).enumerate() {
-            for (i, ox) in (-1isize..=1).enumerate() {
+            let eval_shift = |oy: isize, ox: isize| -> f64 {
                 let mut c_sum = 0.0f64;
-                for &(y, x) in &kept {
+                for &(y, x) in kept.iter() {
                     let cy = (y as isize + oy) as usize;
                     let cx = (x as isize + ox) as usize;
                     c_sum += cur_s[cy * sz + cx] as f64;
@@ -1458,44 +1582,50 @@ impl MinimapGate {
                 let c_mean = c_sum / n;
                 let mut dot = 0.0f64;
                 let mut c_var_sum = 0.0f64;
-                for (idx, &(y, x)) in kept.iter().enumerate() {
+                for (&(y, x), &k_v) in kept.iter().zip(kf_zm.iter()) {
                     let cy = (y as isize + oy) as usize;
                     let cx = (x as isize + ox) as usize;
                     let dc = cur_s[cy * sz + cx] as f64 - c_mean;
-                    dot += kf_zm[idx] * dc;
+                    dot += k_v * dc;
                     c_var_sum += dc * dc;
                 }
-                zmap[j][i] = dot / (na * c_var_sum.max(0.0).sqrt() + 1e-9);
-            }
-        }
+                dot / (na * c_var_sum.max(0.0).sqrt() + 1e-9)
+            };
 
-        let z0 = zmap[1][1];
-        let mut max_neigh = f64::NEG_INFINITY;
-        for (j, row) in zmap.iter().enumerate() {
-            for (i, &v) in row.iter().enumerate() {
-                if (j != 1 || i != 1) && v > max_neigh {
-                    max_neigh = v;
+            let z0 = eval_shift(0, 0);
+            if z0 < 0.72 {
+                return false;
+            }
+
+            let mut zmap = [[0.0f64; 3]; 3];
+            zmap[1][1] = z0;
+            for (j, oy) in (-1isize..=1).enumerate() {
+                for (i, ox) in (-1isize..=1).enumerate() {
+                    if j == 1 && i == 1 {
+                        continue;
+                    }
+                    let v = eval_shift(oy, ox);
+                    if z0 - v < 0.05 {
+                        return false;
+                    }
+                    zmap[j][i] = v;
                 }
             }
-        }
-        let margin = z0 - max_neigh;
-        if z0 < 0.72 || margin < 0.05 {
-            return false;
-        }
 
-        let denom_x = zmap[1][0] - 2.0 * z0 + zmap[1][2];
-        let px = if denom_x < -1e-6 {
-            0.5 * (zmap[1][0] - zmap[1][2]) / denom_x
-        } else {
-            0.0
-        };
-        let denom_y = zmap[0][1] - 2.0 * z0 + zmap[2][1];
-        let py = if denom_y < -1e-6 {
-            0.5 * (zmap[0][1] - zmap[2][1]) / denom_y
-        } else {
-            0.0
-        };
-        px.hypot(py) <= 0.12
+            let denom_x = zmap[1][0] - 2.0 * z0 + zmap[1][2];
+            let px = if denom_x < -1e-6 {
+                0.5 * (zmap[1][0] - zmap[1][2]) / denom_x
+            } else {
+                0.0
+            };
+            let denom_y = zmap[0][1] - 2.0 * z0 + zmap[2][1];
+            let py = if denom_y < -1e-6 {
+                0.5 * (zmap[0][1] - zmap[2][1]) / denom_y
+            } else {
+                0.0
+            };
+            px.hypot(py) <= 0.12
+        })
     }
 }
 
@@ -2004,6 +2134,22 @@ struct ManualFloorLock {
     anchor_xy: (f64, f64),
 }
 
+struct PreparedSobelInputs {
+    tpl_sz: usize,
+    tpl_mm: Array2<u8>,
+    tpl_edge: Array2<f32>,
+    clean_m: Option<Array2<u8>>,
+}
+
+struct AnnulusMaskEntry {
+    size: usize,
+    mask: Array2<u8>,
+    active_angles: Vec<(usize, f64)>,
+}
+
+const MAX_ANNULUS_MASK_CACHE: usize = 16;
+const MAX_LAYOUT_CACHE: usize = 32;
+
 pub struct HybridMinimapTracker {
     pub config: MinimapTrackerConfig,
     pub tile_cache: Arc<LruTerrainTileCache>,
@@ -2091,6 +2237,7 @@ pub struct HybridMinimapTracker {
     paimon_missing_streak: u32,
     paimon_hidden_live_streak: u8,
     paimon_hidden_live_since_ts: Option<f64>,
+
     layout_cache: HashMap<(u32, u32, bool), UiLayout>,
     hud_frame_size: Option<(u32, u32, bool)>,
     active_gamepad_hud: bool,
@@ -2102,6 +2249,8 @@ pub struct HybridMinimapTracker {
     cal_locked: bool,
     pivot_offset_frac: (f64, f64),
     stationary_settled: bool,
+    scratch_mm_gray: Vec<u8>,
+    scratch_mm_bgr: Vec<u8>,
 
     phase_size: usize,
     hann_window: Array2<f32>,
@@ -2117,7 +2266,7 @@ pub struct HybridMinimapTracker {
     unverified_since_ts: Option<f64>,
     last_unverified_reprobe_ts: Option<f64>,
 
-    annulus_masks: HashMap<usize, Array2<u8>>,
+    annulus_masks: VecDeque<AnnulusMaskEntry>,
     sift_mm: SiftExtractor,
     sift_ref: SiftExtractor,
     cell_cache: VecDeque<(RefCellKey, RefCellRecord)>,
@@ -2125,6 +2274,8 @@ pub struct HybridMinimapTracker {
     ug_overlay_cache: VecDeque<(UgOverlayKey, CachedUgOverlay)>,
     max_ug_overlays: usize,
     ug_overlay_load_seq: u64,
+    surface_only_since_s: Option<f64>,
+    ug_last_trimmed_map_id: Option<i32>,
     orb: OrbExtractor,
 
     matcher_calls: u64,
@@ -2262,6 +2413,8 @@ impl HybridMinimapTracker {
             cal_locked: false,
             pivot_offset_frac: (0.0, 0.0),
             stationary_settled: true,
+            scratch_mm_gray: Vec::new(),
+            scratch_mm_bgr: Vec::new(),
             phase_size,
             hann_window,
             prev_phase_gray: None,
@@ -2275,7 +2428,7 @@ impl HybridMinimapTracker {
             anchor_hold_moving_frames: 0,
             unverified_since_ts: None,
             last_unverified_reprobe_ts: None,
-            annulus_masks: HashMap::new(),
+            annulus_masks: VecDeque::with_capacity(MAX_ANNULUS_MASK_CACHE),
             sift_mm: SiftExtractor::new(300, 0.012, 15.0),
             sift_ref: SiftExtractor::new(950, 0.011, 15.0),
             cell_cache: VecDeque::with_capacity(18),
@@ -2283,6 +2436,8 @@ impl HybridMinimapTracker {
             ug_overlay_cache: VecDeque::with_capacity(12),
             max_ug_overlays: 12,
             ug_overlay_load_seq: 0,
+            surface_only_since_s: None,
+            ug_last_trimmed_map_id: None,
             orb: OrbExtractor::new(OrbParams {
                 nfeatures: 800,
                 scale_factor: 1.15,
@@ -2825,6 +2980,88 @@ impl HybridMinimapTracker {
         (mv_h.max(0.0), None)
     }
 
+    fn try_paimon_cached_hit_from_hud(
+        &mut self,
+        hud_view: FrameView<'_>,
+        pm_rect: [usize; 4],
+        eff_scale: f64,
+        is_gamepad: bool,
+    ) -> Option<(f64, Option<(i32, i32)>)> {
+        let [pmx, pmy, pmw, pmh] = pm_rect;
+        if !self.has_paimon_tpl {
+            return None;
+        }
+        let paimon_tpl = self.paimon_tpl.as_ref()?;
+        if self.paimon_mask.is_none() || self.paimon_mask_half.is_none() {
+            return None;
+        }
+        let (lx, ly, cached_gp, cached_upper) = self.paimon_last_xy_1080?;
+        if cached_gp != is_gamepad || cached_upper != is_gamepad || lx < 0 || ly < 0 {
+            return None;
+        }
+        let vw = hud_view.width as usize;
+        let vh = hud_view.height as usize;
+        let eff_mw = vw.min(pmx + pmw).saturating_sub(pmx);
+        let eff_mh = vh.min(pmy + pmh).saturating_sub(pmy);
+        if eff_mw == 0 || eff_mh == 0 {
+            return None;
+        }
+        let (th, tw) = paimon_tpl.dim();
+        let sc = eff_scale.max(1e-6);
+        let inv_s = 1.0 / sc;
+        let rw = tw.max((eff_mw as f64 * inv_s).round_ties_even() as usize);
+        let rh = th.max((eff_mh as f64 * inv_s).round_ties_even() as usize);
+        if (lx as usize + tw) > rw || (ly as usize + th) > rh {
+            return None;
+        }
+        let px0 = ((lx as f64 * sc).round_ties_even() as isize).clamp(0, eff_mw as isize - 1)
+            as usize;
+        let py0 = ((ly as f64 * sc).round_ties_even() as isize).clamp(0, eff_mh as isize - 1)
+            as usize;
+        let px1 =
+            eff_mw.min((px0 + 1).max(((lx + tw as i32) as f64 * sc).round_ties_even() as usize));
+        let py1 =
+            eff_mh.min((py0 + 1).max(((ly + th as i32) as f64 * sc).round_ties_even() as usize));
+        let sub = crop_frame_view_gray(
+            hud_view,
+            pmx + px0,
+            pmy + py0,
+            px1 - px0,
+            py1 - py0,
+        )?;
+        let g_sub = if sub.dim() == (th, tw) {
+            sub
+        } else {
+            let interp = if sub.dim().1 > tw {
+                Interpolation::Area
+            } else {
+                Interpolation::Linear
+            };
+            resize_u8(sub.view(), tw, th, interp).ok()?
+        };
+        let gs = g_sub.as_slice().expect("contiguous");
+        let mask_indices = &self.paimon_mask_indices;
+        let mut sum_g = 0.0f64;
+        for &idx in mask_indices {
+            sum_g += gs[idx] as f64;
+        }
+        let mean_g = (sum_g / (mask_indices.len() as f64)) as f32;
+        let mut dot = 0.0f64;
+        let mut sq_g = 0.0f64;
+        for (&idx, &tv) in mask_indices.iter().zip(self.paimon_t_zm.iter()) {
+            let dv = (gs[idx] as f32 - mean_g) as f64;
+            dot += dv * (tv as f64);
+            sq_g += dv * dv;
+        }
+        let g_norm = sq_g.sqrt() + 1e-6;
+        let ncc = dot / (g_norm * self.paimon_t_norm as f64);
+        if ncc.is_finite() && ncc >= self.config.paimon_thresh {
+            self.paimon_check_tick += 1;
+            return Some((ncc, Some((lx, ly))));
+        }
+        None
+    }
+
     fn check_paimon_for_mode(
         &mut self,
         hud_view: FrameView<'_>,
@@ -2854,12 +3091,28 @@ impl HybridMinimapTracker {
                 lay.paimon_maybe_rect.height.max(0) as usize,
             )
         };
-        let pm_crop = crop_frame_view_gray(hud_view, pmx, pmy, pmw, pmh);
         let eff_scale = if is_gamepad {
             lay.scale_ui * GAMEPAD_HUD_SCALE
         } else {
             lay.scale_ui
         };
+        if let Some((hit_score, hit_xy)) =
+            self.try_paimon_cached_hit_from_hud(hud_view, [pmx, pmy, pmw, pmh], eff_scale, is_gamepad)
+        {
+            let phys_xy = hit_xy.map(|(lx, ly)| {
+                (
+                    pmx as i32 + (lx as f64 * eff_scale).round_ties_even() as i32,
+                    pmy as i32 + (ly as f64 * eff_scale).round_ties_even() as i32,
+                )
+            });
+            let sc_meta = hit_xy.map(|(lx, ly)| (lx, ly, is_gamepad));
+            return PaimonModeCheck {
+                score: hit_score,
+                phys_xy,
+                sc_meta,
+            };
+        }
+        let pm_crop = crop_frame_view_gray(hud_view, pmx, pmy, pmw, pmh);
         let (mut score, mut xy_sc) = self.check_paimon_at(
             pm_crop.as_ref().map(|a| a.view()),
             eff_scale,
@@ -3000,6 +3253,9 @@ impl HybridMinimapTracker {
             return Ok(lay);
         }
         let lay = compute_ui_layout(frame_w, frame_h, gamepad_mode)?;
+        if self.layout_cache.len() >= MAX_LAYOUT_CACHE {
+            self.layout_cache.clear();
+        }
         self.layout_cache.insert(key, lay);
         Ok(lay)
     }
@@ -3017,26 +3273,60 @@ impl HybridMinimapTracker {
         ts
     }
 
-    fn get_annulus_mask(&mut self, size: usize) -> &Array2<u8> {
-        if !self.annulus_masks.contains_key(&size) {
-            let mut mask = Array2::<u8>::zeros((size, size));
-            let c = (size.saturating_sub(1)) as f64 * 0.5;
-            let r_max = size as f64 * 0.5;
-            let inner_r = self.config.annulus_inner_ratio * r_max;
-            let outer_r = self.config.annulus_outer_ratio * r_max;
-            for y in 0..size {
-                let dy = y as f64 - c;
-                for x in 0..size {
-                    let dx = x as f64 - c;
-                    let rr = dx.hypot(dy);
-                    if rr > inner_r && rr <= outer_r {
-                        mask[[y, x]] = 255;
+    fn get_annulus_entry(&mut self, size: usize) -> &AnnulusMaskEntry {
+        if let Some(pos) = self.annulus_masks.iter().position(|e| e.size == size) {
+            if pos + 1 != self.annulus_masks.len()
+                && let Some(e) = self.annulus_masks.remove(pos)
+            {
+                self.annulus_masks.push_back(e);
+            }
+            return self.annulus_masks.back().expect("cached annulus entry");
+        }
+        let mut mask = Array2::<u8>::zeros((size, size));
+        let mask_s = mask.as_slice_mut().expect("contiguous mask");
+        let c = (size.saturating_sub(1)) as f64 * 0.5;
+        let r_max = size as f64 * 0.5;
+        let inner_r = self.config.annulus_inner_ratio * r_max;
+        let outer_r = self.config.annulus_outer_ratio * r_max;
+        let sec_c = (size / 2) as f64;
+        let r_sec_sq = (size as f64) * (size as f64);
+        let mut active_angles = Vec::with_capacity((size * size) / 2);
+        for y in 0..size {
+            let dy = y as f64 - c;
+            let dy_sq = dy * dy;
+            let sdy = y as f64 - sec_c;
+            let sdy_sq = sdy * sdy;
+            for x in 0..size {
+                let dx = x as f64 - c;
+                let rr = (dx * dx + dy_sq).sqrt();
+                if rr > inner_r && rr <= outer_r {
+                    let idx = y * size + x;
+                    mask_s[idx] = 255;
+                    let sdx = x as f64 - sec_c;
+                    if sdx * sdx + sdy_sq <= r_sec_sq {
+                        let ang = if sdx == 0.0 && sdy == 0.0 {
+                            f64::NAN
+                        } else {
+                            sdy.atan2(sdx).to_degrees()
+                        };
+                        active_angles.push((idx, ang));
                     }
                 }
             }
-            self.annulus_masks.insert(size, mask);
         }
-        self.annulus_masks.get(&size).unwrap()
+        if self.annulus_masks.len() >= MAX_ANNULUS_MASK_CACHE {
+            self.annulus_masks.pop_front();
+        }
+        self.annulus_masks.push_back(AnnulusMaskEntry {
+            size,
+            mask,
+            active_angles,
+        });
+        self.annulus_masks.back().expect("inserted annulus entry")
+    }
+
+    fn get_annulus_mask(&mut self, size: usize) -> &Array2<u8> {
+        &self.get_annulus_entry(size).mask
     }
 
     fn span_for_regime(&self, regime: ZoomRegime) -> f64 {
@@ -3462,23 +3752,20 @@ impl HybridMinimapTracker {
         exclude_cone_cw_deg: Option<f64>,
         half_fov_deg: f64,
     ) -> Array2<u8> {
-        let mut mask = self.get_annulus_mask(size).clone();
+        let entry = self.get_annulus_entry(size);
+        let mut mask = entry.mask.clone();
         if let Some(ang) = exclude_cone_cw_deg
             && ang.is_finite()
         {
-            let c = (size / 2) as f64;
             let cv_ang = wrap_angle_360(ang) - 90.0;
-            let sz_f = size as f64;
-            draw_filled_ellipse_sector_u8(
-                &mut mask,
-                c,
-                c,
-                sz_f,
-                sz_f,
-                cv_ang - half_fov_deg,
-                cv_ang + half_fov_deg,
-                0,
-            );
+            let s = cv_ang - half_fov_deg;
+            let e = cv_ang + half_fov_deg;
+            let ms = mask.as_slice_mut().expect("contiguous mask");
+            for &(idx, px_ang) in &entry.active_angles {
+                if px_ang.is_nan() || angle_in_arc(px_ang, s, e) {
+                    ms[idx] = 0;
+                }
+            }
         }
         mask
     }
@@ -3490,33 +3777,25 @@ impl HybridMinimapTracker {
         inner_deg: f64,
         outer_deg: f64,
     ) -> Array2<u8> {
-        let mut mask = self.get_annulus_mask(size).clone();
+        let entry = self.get_annulus_entry(size);
+        let mut mask = entry.mask.clone();
         if let Some(ang) = exclude_cone_cw_deg
             && ang.is_finite()
         {
-            let c = (size / 2) as f64;
             let cv_ang = wrap_angle_360(ang) - 90.0;
-            let sz_f = size as f64;
-            draw_filled_ellipse_sector_u8(
-                &mut mask,
-                c,
-                c,
-                sz_f,
-                sz_f,
-                cv_ang - outer_deg,
-                cv_ang - inner_deg,
-                0,
-            );
-            draw_filled_ellipse_sector_u8(
-                &mut mask,
-                c,
-                c,
-                sz_f,
-                sz_f,
-                cv_ang + inner_deg,
-                cv_ang + outer_deg,
-                0,
-            );
+            let s1 = cv_ang - outer_deg;
+            let e1 = cv_ang - inner_deg;
+            let s2 = cv_ang + inner_deg;
+            let e2 = cv_ang + outer_deg;
+            let ms = mask.as_slice_mut().expect("contiguous mask");
+            for &(idx, px_ang) in &entry.active_angles {
+                if px_ang.is_nan()
+                    || angle_in_arc(px_ang, s1, e1)
+                    || angle_in_arc(px_ang, s2, e2)
+                {
+                    ms[idx] = 0;
+                }
+            }
         }
         mask
     }
@@ -3533,17 +3812,22 @@ impl HybridMinimapTracker {
         if tpl_sz < 16 || bgr.dim().2 < 3 {
             return None;
         }
-        let mut combined = compute_minimap_icon_mask_with_halo(
+        let (mut combined, cave_opt) = compute_minimap_icon_and_cave_masks(
             bgr,
             tpl_sz,
             include_white_icons,
             expand_compact_icon_halos,
+            include_cave_border,
         );
-        if include_cave_border
-            && let Some((cave_m, hit_frac)) = compute_radial_cave_interior_mask(bgr, tpl_sz)
+        if let Some((cave_m, hit_frac)) = cave_opt
             && hit_frac >= 0.25
         {
-            for (dst, &cv) in combined.iter_mut().zip(cave_m.iter()) {
+            for (dst, &cv) in combined
+                .as_slice_mut()
+                .expect("contiguous")
+                .iter_mut()
+                .zip(cave_m.as_slice().expect("contiguous").iter())
+            {
                 if cv == 0 {
                     *dst = 0;
                 }
@@ -3795,6 +4079,14 @@ impl HybridMinimapTracker {
         minimap_gray: ArrayView2<'_, u8>,
         exclude_cone_cw_deg: Option<f64>,
     ) -> Option<Array2<f32>> {
+        const PHASE_LUT_SZ: usize = 96;
+        struct PhaseMaskCell {
+            in_circle: bool,
+            in_sector_ellipse: bool,
+            ang_deg: f64,
+        }
+        static PHASE_LUT: OnceLock<Vec<PhaseMaskCell>> = OnceLock::new();
+
         let (h, w) = minimap_gray.dim();
         let y0 = round_usize_even(0.20 * h as f64).min(h.saturating_sub(1));
         let y1 = round_usize_even(0.80 * h as f64).clamp(y0 + 1, h);
@@ -3803,29 +4095,103 @@ impl HybridMinimapTracker {
         let crop = minimap_gray.slice(s![y0..y1, x0..x1]);
         let resized_u8 =
             resize_u8(crop, self.phase_size, self.phase_size, Interpolation::Area).ok()?;
-        let mut resized = resized_u8.mapv(|v| v as f32);
-        let mean_val =
-            (resized.iter().map(|&v| v as f64).sum::<f64>() / (resized.len().max(1) as f64)) as f32;
-        let c = (self.phase_size / 2) as i32;
-        let rad = round_usize_even(0.26 * c as f64) as i32;
-        draw_filled_circle_f32(&mut resized, c, c, rad, mean_val);
-        if let Some(ang) = exclude_cone_cw_deg
-            && ang.is_finite()
-        {
-            let cv_ang = wrap_angle_360(ang) - 90.0;
-            let sz_f = self.phase_size as f64;
-            draw_filled_ellipse_sector_f32(
-                &mut resized,
-                c as f64,
-                c as f64,
-                sz_f,
-                sz_f,
-                cv_ang - 48.0,
-                cv_ang + 48.0,
-                mean_val,
-            );
+        let ru_s = resized_u8.as_slice().expect("contiguous");
+        let sum_u64: u64 = ru_s.iter().map(|&v| v as u64).sum();
+        let mean_val = (sum_u64 as f64 / (ru_s.len().max(1) as f64)) as f32;
+
+        let mut resized = Array2::<f32>::zeros((self.phase_size, self.phase_size));
+        let r_s = resized.as_slice_mut().expect("contiguous");
+        let cone_ang = exclude_cone_cw_deg.filter(|a| a.is_finite());
+
+        if self.phase_size == PHASE_LUT_SZ {
+            let lut = PHASE_LUT.get_or_init(|| {
+                let c_i = (PHASE_LUT_SZ / 2) as i64;
+                let rad = round_usize_even(0.26 * c_i as f64) as i64;
+                let r2 = rad * rad;
+                let c_f = c_i as f64;
+                let inv_sz2 = 1.0 / ((PHASE_LUT_SZ as f64) * (PHASE_LUT_SZ as f64));
+                let mut cells = Vec::with_capacity(PHASE_LUT_SZ * PHASE_LUT_SZ);
+                for y in 0..PHASE_LUT_SZ {
+                    let dy_i = y as i64 - c_i;
+                    let dy_f = y as f64 - c_f;
+                    for x in 0..PHASE_LUT_SZ {
+                        let dx_i = x as i64 - c_i;
+                        let dx_f = x as f64 - c_f;
+                        let in_circle = dx_i * dx_i + dy_i * dy_i <= r2;
+                        let in_sector_ellipse = (dx_f * dx_f + dy_f * dy_f) * inv_sz2 <= 1.0;
+                        let ang_deg = if dx_f == 0.0 && dy_f == 0.0 {
+                            f64::NAN
+                        } else {
+                            dy_f.atan2(dx_f).to_degrees()
+                        };
+                        cells.push(PhaseMaskCell {
+                            in_circle,
+                            in_sector_ellipse,
+                            ang_deg,
+                        });
+                    }
+                }
+                cells
+            });
+            if let Some(ang) = cone_ang {
+                let cv_ang = wrap_angle_360(ang) - 90.0;
+                let s_deg = cv_ang - 48.0;
+                let e_deg = cv_ang + 48.0;
+                for ((dst, &raw), cell) in r_s.iter_mut().zip(ru_s.iter()).zip(lut.iter()) {
+                    let masked = cell.in_circle
+                        || (cell.in_sector_ellipse
+                            && (cell.ang_deg.is_nan() || angle_in_arc(cell.ang_deg, s_deg, e_deg)));
+                    *dst = if masked { mean_val } else { raw as f32 };
+                }
+            } else {
+                for ((dst, &raw), cell) in r_s.iter_mut().zip(ru_s.iter()).zip(lut.iter()) {
+                    *dst = if cell.in_circle { mean_val } else { raw as f32 };
+                }
+            }
+        } else {
+            let sz = self.phase_size;
+            let c_i = (sz / 2) as i64;
+            let rad = round_usize_even(0.26 * c_i as f64) as i64;
+            let r2 = rad * rad;
+            let c_f = c_i as f64;
+            let inv_sz2 = 1.0 / ((sz as f64) * (sz as f64));
+            let cone_arc = cone_ang.map(|ang| {
+                let cv_ang = wrap_angle_360(ang) - 90.0;
+                (cv_ang - 48.0, cv_ang + 48.0)
+            });
+            for y in 0..sz {
+                let dy_i = y as i64 - c_i;
+                let dy_f = y as f64 - c_f;
+                for x in 0..sz {
+                    let dx_i = x as i64 - c_i;
+                    let dx_f = x as f64 - c_f;
+                    let idx = y * sz + x;
+                    let in_c = dx_i * dx_i + dy_i * dy_i <= r2;
+                    let in_s = cone_arc.is_some_and(|(s_d, e_d)| {
+                        (dx_f * dx_f + dy_f * dy_f) * inv_sz2 <= 1.0
+                            && ((dx_f == 0.0 && dy_f == 0.0)
+                                || angle_in_arc(dy_f.atan2(dx_f).to_degrees(), s_d, e_d))
+                    });
+                    r_s[idx] = if in_c || in_s {
+                        mean_val
+                    } else {
+                        ru_s[idx] as f32
+                    };
+                }
+            }
         }
         Some(resized)
+    }
+
+    #[inline]
+    fn assign_prev_mm_gray(&mut self, mm_gray: ArrayView2<'_, u8>) {
+        if let Some(ref mut prev) = self.prev_mm_gray_for_phase
+            && prev.dim() == mm_gray.dim()
+        {
+            prev.assign(&mm_gray);
+            return;
+        }
+        self.prev_mm_gray_for_phase = Some(mm_gray.to_owned());
     }
 
     #[inline]
@@ -3853,7 +4219,7 @@ impl HybridMinimapTracker {
         cone_excl: f64,
         anchor_xy: Option<(f64, f64)>,
     ) {
-        self.prev_mm_gray_for_phase = Some(mm_gray.to_owned());
+        self.assign_prev_mm_gray(mm_gray);
         self.prev_cone_excl_for_phase = Some(cone_excl);
         self.prev_phase_gray = None;
         self.phase_keyframe_gray = None;
@@ -4069,7 +4435,7 @@ impl HybridMinimapTracker {
             } else {
                 None
             };
-            let det = extract_camera_view_cone_with_prior(mm, cone_prior);
+            let det = extract_camera_view_cone_with_prior_with_alpha(mm, cone_prior, has_live_alpha);
             if let Some(deg) = det.heading_deg
                 && det.confidence > 0.0
             {
@@ -4377,6 +4743,37 @@ impl HybridMinimapTracker {
             return 0.0;
         }
         (max_val as f64).clamp(0.0, 1.0)
+    }
+
+    /// Trims cached underground overlay rasters to at most `keep_max` most-recent entries.
+    pub fn trim_ug_overlay_cache(&mut self, keep_max: usize) {
+        while self.ug_overlay_cache.len() > keep_max {
+            self.ug_overlay_cache.pop_front();
+        }
+    }
+
+    fn maintain_ug_overlay_cache(&mut self, ts: f64) {
+        match self.fsm.state {
+            TrackerState::Tracking => {
+                if let Some(mid) = self.fsm.map_id
+                    && self.ug_last_trimmed_map_id != Some(mid)
+                {
+                    self.ug_overlay_cache.retain(|(k, _)| k.map_id == mid);
+                    self.ug_last_trimmed_map_id = Some(mid);
+                }
+                if self.fsm.is_underground {
+                    self.surface_only_since_s = None;
+                } else {
+                    let since = *self.surface_only_since_s.get_or_insert(ts);
+                    if ts - since >= 60.0 && self.ug_overlay_cache.len() > 1 {
+                        self.trim_ug_overlay_cache(1);
+                    }
+                }
+            }
+            TrackerState::Lost | TrackerState::Acquiring | TrackerState::Relocating => {
+                self.surface_only_since_s = None;
+            }
+        }
     }
 
     fn load_ug_overlay_cached(
@@ -4724,35 +5121,66 @@ impl HybridMinimapTracker {
         if let Some(bgr_view) = mm_bgr {
             let (bh, bw, bc) = bgr_view.dim();
             if bc >= 3 {
-                let bgr3 = bgr_view.slice(s![.., .., 0..3]);
-                if let Ok(sq_bgr) = if bh == use_sz && bw == use_sz {
-                    Ok(bgr3.to_owned())
+                let resized_opt = if bh == use_sz && bw == use_sz {
+                    None
                 } else {
-                    resize_u8_hwc(bgr3, use_sz, use_sz, Interpolation::Area)
-                } && let Ok(hsv) = bgr_to_hsv(sq_bgr.view())
-                {
+                    resize_u8_hwc(bgr_view.slice(s![.., .., 0..3]), use_sz, use_sz, Interpolation::Area)
+                        .ok()
+                };
+                if bh == use_sz && bw == use_sz || resized_opt.is_some() {
+                    let sq_bgr: ArrayView3<'_, u8> = match resized_opt.as_ref() {
+                        Some(r) => r.view(),
+                        None => bgr_view,
+                    };
                     let mut active_px = 0usize;
                     let mut white_in_mask = 0usize;
                     let mut flags = vec![false; use_sz * use_sz];
-                    for y in 0..use_sz {
-                        for x in 0..use_sz {
-                            if mask[[y, x]] > 0 {
+                    let mask_s = mask.as_slice().expect("contiguous mask");
+                    let g_s = sq_g.as_slice().expect("contiguous sq_g");
+                    if let Some(bs) = sq_bgr.as_slice() {
+                        let b_ch = sq_bgr.dim().2;
+                        for (idx, (&mv, &gv)) in mask_s.iter().zip(g_s.iter()).enumerate() {
+                            if mv > 0 {
                                 active_px += 1;
-                                if sq_g[[y, x]] >= 238 && hsv[[y, x, 1]] <= 38 {
-                                    white_in_mask += 1;
-                                    flags[y * use_sz + x] = true;
+                                if gv >= 238 {
+                                    let p = idx * b_ch;
+                                    let (s_val, _) = bgr_px_to_sv(bs[p], bs[p + 1], bs[p + 2]);
+                                    if s_val <= 38 {
+                                        white_in_mask += 1;
+                                        flags[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for y in 0..use_sz {
+                            for x in 0..use_sz {
+                                let idx = y * use_sz + x;
+                                if mask_s[idx] > 0 {
+                                    active_px += 1;
+                                    if g_s[idx] >= 238 {
+                                        let (s_val, _) = bgr_px_to_sv(
+                                            sq_bgr[[y, x, 0]],
+                                            sq_bgr[[y, x, 1]],
+                                            sq_bgr[[y, x, 2]],
+                                        );
+                                        if s_val <= 38 {
+                                            white_in_mask += 1;
+                                            flags[idx] = true;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    if active_px > 0
+                    if white_in_mask > 0
+                        && active_px > 0
                         && (active_px - white_in_mask) as f64 >= 0.4 * active_px as f64
                     {
-                        for y in 0..use_sz {
-                            for x in 0..use_sz {
-                                if flags[y * use_sz + x] {
-                                    mask[[y, x]] = 0;
-                                }
+                        let mask_mut = mask.as_slice_mut().expect("contiguous mask");
+                        for (dst, &flg) in mask_mut.iter_mut().zip(flags.iter()) {
+                            if flg {
+                                *dst = 0;
                             }
                         }
                     }
@@ -4835,6 +5263,7 @@ impl HybridMinimapTracker {
         eff_cone: Option<f64>,
         clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
         cone_mode: SobelConeMask,
+        prep_cache: &mut Option<PreparedSobelInputs>,
     ) -> Option<(f64, f64, f64)> {
         self.run_sobel_stage_detail(
             mm_work,
@@ -4847,8 +5276,122 @@ impl HybridMinimapTracker {
             eff_cone,
             clean_src,
             cone_mode,
+            prep_cache,
         )
         .map(|(wx, wy, corr, _)| (wx, wy, corr))
+    }
+
+    fn prepare_sobel_inputs(
+        mm_work: ArrayView2<'_, u8>,
+        tpl_sz: usize,
+        clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
+    ) -> Option<PreparedSobelInputs> {
+        let tpl_mm = if mm_work.dim() == (tpl_sz, tpl_sz) {
+            mm_work.to_owned()
+        } else {
+            resize_u8(mm_work, tpl_sz, tpl_sz, Interpolation::Area).ok()?
+        };
+        let tpl_edge = sobel_magnitude_u8_f32(tpl_mm.view()).ok()?;
+        let clean_m = clean_src.and_then(|(bgr, pre_rot, is_ug)| {
+            Self::prepare_minimap_clean_mask(Some(bgr), tpl_sz, pre_rot, false, is_ug, !is_ug)
+        });
+        Some(PreparedSobelInputs {
+            tpl_sz,
+            tpl_mm,
+            tpl_edge,
+            clean_m,
+        })
+    }
+
+    fn finish_sobel_edge_template(
+        &mut self,
+        inputs: &PreparedSobelInputs,
+        eff_cone: Option<f64>,
+        clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
+        cone_mode: SobelConeMask,
+    ) -> Option<(Array2<f32>, f64)> {
+        let tpl_sz = inputs.tpl_sz;
+        let tpl_mm_s = inputs.tpl_mm.as_slice().expect("contiguous tpl_mm");
+        let tpl_edge_s = inputs.tpl_edge.as_slice().expect("contiguous tpl_edge");
+
+        let mut mask = match cone_mode {
+            SobelConeMask::FullSector50 => self.get_cone_masked_annulus(tpl_sz, eff_cone, 50.0),
+            SobelConeMask::BoundaryRaysOnly => {
+                self.get_cone_rays_masked_annulus(tpl_sz, eff_cone, 37.0, 51.0)
+            }
+        };
+        let mask_s = mask.as_slice_mut().expect("contiguous mask");
+        if let Some((_, _, is_ug)) = clean_src
+            && let Some(ref clean_m) = inputs.clean_m
+        {
+            let clean_s = clean_m.as_slice().expect("contiguous clean_m");
+            let mut pre_cnt = 0usize;
+            let mut surv_cnt = 0usize;
+            for (&m, &c) in mask_s.iter().zip(clean_s.iter()) {
+                if m > 0 {
+                    pre_cnt += 1;
+                    if c > 0 {
+                        surv_cnt += 1;
+                    }
+                }
+            }
+            let min_surv_frac = if is_ug { 0.55 } else { 0.70 };
+            if pre_cnt > 0 && (surv_cnt as f64) >= (pre_cnt as f64 * min_surv_frac) {
+                for (m, &c) in mask_s.iter_mut().zip(clean_s.iter()) {
+                    if c == 0 {
+                        *m = 0;
+                    }
+                }
+            }
+        }
+        let mut base_cnt = 0usize;
+        let mut non_bright_cnt = 0usize;
+        for (&mv, &gv) in mask_s.iter().zip(tpl_mm_s.iter()) {
+            if mv > 0 {
+                base_cnt += 1;
+                if gv < 236 {
+                    non_bright_cnt += 1;
+                }
+            }
+        }
+        if non_bright_cnt >= (0.55 * base_cnt.max(1) as f64) as usize {
+            for (mv, &gv) in mask_s.iter_mut().zip(tpl_mm_s.iter()) {
+                if gv >= 236 {
+                    *mv = 0;
+                }
+            }
+        }
+
+        let mut acnt = 0usize;
+        let mut sum_e = 0.0f64;
+        let mut sum_e2 = 0.0f64;
+        for (&mv, &ev) in mask_s.iter().zip(tpl_edge_s.iter()) {
+            if mv > 0 {
+                let ef = ev as f64;
+                sum_e += ef;
+                sum_e2 += ef * ef;
+                acnt += 1;
+            }
+        }
+        if acnt < 16 {
+            return None;
+        }
+        let n_f = acnt as f64;
+        let mean_e_f64 = sum_e / n_f;
+        let std_e = (sum_e2 / n_f - mean_e_f64 * mean_e_f64).max(0.0).sqrt();
+        if std_e < 1.0 {
+            return None;
+        }
+        let mean_e = mean_e_f64 as f32;
+        let mut tpl_zm = Array2::<f32>::zeros((tpl_sz, tpl_sz));
+        let tpl_zm_s = tpl_zm.as_slice_mut().expect("contiguous tpl_zm");
+        for ((dst, &mv), &ev) in tpl_zm_s.iter_mut().zip(mask_s.iter()).zip(tpl_edge_s.iter()) {
+            if mv > 0 {
+                *dst = ev - mean_e;
+            }
+        }
+        let scale_c = (acnt as f64 / (tpl_sz * tpl_sz) as f64).sqrt();
+        Some((tpl_zm, scale_c))
     }
 
     fn prepare_sobel_edge_template(
@@ -4859,89 +5402,8 @@ impl HybridMinimapTracker {
         clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
         cone_mode: SobelConeMask,
     ) -> Option<(Array2<f32>, f64)> {
-        let tpl_mm = if mm_work.dim() == (tpl_sz, tpl_sz) {
-            mm_work.to_owned()
-        } else {
-            resize_u8(mm_work, tpl_sz, tpl_sz, Interpolation::Area).ok()?
-        };
-        let tpl_edge = sobel_magnitude_u8_f32(tpl_mm.view()).ok()?;
-
-        let mut mask = match cone_mode {
-            SobelConeMask::FullSector50 => self.get_cone_masked_annulus(tpl_sz, eff_cone, 50.0),
-            SobelConeMask::BoundaryRaysOnly => {
-                self.get_cone_rays_masked_annulus(tpl_sz, eff_cone, 37.0, 51.0)
-            }
-        };
-        if let Some((bgr, pre_rot, is_ug)) = clean_src
-            && let Some(clean_m) = Self::prepare_minimap_clean_mask(
-                Some(bgr),
-                tpl_sz,
-                pre_rot,
-                false,
-                is_ug,
-                !is_ug,
-            )
-        {
-            let pre_cnt = mask.iter().filter(|&&v| v > 0).count();
-            let surv_cnt = mask
-                .iter()
-                .zip(clean_m.iter())
-                .filter(|&(&m, &c)| m > 0 && c > 0)
-                .count();
-            let min_surv_frac = if is_ug { 0.55 } else { 0.70 };
-            if pre_cnt > 0 && (surv_cnt as f64) >= (pre_cnt as f64 * min_surv_frac) {
-                for (m, &c) in mask.iter_mut().zip(clean_m.iter()) {
-                    if c == 0 {
-                        *m = 0;
-                    }
-                }
-            }
-        }
-        let mut base_cnt = 0usize;
-        let mut non_bright_cnt = 0usize;
-        for y in 0..tpl_sz {
-            for x in 0..tpl_sz {
-                if mask[[y, x]] > 0 {
-                    base_cnt += 1;
-                    if tpl_mm[[y, x]] < 236 {
-                        non_bright_cnt += 1;
-                    }
-                }
-            }
-        }
-        if non_bright_cnt >= (0.55 * base_cnt.max(1) as f64) as usize {
-            for y in 0..tpl_sz {
-                for x in 0..tpl_sz {
-                    if tpl_mm[[y, x]] >= 236 {
-                        mask[[y, x]] = 0;
-                    }
-                }
-            }
-        }
-
-        let mut act_vals = Vec::with_capacity(tpl_sz * tpl_sz);
-        for y in 0..tpl_sz {
-            for x in 0..tpl_sz {
-                if mask[[y, x]] > 0 {
-                    act_vals.push(tpl_edge[[y, x]]);
-                }
-            }
-        }
-        let acnt = act_vals.len();
-        if acnt < 16 || std_f64_f32(&act_vals) < 1.0 {
-            return None;
-        }
-        let mean_e = (act_vals.iter().map(|&v| v as f64).sum::<f64>() / acnt as f64) as f32;
-        let mut tpl_zm = Array2::<f32>::zeros((tpl_sz, tpl_sz));
-        for y in 0..tpl_sz {
-            for x in 0..tpl_sz {
-                if mask[[y, x]] > 0 {
-                    tpl_zm[[y, x]] = tpl_edge[[y, x]] - mean_e;
-                }
-            }
-        }
-        let scale_c = (acnt as f64 / (tpl_sz * tpl_sz) as f64).sqrt();
-        Some((tpl_zm, scale_c))
+        let inputs = Self::prepare_sobel_inputs(mm_work, tpl_sz, clean_src)?;
+        self.finish_sobel_edge_template(&inputs, eff_cone, clean_src, cone_mode)
     }
 
     fn match_sobel_template_roi(
@@ -5026,8 +5488,9 @@ impl HybridMinimapTracker {
         eff_cone: Option<f64>,
         clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
         cone_mode: SobelConeMask,
+        prep_cache: &mut Option<PreparedSobelInputs>,
     ) -> Option<(f64, f64, f64, f64)> {
-        let (cell_ox, cell_oy, eff_ppu, tpl_sz, x0, y0, roi_edge) = {
+        let (cell_ox, cell_oy, eff_ppu, tpl_sz, x0, y0, x1, y1) = {
             let cell = &mut self.cell_cache[cell_idx].1;
             let ppu = cell.ppu;
             let (full_h, full_w) = cell.sobel.dim();
@@ -5057,18 +5520,32 @@ impl HybridMinimapTracker {
             if x1.saturating_sub(x0) <= tpl_sz + 2 || y1.saturating_sub(y0) <= tpl_sz + 2 {
                 return None;
             }
-            let roi_owned = s_ref_view.slice(s![y0..y1, x0..x1]).to_owned();
-            (cell.ox, cell.oy, e_ppu, tpl_sz, x0, y0, roi_owned)
+            (cell.ox, cell.oy, e_ppu, tpl_sz, x0, y0, x1, y1)
         };
 
-        let (tpl_zm, scale_c) =
-            self.prepare_sobel_edge_template(mm_work, tpl_sz, eff_cone, clean_src, cone_mode)?;
+        if prep_cache.as_ref().is_none_or(|p| p.tpl_sz != tpl_sz) {
+            *prep_cache = Self::prepare_sobel_inputs(mm_work, tpl_sz, clean_src);
+        }
+        let inputs = prep_cache.take()?;
+        let res_tpl = self.finish_sobel_edge_template(&inputs, eff_cone, clean_src, cone_mode);
+        *prep_cache = Some(inputs);
+        let (tpl_zm, scale_c) = res_tpl?;
+
         let roi_ox = cell_ox + (x0 as f64) / eff_ppu;
         let roi_oy = cell_oy + (y0 as f64) / eff_ppu;
+        let roi_view = if use_half {
+            self.cell_cache[cell_idx]
+                .1
+                .sobel_half
+                .as_ref()?
+                .slice(s![y0..y1, x0..x1])
+        } else {
+            self.cell_cache[cell_idx].1.sobel.slice(s![y0..y1, x0..x1])
+        };
         Self::match_sobel_template_roi(
             tpl_zm.view(),
             scale_c,
-            roi_edge.view(),
+            roi_view,
             roi_ox,
             roi_oy,
             eff_ppu,
@@ -5107,8 +5584,15 @@ impl HybridMinimapTracker {
         eff_cone: Option<f64>,
         clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
         cone_mode: SobelConeMask,
+        coarse_cache: &mut Option<PreparedSobelInputs>,
+        fine_cache: &mut Option<PreparedSobelInputs>,
     ) -> Option<(f64, f64, f64)> {
         let ppu = self.cell_cache[cell_idx].1.ppu;
+        let first_cache = if use_half {
+            &mut *coarse_cache
+        } else {
+            &mut *fine_cache
+        };
         let (mut best_wx, mut best_wy, mut best_corr) = self.run_sobel_stage(
             mm_work,
             cell_idx,
@@ -5120,6 +5604,7 @@ impl HybridMinimapTracker {
             eff_cone,
             clean_src,
             cone_mode,
+            first_cache,
         )?;
 
         // Stage 2: Coarse-to-fine refinement directly on native `cell.sobel` (0.50 ppu in open
@@ -5137,6 +5622,7 @@ impl HybridMinimapTracker {
                 eff_cone,
                 clean_src,
                 cone_mode,
+                fine_cache,
             ) && (fwx - best_wx).hypot(fwy - best_wy) <= (6.0 / ppu.max(0.1))
                 && fcorr >= best_corr * 0.75
             {
@@ -5176,6 +5662,8 @@ impl HybridMinimapTracker {
 
         let eff_cone = exclude_cone_cw_deg.map(|c| wrap_angle_360(c + pre_rotate_cw_deg));
         let clean_src = mm_bgr.map(|b| (b, pre_rotate_cw_deg, is_ug));
+        let mut coarse_cache: Option<PreparedSobelInputs> = None;
+        let mut fine_cache: Option<PreparedSobelInputs> = None;
         let mut best = self.match_sobel_two_stage(
             mm_work,
             cell_idx,
@@ -5187,6 +5675,8 @@ impl HybridMinimapTracker {
             eff_cone,
             clean_src,
             SobelConeMask::FullSector50,
+            &mut coarse_cache,
+            &mut fine_cache,
         );
         if !is_ug
             && exclude_cone_cw_deg.is_some()
@@ -5202,6 +5692,8 @@ impl HybridMinimapTracker {
                 eff_cone,
                 clean_src,
                 SobelConeMask::BoundaryRaysOnly,
+                &mut coarse_cache,
+                &mut fine_cache,
             )
         {
             let prefer_rays = best.is_none_or(|(bx, by, bc)| {
@@ -5216,8 +5708,6 @@ impl HybridMinimapTracker {
             } else if let Some((bx, by, bc)) = best
                 && bc - rays.2 >= 0.12
             {
-                // FullSector50 only scored high by hiding contradicting terrain inside the cone
-                // (e.g. wrong 180w city span on sparse 360w open world): dampen its score.
                 best = Some((bx, by, bc.min(rays.2 + 0.08)));
             }
         }
@@ -5253,6 +5743,7 @@ impl HybridMinimapTracker {
         };
         let eff_cone = exclude_cone_cw_deg.map(|c| wrap_angle_360(c + pre_rotate_cw_deg));
         let clean_src = mm_bgr.map(|b| (b, pre_rotate_cw_deg, false));
+        let mut fine_cache: Option<PreparedSobelInputs> = None;
         let mut best = self.run_sobel_stage_detail(
             mm_work,
             cell_idx,
@@ -5264,6 +5755,7 @@ impl HybridMinimapTracker {
             eff_cone,
             clean_src,
             SobelConeMask::FullSector50,
+            &mut fine_cache,
         );
         if exclude_cone_cw_deg.is_some()
             && best.is_none_or(|(_, _, c, _)| c < 0.58)
@@ -5278,6 +5770,7 @@ impl HybridMinimapTracker {
                 eff_cone,
                 clean_src,
                 SobelConeMask::BoundaryRaysOnly,
+                &mut fine_cache,
             )
         {
             if best.is_none_or(|(_, _, bc, _)| rays.2 > bc) {
@@ -5341,6 +5834,43 @@ impl HybridMinimapTracker {
         let mut sum_a = 0.0_f64;
         let mut sum_b = 0.0_f64;
         let mut sum_l1 = 0.0_f64;
+        if let (Some(sa), Some(sb)) = (a.as_slice(), b.as_slice()) {
+            for ((&va, &vb), &m) in sa.iter().zip(sb.iter()).zip(mask.iter()) {
+                if m {
+                    let fa = va as f64;
+                    let fb = vb as f64;
+                    sum_a += fa;
+                    sum_b += fb;
+                    sum_l1 += (fa - fb).abs();
+                    cnt += 1;
+                }
+            }
+            if cnt < 25 {
+                return None;
+            }
+            let n = cnt as f64;
+            let ma = sum_a / n;
+            let mb = sum_b / n;
+            let mut num = 0.0_f64;
+            let mut da2 = 0.0_f64;
+            let mut db2 = 0.0_f64;
+            for ((&va, &vb), &m) in sa.iter().zip(sb.iter()).zip(mask.iter()) {
+                if m {
+                    let xa = va as f64 - ma;
+                    let xb = vb as f64 - mb;
+                    num += xa * xb;
+                    da2 += xa * xa;
+                    db2 += xb * xb;
+                }
+            }
+            let denom = (da2 * db2).sqrt();
+            let zncc = if denom > 1e-6 {
+                (num / denom).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            return Some((zncc, sum_l1 / n, cnt));
+        }
         for (idx, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
             if mask[idx] {
                 let fa = va as f64;
@@ -5584,6 +6114,7 @@ impl HybridMinimapTracker {
         ppu: f64,
         prewarped: &BTreeMap<i32, (Array2<u8>, Array2<u8>)>,
         allow_chasm_annulus: bool,
+        deblended_cache: &mut Option<Array2<u8>>,
     ) -> FloorScoreOutcome {
         let tpl_sz = mm_t.dim().0;
         let owned_fg_fa;
@@ -5724,7 +6255,8 @@ impl HybridMinimapTracker {
             return FloorScoreOutcome::Unavailable;
         };
         let (in_zncc, surf_in_zncc) = if !use_cone_for_in && cone_excl.is_some() {
-            let mm_in_deblended = deblend_camera_cone_and_vignette_u8(mm_t, cone_excl);
+            let mm_in_deblended = deblended_cache
+                .get_or_insert_with(|| deblend_camera_cone_and_vignette_u8(mm_t, cone_excl));
             let z_fg = Self::masked_zncc_and_l1_u8(mm_in_deblended.view(), fg.view(), mask_in)
                 .map_or(in_zncc_raw, |(z, _, _)| z);
             let z_surf = if has_surf {
@@ -5867,6 +6399,7 @@ impl HybridMinimapTracker {
             (false, Array2::<u8>::zeros((tpl_sz, tpl_sz)))
         };
         let empty_prewarped: BTreeMap<i32, (Array2<u8>, Array2<u8>)> = BTreeMap::new();
+        let mut deblended_cache: Option<Array2<u8>> = None;
         self.score_ug_floor_composite(
             mm_t.view(),
             has_surf,
@@ -5884,6 +6417,7 @@ impl HybridMinimapTracker {
             ppu,
             &empty_prewarped,
             allow_chasm_annulus,
+            &mut deblended_cache,
         )
     }
 
@@ -6115,6 +6649,7 @@ impl HybridMinimapTracker {
                 }
             }
 
+            let mut deblended_cache: Option<Array2<u8>> = None;
             for rec in &overlapping {
                 let fname = if rec.floor_short.is_empty() {
                     rec.floor_name.clone()
@@ -6140,6 +6675,7 @@ impl HybridMinimapTracker {
                     ppu,
                     &prewarped,
                     is_cur_ug_floor,
+                    &mut deblended_cache,
                 ) {
                     span_peak_zncc = span_peak_zncc.max(ev.full_zncc.max(ev.in_zncc));
                     evals.push(ev);
@@ -6518,6 +7054,7 @@ impl HybridMinimapTracker {
             let (allow, effective_in_grace) = if cur_is_ug && cand.is_ug {
                 match (cur_floor_id, cand.floor_id) {
                     (Some(cur_fid), Some(cand_fid)) => {
+                        let mut deblended_cache: Option<Array2<u8>> = None;
                         let cand_out = self.score_ug_floor_composite(
                             mm_t.view(),
                             has_surf,
@@ -6535,6 +7072,7 @@ impl HybridMinimapTracker {
                             ppu,
                             &empty_prewarped,
                             cand.ninl >= 8,
+                            &mut deblended_cache,
                         );
                         if matches!(cand_out, FloorScoreOutcome::RejectedGeometry) {
                             (false, cand_in_grace)
@@ -6556,6 +7094,7 @@ impl HybridMinimapTracker {
                                 ppu,
                                 &empty_prewarped,
                                 true,
+                                &mut deblended_cache,
                             );
                             match (cur_out, cand_out) {
                                 (
@@ -6594,6 +7133,7 @@ impl HybridMinimapTracker {
                 }
             } else if cur_is_ug && !cand.is_ug {
                 if let Some(cur_fid) = cur_floor_id {
+                    let mut deblended_cache: Option<Array2<u8>> = None;
                     let cur_out = self.score_ug_floor_composite(
                         mm_t.view(),
                         has_surf,
@@ -6611,6 +7151,7 @@ impl HybridMinimapTracker {
                         ppu,
                         &empty_prewarped,
                         true,
+                        &mut deblended_cache,
                     );
                     match cur_out {
                         FloorScoreOutcome::Scored(cur_ev) if has_surf => (
@@ -6625,6 +7166,7 @@ impl HybridMinimapTracker {
                 }
             } else if !cur_is_ug && cand.is_ug {
                 if let Some(cand_fid) = cand.floor_id {
+                    let mut deblended_cache: Option<Array2<u8>> = None;
                     let cand_out = self.score_ug_floor_composite(
                         mm_t.view(),
                         has_surf,
@@ -6642,6 +7184,7 @@ impl HybridMinimapTracker {
                         ppu,
                         &empty_prewarped,
                         cand.ninl >= 8,
+                        &mut deblended_cache,
                     );
                     match cand_out {
                         FloorScoreOutcome::RejectedGeometry => (false, cand_in_grace),
@@ -7920,116 +8463,133 @@ impl HybridMinimapTracker {
             (mw, mh),
         );
 
-        let (mm_gray_opt, mm_bgr_opt) = crop_frame_view_gray_and_bgr(hud_view, cx, cy, mw, mh);
+        let mut mm_g_buf = std::mem::take(&mut self.scratch_mm_gray);
+        let mut mm_b_buf = std::mem::take(&mut self.scratch_mm_bgr);
+        let (mm_gray_dims, mm_bgr_dims) =
+            crop_frame_view_gray_and_bgr_into(hud_view, cx, cy, mw, mh, &mut mm_g_buf, &mut mm_b_buf);
 
-        if self.has_paimon_tpl && p_score < self.config.paimon_thresh {
-            let is_blank = mm_gray_opt
-                .as_ref()
-                .is_some_and(|mg| is_strided_blank_or_flash_gray(mg.view()));
-            if is_blank {
-                self.long_pause_pending = true;
-                self.relocate_tier2_left = 2;
-                self.paimon_hidden_live_streak = 0;
-                self.paimon_hidden_live_since_ts = None;
-                return self.pause(Some(ts), "paimon_hidden", p_score);
-            }
-            let live_mm = mm_bgr_opt
-                .as_ref()
-                .is_some_and(|bgr| self.is_live_minimap_without_paimon(bgr.view()));
-            if live_mm {
-                let since = *self.paimon_hidden_live_since_ts.get_or_insert(ts);
-                self.paimon_hidden_live_streak = self.paimon_hidden_live_streak.saturating_add(1);
-                if self.paimon_hidden_live_streak < PAIMON_LESS_MIN_STREAK
-                    || (ts - since) < PAIMON_LESS_MIN_DURATION_S
-                {
-                    return self.pause(Some(ts), "paimon_hidden", p_score);
+        let step_res: CvResult<(MinimapPose, bool)> = (|| {
+            let mm_gray_opt = mm_gray_dims.and_then(|(gh, gw)| {
+                ArrayView2::from_shape((gh, gw), &mm_g_buf[..gh * gw]).ok()
+            });
+            let mm_bgr_opt = mm_bgr_dims.and_then(|(bh, bw, bc)| {
+                ArrayView3::from_shape((bh, bw, bc), &mm_b_buf[..bh * bw * bc]).ok()
+            });
+
+            if self.has_paimon_tpl && p_score < self.config.paimon_thresh {
+                let is_blank = mm_gray_opt.is_some_and(is_strided_blank_or_flash_gray);
+                if is_blank {
+                    self.long_pause_pending = true;
+                    self.relocate_tier2_left = 2;
+                    self.paimon_hidden_live_streak = 0;
+                    self.paimon_hidden_live_since_ts = None;
+                    return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false));
                 }
-                // Sustained genuine minimap without Paimon icon (e.g., playable-Paimon quest UI):
-                // fall through to step_core instead of staying stuck in paimon_pause.
-            } else {
-                self.paimon_hidden_live_streak = 0;
-                self.paimon_hidden_live_since_ts = None;
-                return self.pause(Some(ts), "paimon_hidden", p_score);
-            }
-        }
-
-        let mut pose = self.step_core(
-            mm_gray_opt.as_ref().map(|g| g.view()),
-            mm_bgr_opt.as_ref().map(|b| b.view()),
-            p_score,
-            ts,
-            underground_overlay,
-        )?;
-
-        // Case B (pre-bootstrap): probe alternate layout's minimap ring + centered cyan arrow.
-        if !self.has_paimon_tpl {
-            if self.fsm.state != TrackerState::Tracking && pose.state != TrackerState::Tracking {
-                let cur_has_strong_arrow = mm_bgr_opt.as_ref().is_some_and(|b| {
-                    let a = extract_player_arrow_360(b.view());
-                    a.heading_deg.is_some() && a.confidence >= 0.55
-                });
-                let cur_cyan = mm_bgr_opt
-                    .as_ref()
-                    .map_or(0.0, |b| Self::center_cyan_arrow_frac(b.view()));
-                let border_ok_for_switch = pose.match_method == "gate_rejected" || cur_cyan < 0.03;
-
-                let alt_gp = !cur_gp;
-                let mut alt_matched = None;
-                if !cur_has_strong_arrow
-                    && border_ok_for_switch
-                    && let Ok(lay_alt) = self.get_layout(frame_w, frame_h, alt_gp)
-                    && lay_alt.minimap_rect.x >= 0
-                    && lay_alt.minimap_rect.y >= 0
-                    && (lay_alt.minimap_rect.x + lay_alt.minimap_rect.width) <= hud_hw as i32
-                    && (lay_alt.minimap_rect.y + lay_alt.minimap_rect.height) <= hud_hh as i32
-                {
-                    let amx = lay_alt.minimap_rect.x as usize;
-                    let amy = lay_alt.minimap_rect.y as usize;
-                    let amw = lay_alt.minimap_rect.width.max(0) as usize;
-                    let amh = lay_alt.minimap_rect.height.max(0) as usize;
-                    let (alt_gray_opt, alt_bgr_opt) =
-                        crop_frame_view_gray_and_bgr(hud_view, amx, amy, amw, amh);
-                    if let Some(ref alt_bgr) = alt_bgr_opt
-                        && self.gate.check_border_stateless(alt_bgr.view()).0
+                let live_mm = mm_bgr_opt
+                    .is_some_and(|bgr| self.is_live_minimap_without_paimon(bgr));
+                if live_mm {
+                    let since = *self.paimon_hidden_live_since_ts.get_or_insert(ts);
+                    self.paimon_hidden_live_streak = self.paimon_hidden_live_streak.saturating_add(1);
+                    if self.paimon_hidden_live_streak < PAIMON_LESS_MIN_STREAK
+                        || (ts - since) < PAIMON_LESS_MIN_DURATION_S
                     {
-                        let alt_arrow = extract_player_arrow_360(alt_bgr.view());
-                        let alt_cyan = Self::center_cyan_arrow_frac(alt_bgr.view());
-                        let alt_has_arrow = (alt_arrow.heading_deg.is_some()
-                            && alt_arrow.confidence >= 0.55)
-                            || ((0.06..=0.35).contains(&alt_cyan) && alt_cyan >= cur_cyan + 0.08);
-                        if alt_has_arrow {
-                            alt_matched = Some((lay_alt, amx, amy, amw, amh, alt_gray_opt, alt_bgr_opt));
+                        return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false));
+                    }
+                    // Sustained genuine minimap without Paimon icon (e.g., playable-Paimon quest UI):
+                    // fall through to step_core instead of staying stuck in paimon_pause.
+                } else {
+                    self.paimon_hidden_live_streak = 0;
+                    self.paimon_hidden_live_since_ts = None;
+                    return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false));
+                }
+            }
+
+            let mut pose = self.step_core(
+                mm_gray_opt,
+                mm_bgr_opt,
+                p_score,
+                ts,
+                underground_overlay,
+            )?;
+
+            // Case B (pre-bootstrap): probe alternate layout's minimap ring + centered cyan arrow.
+            if !self.has_paimon_tpl {
+                if self.fsm.state != TrackerState::Tracking && pose.state != TrackerState::Tracking {
+                    let cur_has_strong_arrow = mm_bgr_opt.is_some_and(|b| {
+                        let a = extract_player_arrow_360(b);
+                        a.heading_deg.is_some() && a.confidence >= 0.55
+                    });
+                    let cur_cyan = mm_bgr_opt
+                        .map_or(0.0, Self::center_cyan_arrow_frac);
+                    let border_ok_for_switch = pose.match_method == "gate_rejected" || cur_cyan < 0.03;
+
+                    let alt_gp = !cur_gp;
+                    let mut alt_matched = None;
+                    if !cur_has_strong_arrow
+                        && border_ok_for_switch
+                        && let Ok(lay_alt) = self.get_layout(frame_w, frame_h, alt_gp)
+                        && lay_alt.minimap_rect.x >= 0
+                        && lay_alt.minimap_rect.y >= 0
+                        && (lay_alt.minimap_rect.x + lay_alt.minimap_rect.width) <= hud_hw as i32
+                        && (lay_alt.minimap_rect.y + lay_alt.minimap_rect.height) <= hud_hh as i32
+                    {
+                        let amx = lay_alt.minimap_rect.x as usize;
+                        let amy = lay_alt.minimap_rect.y as usize;
+                        let amw = lay_alt.minimap_rect.width.max(0) as usize;
+                        let amh = lay_alt.minimap_rect.height.max(0) as usize;
+                        let (alt_gray_opt, alt_bgr_opt) =
+                            crop_frame_view_gray_and_bgr(hud_view, amx, amy, amw, amh);
+                        if let Some(ref alt_bgr) = alt_bgr_opt
+                            && self.gate.check_border_stateless(alt_bgr.view()).0
+                        {
+                            let alt_arrow = extract_player_arrow_360(alt_bgr.view());
+                            let alt_cyan = Self::center_cyan_arrow_frac(alt_bgr.view());
+                            let alt_has_arrow = (alt_arrow.heading_deg.is_some()
+                                && alt_arrow.confidence >= 0.55)
+                                || ((0.06..=0.35).contains(&alt_cyan) && alt_cyan >= cur_cyan + 0.08);
+                            if alt_has_arrow {
+                                alt_matched = Some((lay_alt, amx, amy, amw, amh, alt_gray_opt, alt_bgr_opt));
+                            }
                         }
                     }
-                }
-                if let Some((lay_alt, amx, amy, amw, amh, alt_gray_opt, alt_bgr_opt)) = alt_matched
-                {
-                    self.alt_layout_gate_streak = self.alt_layout_gate_streak.saturating_add(1);
-                    if self.alt_layout_gate_streak >= 2 {
-                        self.reset_layout_tracking_state(frame_w, frame_h, alt_gp);
-                        lay = lay_alt;
-                        self.pivot_offset_frac = Self::compute_pivot_offset_frac(
-                            alt_gp,
-                            lay.scale_ui,
-                            lay.hud_inset_x_canvas(),
-                            (0, 0),
-                            (amx, amy),
-                            (amw, amh),
-                        );
-                        pose = self.step_core(
-                            alt_gray_opt.as_ref().map(|g| g.view()),
-                            alt_bgr_opt.as_ref().map(|b| b.view()),
-                            p_score,
-                            ts,
-                            underground_overlay,
-                        )?;
+                    if let Some((lay_alt, amx, amy, amw, amh, alt_gray_opt, alt_bgr_opt)) = alt_matched
+                    {
+                        self.alt_layout_gate_streak = self.alt_layout_gate_streak.saturating_add(1);
+                        if self.alt_layout_gate_streak >= 2 {
+                            self.reset_layout_tracking_state(frame_w, frame_h, alt_gp);
+                            lay = lay_alt;
+                            self.pivot_offset_frac = Self::compute_pivot_offset_frac(
+                                alt_gp,
+                                lay.scale_ui,
+                                lay.hud_inset_x_canvas(),
+                                (0, 0),
+                                (amx, amy),
+                                (amw, amh),
+                            );
+                            pose = self.step_core(
+                                alt_gray_opt.as_ref().map(|g| g.view()),
+                                alt_bgr_opt.as_ref().map(|b| b.view()),
+                                p_score,
+                                ts,
+                                underground_overlay,
+                            )?;
+                        }
+                    } else {
+                        self.alt_layout_gate_streak = 0;
                     }
                 } else {
                     self.alt_layout_gate_streak = 0;
                 }
-            } else {
-                self.alt_layout_gate_streak = 0;
             }
+
+            Ok((pose, true))
+        })();
+
+        self.scratch_mm_gray = mm_g_buf;
+        self.scratch_mm_bgr = mm_b_buf;
+        let (pose, run_bootstrap) = step_res?;
+        if !run_bootstrap {
+            return Ok(pose);
         }
 
         if !self.has_paimon_tpl && self.paimon_cache_path.is_some() {
@@ -8098,6 +8658,9 @@ impl HybridMinimapTracker {
         {
             return None;
         }
+        if let Some(view_arr) = frame_view_as_bgr_or_bgra(view) {
+            return self.step_headings_only_array3(Some(view_arr), now);
+        }
         let arr = frame_view_to_bgr_preserving_alpha(view)?;
         self.step_headings_only_array3(Some(arr.view()), now)
     }
@@ -8118,16 +8681,33 @@ impl HybridMinimapTracker {
         {
             return None;
         }
-        let mut samples = Vec::with_capacity(((h / 6) + 1) * ((w / 6) + 1) * 3);
+        let mut sum = 0u64;
+        let mut sum_sq = 0u64;
+        let mut cnt = 0usize;
         for y in (0..h).step_by(6) {
-            for x in (0..w).step_by(6) {
-                samples.push(arr[[y, x, 0]]);
-                samples.push(arr[[y, x, 1]]);
-                samples.push(arr[[y, x, 2]]);
+            let row = arr.index_axis(ndarray::Axis(0), y);
+            if let Some(rs) = row.as_slice() {
+                for x in (0..w).step_by(6) {
+                    let off = x * c;
+                    let b = u64::from(rs[off]);
+                    let g = u64::from(rs[off + 1]);
+                    let r = u64::from(rs[off + 2]);
+                    sum += b + g + r;
+                    sum_sq += b * b + g * g + r * r;
+                    cnt += 3;
+                }
+            } else {
+                for x in (0..w).step_by(6) {
+                    let b = u64::from(row[[x, 0]]);
+                    let g = u64::from(row[[x, 1]]);
+                    let r = u64::from(row[[x, 2]]);
+                    sum += b + g + r;
+                    sum_sq += b * b + g * g + r * r;
+                    cnt += 3;
+                }
             }
         }
-        let mean = mean_f64_u8(&samples);
-        let std = std_f64_u8(&samples);
+        let (mean, std) = mean_std_u64(sum, sum_sq, cnt);
         if std < 8.0 || mean < 20.0 || mean > 240.0 {
             return None;
         }
@@ -8138,6 +8718,19 @@ impl HybridMinimapTracker {
     }
 
     fn step_core(
+        &mut self,
+        mm_gray_opt: Option<ArrayView2<'_, u8>>,
+        mm_bgr_opt: Option<ArrayView3<'_, u8>>,
+        p_score: f64,
+        ts: f64,
+        underground_overlay: Option<UndergroundOverlayInput<'_>>,
+    ) -> CvResult<MinimapPose> {
+        let pose = self.step_core_inner(mm_gray_opt, mm_bgr_opt, p_score, ts, underground_overlay)?;
+        self.maintain_ug_overlay_cache(ts);
+        Ok(pose)
+    }
+
+    fn step_core_inner(
         &mut self,
         mm_gray_opt: Option<ArrayView2<'_, u8>>,
         mm_bgr_opt: Option<ArrayView3<'_, u8>>,
@@ -9503,8 +10096,10 @@ impl HybridMinimapTracker {
         }
 
         if self.motion_fallback_frames >= self.config.max_phase_fallback_frames {
+            let saved_prev = self.prev_mm_gray_for_phase.take();
             self.clear_phase_keyframe();
-            self.prev_mm_gray_for_phase = Some(mm_gray.to_owned());
+            self.prev_mm_gray_for_phase = saved_prev;
+            self.assign_prev_mm_gray(mm_gray);
             self.prev_cone_excl_for_phase = Some(cone_excl);
             if self.config.hold_on_phase_exhausted {
                 return self.handle_anchor_hold(
@@ -9783,13 +10378,17 @@ fn crop_frame_view_gray(
     Some(out)
 }
 
-fn crop_frame_view_gray_and_bgr(
+type CroppedViewDims = (Option<(usize, usize)>, Option<(usize, usize, usize)>);
+
+fn crop_frame_view_gray_and_bgr_into(
     view: FrameView<'_>,
     x0: usize,
     y0: usize,
     w: usize,
     h: usize,
-) -> (Option<Array2<u8>>, Option<Array3<u8>>) {
+    gray_buf: &mut Vec<u8>,
+    bgr_buf: &mut Vec<u8>,
+) -> CroppedViewDims {
     let vw = view.width as usize;
     let vh = view.height as usize;
     let x1 = vw.min(x0 + w);
@@ -9801,16 +10400,21 @@ fn crop_frame_view_gray_and_bgr(
     if view.stride < vw * ch || view.data.len() < (vh - 1) * view.stride + vw * ch {
         return (None, None);
     }
-    if view.format == PixelFormat::Gray8 {
-        return (crop_frame_view_gray(view, x0, y0, w, h), None);
-    }
     let cw = x1 - x0;
     let ch_h = y1 - y0;
+    if view.format == PixelFormat::Gray8 {
+        gray_buf.resize(ch_h * cw, 0);
+        for dy in 0..ch_h {
+            let row = &view.data[(y0 + dy) * view.stride..];
+            gray_buf[dy * cw..(dy + 1) * cw].copy_from_slice(&row[x0..x1]);
+        }
+        return (Some((ch_h, cw)), None);
+    }
     let out_c = if ch == 4 { 4 } else { 3 };
-    let mut bgr = Array3::<u8>::zeros((ch_h, cw, out_c));
-    let mut gray = Array2::<u8>::zeros((ch_h, cw));
-    let bgr_slice = bgr.as_slice_mut().expect("contiguous");
-    let gray_slice = gray.as_slice_mut().expect("contiguous");
+    bgr_buf.resize(ch_h * cw * out_c, 0);
+    gray_buf.resize(ch_h * cw, 0);
+    let bgr_slice = &mut bgr_buf[..ch_h * cw * out_c];
+    let gray_slice = &mut gray_buf[..ch_h * cw];
     match view.format {
         PixelFormat::Bgr8 => {
             for dy in 0..ch_h {
@@ -9860,19 +10464,49 @@ fn crop_frame_view_gray_and_bgr(
         }
         PixelFormat::Gray8 => unreachable!(),
     }
-    (Some(gray), Some(bgr))
+    (Some((ch_h, cw)), Some((ch_h, cw, out_c)))
+}
+
+fn crop_frame_view_gray_and_bgr(
+    view: FrameView<'_>,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> (Option<Array2<u8>>, Option<Array3<u8>>) {
+    let mut g_buf = Vec::new();
+    let mut b_buf = Vec::new();
+    let (g_dims, b_dims) =
+        crop_frame_view_gray_and_bgr_into(view, x0, y0, w, h, &mut g_buf, &mut b_buf);
+    let gray = g_dims.and_then(|(gh, gw)| Array2::from_shape_vec((gh, gw), g_buf).ok());
+    let bgr = b_dims.and_then(|(bh, bw, bc)| Array3::from_shape_vec((bh, bw, bc), b_buf).ok());
+    (gray, bgr)
 }
 
 fn is_strided_blank_or_flash_gray(gray: ArrayView2<'_, u8>) -> bool {
     let (h, w) = gray.dim();
-    let mut vals = Vec::with_capacity(((h / 4) + 1) * ((w / 4) + 1));
+    let mut sum = 0u64;
+    let mut sum_sq = 0u64;
+    let mut cnt = 0usize;
     for y in (0..h).step_by(4) {
-        for x in (0..w).step_by(4) {
-            vals.push(gray[[y, x]]);
+        let row = gray.index_axis(ndarray::Axis(0), y);
+        if let Some(rs) = row.as_slice() {
+            for x in (0..w).step_by(4) {
+                let v = u64::from(rs[x]);
+                sum += v;
+                sum_sq += v * v;
+                cnt += 1;
+            }
+        } else {
+            for x in (0..w).step_by(4) {
+                let v = u64::from(row[x]);
+                sum += v;
+                sum_sq += v * v;
+                cnt += 1;
+            }
         }
     }
-    let std = std_f64_u8(&vals);
-    let mean = mean_f64_u8(&vals);
+    let (mean, std) = mean_std_u64(sum, sum_sq, cnt);
     std < 12.0 || mean < 22.0 || mean > 238.0
 }
 
@@ -9884,17 +10518,22 @@ fn is_strided_blank_or_flash_frame(view: FrameView<'_>) -> bool {
     {
         return false;
     }
-    let mut vals = Vec::with_capacity(((h / 4) + 1) * ((w / 4) + 1) * ch);
+    let mut sum = 0u64;
+    let mut sum_sq = 0u64;
+    let mut cnt = 0usize;
     for y in (0..h).step_by(4) {
         let row = &view.data[y * view.stride..];
         for x in (0..w).step_by(4) {
+            let base = x * ch;
             for c in 0..ch {
-                vals.push(row[x * ch + c]);
+                let v = u64::from(row[base + c]);
+                sum += v;
+                sum_sq += v * v;
             }
+            cnt += ch;
         }
     }
-    let std = std_f64_u8(&vals);
-    let mean = mean_f64_u8(&vals);
+    let (mean, std) = mean_std_u64(sum, sum_sq, cnt);
     std < 12.0 || mean < 22.0 || mean > 238.0
 }
 
@@ -15167,5 +15806,54 @@ mod tests {
             tracker.fsm.is_underground,
             tracker.fsm.floor_id
         );
+    }
+
+    #[test]
+    fn trim_ug_overlay_cache_respects_keep_max_and_surface_timer() {
+        let mut tracker = HybridMinimapTracker::new(
+            Arc::new(LruTerrainTileCache::new(4, 256).unwrap()),
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap();
+        let make_ov = |fill: u8| CachedUgOverlay {
+            gray: Array2::from_elem((8, 8), fill),
+            alpha: Array2::from_elem((8, 8), 255),
+            bounds: OverlayBounds {
+                lx: 0.0,
+                ly: 0.0,
+                rx: 8.0,
+                ry: 8.0,
+                reflect_y_hint: None,
+            },
+        };
+        tracker
+            .ug_overlay_cache
+            .push_back((UgOverlayKey { map_id: 2, group_id: 1, floor_id: 10 }, make_ov(1)));
+        tracker
+            .ug_overlay_cache
+            .push_back((UgOverlayKey { map_id: 2, group_id: 1, floor_id: 11 }, make_ov(2)));
+        tracker
+            .ug_overlay_cache
+            .push_back((UgOverlayKey { map_id: 36, group_id: 2, floor_id: 20 }, make_ov(3)));
+
+        tracker.fsm.state = TrackerState::Tracking;
+        tracker.fsm.map_id = Some(2);
+        tracker.fsm.is_underground = false;
+
+        // Switching to map 2 drops map 36 entry and starts surface timer.
+        tracker.maintain_ug_overlay_cache(10.0);
+        assert_eq!(tracker.ug_overlay_cache.len(), 2);
+        assert_eq!(tracker.surface_only_since_s, Some(10.0));
+
+        // 59s elapsed -> still retains the 2 map-2 entries; 61s elapsed -> trims to 1.
+        tracker.maintain_ug_overlay_cache(69.0);
+        assert_eq!(tracker.ug_overlay_cache.len(), 2);
+        tracker.maintain_ug_overlay_cache(71.0);
+        assert_eq!(tracker.ug_overlay_cache.len(), 1);
+        assert_eq!(tracker.ug_overlay_cache[0].0.floor_id, 11);
+
+        // Standby trim drops to 0.
+        tracker.trim_ug_overlay_cache(0);
+        assert!(tracker.ug_overlay_cache.is_empty());
     }
 }

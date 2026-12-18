@@ -27,14 +27,19 @@ pub(crate) fn detect_black_borders_bgr(
         4 => gh_core::frame::PixelFormat::Bgra8,
         _ => return None,
     };
-    let cow = frame_bgr.as_standard_layout();
-    let data = cow.as_slice()?;
-    let view = gh_core::frame::FrameView {
-        width: w as u32,
-        height: h as u32,
-        stride: w * c,
-        format,
-        data,
-    };
-    gh_core::ui_layout::detect_black_borders(view)
+    if let Some(data) = frame_bgr.as_slice() {
+        let view = gh_core::frame::FrameView {
+            width: w as u32,
+            height: h as u32,
+            stride: w * c,
+            format,
+            data,
+        };
+        return gh_core::ui_layout::detect_black_borders(view);
+    }
+    gh_core::ui_layout::detect_black_borders_by(w, h, |y, x| {
+        frame_bgr[[y, x, 0]]
+            .max(frame_bgr[[y, x, 1]])
+            .max(frame_bgr[[y, x, 2]])
+    })
 }

@@ -113,6 +113,7 @@ pub fn apply_layout(
             cfg.radar_zoom = r.zoom;
             cfg.radar_opacity = r.opacity;
         }
+        state.config_gen.fetch_add(1, Ordering::Release);
     }
     state
         .nav_hud
@@ -232,6 +233,7 @@ pub fn sync_radar_pins_from_nav(state: &AppState) {
             })
     };
     *state.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) = radar_pins;
+    state.radar_pins_gen.fetch_add(1, Ordering::Release);
 }
 
 impl VideoRenderOptions {

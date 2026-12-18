@@ -6,6 +6,7 @@
 //! enforces an explicit HTTPS host/path allowlist across redirects, reads bounded payloads,
 //! and caches normalized `.ghroute.json` documents for 6 hours under `<cache_dir>/community_routes/`.
 
+use crate::hoyo_pts_stream::{RawHoyoPoint, StreamedHoyoPoints};
 use crate::pin_guide::{
     HoYoLABLabelCatalog, allowlisted_icon_url, hoyolab_lang_tag, short_lang, walk_label_icons,
     walk_label_tree,
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -36,7 +37,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_HOYOLAB_GUIDE_POINTS_BYTES: usize = 64 * 1024 * 1024;
 const HOYOLAB_GUIDE_CACHE_TTL_SECS: u64 = 12 * 3600;
 const GUIDE_GRID_CELL_M: f64 = 40.0;
-const MAX_GUIDE_INDEX_CACHE_MAPS: usize = 16;
+const MAX_GUIDE_INDEX_CACHE_MAPS: usize = 2;
+const MAX_DISK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const HOYOLAB_LABEL_ARTIFACT: i32 = 114;
 const HOYOLAB_PARENT_SPECIALTIES: i32 = 10;
 const HOYOLAB_PARENT_ORES: i32 = 11;
@@ -614,12 +616,15 @@ fn read_disk_cache(cache_dir: &Path, filename: &str, ttl_secs: u64) -> Option<Va
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let mut file = open_file_no_follow_read(&path).ok()?;
-    let mut raw = String::new();
-    if file.read_to_string(&mut raw).is_err() {
+    let file = open_file_no_follow_read(&path).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_DISK_CACHE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_DISK_CACHE_BYTES {
         return None;
     }
-    let env: DiskCacheEnvelope = serde_json::from_str(&raw).ok()?;
+    let env: DiskCacheEnvelope = serde_json::from_slice(&buf).ok()?;
     if now_secs().saturating_sub(env.cached_at_secs) >= ttl_secs {
         return None;
     }
@@ -661,8 +666,52 @@ fn raw_bgi_cache_filename(rel_path: &str) -> String {
     format!("bgi_raw_{:016x}.json", fnv1a64(rel_path.as_bytes()))
 }
 
+fn parse_cached_at_secs_prefix(prefix: &[u8]) -> Option<u64> {
+    let key = br#""cached_at_secs""#;
+    let pos = prefix.windows(key.len()).position(|w| w == key)?;
+    let mut rest = &prefix[pos + key.len()..];
+    while let Some((&b, tail)) = rest.split_first() {
+        if b.is_ascii_whitespace() {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest = rest.strip_prefix(b":")?;
+    while let Some((&b, tail)) = rest.split_first() {
+        if b.is_ascii_whitespace() {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    let end = rest
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 || end == rest.len() {
+        return None;
+    }
+    std::str::from_utf8(&rest[..end]).ok()?.parse::<u64>().ok()
+}
+
 fn is_download_cached(cache_dir: &Path, source: &str, pack_id: &str, map_id: i32, lang: &str) -> bool {
     let fname = download_cache_filename(source, pack_id, map_id, lang, &[]);
+    let path = cache_dir.join(CACHE_SUBDIR).join(&fname);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    if let Ok(mut file) = open_file_no_follow_read(&path) {
+        let mut prefix = [0u8; 256];
+        if let Ok(n) = file.read(&mut prefix)
+            && let Some(ts) = parse_cached_at_secs_prefix(&prefix[..n])
+        {
+            return now_secs().saturating_sub(ts) < CACHE_TTL_SECS;
+        }
+    }
     read_disk_cache(cache_dir, &fname, CACHE_TTL_SECS).is_some()
 }
 
@@ -3540,14 +3589,15 @@ struct GuideCandidatePin {
 
 struct HoyolabGuidePointIndex {
     pins: Vec<GuideCandidatePin>,
-    grid: HashMap<(i32, i32), Vec<usize>>,
+    grid: Vec<((i32, i32), u32)>,
     parent_children: HashMap<i32, HashSet<i32>>,
 }
 
 type GuideIndexCacheKey = (PathBuf, i32);
-type GuideIndexCacheVal = (u64, u64, Arc<HoyolabGuidePointIndex>);
+type GuideIndexCacheVal = (u64, u64, u64, Arc<HoyolabGuidePointIndex>);
 static HOYOLAB_GUIDE_INDEX_CACHE: OnceLock<Mutex<HashMap<GuideIndexCacheKey, GuideIndexCacheVal>>> =
     OnceLock::new();
+static HOYOLAB_GUIDE_INDEX_CLOCK: AtomicUsize = AtomicUsize::new(1);
 
 fn parse_i32_loose(v: &Value) -> Option<i32> {
     v.as_i64()
@@ -3555,11 +3605,13 @@ fn parse_i32_loose(v: &Value) -> Option<i32> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
 }
 
+#[cfg(test)]
 fn parse_i64_loose(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
+#[cfg(test)]
 fn parse_f64_loose(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
@@ -3580,67 +3632,15 @@ fn collect_descendant_label_ids(node: &Value, depth: usize, out: &mut HashSet<i3
 }
 
 impl HoyolabGuidePointIndex {
-    fn from_json(point_list_env: &Value, label_tree_env: Option<&Value>) -> Option<Self> {
-        let data = point_list_env
-            .get("data")
-            .filter(|v| v.is_object())
-            .unwrap_or(point_list_env);
-        let raw_points = data
-            .get("point_list")
-            .and_then(Value::as_array)
-            .or_else(|| point_list_env.as_array())?;
-
-        let mut pins = Vec::with_capacity(raw_points.len());
-        let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        for pt in raw_points {
-            let Some(obj) = pt.as_object() else {
-                continue;
-            };
-            let Some(id) = obj.get("id").and_then(parse_i64_loose).filter(|&v| v > 0) else {
-                continue;
-            };
-            let Some(label_id) = obj.get("label_id").and_then(parse_i32_loose).filter(|&v| v > 0)
-            else {
-                continue;
-            };
-            let Some(lng) = obj.get("x_pos").and_then(parse_f64_loose) else {
-                continue;
-            };
-            let Some(lat) = obj.get("y_pos").and_then(parse_f64_loose) else {
-                continue;
-            };
-            if !lat.is_finite() || !lng.is_finite() {
-                continue;
-            }
-            let pg_floor = obj
-                .get("point_group")
-                .and_then(Value::as_object)
-                .and_then(|pg| pg.get("floor_id"))
-                .and_then(parse_i32_loose)
-                .filter(|&f| f > 0);
-            let ext_floor = obj
-                .get("ext_attrs_map")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("floor_id"))
-                .and_then(parse_i32_loose)
-                .filter(|&f| f > 0);
-            let floor_id = pg_floor.or(ext_floor);
-
-            let idx = pins.len();
-            pins.push(GuideCandidatePin {
-                id,
-                lat,
-                lng,
-                label_id,
-                floor_id,
-            });
-            let cx = (lng / GUIDE_GRID_CELL_M).floor() as i32;
-            let cy = (lat / GUIDE_GRID_CELL_M).floor() as i32;
-            grid.entry((cx, cy)).or_default().push(idx);
-        }
+    fn finalize(
+        pins: Vec<GuideCandidatePin>,
+        mut grid: Vec<((i32, i32), u32)>,
+        label_tree_env: Option<&Value>,
+    ) -> Option<Self> {
         if pins.is_empty() {
             return None;
         }
+        grid.sort_unstable_by_key(|&(cell, idx)| (cell, idx));
 
         let mut parent_children: HashMap<i32, HashSet<i32>> = HashMap::new();
         if let Some(tree_arr) = label_tree_env
@@ -3691,6 +3691,129 @@ impl HoyolabGuidePointIndex {
             parent_children,
         })
     }
+
+    fn from_streamed_points(
+        raw_points: &[RawHoyoPoint],
+        label_tree_env: Option<&Value>,
+    ) -> Option<Self> {
+        let mut pins = Vec::with_capacity(raw_points.len());
+        let mut grid: Vec<((i32, i32), u32)> = Vec::with_capacity(raw_points.len());
+        for pt in raw_points {
+            let Some(id) = pt.id.filter(|&v| v > 0) else {
+                continue;
+            };
+            let Some(label_id) = pt.label_id.and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0) else {
+                continue;
+            };
+            let Some(lng) = pt.x_pos else {
+                continue;
+            };
+            let Some(lat) = pt.y_pos else {
+                continue;
+            };
+            if !lat.is_finite() || !lng.is_finite() {
+                continue;
+            }
+            let pg_floor = pt
+                .point_group
+                .as_ref()
+                .and_then(|pg| pg.floor_id)
+                .and_then(|f| i32::try_from(f).ok())
+                .filter(|&f| f > 0);
+            let ext_floor = pt
+                .ext_floor_id
+                .and_then(|f| i32::try_from(f).ok())
+                .filter(|&f| f > 0);
+            let floor_id = pg_floor.or(ext_floor);
+
+            let Ok(idx) = u32::try_from(pins.len()) else {
+                break;
+            };
+            pins.push(GuideCandidatePin {
+                id,
+                lat,
+                lng,
+                label_id,
+                floor_id,
+            });
+            let cx = (lng / GUIDE_GRID_CELL_M).floor() as i32;
+            let cy = (lat / GUIDE_GRID_CELL_M).floor() as i32;
+            grid.push(((cx, cy), idx));
+        }
+        Self::finalize(pins, grid, label_tree_env)
+    }
+
+    #[cfg(test)]
+    fn from_json(point_list_env: &Value, label_tree_env: Option<&Value>) -> Option<Self> {
+        let data = point_list_env
+            .get("data")
+            .filter(|v| v.is_object())
+            .unwrap_or(point_list_env);
+        let raw_points = data
+            .get("point_list")
+            .and_then(Value::as_array)
+            .or_else(|| point_list_env.as_array())?;
+
+        let mut pins = Vec::with_capacity(raw_points.len());
+        let mut grid: Vec<((i32, i32), u32)> = Vec::with_capacity(raw_points.len());
+        for pt in raw_points {
+            let Some(obj) = pt.as_object() else {
+                continue;
+            };
+            let Some(id) = obj.get("id").and_then(parse_i64_loose).filter(|&v| v > 0) else {
+                continue;
+            };
+            let Some(label_id) = obj.get("label_id").and_then(parse_i32_loose).filter(|&v| v > 0)
+            else {
+                continue;
+            };
+            let Some(lng) = obj.get("x_pos").and_then(parse_f64_loose) else {
+                continue;
+            };
+            let Some(lat) = obj.get("y_pos").and_then(parse_f64_loose) else {
+                continue;
+            };
+            if !lat.is_finite() || !lng.is_finite() {
+                continue;
+            }
+            let pg_floor = obj
+                .get("point_group")
+                .and_then(Value::as_object)
+                .and_then(|pg| pg.get("floor_id"))
+                .and_then(parse_i32_loose)
+                .filter(|&f| f > 0);
+            let ext_floor = obj
+                .get("ext_attrs_map")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("floor_id"))
+                .and_then(parse_i32_loose)
+                .filter(|&f| f > 0);
+            let floor_id = pg_floor.or(ext_floor);
+
+            let Ok(idx) = u32::try_from(pins.len()) else {
+                break;
+            };
+            pins.push(GuideCandidatePin {
+                id,
+                lat,
+                lng,
+                label_id,
+                floor_id,
+            });
+            let cx = (lng / GUIDE_GRID_CELL_M).floor() as i32;
+            let cy = (lat / GUIDE_GRID_CELL_M).floor() as i32;
+            grid.push(((cx, cy), idx));
+        }
+        Self::finalize(pins, grid, label_tree_env)
+    }
+
+    fn cell_slice(&self, cx: i32, cy: i32) -> &[((i32, i32), u32)] {
+        let target = (cx, cy);
+        let start = self.grid.partition_point(|&(cell, _)| cell < target);
+        let rest = &self.grid[start..];
+        let len = rest.partition_point(|&(cell, _)| cell == target);
+        &rest[..len]
+    }
 }
 
 fn file_mtime_epoch_secs(path: &Path) -> Option<u64> {
@@ -3715,6 +3838,21 @@ fn read_cached_json_no_follow(path: &Path, max_bytes: usize) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+fn read_cached_guide_points_stream(path: &Path, max_bytes: usize) -> Option<Vec<RawHoyoPoint>> {
+    ensure_no_reparse_in_path(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    if meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = open_file_no_follow_read(path).ok()?;
+    let parsed: StreamedHoyoPoints =
+        serde_json::from_reader(BufReader::new(file.take(max_bytes as u64))).ok()?;
+    parsed.point_list
+}
+
 fn fetch_json_bytes_allowed(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -3733,6 +3871,27 @@ fn fetch_json_bytes_allowed(
         return None;
     }
     Some((bytes, val))
+}
+
+fn fetch_guide_points_stream_allowed(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    max_bytes: usize,
+    allow_loopback: bool,
+) -> Option<(Vec<u8>, Vec<RawHoyoPoint>)> {
+    if !is_allowed_community_url(url, allow_loopback) {
+        return None;
+    }
+    let resp = client.get(url).headers(hoyolab_headers(false)).send().ok()?;
+    let bytes = read_limited_bytes(resp, max_bytes).ok()?;
+    let parsed: StreamedHoyoPoints = serde_json::from_slice(&bytes).ok()?;
+    if let Some(rc) = parsed.retcode
+        && rc != 0
+    {
+        return None;
+    }
+    let pts = parsed.point_list?;
+    Some((bytes, pts))
 }
 
 fn load_or_build_hoyolab_guide_index(
@@ -3760,13 +3919,15 @@ fn load_or_build_hoyolab_guide_index(
         let tree_mtime = file_mtime_epoch_secs(&tree_path).unwrap_or(0);
         let can_use_mem = !effective_network || (pt_fresh && (tree_fresh || tree_mtime > 0));
         if can_use_mem
-            && let Ok(guard) = HOYOLAB_GUIDE_INDEX_CACHE
+            && let Ok(mut guard) = HOYOLAB_GUIDE_INDEX_CACHE
                 .get_or_init(|| Mutex::new(HashMap::new()))
                 .lock()
-            && let Some((c_pt, c_tree, idx)) = guard.get(&(cache_dir.to_path_buf(), map_id))
+            && let Some((last_used, c_pt, c_tree, idx)) =
+                guard.get_mut(&(cache_dir.to_path_buf(), map_id))
             && *c_pt == pt_mtime
             && *c_tree == tree_mtime
         {
+            *last_used = HOYOLAB_GUIDE_INDEX_CLOCK.fetch_add(1, AtomicOrdering::Relaxed) as u64;
             return Some(Arc::clone(idx));
         }
     }
@@ -3778,12 +3939,12 @@ fn load_or_build_hoyolab_guide_index(
     };
     let cli_ref = client_opt.or(owned_client.as_ref());
 
-    let pt_val: Value = if !effective_network || pt_fresh {
-        read_cached_json_no_follow(&pt_path, MAX_HOYOLAB_GUIDE_POINTS_BYTES)?
+    let raw_points: Vec<RawHoyoPoint> = if !effective_network || pt_fresh {
+        read_cached_guide_points_stream(&pt_path, MAX_HOYOLAB_GUIDE_POINTS_BYTES)?
     } else if let Some(cli) = cli_ref {
         let base = endpoints.hoyolab_static_base.trim_end_matches('/');
         let url = format!("{base}/v2/map/point/list?map_id={map_id}&app_sn=ys_obc&lang=en-us");
-        if let Some((bytes, val)) = fetch_json_bytes_allowed(
+        if let Some((bytes, pts)) = fetch_guide_points_stream_allowed(
             cli,
             &url,
             MAX_HOYOLAB_GUIDE_POINTS_BYTES,
@@ -3794,12 +3955,12 @@ fn load_or_build_hoyolab_guide_index(
             {
                 let _ = write_bytes_atomic(&pt_path, &bytes);
             }
-            val
+            pts
         } else {
-            read_cached_json_no_follow(&pt_path, MAX_HOYOLAB_GUIDE_POINTS_BYTES)?
+            read_cached_guide_points_stream(&pt_path, MAX_HOYOLAB_GUIDE_POINTS_BYTES)?
         }
     } else {
-        read_cached_json_no_follow(&pt_path, MAX_HOYOLAB_GUIDE_POINTS_BYTES)?
+        read_cached_guide_points_stream(&pt_path, MAX_HOYOLAB_GUIDE_POINTS_BYTES)?
     };
 
     let tree_val: Option<Value> = if !effective_network || tree_fresh {
@@ -3826,7 +3987,10 @@ fn load_or_build_hoyolab_guide_index(
         read_cached_json_no_follow(&tree_path, MAX_TREE_JSON_BYTES)
     };
 
-    let built = Arc::new(HoyolabGuidePointIndex::from_json(&pt_val, tree_val.as_ref())?);
+    let built = Arc::new(HoyolabGuidePointIndex::from_streamed_points(
+        &raw_points,
+        tree_val.as_ref(),
+    )?);
     if !endpoints.allow_loopback {
         let pt_mtime = file_mtime_epoch_secs(&pt_path).unwrap_or(0);
         let tree_mtime = file_mtime_epoch_secs(&tree_path).unwrap_or(0);
@@ -3834,12 +3998,20 @@ fn load_or_build_hoyolab_guide_index(
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
         {
-            if guard.len() >= MAX_GUIDE_INDEX_CACHE_MAPS {
-                guard.clear();
+            while guard.len() >= MAX_GUIDE_INDEX_CACHE_MAPS {
+                let Some(evict_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (used, _, _, _))| *used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&evict_key);
             }
+            let tick = HOYOLAB_GUIDE_INDEX_CLOCK.fetch_add(1, AtomicOrdering::Relaxed) as u64;
             guard.insert(
                 (cache_dir.to_path_buf(), map_id),
-                (pt_mtime, tree_mtime, Arc::clone(&built)),
+                (tick, pt_mtime, tree_mtime, Arc::clone(&built)),
             );
         }
     }
@@ -3893,10 +4065,8 @@ fn collect_guide_candidates(
     let mut out = Vec::new();
     for dx in -1..=1 {
         for dy in -1..=1 {
-            let Some(bucket) = index.grid.get(&(cx + dx, cy + dy)) else {
-                continue;
-            };
-            for &idx in bucket {
+            for &(_, idx_u32) in index.cell_slice(cx + dx, cy + dy) {
+                let idx = idx_u32 as usize;
                 if let Some((eff, _)) = guide_candidate_cost(
                     &index.pins[idx],
                     lat,
@@ -3931,11 +4101,8 @@ fn find_best_guide_candidate<'a>(
     let mut best: Option<(f64, f64, &'a GuideCandidatePin)> = None;
     for dx in -1..=1 {
         for dy in -1..=1 {
-            let Some(bucket) = index.grid.get(&(cx + dx, cy + dy)) else {
-                continue;
-            };
-            for &idx in bucket {
-                let cand = &index.pins[idx];
+            for &(_, idx_u32) in index.cell_slice(cx + dx, cy + dy) {
+                let cand = &index.pins[idx_u32 as usize];
                 let Some((eff, dist)) = guide_candidate_cost(
                     cand,
                     lat,
@@ -5561,5 +5728,91 @@ mod tests {
         assert!(!cols[0].note.contains("Combat"));
 
         stop_mock(&base, handle);
+    }
+
+    #[test]
+    fn hoyolab_guide_index_streaming_matches_from_json_across_payload_shapes() {
+        let label_tree = json!({
+            "retcode": 0,
+            "data": {
+                "tree": [
+                    {
+                        "id": 10,
+                        "name": "Local Specialties",
+                        "children": [
+                            { "id": 101, "name": "Silk Flower" },
+                            { "id": 102, "name": "Glaze Lily", "children": [{ "id": 103, "name": "Sub" }] }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let points_arr = json!([
+            { "id": 5001, "label_id": 101, "x_pos": 100.5, "y_pos": -200.25, "point_group": { "floor_id": 88 } },
+            { "id": "5002", "label_id": "103", "x_pos": "120.0", "y_pos": "-210.0", "ext_attrs_map": { "floor_id": "77" } },
+            { "id": 0, "label_id": 101, "x_pos": 1.0, "y_pos": 2.0 },
+            { "id": 5003, "label_id": 102, "x_pos": 350.0, "y_pos": 450.0 }
+        ]);
+        let wrapped_env = json!({
+            "retcode": 0,
+            "data": { "point_list": points_arr }
+        });
+
+        for payload in [&points_arr, &wrapped_env] {
+            let bytes = serde_json::to_vec(payload).unwrap();
+            let streamed: crate::hoyo_pts_stream::StreamedHoyoPoints =
+                serde_json::from_slice(&bytes).expect("stream parse");
+            let pts = streamed.point_list.as_deref().expect("point_list present");
+            let idx_stream = HoyolabGuidePointIndex::from_streamed_points(pts, Some(&label_tree))
+                .expect("stream index");
+            let idx_dom = HoyolabGuidePointIndex::from_json(payload, Some(&label_tree))
+                .expect("dom index");
+
+            assert_eq!(idx_stream.pins.len(), idx_dom.pins.len());
+            assert_eq!(idx_stream.pins.len(), 3);
+            for (s, d) in idx_stream.pins.iter().zip(idx_dom.pins.iter()) {
+                assert_eq!((s.id, s.label_id, s.floor_id), (d.id, d.label_id, d.floor_id));
+                assert!((s.lat - d.lat).abs() < 1e-9);
+                assert!((s.lng - d.lng).abs() < 1e-9);
+            }
+            assert_eq!(idx_stream.parent_children, idx_dom.parent_children);
+
+            let cx = (100.5f64 / GUIDE_GRID_CELL_M).floor() as i32;
+            let cy = (-200.25f64 / GUIDE_GRID_CELL_M).floor() as i32;
+            let s_slice: Vec<u32> = idx_stream.cell_slice(cx, cy).iter().map(|e| e.1).collect();
+            let d_slice: Vec<u32> = idx_dom.cell_slice(cx, cy).iter().map(|e| e.1).collect();
+            assert_eq!(s_slice, d_slice);
+        }
+    }
+
+    #[test]
+    fn is_download_cached_fast_prefix_and_large_payload_fallback() {
+        let tmp = TempTestDir::new("dl_cached_prefix");
+        let fname = download_cache_filename("bgi", "pack_x", 2, "en", &[]);
+        let path = safe_cache_path(tmp.path(), &fname).unwrap();
+
+        // 1. Fast-prefix hit (`cached_at_secs` in first 256 bytes).
+        let now = now_secs();
+        let fast_json = format!(r#"{{"cached_at_secs": {now}, "payload": {{"ok": true}}}}"#);
+        fs::write(&path, fast_json.as_bytes()).unwrap();
+        assert!(is_download_cached(tmp.path(), "bgi", "pack_x", 2, "en"));
+
+        // 2. Fallback hit (`payload` with >300 bytes precedes `cached_at_secs`, outside 256-byte prefix).
+        let pad = "a".repeat(320);
+        let late_json = format!(
+            r#"{{"payload": {{"pad": "{pad}"}}, "cached_at_secs": {now}}}"#
+        );
+        assert!(parse_cached_at_secs_prefix(&late_json.as_bytes()[..256]).is_none());
+        fs::write(&path, late_json.as_bytes()).unwrap();
+        assert!(is_download_cached(tmp.path(), "bgi", "pack_x", 2, "en"));
+
+        // 3. Expired cache returns false via both paths.
+        let expired_ts = now.saturating_sub(CACHE_TTL_SECS + 60);
+        let expired_json = format!(
+            r#"{{"cached_at_secs": {expired_ts}, "payload": {{"ok": true}}}}"#
+        );
+        fs::write(&path, expired_json.as_bytes()).unwrap();
+        assert!(!is_download_cached(tmp.path(), "bgi", "pack_x", 2, "en"));
     }
 }

@@ -316,6 +316,14 @@ pub fn extract_puzzle_chest_label_ids(label_tree_envelope: &Value) -> HashSet<i6
     set
 }
 
+/// Returns Puzzle Chest label IDs using an optional `/v1/map/label/tree` response or static fallback IDs.
+pub fn puzzle_chest_label_ids_from_tree(label_tree_envelope: Option<&Value>) -> HashSet<i64> {
+    match label_tree_envelope {
+        Some(tree) => extract_puzzle_chest_label_ids(tree),
+        None => FALLBACK_PUZZLE_CHEST_LIDS.iter().copied().collect(),
+    }
+}
+
 /// Parse HoYoLAB `/v2/map/point/list` JSON envelope into compact `HoyolabPointLite` records.
 pub fn parse_hoyolab_points_lite(
     point_list_envelope: &Value,

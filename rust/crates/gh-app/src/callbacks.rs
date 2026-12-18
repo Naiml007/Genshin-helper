@@ -370,7 +370,68 @@ impl<'a> InGameFeedback<'a> {
 
 impl ServerCallbacks for AppServerCallbacks {
     fn get_status_overrides(&self) -> Value {
-        let cfg = self.state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let (
+            hotkey_debug,
+            hotkey_switch,
+            hotkey_nav_mark,
+            hotkey_nav_undo,
+            hotkey_nav_guide,
+            hotkey_nav_guide_next,
+            hotkey_nav_next,
+            hotkey_nav_layout,
+            hotkey_nav_toggle,
+            hotkey_nav_unlock,
+            hotkey_radar_toggle,
+            hotkey_suppress_conflicts,
+            language_setting,
+            mmap_overlay_mode,
+            radar_enabled,
+            radar_rect,
+            radar_zoom,
+            radar_opacity,
+            app_update_mode,
+            auto_check_app_updates,
+            hotkey_route_prev,
+            hotkey_route_next,
+            hotkey_route_stop,
+            hotkey_nav_detour,
+            hotkey_nav_floor,
+            route_auto_pass_farm,
+            route_auto_detour_nearby,
+            audio_cues_json,
+        ) = {
+            let cfg = self.state.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.hotkey_debug.clone(),
+                cfg.hotkey_switch.clone(),
+                cfg.hotkey_nav_mark.clone(),
+                cfg.hotkey_nav_undo.clone(),
+                cfg.hotkey_nav_guide.clone(),
+                cfg.hotkey_nav_guide_next.clone(),
+                cfg.hotkey_nav_next.clone(),
+                cfg.hotkey_nav_layout.clone(),
+                cfg.hotkey_nav_toggle.clone(),
+                cfg.hotkey_nav_unlock.clone(),
+                cfg.hotkey_radar_toggle.clone(),
+                cfg.hotkey_suppress_conflicts,
+                cfg.language.clone(),
+                cfg.mmap_overlay_mode.clone(),
+                cfg.radar_enabled,
+                cfg.radar_rect,
+                cfg.radar_zoom,
+                cfg.radar_opacity,
+                cfg.app_update_mode.clone(),
+                cfg.auto_check_app_updates,
+                cfg.hotkey_route_prev.clone(),
+                cfg.hotkey_route_next.clone(),
+                cfg.hotkey_route_stop.clone(),
+                cfg.hotkey_nav_detour.clone(),
+                cfg.hotkey_nav_floor.clone(),
+                cfg.route_auto_pass_farm,
+                cfg.route_auto_detour_nearby,
+                cfg.audio_cues.to_json_value(),
+            )
+        };
         let gs = self
             .state
             .game_state
@@ -397,54 +458,54 @@ impl ServerCallbacks for AppServerCallbacks {
         };
 
         let mut out = json!({
-            "hotkey_debug": cfg.hotkey_debug,
+            "hotkey_debug": hotkey_debug,
             "display_name_debug": self.state.hotkey_mgr.get_display_name("debug"),
-            "hotkey_switch": cfg.hotkey_switch,
+            "hotkey_switch": hotkey_switch,
             "display_name_switch": self.state.hotkey_mgr.get_display_name("switch"),
-            "hotkey_nav_mark": cfg.hotkey_nav_mark,
+            "hotkey_nav_mark": hotkey_nav_mark,
             "display_name_nav_mark": self.state.hotkey_mgr.get_display_name("nav_mark"),
-            "hotkey_nav_undo": cfg.hotkey_nav_undo,
+            "hotkey_nav_undo": hotkey_nav_undo,
             "display_name_nav_undo": self.state.hotkey_mgr.get_display_name("nav_undo"),
-            "hotkey_nav_guide": cfg.hotkey_nav_guide,
+            "hotkey_nav_guide": hotkey_nav_guide,
             "display_name_nav_guide": self.state.hotkey_mgr.get_display_name("nav_guide"),
-            "hotkey_nav_guide_next": cfg.hotkey_nav_guide_next,
+            "hotkey_nav_guide_next": hotkey_nav_guide_next,
             "display_name_nav_guide_next": self.state.hotkey_mgr.get_display_name("nav_guide_next"),
-            "hotkey_nav_next": cfg.hotkey_nav_next,
+            "hotkey_nav_next": hotkey_nav_next,
             "display_name_nav_next": self.state.hotkey_mgr.get_display_name("nav_next"),
-            "hotkey_nav_layout": cfg.hotkey_nav_layout,
+            "hotkey_nav_layout": hotkey_nav_layout,
             "display_name_nav_layout": self.state.hotkey_mgr.get_display_name("nav_layout"),
-            "hotkey_nav_toggle": cfg.hotkey_nav_toggle,
+            "hotkey_nav_toggle": hotkey_nav_toggle,
             "display_name_nav_toggle": self.state.hotkey_mgr.get_display_name("nav_toggle"),
-            "hotkey_nav_unlock": cfg.hotkey_nav_unlock,
+            "hotkey_nav_unlock": hotkey_nav_unlock,
             "display_name_nav_unlock": self.state.hotkey_mgr.get_display_name("nav_unlock"),
-            "hotkey_radar_toggle": cfg.hotkey_radar_toggle,
+            "hotkey_radar_toggle": hotkey_radar_toggle,
             "display_name_radar_toggle": self.state.hotkey_mgr.get_display_name("radar_toggle"),
-            "hotkey_suppress_conflicts": cfg.hotkey_suppress_conflicts,
+            "hotkey_suppress_conflicts": hotkey_suppress_conflicts,
             "locked_target": locked_target_val,
             "monitor_count": WindowFinder::get_monitor_count(),
             "engine_active": engine_active,
             "language": get_language(),
-            "language_setting": cfg.language,
+            "language_setting": language_setting,
             "nav_hud_edit_mode": self.state.nav_hud.is_edit_mode(),
-            "mmap_overlay_mode": cfg.mmap_overlay_mode,
-            "radar_enabled": cfg.radar_enabled,
-            "radar_rect": cfg.radar_rect,
-            "radar_zoom": cfg.radar_zoom,
-            "radar_opacity": cfg.radar_opacity,
+            "mmap_overlay_mode": mmap_overlay_mode,
+            "radar_enabled": radar_enabled,
+            "radar_rect": radar_rect,
+            "radar_zoom": radar_zoom,
+            "radar_opacity": radar_opacity,
             "lan_companion_running": self.state.lan_companion.is_running(),
             "uipi_mismatch": uipi_mismatch,
             "uipi_status": uipi_val,
         });
         // Insert update fields directly to stay under serde_json::json!'s default recursion limit.
         if let Value::Object(ref mut m) = out {
-            m.insert("app_update_mode".into(), Value::String(cfg.app_update_mode.clone()));
+            m.insert("app_update_mode".into(), Value::String(app_update_mode.clone()));
             m.insert(
                 "auto_check_app_updates".into(),
-                Value::Bool(cfg.auto_check_app_updates),
+                Value::Bool(auto_check_app_updates),
             );
             m.insert(
                 "app_update".into(),
-                self.state.updater.status_summary_json(&cfg.app_update_mode),
+                self.state.updater.status_summary_json(&app_update_mode),
             );
             m.insert(
                 "active_map_provider".into(),
@@ -454,42 +515,27 @@ impl ServerCallbacks for AppServerCallbacks {
                 "active_target".into(),
                 self.state.active_target_wire_json(),
             );
-            m.insert(
-                "hotkey_route_prev".into(),
-                Value::String(cfg.hotkey_route_prev.clone()),
-            );
+            m.insert("hotkey_route_prev".into(), Value::String(hotkey_route_prev));
             m.insert(
                 "display_name_route_prev".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("route_prev")),
             );
-            m.insert(
-                "hotkey_route_next".into(),
-                Value::String(cfg.hotkey_route_next.clone()),
-            );
+            m.insert("hotkey_route_next".into(), Value::String(hotkey_route_next));
             m.insert(
                 "display_name_route_next".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("route_next")),
             );
-            m.insert(
-                "hotkey_route_stop".into(),
-                Value::String(cfg.hotkey_route_stop.clone()),
-            );
+            m.insert("hotkey_route_stop".into(), Value::String(hotkey_route_stop));
             m.insert(
                 "display_name_route_stop".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("route_stop")),
             );
-            m.insert(
-                "hotkey_nav_detour".into(),
-                Value::String(cfg.hotkey_nav_detour.clone()),
-            );
+            m.insert("hotkey_nav_detour".into(), Value::String(hotkey_nav_detour));
             m.insert(
                 "display_name_nav_detour".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_detour")),
             );
-            m.insert(
-                "hotkey_nav_floor".into(),
-                Value::String(cfg.hotkey_nav_floor.clone()),
-            );
+            m.insert("hotkey_nav_floor".into(), Value::String(hotkey_nav_floor));
             m.insert(
                 "display_name_nav_floor".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_floor")),
@@ -497,13 +543,13 @@ impl ServerCallbacks for AppServerCallbacks {
             m.insert("gamepad".into(), self.state.gamepad_status_json());
             m.insert(
                 "route_auto_pass_farm".into(),
-                Value::Bool(cfg.route_auto_pass_farm),
+                Value::Bool(route_auto_pass_farm),
             );
             m.insert(
                 "route_auto_detour_nearby".into(),
-                Value::Bool(cfg.route_auto_detour_nearby),
+                Value::Bool(route_auto_detour_nearby),
             );
-            m.insert("audio_cues".into(), cfg.audio_cues.to_json_value());
+            m.insert("audio_cues".into(), audio_cues_json);
         }
         out
     }
@@ -819,13 +865,13 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_nearby_pins(&self, payload: &Value) -> CoreResult<usize> {
         self.state.record_web_input("on_nearby_pins", payload);
-        let req = payload.as_object().cloned().unwrap_or_default();
-        let map_id = json_i64(req.get("map_id")).unwrap_or(2) as i32;
+        let req = payload.as_object();
+        let map_id = json_i64(req.and_then(|o| o.get("map_id"))).unwrap_or(2) as i32;
         let raw_pins = req
-            .get("pins")
+            .and_then(|o| o.get("pins"))
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         const MAX_NEARBY_PINS: usize = 10_000;
         let bounded_pins = &raw_pins[..raw_pins.len().min(MAX_NEARBY_PINS)];
@@ -866,11 +912,11 @@ impl ServerCallbacks for AppServerCallbacks {
             }
         }
 
-        let filter_changed = json_truthy(req.get("filter_changed"), false);
+        let filter_changed = json_truthy(req.and_then(|o| o.get("filter_changed")), false);
         let raw_coverage = match (
-            json_f64(req.get("lat")),
-            json_f64(req.get("lng")),
-            json_f64(req.get("coverage_radius")),
+            json_f64(req.and_then(|o| o.get("lat"))),
+            json_f64(req.and_then(|o| o.get("lng"))),
+            json_f64(req.and_then(|o| o.get("coverage_radius"))),
         ) {
             (Some(lat), Some(lng), Some(rad))
                 if lat.is_finite() && lng.is_finite() && rad.is_finite() && rad > 0.0 =>
@@ -1336,6 +1382,8 @@ impl ServerCallbacks for AppServerCallbacks {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             rs.legs = legs;
+            rs.legs_gen = rs.legs_gen.wrapping_add(1);
+            self.state.radar_legs_gen.fetch_add(1, Ordering::Release);
             rs.last_route = Some(route_val.clone());
         }
         {

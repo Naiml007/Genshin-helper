@@ -26,9 +26,7 @@ use gh_core::map_bridge::{execute_cross_map_export, execute_provider_calibration
 use gh_core::nav_controller::{
     NavAction, NavPin, NavigationController, normalize_raw_nav_pin,
 };
-use gh_core::protocol::{
-    PollEnvelope, StatusResponse, format_hotkey_display_name,
-};
+use gh_core::protocol::{StatusResponse, format_hotkey_display_name};
 use gh_core::route_doc::{parse_hoyolab_route_share_url, parse_route_auto};
 use gh_core::traits::{ConflictAdvisor, DiagnosticService, ServerCallbacks};
 use gh_core::tsp_route::{
@@ -37,6 +35,7 @@ use gh_core::tsp_route::{
 };
 use gh_core::{CoreError, CoreResult, DEFAULT_SYNC_HOST, DEFAULT_SYNC_PORT};
 use rand::Rng;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use std::collections::{HashMap, VecDeque};
@@ -184,9 +183,9 @@ impl Default for SyncServerConfig {
 
 struct PollState {
     event_seq: u64,
-    event_log: VecDeque<(u64, Value)>,
-    ephemeral_events: HashMap<String, (u64, Value)>,
-    event_queue: VecDeque<Value>,
+    event_log: VecDeque<(u64, Bytes)>,
+    ephemeral_events: HashMap<String, (u64, Bytes)>,
+    event_queue: VecDeque<(String, Bytes)>,
     active_waiters: usize,
     last_sync_info: Option<Value>,
     last_client_poll_ts: Option<Instant>,
@@ -207,16 +206,14 @@ impl PollState {
         }
     }
 
-    fn next_event_since(&self, since_seq: u64) -> Option<Value> {
+    fn next_event_since(&self, since_seq: u64) -> Option<Bytes> {
         let mut best_seq: Option<u64> = None;
-        let mut best_payload: Option<&Value> = None;
+        let mut best_payload: Option<&Bytes> = None;
 
-        for (seq, payload) in &self.event_log {
-            if *seq > since_seq {
-                best_seq = Some(*seq);
-                best_payload = Some(payload);
-                break;
-            }
+        let idx = self.event_log.partition_point(|(seq, _)| *seq <= since_seq);
+        if let Some((seq, payload)) = self.event_log.get(idx) {
+            best_seq = Some(*seq);
+            best_payload = Some(payload);
         }
 
         for (seq, payload) in self.ephemeral_events.values() {
@@ -228,6 +225,22 @@ impl PollState {
 
         best_payload.cloned()
     }
+}
+
+#[derive(Deserialize)]
+struct PollQuery {
+    #[serde(default)]
+    since: Option<String>,
+}
+
+fn heartbeat_bytes(seq: u64) -> Bytes {
+    Bytes::from(
+        format!(
+            "{{\"type\":\"HEARTBEAT\",\"_seq\":{seq},\"script_version\":\"{}\"}}",
+            gh_core::SCRIPT_VERSION
+        )
+        .into_bytes(),
+    )
 }
 
 struct FeedbackSeenEntry {
@@ -1621,16 +1634,28 @@ fn broadcast_inner(
             stamped.insert("diag_token".to_owned(), Value::String(tok));
         }
 
+        if stamped.contains_key("error")
+            && (stamped.get("ok") == Some(&Value::Bool(false))
+                || stamped.get("success") == Some(&Value::Bool(false)))
+            && let Some(Value::String(err_msg)) = stamped.get("error")
+        {
+            let scrubbed = sanitize_http_error_message(err_msg);
+            stamped.insert("error".to_owned(), Value::String(scrubbed));
+        }
+
         let stamped_val = Value::Object(stamped);
+        let stamped_bytes = Bytes::from(
+            serde_json::to_vec(&stamped_val).unwrap_or_else(|_| b"{}".to_vec()),
+        );
 
         if ephemeral {
             st.ephemeral_events
-                .insert(msg_type.clone(), (seq, stamped_val.clone()));
+                .insert(msg_type.clone(), (seq, stamped_bytes.clone()));
         } else {
             if st.event_log.len() >= EVENT_LOG_MAXLEN {
                 st.event_log.pop_front();
             }
-            st.event_log.push_back((seq, stamped_val.clone()));
+            st.event_log.push_back((seq, stamped_bytes.clone()));
         }
 
         if msg_type == "SYNC_POSITION_ONLY"
@@ -1683,9 +1708,9 @@ fn broadcast_inner(
         if st.active_waiters == 0 {
             if ephemeral {
                 let mut replaced = false;
-                for existing in st.event_queue.iter_mut() {
-                    if existing.get("type").and_then(Value::as_str) == Some(msg_type.as_str()) {
-                        *existing = stamped_val.clone();
+                for (existing_type, existing_bytes) in st.event_queue.iter_mut() {
+                    if existing_type == &msg_type {
+                        *existing_bytes = stamped_bytes.clone();
                         replaced = true;
                         break;
                     }
@@ -1694,13 +1719,13 @@ fn broadcast_inner(
                     if st.event_queue.len() >= EVENT_QUEUE_MAXLEN {
                         st.event_queue.pop_front();
                     }
-                    st.event_queue.push_back(stamped_val);
+                    st.event_queue.push_back((msg_type, stamped_bytes));
                 }
             } else {
                 if st.event_queue.len() >= EVENT_QUEUE_MAXLEN {
                     st.event_queue.pop_front();
                 }
-                st.event_queue.push_back(stamped_val);
+                st.event_queue.push_back((msg_type, stamped_bytes));
             }
         }
 
@@ -1851,135 +1876,147 @@ fn resolve_loopback_peer_pid(peer_addr: SocketAddr, expected_server_port: u16) -
     use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
     };
 
     const AF_INET_V4: u32 = 2;
     const AF_INET_V6: u32 = 23;
+    const INITIAL_WORDS: usize = 4096; // 16 KiB initial scratch buffer
+    const MAX_RETAINED_WORDS: usize = 524_288; // Shrink back if > 2 MiB
+
+    thread_local! {
+        static TCP_TABLE_SCRATCH: std::cell::RefCell<Vec<u32>> =
+            std::cell::RefCell::new(vec![0u32; INITIAL_WORDS]);
+    }
+
     let client_port = peer_addr.port();
 
-    match peer_addr {
-        SocketAddr::V4(v4) => {
-            let client_ip_ne = u32::from_ne_bytes(v4.ip().octets());
-            let mut size = 0u32;
-            // SAFETY: Queries byte length needed for IPv4 TCP owner table.
-            unsafe {
-                let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET_V4, TCP_TABLE_OWNER_PID_ALL, 0);
-            }
-            if size < 4 {
-                return None;
-            }
-            for _ in 0..3 {
-                let words = (size as usize).div_ceil(4).max(2);
-                let mut buf = vec![0u32; words];
-                let ptr = buf.as_mut_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-                // SAFETY: `buf` is 4-byte aligned and large enough for `size` bytes.
-                let ret = unsafe {
-                    GetExtendedTcpTable(
-                        Some(buf.as_mut_ptr().cast()),
-                        &mut size,
-                        false,
-                        AF_INET_V4,
-                        TCP_TABLE_OWNER_PID_ALL,
-                        0,
-                    )
-                };
-                if ret == ERROR_INSUFFICIENT_BUFFER.0 {
-                    continue;
-                }
-                if ret != NO_ERROR.0 {
-                    return None;
-                }
-                // SAFETY: `GetExtendedTcpTable` initialized `dwNumEntries`.
-                let num = unsafe { (*ptr).dwNumEntries as usize };
-                let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-                let needed = num
-                    .checked_mul(std::mem::size_of::<MIB_TCPROW_OWNER_PID>())
-                    .and_then(|a| header.checked_add(a))?;
-                if needed > buf.len() * 4 || num == 0 {
-                    return None;
-                }
-                // SAFETY: `needed <= buf.len() * 4`.
-                let rows = unsafe { std::slice::from_raw_parts((*ptr).table.as_ptr(), num) };
-                for row in rows {
-                    if row.dwState != MIB_TCP_STATE_ESTAB.0 as u32 {
+    TCP_TABLE_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let res = match peer_addr {
+            SocketAddr::V4(v4) => {
+                let client_ip_ne = u32::from_ne_bytes(v4.ip().octets());
+                let mut found_pid = None;
+                for _ in 0..3 {
+                    let mut size = (buf.len() * 4) as u32;
+                    // SAFETY: `buf` is 4-byte aligned with `size` bytes available.
+                    let ret = unsafe {
+                        GetExtendedTcpTable(
+                            Some(buf.as_mut_ptr().cast()),
+                            &mut size,
+                            false,
+                            AF_INET_V4,
+                            TCP_TABLE_OWNER_PID_CONNECTIONS,
+                            0,
+                        )
+                    };
+                    if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                        let needed_words = (size as usize).div_ceil(4).max(INITIAL_WORDS);
+                        buf.resize(needed_words, 0);
                         continue;
                     }
-                    let lport = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
-                    let rport = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
-                    if row.dwLocalAddr == client_ip_ne
-                        && lport == client_port
-                        && (expected_server_port == 0 || rport == expected_server_port)
-                        && row.dwOwningPid != 0
-                    {
-                        return Some(row.dwOwningPid);
+                    if ret != NO_ERROR.0 {
+                        break;
                     }
+                    let ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+                    // SAFETY: `GetExtendedTcpTable` initialized `dwNumEntries`.
+                    let num = unsafe { (*ptr).dwNumEntries as usize };
+                    let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                    let Some(needed) = num
+                        .checked_mul(std::mem::size_of::<MIB_TCPROW_OWNER_PID>())
+                        .and_then(|a| header.checked_add(a))
+                    else {
+                        break;
+                    };
+                    if needed > buf.len() * 4 || num == 0 {
+                        break;
+                    }
+                    // SAFETY: `needed <= buf.len() * 4`.
+                    let rows = unsafe { std::slice::from_raw_parts((*ptr).table.as_ptr(), num) };
+                    for row in rows {
+                        if row.dwState != MIB_TCP_STATE_ESTAB.0 as u32 {
+                            continue;
+                        }
+                        let lport = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                        let rport = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+                        if row.dwLocalAddr == client_ip_ne
+                            && lport == client_port
+                            && (expected_server_port == 0 || rport == expected_server_port)
+                            && row.dwOwningPid != 0
+                        {
+                            found_pid = Some(row.dwOwningPid);
+                            break;
+                        }
+                    }
+                    break;
                 }
-                return None;
+                found_pid
             }
-            None
-        }
-        SocketAddr::V6(v6) => {
-            let client_octets = v6.ip().octets();
-            let mut size = 0u32;
-            // SAFETY: Queries byte length needed for IPv6 TCP owner table.
-            unsafe {
-                let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET_V6, TCP_TABLE_OWNER_PID_ALL, 0);
-            }
-            if size < 4 {
-                return None;
-            }
-            for _ in 0..3 {
-                let words = (size as usize).div_ceil(4).max(2);
-                let mut buf = vec![0u32; words];
-                let ptr = buf.as_mut_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
-                // SAFETY: `buf` is 4-byte aligned and sized for `size` bytes.
-                let ret = unsafe {
-                    GetExtendedTcpTable(
-                        Some(buf.as_mut_ptr().cast()),
-                        &mut size,
-                        false,
-                        AF_INET_V6,
-                        TCP_TABLE_OWNER_PID_ALL,
-                        0,
-                    )
-                };
-                if ret == ERROR_INSUFFICIENT_BUFFER.0 {
-                    continue;
-                }
-                if ret != NO_ERROR.0 {
-                    return None;
-                }
-                // SAFETY: `GetExtendedTcpTable` initialized `dwNumEntries`.
-                let num = unsafe { (*ptr).dwNumEntries as usize };
-                let header = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
-                let needed = num
-                    .checked_mul(std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>())
-                    .and_then(|a| header.checked_add(a))?;
-                if needed > buf.len() * 4 || num == 0 {
-                    return None;
-                }
-                // SAFETY: `needed <= buf.len() * 4`.
-                let rows = unsafe { std::slice::from_raw_parts((*ptr).table.as_ptr(), num) };
-                for row in rows {
-                    if row.dwState != MIB_TCP_STATE_ESTAB.0 as u32 {
+            SocketAddr::V6(v6) => {
+                let client_octets = v6.ip().octets();
+                let mut found_pid = None;
+                for _ in 0..3 {
+                    let mut size = (buf.len() * 4) as u32;
+                    // SAFETY: `buf` is 4-byte aligned with `size` bytes available.
+                    let ret = unsafe {
+                        GetExtendedTcpTable(
+                            Some(buf.as_mut_ptr().cast()),
+                            &mut size,
+                            false,
+                            AF_INET_V6,
+                            TCP_TABLE_OWNER_PID_CONNECTIONS,
+                            0,
+                        )
+                    };
+                    if ret == ERROR_INSUFFICIENT_BUFFER.0 {
+                        let needed_words = (size as usize).div_ceil(4).max(INITIAL_WORDS);
+                        buf.resize(needed_words, 0);
                         continue;
                     }
-                    let lport = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
-                    let rport = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
-                    if row.ucLocalAddr == client_octets
-                        && lport == client_port
-                        && (expected_server_port == 0 || rport == expected_server_port)
-                        && row.dwOwningPid != 0
-                    {
-                        return Some(row.dwOwningPid);
+                    if ret != NO_ERROR.0 {
+                        break;
                     }
+                    let ptr = buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+                    // SAFETY: `GetExtendedTcpTable` initialized `dwNumEntries`.
+                    let num = unsafe { (*ptr).dwNumEntries as usize };
+                    let header = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+                    let Some(needed) = num
+                        .checked_mul(std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>())
+                        .and_then(|a| header.checked_add(a))
+                    else {
+                        break;
+                    };
+                    if needed > buf.len() * 4 || num == 0 {
+                        break;
+                    }
+                    // SAFETY: `needed <= buf.len() * 4`.
+                    let rows = unsafe { std::slice::from_raw_parts((*ptr).table.as_ptr(), num) };
+                    for row in rows {
+                        if row.dwState != MIB_TCP_STATE_ESTAB.0 as u32 {
+                            continue;
+                        }
+                        let lport = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                        let rport = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+                        if row.ucLocalAddr == client_octets
+                            && lport == client_port
+                            && (expected_server_port == 0 || rport == expected_server_port)
+                            && row.dwOwningPid != 0
+                        {
+                            found_pid = Some(row.dwOwningPid);
+                            break;
+                        }
+                    }
+                    break;
                 }
-                return None;
+                found_pid
             }
-            None
+        };
+        if buf.len() > MAX_RETAINED_WORDS {
+            buf.truncate(INITIAL_WORDS);
+            buf.shrink_to(INITIAL_WORDS);
         }
-    }
+        res
+    })
 }
 
 #[cfg(not(windows))]
@@ -2601,6 +2638,15 @@ fn sanitize_http_error_message(raw: &str) -> String {
     out
 }
 
+fn bytes_json_response(status: StatusCode, body: Bytes) -> Response {
+    let mut resp = (status, body).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp
+}
+
 fn json_response(status: StatusCode, payload: &Value) -> Response {
     let maybe_scrubbed: Value;
     let payload_ref = match payload {
@@ -2623,12 +2669,7 @@ fn json_response(status: StatusCode, payload: &Value) -> Response {
         _ => payload,
     };
     let body = serde_json::to_vec(payload_ref).unwrap_or_else(|_| b"{}".to_vec());
-    let mut resp = (status, body).into_response();
-    resp.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    resp
+    bytes_json_response(status, Bytes::from(body))
 }
 
 fn parse_lenient_json_map(bytes: &Bytes) -> Map<String, Value> {
@@ -3728,12 +3769,20 @@ async fn handle_report_state(
             if v_bytes.len() > MAX_BROWSER_STATE_VAL_BYTES {
                 continue;
             }
-            let entry_overhead = k.len().saturating_add(v_bytes.len()).saturating_add(8);
-            if !st.contains_key(&k) && cur_bytes.saturating_add(entry_overhead) > MAX_BROWSER_STATE_TOTAL_BYTES {
+            let entry_overhead = k.len().saturating_add(v_bytes.len()).saturating_add(6);
+            let prev_entry_len = st.get(&k).map_or(0, |old_v| {
+                let old_v_len = serde_json::to_vec(old_v).map_or(0, |b| b.len());
+                k.len().saturating_add(old_v_len).saturating_add(6)
+            });
+            if !st.contains_key(&k)
+                && cur_bytes.saturating_add(entry_overhead) > MAX_BROWSER_STATE_TOTAL_BYTES
+            {
                 continue;
             }
+            cur_bytes = cur_bytes
+                .saturating_sub(prev_entry_len)
+                .saturating_add(entry_overhead);
             st.insert(k, v);
-            cur_bytes = serde_json::to_vec(&*st).map_or(usize::MAX, |b| b.len());
         }
     }
     json_response(StatusCode::OK, &json!({}))
@@ -4820,11 +4869,10 @@ async fn handle_nearby_pins(
     }
     notify_provider_if_switched(&inner, provider_id).await;
     let map_id = json_i64(req.get("map_id")).unwrap_or(2) as i32;
-    let raw_pins = req
+    let fallback_count = req
         .get("pins")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(0, Vec::len);
 
     let cb_opt = inner
         .callbacks
@@ -4837,8 +4885,13 @@ async fn handle_nearby_pins(
             .await
             .ok()
             .and_then(|r| r.ok())
-            .unwrap_or(raw_pins.len())
+            .unwrap_or(fallback_count)
     } else {
+        let raw_pins = req
+            .get("pins")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let norm_pins: Vec<NavPin> = raw_pins
             .iter()
             .filter_map(|item| normalize_raw_nav_pin(item, map_id, None))
@@ -5982,9 +6035,17 @@ async fn handle_lan_pins(
         .read()
         .expect("callbacks lock poisoned")
         .clone();
+    let mut val = val;
     if let Some(cb) = cb_opt {
-        let val_cb = val.clone();
-        let _ = tokio::task::spawn_blocking(move || cb.on_lan_pins(&val_cb)).await;
+        match tokio::task::spawn_blocking(move || {
+            cb.on_lan_pins(&val);
+            val
+        })
+        .await
+        {
+            Ok(returned) => val = returned,
+            Err(_) => return json_response(StatusCode::OK, &json!({"ok": true, "rev": 0})),
+        }
     }
     let rev = inner.lan_companion.update_pins_snapshot(val);
     json_response(StatusCode::OK, &json!({"ok": true, "rev": rev}))
@@ -6320,12 +6381,13 @@ impl Drop for WaiterGuard {
 
 async fn handle_poll(
     State(inner): State<Arc<SyncInner>>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(query): Query<PollQuery>,
 ) -> Response {
     mark_client_poll(&inner);
 
     let since_seq: Option<i64> = query
-        .get("since")
+        .since
+        .as_deref()
         .and_then(|s| s.trim().parse::<i64>().ok());
 
     if let Some(since) = since_seq
@@ -6336,13 +6398,12 @@ async fn handle_poll(
             .lock()
             .expect("poll_state lock poisoned")
             .event_seq;
-        let hb = serde_json::to_value(PollEnvelope::heartbeat(current_seq))
-            .unwrap_or_else(|_| json!({"type": "HEARTBEAT", "_seq": current_seq}));
-        return json_response(StatusCode::OK, &hb);
+        return bytes_json_response(StatusCode::OK, heartbeat_bytes(current_seq));
     }
 
     let timeout = inner.poll_timeout;
     let deadline = tokio::time::Instant::now() + timeout;
+    const MAX_POLL_WAITERS: usize = 64;
 
     let mut legacy_start_seq: Option<u64> = None;
 
@@ -6350,77 +6411,65 @@ async fn handle_poll(
         let notified = inner.poll_notify.notified();
         tokio::pin!(notified);
 
-        let immediate: Option<Value> = {
+        enum PollStep {
+            Respond(Bytes),
+            TooManyWaiters,
+            Wait(WaiterGuard),
+        }
+
+        // Single lock acquisition: check shutdown/pending event, else register waiter
+        // BEFORE releasing lock to guarantee zero lost wakeups.
+        let step = {
             let mut st = inner
                 .poll_state
                 .lock()
                 .expect("poll_state lock poisoned");
             if st.shutdown_requested {
-                Some(
-                    serde_json::to_value(PollEnvelope::shutdown())
-                        .unwrap_or_else(|_| json!({"type": "SHUTDOWN"})),
-                )
+                PollStep::Respond(Bytes::from_static(br#"{"type":"SHUTDOWN"}"#))
             } else if let Some(since) = since_seq {
-                st.next_event_since(since as u64)
-            } else if let Some(ev) = st.event_queue.pop_front() {
-                Some(ev)
+                if let Some(ev) = st.next_event_since(since as u64) {
+                    PollStep::Respond(ev)
+                } else if st.active_waiters >= MAX_POLL_WAITERS {
+                    PollStep::TooManyWaiters
+                } else {
+                    st.active_waiters += 1;
+                    notified.as_mut().enable();
+                    PollStep::Wait(WaiterGuard {
+                        inner: Arc::clone(&inner),
+                    })
+                }
+            } else if let Some((_, ev)) = st.event_queue.pop_front() {
+                PollStep::Respond(ev)
             } else if let Some(start_seq) = legacy_start_seq
                 && st.event_seq > start_seq
+                && let Some(ev) = st.next_event_since(start_seq)
             {
-                st.next_event_since(start_seq)
+                PollStep::Respond(ev)
             } else {
                 if legacy_start_seq.is_none() {
                     legacy_start_seq = Some(st.event_seq);
                 }
-                None
+                if st.active_waiters >= MAX_POLL_WAITERS {
+                    PollStep::TooManyWaiters
+                } else {
+                    st.active_waiters += 1;
+                    notified.as_mut().enable();
+                    PollStep::Wait(WaiterGuard {
+                        inner: Arc::clone(&inner),
+                    })
+                }
             }
         };
 
-        if let Some(ev) = immediate {
-            return json_response(StatusCode::OK, &ev);
-        }
-
-        // Register waiter BEFORE releasing lock / awaiting notification to guarantee zero lost wakeups.
-        let _guard = {
-            let mut st = inner
-                .poll_state
-                .lock()
-                .expect("poll_state lock poisoned");
-            if st.shutdown_requested {
-                return json_response(
-                    StatusCode::OK,
-                    &serde_json::to_value(PollEnvelope::shutdown())
-                        .unwrap_or_else(|_| json!({"type": "SHUTDOWN"})),
-                );
-            }
-            if let Some(since) = since_seq
-                && let Some(ev) = st.next_event_since(since as u64)
-            {
-                return json_response(StatusCode::OK, &ev);
-            }
-            if since_seq.is_none() {
-                if let Some(ev) = st.event_queue.pop_front() {
-                    return json_response(StatusCode::OK, &ev);
-                }
-                if let Some(start_seq) = legacy_start_seq
-                    && st.event_seq > start_seq
-                    && let Some(ev) = st.next_event_since(start_seq)
-                {
-                    return json_response(StatusCode::OK, &ev);
-                }
-            }
-            const MAX_POLL_WAITERS: usize = 64;
-            if st.active_waiters >= MAX_POLL_WAITERS {
-                return json_response(
+        let _guard = match step {
+            PollStep::Respond(body) => return bytes_json_response(StatusCode::OK, body),
+            PollStep::TooManyWaiters => {
+                return bytes_json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"ok": false, "error": "Too many active poll waiters"}),
+                    Bytes::from_static(br#"{"ok":false,"error":"Too many active poll waiters"}"#),
                 );
             }
-            st.active_waiters += 1;
-            notified.as_mut().enable();
-            WaiterGuard {
-                inner: Arc::clone(&inner),
-            }
+            PollStep::Wait(guard) => guard,
         };
 
         let sleep = tokio::time::sleep_until(deadline);
@@ -6435,9 +6484,7 @@ async fn handle_poll(
                     .lock()
                     .expect("poll_state lock poisoned")
                     .event_seq;
-                let hb = serde_json::to_value(PollEnvelope::heartbeat(current_seq))
-                    .unwrap_or_else(|_| json!({"type": "HEARTBEAT", "_seq": current_seq}));
-                return json_response(StatusCode::OK, &hb);
+                return bytes_json_response(StatusCode::OK, heartbeat_bytes(current_seq));
             }
         }
     }
@@ -8966,7 +9013,7 @@ mod tests {
             st.event_log
                 .iter()
                 .find(|(s, _)| *s == seq)
-                .map(|(_, v)| v.clone())
+                .map(|(_, b)| serde_json::from_slice(b).expect("valid event json"))
                 .expect("event in log")
         };
 
@@ -9221,10 +9268,11 @@ mod tests {
             let st = inner.poll_state.lock().expect("poll_state lock");
             assert_eq!(st.event_log.len(), 1);
             assert_eq!(st.event_log[0].0, durable_seq);
-            let (eph_seq, eph_val) = st
+            let (eph_seq, eph_bytes) = st
                 .ephemeral_events
                 .get("NAV_TARGET_UPDATED")
                 .expect("NAV_TARGET_UPDATED stored in ephemeral_events");
+            let eph_val: Value = serde_json::from_slice(eph_bytes).unwrap();
             assert_eq!(*eph_seq, seq2);
             assert_eq!(eph_val["target_provider"], "hoyolab");
             assert_eq!(eph_val["owner_tab_id"], "tab_hl");
@@ -9237,7 +9285,8 @@ mod tests {
         }));
         {
             let st = inner.poll_state.lock().expect("poll_state lock");
-            let (eph_seq, eph_val) = st.ephemeral_events.get("NAV_TARGET_UPDATED").unwrap();
+            let (eph_seq, eph_bytes) = st.ephemeral_events.get("NAV_TARGET_UPDATED").unwrap();
+            let eph_val: Value = serde_json::from_slice(eph_bytes).unwrap();
             assert_eq!(*eph_seq, seq3);
             assert_eq!(eph_val["target_provider"], "appsample");
             assert!(eph_val.get("owner_tab_id").is_none());
@@ -9250,7 +9299,8 @@ mod tests {
         }));
         {
             let st = inner.poll_state.lock().expect("poll_state lock");
-            let (eph_seq, eph_val) = st.ephemeral_events.get("NAV_TARGET_UPDATED").unwrap();
+            let (eph_seq, eph_bytes) = st.ephemeral_events.get("NAV_TARGET_UPDATED").unwrap();
+            let eph_val: Value = serde_json::from_slice(eph_bytes).unwrap();
             assert_eq!(*eph_seq, seq4);
             assert_eq!(eph_val["target_provider"], "hoyolab");
             assert_eq!(eph_val["owner_tab_id"], "tab_hl");
@@ -10410,6 +10460,102 @@ mod tests {
         assert_eq!(body["width"], 128);
         assert_eq!(body["height"], 128);
         assert_eq!(body["png_base64"], "iVBORw0KGgo=");
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn poll_pre_serialized_bytes_match_poll_envelope_wire_parity() {
+        use gh_core::protocol::PollEnvelope;
+
+        // 1. Direct wire-level JSON equivalence for PollEnvelope::heartbeat (including `script_version`)
+        //    and PollEnvelope::shutdown.
+        let hb_bytes = heartbeat_bytes(42);
+        let hb_parsed: Value = serde_json::from_slice(&hb_bytes).expect("valid heartbeat JSON");
+        let hb_expected = serde_json::to_value(PollEnvelope::heartbeat(42)).unwrap();
+        assert_eq!(hb_parsed, hb_expected);
+        assert_eq!(hb_parsed["script_version"], gh_core::SCRIPT_VERSION);
+
+        let shutdown_static = Bytes::from_static(br#"{"type":"SHUTDOWN"}"#);
+        let shutdown_parsed: Value = serde_json::from_slice(&shutdown_static).unwrap();
+        assert_eq!(
+            shutdown_parsed,
+            serde_json::to_value(PollEnvelope::shutdown()).unwrap()
+        );
+
+        // 2. End-to-end /poll?since= delivery across heartbeat, normal event, ephemeral event, and shutdown.
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            poll_timeout: Duration::from_millis(250),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // Normal buffered event -> stamps _seq and matches /poll?since=0
+        srv.broadcast(json!({"type": "NAV_PING", "n": 1}), false, false);
+        let norm: Value = cli
+            .get(format!("{base}/poll?since=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(norm["type"], "NAV_PING");
+        assert_eq!(norm["n"], 1);
+        let seq1 = norm["_seq"].as_u64().unwrap();
+        assert_eq!(seq1, 1);
+
+        // Initial heartbeat matches PollEnvelope::heartbeat(seq1)
+        let hb_http: Value = cli
+            .get(format!("{base}/poll?since=-1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hb_http, serde_json::to_value(PollEnvelope::heartbeat(seq1)).unwrap());
+
+        // Ephemeral events coalesce in place, keeping latest payload & higher _seq
+        srv.broadcast(
+            json!({"type": "SYNC_POS_TEST", "x": 10}),
+            false,
+            true,
+        );
+        srv.broadcast(
+            json!({"type": "SYNC_POS_TEST", "x": 20}),
+            false,
+            true,
+        );
+        let eph: Value = cli
+            .get(format!("{base}/poll?since={seq1}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(eph["type"], "SYNC_POS_TEST");
+        assert_eq!(eph["x"], 20);
+        assert!(eph["_seq"].as_u64().unwrap() > seq1);
+
+        // Shutdown wakeup returns exact PollEnvelope::shutdown() wire payload
+        let seq_now = srv.latest_seq();
+        let shut_post = cli.post(format!("{base}/shutdown")).send().await.unwrap();
+        assert_eq!(shut_post.status(), StatusCode::OK);
+        let shut_poll: Value = cli
+            .get(format!("{base}/poll?since={seq_now}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(shut_poll, serde_json::to_value(PollEnvelope::shutdown()).unwrap());
 
         srv.stop().await;
     }

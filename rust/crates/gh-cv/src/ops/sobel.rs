@@ -398,19 +398,9 @@ pub fn sobel_magnitude_u8_f32(src: ArrayView2<'_, u8>) -> CvResult<Array2<f32>> 
             sobel_mag_row(rm, rc, rp, dst, h >= 3 && y > 0 && y + 1 < h);
         }
     } else {
-        let mut bm = vec![0u8; w];
-        let mut bc = vec![0u8; w];
-        let mut bp = vec![0u8; w];
-        let copy_row = |ry: usize, buf: &mut [u8]| {
-            let rv = src.row(ry);
-            if let Some(rs) = rv.as_slice() {
-                buf.copy_from_slice(rs);
-            } else {
-                for (d, &v) in buf.iter_mut().zip(rv.iter()) {
-                    *d = v;
-                }
-            }
-        };
+        let mut bm: Vec<u8> = Vec::new();
+        let mut bc: Vec<u8> = Vec::new();
+        let mut bp: Vec<u8> = Vec::new();
         for y in 0..h {
             let (ym, yp) = if h == 1 {
                 (0, 0)
@@ -421,11 +411,30 @@ pub fn sobel_magnitude_u8_f32(src: ArrayView2<'_, u8>) -> CvResult<Array2<f32>> 
             } else {
                 (y - 1, y + 1)
             };
-            copy_row(ym, &mut bm);
-            copy_row(y, &mut bc);
-            copy_row(yp, &mut bp);
+            let rm = src.row(ym);
+            let rc = src.row(y);
+            let rp = src.row(yp);
             let dst = &mut out_s[y * w..(y + 1) * w];
-            sobel_mag_row(&bm, &bc, &bp, dst, h >= 3 && y > 0 && y + 1 < h);
+            if let (Some(sm), Some(sc), Some(sp)) = (rm.as_slice(), rc.as_slice(), rp.as_slice()) {
+                sobel_mag_row(sm, sc, sp, dst, h >= 3 && y > 0 && y + 1 < h);
+            } else {
+                let copy_row = |rv: ndarray::ArrayView1<'_, u8>, buf: &mut Vec<u8>| {
+                    if buf.len() != w {
+                        buf.resize(w, 0);
+                    }
+                    if let Some(rs) = rv.as_slice() {
+                        buf.copy_from_slice(rs);
+                    } else {
+                        for (d, &v) in buf.iter_mut().zip(rv.iter()) {
+                            *d = v;
+                        }
+                    }
+                };
+                copy_row(rm, &mut bm);
+                copy_row(rc, &mut bc);
+                copy_row(rp, &mut bp);
+                sobel_mag_row(&bm, &bc, &bp, dst, h >= 3 && y > 0 && y + 1 < h);
+            }
         }
     }
     Ok(out)

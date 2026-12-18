@@ -695,16 +695,18 @@ impl MapLocator {
         let ui = ui_scale_1440(frame_w, frame_h);
         let map_s = map_scale_1440(frame_h);
         let cell = scale * VOTE_CELL_PX_1440 * map_s;
+        let inv_cell = 1.0 / cell;
         let tol = scale * VOTE_TOL_PX_1440 * map_s;
         let offs: Vec<(f64, f64)> = idx.iter().map(|&i| icon_anchor_offset_px(wps[i].label_id, ui)).collect();
-        let mut bins: HashMap<(i64, i64), (u32, f64, f64)> = HashMap::new();
+        let mut bins: HashMap<(i64, i64), (u32, f64, f64)> =
+            HashMap::with_capacity((candidates.len() * idx.len()).min(2048));
         for c in candidates {
             for (k, &i) in idx.iter().enumerate() {
                 let (ox, oy) = offs[k];
                 let tx = wps[i].x_pos - scale * (c.0 + ox);
                 let ty = wps[i].y_pos - scale * (c.1 + oy);
                 let e = bins
-                    .entry(((tx / cell).floor() as i64, (ty / cell).floor() as i64))
+                    .entry(((tx * inv_cell).floor() as i64, (ty * inv_cell).floor() as i64))
                     .or_insert((0, 0.0, 0.0));
                 e.0 += 1;
                 e.1 += tx;
@@ -717,33 +719,38 @@ impl MapLocator {
         top.truncate(VOTE_TOP_BINS);
 
         // Verify: unique nearest-waypoint inliers within `max_d` for a translation center.
-        let collect_inliers = |center: [f64; 2], max_d: f64| -> (Vec<InlierPair<'a>>, f64) {
-            let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        let inv_scale_sq = 1.0 / (scale * scale);
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(candidates.len());
+        let mut used = vec![false; idx.len()];
+        let mut collect_inliers = |center: [f64; 2], max_d: f64| -> (Vec<InlierPair<'a>>, f64) {
+            let max_d_sq = max_d * max_d;
+            pairs.clear();
             for (ci, c) in candidates.iter().enumerate() {
-                let mut bestd = max_d;
+                let mut bestd2 = max_d_sq;
                 let mut bestk = None;
                 for (k, &i) in idx.iter().enumerate() {
                     let (ox, oy) = offs[k];
-                    let d = (wps[i].x_pos - (scale * (c.0 + ox) + center[0]))
-                        .hypot(wps[i].y_pos - (scale * (c.1 + oy) + center[1]));
-                    if d < bestd {
-                        bestd = d;
+                    let dx = wps[i].x_pos - (scale * (c.0 + ox) + center[0]);
+                    let dy = wps[i].y_pos - (scale * (c.1 + oy) + center[1]);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < bestd2 {
+                        bestd2 = d2;
                         bestk = Some(k);
                     }
                 }
                 if let Some(k) = bestk {
-                    pairs.push((bestd, ci, k));
+                    pairs.push((bestd2, ci, k));
                 }
             }
             pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut used = vec![false; idx.len()];
+            used.fill(false);
             let mut inl: Vec<InlierPair<'a>> = Vec::new();
             let mut sq = 0.0;
-            for (d, ci, k) in pairs {
+            for &(d2, ci, k) in &pairs {
                 if !used[k] {
                     used[k] = true;
                     inl.push((candidates[ci], &wps[idx[k]]));
-                    sq += (d / scale) * (d / scale);
+                    sq += d2 * inv_scale_sq;
                 }
             }
             let rmse = if inl.is_empty() {
@@ -768,10 +775,15 @@ impl MapLocator {
             return None;
         }
         // Runner-up = best hypothesis at a clearly different translation.
+        let sep_sq = (3.0 * cell) * (3.0 * cell);
         let runner = hyps
             .iter()
             .skip(1)
-            .find(|h| (h.1[0] - best.1[0]).hypot(h.1[1] - best.1[1]) > 3.0 * cell)
+            .find(|h| {
+                let dx = h.1[0] - best.1[0];
+                let dy = h.1[1] - best.1[1];
+                dx * dx + dy * dy > sep_sq
+            })
             .map_or(0, |h| h.0.len());
         if best.0.len() < runner + VOTE_MIN_MARGIN {
             return None;

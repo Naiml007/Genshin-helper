@@ -177,8 +177,25 @@ fn run_sync_data_mode(paths: &AppPaths, cfg: &AppConfig) -> CoreResult<()> {
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let rayon_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    let _ = gh_cv::rayon::ThreadPoolBuilder::new()
+        .num_threads(rayon_threads)
+        .thread_name(|i| format!("gh-cv-rayon-{i}"))
+        .build_global();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
     let log_buffer = LogRingBuffer::default();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -309,14 +326,30 @@ async fn main() {
         port: cfg.lan_companion_port,
         ..Default::default()
     }));
+    lan_companion.set_host_runtime(tokio::runtime::Handle::current());
     let self_pid = std::process::id();
     let server_is_elevated = gh_win32::game_settings::is_process_elevated();
     let expected_host_exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("GenshinHelperHost.exe")))
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let peer_cache = Arc::new(Mutex::new(PeerInspectorCache::new(
+        64,
+        Duration::from_secs(10),
+    )));
     let peer_inspector: gh_net::sync_server::LoopbackPeerInspector = std::sync::Arc::new(move |pid| {
+        let now = Instant::now();
+        let ct = gh_win32::peer_auth::query_process_creation_time(pid)?;
+        {
+            let guard = peer_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(verdict) = guard.get_valid(pid, ct, now) {
+                return Some(verdict);
+            }
+        }
         let info = gh_win32::peer_auth::inspect_process_identity(pid)?;
+        if info.creation_time_100ns != Some(ct) {
+            return None;
+        }
         let peer_is_sibling_host_exe = match (info.exe_path.as_ref(), expected_host_exe.as_ref()) {
             (Some(peer_exe), Some(expected)) => {
                 let canon_peer = std::fs::canonicalize(peer_exe).unwrap_or_else(|_| peer_exe.clone());
@@ -331,7 +364,7 @@ async fn main() {
                 .is_some_and(|n| n.eq_ignore_ascii_case("GenshinHelperHost.exe")),
             (None, _) => false,
         };
-        Some(gh_net::sync_server::LoopbackPeerVerdict {
+        let verdict = gh_net::sync_server::LoopbackPeerVerdict {
             pid,
             same_pid: pid == self_pid,
             same_user_sid: info.same_user_sid,
@@ -340,7 +373,12 @@ async fn main() {
             peer_is_elevated: info.is_elevated,
             server_is_elevated,
             peer_is_sibling_host_exe,
-        })
+        };
+        {
+            let mut guard = peer_cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(pid, ct, now, verdict);
+        }
+        Some(verdict)
     });
     let server = SyncServer::new(SyncServerConfig {
         host: DEFAULT_SYNC_HOST.to_owned(),
@@ -468,12 +506,7 @@ async fn main() {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                    .and_then(|st| {
-                        st.nav_state_snapshot
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                    })
+                    .and_then(|st| st.build_nav_diag_snapshot_json())
             }),
             Arc::new(move || {
                 game_rect_reader_slot
@@ -528,18 +561,22 @@ async fn main() {
         paths: paths.clone(),
         config_path: config_path.clone(),
         config: config_arc,
+        config_gen: AtomicU64::new(0),
         cli_port,
         cli_lan_port,
         disk_ports: Mutex::new(disk_ports),
         config_io_lock: Mutex::new(()),
         last_self_saved_mtime: Mutex::new(None),
         engine_active: AtomicBool::new(!args.standby),
+        engine_wake: tokio::sync::Notify::new(),
         anchor_seq: AtomicU64::new(0),
         engine_sync_chimed_seqs: std::sync::Mutex::default(),
         game_state: Mutex::new(GameState::default()),
-        nav_state_snapshot: Mutex::new(None),
+        nav_diag_state: Mutex::new(None),
+        cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
         route_state: Mutex::new(RouteState::default()),
+        radar_legs_gen: AtomicU64::new(0),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         floor_cycle: Mutex::new(None),
         last_bcast_active_target_sig: Mutex::new(String::new()),
@@ -556,6 +593,8 @@ async fn main() {
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
+        radar_pins_gen: AtomicU64::new(0),
+        radar_overlay_cache: Mutex::new(None),
         radar_nearby_coverage: Mutex::new(None),
         radar_screen_offset: (0, 0),
         pin_icon_cache: PinIconCache::new(
@@ -821,7 +860,7 @@ async fn main() {
     // Opt-in LAN Companion startup
     if cfg.lan_companion_enabled {
         lan_companion.set_port(cfg.lan_companion_port);
-        if let Err(err) = lan_companion.start_in_background() {
+        if let Err(err) = lan_companion.start().await {
             tracing::error!("Failed to start opt-in LAN Companion: {err}");
         }
     }
@@ -1121,7 +1160,7 @@ async fn main() {
         update_handle.abort();
     }
 
-    state.lan_companion.stop_background();
+    state.lan_companion.stop().await;
     state.guide_fetcher.stop();
     state.server.stop().await;
 
@@ -1150,6 +1189,59 @@ async fn main() {
     diagnostics::record_session_exit(&paths.cache_dir, "clean");
     // Avoid waiting forever on detached startup HTTP/spawn_blocking threads during Tokio drop.
     std::process::exit(0);
+}
+
+struct PeerInspectorCache {
+    cap: usize,
+    ttl: Duration,
+    entries: std::collections::HashMap<u32, (u64, Instant, gh_net::sync_server::LoopbackPeerVerdict)>,
+}
+
+impl PeerInspectorCache {
+    fn new(cap: usize, ttl: Duration) -> Self {
+        Self {
+            cap: cap.max(1),
+            ttl,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn get_valid(
+        &self,
+        pid: u32,
+        creation_time_100ns: u64,
+        now: Instant,
+    ) -> Option<gh_net::sync_server::LoopbackPeerVerdict> {
+        let &(cached_ct, cached_ts, ref verdict) = self.entries.get(&pid)?;
+        if cached_ct == creation_time_100ns && now.duration_since(cached_ts) < self.ttl {
+            Some(*verdict)
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        pid: u32,
+        creation_time_100ns: u64,
+        now: Instant,
+        verdict: gh_net::sync_server::LoopbackPeerVerdict,
+    ) {
+        if self.entries.len() >= self.cap {
+            self.entries
+                .retain(|_, (_, ts, _)| now.duration_since(*ts) < self.ttl);
+            if self.entries.len() >= self.cap
+                && let Some(&oldest_pid) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, ts, _))| *ts)
+                    .map(|(k, _)| k)
+            {
+                self.entries.remove(&oldest_pid);
+            }
+        }
+        self.entries.insert(pid, (creation_time_100ns, now, verdict));
+    }
 }
 
 #[cfg(test)]
@@ -1259,5 +1351,47 @@ mod tests {
 
         let sync = CliArgs::try_parse_from(["GenshinHelper", "--sync-data"]).unwrap();
         assert!(!should_auto_elevate(&sync, false, false));
+    }
+
+    #[test]
+    fn peer_inspector_cache_hits_ttl_expiry_and_pid_reuse_invalidation() {
+        let mk_verdict = |pid: u32, same_pid: bool| gh_net::sync_server::LoopbackPeerVerdict {
+            pid,
+            same_pid,
+            same_user_sid: true,
+            is_app_container: false,
+            is_low_integrity: false,
+            peer_is_elevated: false,
+            server_is_elevated: false,
+            peer_is_sibling_host_exe: false,
+        };
+
+        let t0 = Instant::now();
+        let mut cache = PeerInspectorCache::new(2, Duration::from_secs(10));
+        cache.insert(100, 111, t0, mk_verdict(100, true));
+
+        // Hit within TTL with matching creation_time_100ns.
+        let hit = cache
+            .get_valid(100, 111, t0 + Duration::from_secs(5))
+            .expect("valid cache entry");
+        assert!(hit.same_pid);
+
+        // PID-reuse: different creation_time_100ns must miss even within TTL.
+        assert!(cache.get_valid(100, 222, t0 + Duration::from_secs(5)).is_none());
+
+        // TTL expiry at >= 10s must miss.
+        assert!(cache.get_valid(100, 111, t0 + Duration::from_secs(10)).is_none());
+
+        // Inserting beyond capacity prunes expired PID 100 first, keeping fresh entries.
+        cache.insert(101, 1001, t0 + Duration::from_secs(11), mk_verdict(101, false));
+        cache.insert(102, 1002, t0 + Duration::from_secs(12), mk_verdict(102, false));
+        assert!(cache.get_valid(101, 1001, t0 + Duration::from_secs(12)).is_some());
+        assert!(cache.get_valid(102, 1002, t0 + Duration::from_secs(12)).is_some());
+
+        // Inserting another fresh entry when at capacity evicts oldest fresh entry (PID 101).
+        cache.insert(103, 1003, t0 + Duration::from_secs(13), mk_verdict(103, false));
+        assert!(cache.get_valid(101, 1001, t0 + Duration::from_secs(13)).is_none());
+        assert!(cache.get_valid(102, 1002, t0 + Duration::from_secs(13)).is_some());
+        assert!(cache.get_valid(103, 1003, t0 + Duration::from_secs(13)).is_some());
     }
 }

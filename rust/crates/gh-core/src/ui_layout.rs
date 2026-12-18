@@ -483,37 +483,21 @@ pub fn detect_hdr_clipping(frame: FrameView<'_>) -> HdrClippingReport {
 }
 
 /// Detects uniform letterbox / pillarbox black bars (`>= 8 px`) along the 4 edges of `frame`
-/// (adapted from MIT `Sallee1/cvAutotrack@8bf622a`). Returns `None` when full-bleed or dark/loading.
-pub fn detect_black_borders(frame: FrameView<'_>) -> Option<RectI32> {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    let ch = frame.format.channels();
-    if w < 320 || h < 200 || frame.stride < w * ch {
+/// using an arbitrary `(y, x) -> max_channel` sampler. Returns `None` when full-bleed or dark.
+pub fn detect_black_borders_by(
+    w: usize,
+    h: usize,
+    mut max_ch: impl FnMut(usize, usize) -> u8,
+) -> Option<RectI32> {
+    if w < 320 || h < 200 {
         return None;
     }
-    let required_bytes = (h - 1)
-        .saturating_mul(frame.stride)
-        .saturating_add(w.saturating_mul(ch));
-    if frame.data.len() < required_bytes {
-        return None;
-    }
-
-    let max_ch = |y: usize, x: usize| -> u8 {
-        let off = y * frame.stride + x * ch;
-        match frame.format {
-            PixelFormat::Gray8 => frame.data[off],
-            PixelFormat::Bgr8 => frame.data[off].max(frame.data[off + 1]).max(frame.data[off + 2]),
-            PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
-                frame.data[off].max(frame.data[off + 1]).max(frame.data[off + 2])
-            }
-        }
-    };
 
     const DARK_THR: u8 = 16;
     const MIN_BAR: usize = 8;
     const FRACS: [f64; 5] = [0.15, 0.35, 0.50, 0.65, 0.85];
 
-    let detect_edge = |is_horizontal: bool, from_end: bool| -> usize {
+    let mut detect_edge = |is_horizontal: bool, from_end: bool| -> usize {
         let axis_len = if is_horizontal { w } else { h };
         let orth_len = if is_horizontal { h } else { w };
         let max_d = (axis_len * 22 / 100).max(MIN_BAR);
@@ -595,6 +579,34 @@ pub fn detect_black_borders(frame: FrameView<'_>) -> Option<RectI32> {
         y: y0 as i32,
         width: act_w as i32,
         height: act_h as i32,
+    })
+}
+
+/// Detects uniform letterbox / pillarbox black bars (`>= 8 px`) along the 4 edges of `frame`
+/// (adapted from MIT `Sallee1/cvAutotrack@8bf622a`). Returns `None` when full-bleed or dark/loading.
+pub fn detect_black_borders(frame: FrameView<'_>) -> Option<RectI32> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let ch = frame.format.channels();
+    if w < 320 || h < 200 || frame.stride < w * ch {
+        return None;
+    }
+    let required_bytes = (h - 1)
+        .saturating_mul(frame.stride)
+        .saturating_add(w.saturating_mul(ch));
+    if frame.data.len() < required_bytes {
+        return None;
+    }
+
+    detect_black_borders_by(w, h, |y, x| {
+        let off = y * frame.stride + x * ch;
+        match frame.format {
+            PixelFormat::Gray8 => frame.data[off],
+            PixelFormat::Bgr8 => frame.data[off].max(frame.data[off + 1]).max(frame.data[off + 2]),
+            PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                frame.data[off].max(frame.data[off + 1]).max(frame.data[off + 2])
+            }
+        }
     })
 }
 

@@ -271,6 +271,9 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     let next_gp = new_cfg.gamepad.clone();
 
     *state.config.write().expect("config lock poisoned") = new_cfg.clone();
+    state
+        .config_gen
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
     state.server.update_config(new_cfg);
 
     if gp_changed {

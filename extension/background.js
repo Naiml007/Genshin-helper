@@ -503,6 +503,7 @@ let pollInFlight = false;
 let pollTimer = null;
 let pollAbortController = null;
 let pollGeneration = 0;
+let consecutivePollErrors = 0;
 let cachedI18nBundles = null;
 let firefoxAuthToken = null;
 let firefoxTokenInflight = null;
@@ -577,6 +578,9 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+let lastBadgeKey = '';
+let badgeTextColorApplied = false;
+
 function updateBadge(isConnected, isEngineActive = engineActive) {
   try {
     let text = 'OFF';
@@ -590,10 +594,14 @@ function updateBadge(isConnected, isEngineActive = engineActive) {
         color = '#d97706';
       }
     }
+    const nextKey = `${text}|${color}`;
+    if (nextKey === lastBadgeKey) return;
+    lastBadgeKey = nextKey;
     chrome.action.setBadgeText({ text });
     chrome.action.setBadgeBackgroundColor({ color });
-    if (typeof chrome.action.setBadgeTextColor === 'function') {
+    if (!badgeTextColorApplied && typeof chrome.action.setBadgeTextColor === 'function') {
       chrome.action.setBadgeTextColor({ color: '#ffffff' });
+      badgeTextColorApplied = true;
     }
   } catch (e) {}
 }
@@ -684,7 +692,7 @@ function setEngineActiveState(nextActive) {
   const normalized = Boolean(nextActive);
   const changed = engineActive !== normalized;
   engineActive = normalized;
-  if (lastStatus && typeof lastStatus === 'object') {
+  if (lastStatus && typeof lastStatus === 'object' && lastStatus.engine_active !== engineActive) {
     lastStatus = { ...lastStatus, engine_active: engineActive };
   }
   updateBadge(connected, engineActive);
@@ -1349,6 +1357,7 @@ function stopPolling() {
     pollAbortController = null;
   }
   pollInFlight = false;
+  consecutivePollErrors = 0;
 }
 
 function scheduleNextPoll(gen, delayMs) {
@@ -1475,6 +1484,7 @@ async function pollLoop(gen) {
       lastEventSeq = -1;
       nextDelay = 1000;
     } else {
+      consecutivePollErrors = 0;
       if (data && typeof data.engine_active === 'boolean') {
         engineActive = data.engine_active;
       }
@@ -1507,7 +1517,8 @@ async function pollLoop(gen) {
   } catch (err) {
     if (gen !== pollGeneration) return;
     setConnectionState(false);
-    nextDelay = 1000;
+    consecutivePollErrors += 1;
+    nextDelay = consecutivePollErrors <= 3 ? 1000 : (consecutivePollErrors <= 8 ? 2500 : 4000);
   } finally {
     clearTimeout(timeoutId);
     if (pollAbortController === controller) {
@@ -1524,6 +1535,7 @@ async function pollLoop(gen) {
 function ensurePolling() {
   if (ports.size === 0) return;
   if (pollInFlight || pollTimer) return;
+  consecutivePollErrors = 0;
   const gen = ++pollGeneration;
   pollLoop(gen);
 }

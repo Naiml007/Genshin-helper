@@ -6,6 +6,7 @@ use crate::route_doc::{RouteDocument, RouteStopKind, is_repeatable_farm_doc};
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -897,47 +898,70 @@ pub fn normalize_raw_nav_pin(
 
 pub fn pin_priority_tier(pin: &NavPin) -> i32 {
     let lid = pin.label_id;
-    let parent_lid = pin.parent_label_id;
-    let text = format!("{} {}", pin.category, pin.name).to_lowercase();
-
-    if lid.is_some_and(|id| TIER6_OCULUS_LABEL_IDS.contains(&id))
-        || TIER6_KEYWORDS.iter().any(|kw| text.contains(kw))
-    {
+    if lid.is_some_and(|id| TIER6_OCULUS_LABEL_IDS.contains(&id)) {
         return 6;
     }
-    if lid.is_some_and(|id| TIER5_HIGH_VALUE_LABEL_IDS.contains(&id))
-        || (lid == Some(46) && matches!(parent_lid, None | Some(13)))
-        || TIER5_KEYWORDS.iter().any(|kw| text.contains(kw))
-    {
-        return 5;
+    let parent_lid = pin.parent_label_id;
+
+    thread_local! {
+        static TIER_TEXT_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
     }
-    if lid.is_some_and(|id| TIER4_CHEST_LABEL_IDS.contains(&id))
-        || TIER4_KEYWORDS.iter().any(|kw| text.contains(kw))
-    {
-        return 4;
-    }
-    if parent_lid == Some(13)
-        || (lid == Some(17)
-            && parent_lid.is_none()
-            && !TIER2_KEYWORDS.iter().any(|kw| text.contains(kw)))
-        || TIER3_KEYWORDS.iter().any(|kw| text.contains(kw))
-        || ((text.contains("rương") || text.contains("chest") || text.contains("宝箱"))
-            && !text.contains("rương giải đố"))
-    {
-        return 3;
-    }
-    if parent_lid == Some(186)
-        || lid.is_some_and(|id| TIER2_PUZZLE_LABEL_IDS.contains(&id))
-        || TIER2_KEYWORDS.iter().any(|kw| text.contains(kw))
-    {
-        return 2;
-    }
-    if matches!(parent_lid, Some(4 | 10 | 51))
-        || TIER1_KEYWORDS.iter().any(|kw| text.contains(kw))
-    {
-        return 1;
-    }
-    0
+    TIER_TEXT_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        if pin.category.is_ascii() && pin.name.is_ascii() {
+            buf.reserve(pin.category.len() + 1 + pin.name.len());
+            for b in pin.category.bytes() {
+                buf.push(b.to_ascii_lowercase() as char);
+            }
+            buf.push(' ');
+            for b in pin.name.bytes() {
+                buf.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            buf.extend(pin.category.chars().flat_map(char::to_lowercase));
+            buf.push(' ');
+            buf.extend(pin.name.chars().flat_map(char::to_lowercase));
+        }
+        let text = buf.as_str();
+
+        if TIER6_KEYWORDS.iter().any(|kw| text.contains(kw)) {
+            return 6;
+        }
+        if lid.is_some_and(|id| TIER5_HIGH_VALUE_LABEL_IDS.contains(&id))
+            || (lid == Some(46) && matches!(parent_lid, None | Some(13)))
+            || TIER5_KEYWORDS.iter().any(|kw| text.contains(kw))
+        {
+            return 5;
+        }
+        if lid.is_some_and(|id| TIER4_CHEST_LABEL_IDS.contains(&id))
+            || TIER4_KEYWORDS.iter().any(|kw| text.contains(kw))
+        {
+            return 4;
+        }
+        if parent_lid == Some(13)
+            || (lid == Some(17)
+                && parent_lid.is_none()
+                && !TIER2_KEYWORDS.iter().any(|kw| text.contains(kw)))
+            || TIER3_KEYWORDS.iter().any(|kw| text.contains(kw))
+            || ((text.contains("rương") || text.contains("chest") || text.contains("宝箱"))
+                && !text.contains("rương giải đố"))
+        {
+            return 3;
+        }
+        if parent_lid == Some(186)
+            || lid.is_some_and(|id| TIER2_PUZZLE_LABEL_IDS.contains(&id))
+            || TIER2_KEYWORDS.iter().any(|kw| text.contains(kw))
+        {
+            return 2;
+        }
+        if matches!(parent_lid, Some(4 | 10 | 51))
+            || TIER1_KEYWORDS.iter().any(|kw| text.contains(kw))
+        {
+            return 1;
+        }
+        0
+    })
 }
 
 pub fn camera_alignment_score(bearing_deg: f64, view_heading_deg: Option<f64>) -> f64 {
@@ -1002,6 +1026,92 @@ impl PartialOrd for PinRankKey {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct PinRankRef<'a> {
+    eff_dist: f64,
+    raw_dist: f64,
+    neg_tier: i32,
+    id: &'a str,
+}
+
+impl Eq for PinRankRef<'_> {}
+
+impl Ord for PinRankRef<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.eff_dist
+            .total_cmp(&other.eff_dist)
+            .then_with(|| self.raw_dist.total_cmp(&other.raw_dist))
+            .then_with(|| self.neg_tier.cmp(&other.neg_tier))
+            .then_with(|| self.id.cmp(other.id))
+    }
+}
+
+impl PartialOrd for PinRankRef<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn pin_rank_key_ref(
+    pin: &NavPin,
+    player_lat: f64,
+    player_lng: f64,
+    view_heading_deg: Option<f64>,
+) -> PinRankRef<'_> {
+    let (dist, bearing) = compute_hoyolab_bearing(player_lat, player_lng, pin.lat, pin.lng);
+    PinRankRef {
+        eff_dist: pin_effective_distance(pin, dist, Some(bearing), view_heading_deg),
+        raw_dist: dist,
+        neg_tier: -pin_priority_tier(pin),
+        id: pin.id.as_str(),
+    }
+}
+
+fn is_excluded_in(
+    collected: &HashSet<String>,
+    skipped: &HashSet<String>,
+    blacklisted: &HashSet<String>,
+    id: &str,
+) -> bool {
+    collected.contains(id) || skipped.contains(id) || blacklisted.contains(id)
+}
+
+fn eligible_for_space_in<'a>(
+    pin_order: &[String],
+    pins_by_id: &'a HashMap<String, NavPin>,
+    collected: &HashSet<String>,
+    skipped: &HashSet<String>,
+    blacklisted: &HashSet<String>,
+    space_key: &SpaceKey,
+) -> Vec<&'a NavPin> {
+    let mut same_space = Vec::new();
+    for pid in pin_order {
+        if is_excluded_in(collected, skipped, blacklisted, pid) {
+            continue;
+        }
+        if let Some(pin) = pins_by_id.get(pid)
+            && is_same_floor_for_space(pin, space_key)
+        {
+            same_space.push(pin);
+        }
+    }
+    if !same_space.is_empty() {
+        return same_space;
+    }
+    let mut same_map = Vec::new();
+    for pid in pin_order {
+        if is_excluded_in(collected, skipped, blacklisted, pid) {
+            continue;
+        }
+        if let Some(pin) = pins_by_id.get(pid)
+            && pin.map_id == space_key.map_id
+        {
+            same_map.push(pin);
+        }
+    }
+    same_map
+}
+
 /// A fixed Alt+E cycling order and where it was made (see `cycle_candidates`).
 #[derive(Debug, Clone)]
 struct CycleOrder {
@@ -1036,22 +1146,28 @@ fn cycle_turned(anchor_heading: Option<f64>, heading: Option<f64>) -> bool {
 /// [`CYCLE_AHEAD_HALF_DEG`] of `heading` (near to far), then the other same-floor pins (near to
 /// far), then `other_floor` (near to far). Without a position it keeps the pin list order.
 fn build_cycle_order(
-    floor_pins: &[NavPin],
-    other_floor: &[NavPin],
+    floor_pins: &[&NavPin],
+    other_floor: &[&NavPin],
     current_id: Option<&str>,
     pos: Option<(f64, f64)>,
     heading: Option<f64>,
 ) -> Vec<String> {
     let is_current = |pin: &NavPin| current_id == Some(pin.id.as_str());
     let mut ids = Vec::with_capacity(floor_pins.len() + other_floor.len());
-    if floor_pins.iter().chain(other_floor).any(is_current) {
+    if floor_pins
+        .iter()
+        .copied()
+        .chain(other_floor.iter().copied())
+        .any(is_current)
+    {
         ids.extend(current_id.map(str::to_owned));
     }
     let Some((plat, plng)) = pos else {
         ids.extend(
             floor_pins
                 .iter()
-                .chain(other_floor)
+                .copied()
+                .chain(other_floor.iter().copied())
                 .filter(|p| !is_current(p))
                 .map(|p| p.id.clone()),
         );
@@ -1060,7 +1176,7 @@ fn build_cycle_order(
 
     let mut ahead: Vec<(f64, &NavPin)> = Vec::new();
     let mut around: Vec<(f64, &NavPin)> = Vec::new();
-    for pin in floor_pins.iter().filter(|p| !is_current(p)) {
+    for &pin in floor_pins.iter().filter(|p| !is_current(p)) {
         let (dist, bearing) = compute_hoyolab_bearing(plat, plng, pin.lat, pin.lng);
         let in_view = heading.is_some_and(|h| {
             dist > 0.0 && normalize_angle_delta(bearing, h).abs() <= CYCLE_AHEAD_HALF_DEG
@@ -1073,6 +1189,7 @@ fn build_cycle_order(
     }
     let mut elsewhere: Vec<(f64, &NavPin)> = other_floor
         .iter()
+        .copied()
         .filter(|p| !is_current(p))
         .map(|p| (compute_hoyolab_bearing(plat, plng, p.lat, p.lng).0, p))
         .collect();
@@ -1385,6 +1502,8 @@ pub enum RouteSectionStepResult {
     },
 }
 
+type ExcludedIdsCache = ((u64, usize, usize, usize), Arc<HashSet<String>>);
+
 pub struct NavigationController {
     pub space_debounce_frames: usize,
     pending_space: Option<SpaceKey>,
@@ -1441,6 +1560,11 @@ pub struct NavigationController {
     section_completed_at_ms: BTreeMap<usize, u64>,
     prev_section_completed_at_ms: HashMap<usize, Option<u64>>,
     completed_sections_this_run: HashSet<usize>,
+    pins_generation: u64,
+    excluded_generation: u64,
+    state_generation: u64,
+    excluded_cache: Option<ExcludedIdsCache>,
+    resolved_cache_key: HashMap<SpaceKey, (u64, u64, usize, usize, usize)>,
 }
 
 /// Serializable snapshot of `NavigationController` state captured at session recording start
@@ -1530,6 +1654,11 @@ impl NavigationController {
             section_completed_at_ms: BTreeMap::new(),
             prev_section_completed_at_ms: HashMap::new(),
             completed_sections_this_run: HashSet::new(),
+            pins_generation: 0,
+            excluded_generation: 0,
+            state_generation: 0,
+            excluded_cache: None,
+            resolved_cache_key: HashMap::new(),
         }
     }
 
@@ -1573,11 +1702,13 @@ impl NavigationController {
 
     pub fn with_collected_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
         self.collected_ids = ids.into_iter().take(MAX_COLLECTED_IDS).collect();
+        self.bump_excluded();
         self
     }
 
     pub fn with_blacklisted_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
         self.blacklisted_ids = ids.into_iter().collect();
+        self.bump_excluded();
         self
     }
 
@@ -1751,6 +1882,8 @@ impl NavigationController {
         self.pinned_override_id = st.pinned_override_id;
         self.last_guidance = st.last_guidance;
         self.selection_ready = true;
+        self.bump_excluded();
+        self.bump_pins();
     }
 
     pub fn pins(&self) -> Vec<&NavPin> {
@@ -1869,6 +2002,68 @@ impl NavigationController {
 
     pub fn blacklisted_ids(&self) -> &HashSet<String> {
         &self.blacklisted_ids
+    }
+
+    pub fn state_generation(&self) -> u64 {
+        self.state_generation
+    }
+
+    fn bump_state(&mut self) {
+        self.state_generation = self.state_generation.wrapping_add(1);
+    }
+
+    fn bump_excluded(&mut self) {
+        self.excluded_generation = self.excluded_generation.wrapping_add(1);
+        self.excluded_cache = None;
+        self.bump_state();
+    }
+
+    fn bump_pins(&mut self) {
+        self.pins_generation = self.pins_generation.wrapping_add(1);
+        self.resolved_cache_key.clear();
+        self.bump_state();
+    }
+
+    pub fn is_excluded(&self, id: &str) -> bool {
+        is_excluded_in(
+            &self.collected_ids,
+            &self.skipped_ids,
+            &self.blacklisted_ids,
+            id,
+        )
+    }
+
+    pub fn clear_exclusions_for_ids(&mut self, ids: &[String]) {
+        let mut changed = false;
+        for sid in ids {
+            if self.collected_ids.remove(sid) {
+                self.clear_collected_tracking(sid);
+                changed = true;
+            }
+            if self.skipped_ids.remove(sid) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_excluded();
+        }
+    }
+
+    pub fn excluded_ids_arc(&mut self) -> Arc<HashSet<String>> {
+        let key = (
+            self.excluded_generation,
+            self.collected_ids.len(),
+            self.skipped_ids.len(),
+            self.blacklisted_ids.len(),
+        );
+        if let Some((cached_key, ref arc)) = self.excluded_cache
+            && cached_key == key
+        {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(self.excluded_ids());
+        self.excluded_cache = Some((key, Arc::clone(&arc)));
+        arc
     }
 
     pub fn excluded_ids(&self) -> HashSet<String> {
@@ -2026,6 +2221,7 @@ impl NavigationController {
         {
             self.active_space = Some(first_pin.space_key());
         }
+        self.bump_pins();
     }
 
     pub fn set_waypoints(&mut self, waypoints: Vec<Value>) {
@@ -2084,11 +2280,15 @@ impl NavigationController {
             self.active_space = first_space;
         }
         self.sync_route_index_forward();
+        self.resolved_cache_key.clear();
+        self.bump_state();
     }
 
     pub fn clear_route_queue(&mut self) {
         self.route_queue = None;
         self.route_index = 0;
+        self.resolved_cache_key.clear();
+        self.bump_state();
     }
 
     /// Clears transient nearby pins, target lock, and route queue when the active
@@ -2115,6 +2315,7 @@ impl NavigationController {
             let sec_idx = self.active_section_idx;
             self.install_active_route_section(sec_idx);
         }
+        self.bump_pins();
         had_lock
     }
 
@@ -2132,6 +2333,7 @@ impl NavigationController {
         if self.active_space.is_none() {
             self.active_space = Some(pin.space_key());
         }
+        self.bump_pins();
         true
     }
 
@@ -2196,6 +2398,8 @@ impl NavigationController {
         if self.active_space.is_none() {
             self.active_space = Some(pin.space_key());
         }
+        self.bump_excluded();
+        self.bump_pins();
         pin
     }
 
@@ -2210,6 +2414,8 @@ impl NavigationController {
         if self.pinned_override_id.as_deref() == Some(locked.id.as_str()) {
             self.pinned_override_id = None;
         }
+        self.resolved_cache_key.clear();
+        self.bump_state();
         true
     }
 
@@ -2231,6 +2437,8 @@ impl NavigationController {
         if cleared {
             self.closer_candidate = None;
             self.cycle_order = None;
+            self.resolved_cache_key.clear();
+            self.bump_state();
             self.reselect_nearest();
         }
         cleared
@@ -2246,11 +2454,23 @@ impl NavigationController {
         let Some(space) = self.active_space.clone() else {
             return;
         };
-        let eligible = self.eligible_for_space(&space);
         let pos = self.last_pos_by_space.get(&space).copied();
         let heading = self.last_heading_by_space.get(&space).copied();
-        if let Some(nearest) = Self::nearest_of(&eligible, pos, heading) {
-            self.selected_by_space.insert(space, nearest.id);
+        let nearest_id = {
+            let eligible = eligible_for_space_in(
+                &self.pin_order,
+                &self.pins_by_id,
+                &self.collected_ids,
+                &self.skipped_ids,
+                &self.blacklisted_ids,
+                &space,
+            );
+            Self::nearest_of_refs(&eligible, pos, heading).map(|p| p.id.clone())
+        };
+        if let Some(nid) = nearest_id {
+            self.resolved_cache_key.remove(&space);
+            self.selected_by_space.insert(space, nid);
+            self.bump_state();
         }
     }
 
@@ -2288,6 +2508,7 @@ impl NavigationController {
             self.manual_section_anchor = None;
             self.manual_section_pending_anchor = false;
             self.active_section_idx = 0;
+            self.bump_excluded();
             self.install_active_route_section(0);
             return true;
         }
@@ -2303,6 +2524,7 @@ impl NavigationController {
             self.clear_target_lock();
             self.route_index = 0;
             let _ = self.sync_route_index_forward();
+            self.bump_excluded();
             return true;
         }
         false
@@ -2347,6 +2569,7 @@ impl NavigationController {
             .retain(|(s_idx, _)| *s_idx != target_idx);
         self.completed_sections_this_run.remove(&target_idx);
         self.prev_section_completed_at_ms.remove(&target_idx);
+        self.bump_excluded();
 
         if target_idx == self.active_section_idx {
             self.clear_target_lock();
@@ -2377,7 +2600,10 @@ impl NavigationController {
     }
 
     pub fn set_auto_pass_farm_collectibles(&mut self, enabled: bool) {
-        self.auto_pass_farm_collectibles = enabled;
+        if self.auto_pass_farm_collectibles != enabled {
+            self.auto_pass_farm_collectibles = enabled;
+            self.bump_state();
+        }
     }
 
     pub fn auto_pass_farm_collectibles(&self) -> bool {
@@ -2390,6 +2616,7 @@ impl NavigationController {
             self.auto_detour_pin_id = None;
             self.auto_detour_dismissed.clear();
         }
+        self.bump_state();
     }
 
     pub fn auto_detour_nearby(&self) -> bool {
@@ -2453,6 +2680,7 @@ impl NavigationController {
                     .insert((*sec_i, trimmed.to_owned()));
             }
         }
+        self.bump_excluded();
         self.install_active_route_section(clamped_sec);
     }
 
@@ -2485,7 +2713,6 @@ impl NavigationController {
         let Some(ref doc) = self.active_route else {
             return;
         };
-        let excluded = self.excluded_ids();
         for (i, sec) in doc.sections.iter().enumerate() {
             let sec_total = sec.collectible_count();
             if sec_total == 0 {
@@ -2494,7 +2721,15 @@ impl NavigationController {
             let sec_done = sec
                 .stops
                 .iter()
-                .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+                .filter(|s| {
+                    s.kind == RouteStopKind::Collectible
+                        && is_excluded_in(
+                            &self.collected_ids,
+                            &self.skipped_ids,
+                            &self.blacklisted_ids,
+                            &s.id,
+                        )
+                })
                 .count();
             if sec_done >= sec_total {
                 self.completed_sections_this_run.insert(i);
@@ -2509,7 +2744,6 @@ impl NavigationController {
         let Some(ref doc) = self.active_route else {
             return;
         };
-        let excluded = self.excluded_ids();
         for (i, sec) in doc.sections.iter().enumerate() {
             let sec_total = sec.collectible_count();
             if sec_total == 0 {
@@ -2518,7 +2752,15 @@ impl NavigationController {
             let sec_done = sec
                 .stops
                 .iter()
-                .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+                .filter(|s| {
+                    s.kind == RouteStopKind::Collectible
+                        && is_excluded_in(
+                            &self.collected_ids,
+                            &self.skipped_ids,
+                            &self.blacklisted_ids,
+                            &s.id,
+                        )
+                })
                 .count();
             if sec_done >= sec_total {
                 if self.completed_sections_this_run.insert(i) {
@@ -2615,6 +2857,7 @@ impl NavigationController {
             }
             let _ = self.sync_route_index_forward();
             self.sync_section_completion_timestamps_now();
+            self.bump_excluded();
         }
         changed
     }
@@ -2650,7 +2893,6 @@ impl NavigationController {
             return None;
         }
 
-        let excluded = self.excluded_ids();
         let chosen_idx = match section_idx {
             Some(i) if i < doc.sections.len() => i,
             _ => doc
@@ -2661,11 +2903,12 @@ impl NavigationController {
                         && sec
                             .stops
                             .iter()
-                            .any(|s| s.kind == RouteStopKind::Collectible && !excluded.contains(&s.id))
+                            .any(|s| s.kind == RouteStopKind::Collectible && !self.is_excluded(&s.id))
                 })
                 .or_else(|| doc.sections.iter().position(|sec| !sec.disabled))
                 .unwrap_or(0),
         };
+        self.bump_excluded();
         self.active_route = Some(doc);
         self.install_active_route_section(chosen_idx);
         self.refresh_completed_sections_without_stamping();
@@ -2705,6 +2948,9 @@ impl NavigationController {
                     .map(|off| (cur + off) % sec_len)
                     .find(|&i| !doc_mut.sections[i].disabled);
             }
+        }
+        if changed {
+            self.bump_state();
         }
         if let Some(next_idx) = next_enabled_if_disabled {
             self.select_route_section(next_idx);
@@ -2784,7 +3030,6 @@ impl NavigationController {
         self.select_route_section(next_idx);
         let lock_cleared = had_lock && self.target_lock_pin.is_none();
 
-        let excluded = self.excluded_ids();
         let (section_name, done, total) = self
             .active_route
             .as_ref()
@@ -2795,7 +3040,7 @@ impl NavigationController {
                 for s in &sec.stops {
                     if s.kind == RouteStopKind::Collectible {
                         total += 1;
-                        if excluded.contains(&s.id) {
+                        if self.is_excluded(&s.id) {
                             done += 1;
                         }
                     }
@@ -2894,6 +3139,7 @@ impl NavigationController {
         }
         self.user_locked_id = None;
         self.install_route_queue(queue_ids);
+        self.bump_pins();
     }
 
     /// Attaches resolved numeric HoYoLAB `guide_pin_id`s onto active route stops and cached pins
@@ -2939,6 +3185,9 @@ impl NavigationController {
         {
             locked.guide_pin_id = Some(gid.clone());
             updated_ids.insert(locked.id.clone());
+        }
+        if !updated_ids.is_empty() {
+            self.bump_pins();
         }
         updated_ids.len()
     }
@@ -3049,7 +3298,6 @@ impl NavigationController {
             .unwrap_or(0.0);
 
         let cur_idx = self.active_section_idx.min(doc.sections.len() - 1);
-        let excluded = self.excluded_ids();
         let best_other_sec = {
             let mut best: Option<(usize, f64)> = None;
             for (idx, sec) in doc.sections.iter().enumerate() {
@@ -3057,7 +3305,13 @@ impl NavigationController {
                     continue;
                 }
                 let has_uncollected = sec.stops.iter().any(|s| {
-                    s.kind == RouteStopKind::Collectible && !excluded.contains(&s.id)
+                    s.kind == RouteStopKind::Collectible
+                        && !is_excluded_in(
+                            &self.collected_ids,
+                            &self.skipped_ids,
+                            &self.blacklisted_ids,
+                            &s.id,
+                        )
                 });
                 if !has_uncollected {
                     continue;
@@ -3068,7 +3322,12 @@ impl NavigationController {
                     .map(|a| (a.lat - player_lat).hypot(a.lng - player_lng))
                     .unwrap_or(f64::INFINITY);
                 for s in &sec.stops {
-                    if !excluded.contains(&s.id) {
+                    if !is_excluded_in(
+                        &self.collected_ids,
+                        &self.skipped_ids,
+                        &self.blacklisted_ids,
+                        &s.id,
+                    ) {
                         d_min = d_min.min((s.lat - player_lat).hypot(s.lng - player_lng));
                     }
                 }
@@ -3198,6 +3457,9 @@ impl NavigationController {
         if snapped_from.is_none() && passed_stop_id.is_none() {
             return None;
         }
+        if passed_stop_id.is_some() {
+            self.bump_excluded();
+        }
         if passed_kind == Some(RouteStopKind::Collectible) {
             self.sync_section_completion_timestamps_now();
         }
@@ -3225,11 +3487,18 @@ impl NavigationController {
         if cur_collectibles == 0 {
             return None;
         }
-        let excluded = self.excluded_ids();
         let cur_remaining = cur_sec
             .stops
             .iter()
-            .filter(|s| s.kind == RouteStopKind::Collectible && !excluded.contains(&s.id))
+            .filter(|s| {
+                s.kind == RouteStopKind::Collectible
+                    && !is_excluded_in(
+                        &self.collected_ids,
+                        &self.skipped_ids,
+                        &self.blacklisted_ids,
+                        &s.id,
+                    )
+            })
             .count();
         if cur_remaining > 0 {
             return None;
@@ -3244,11 +3513,15 @@ impl NavigationController {
             if cand_sec.disabled {
                 continue;
             }
-            if cand_sec
-                .stops
-                .iter()
-                .any(|s| s.kind == RouteStopKind::Collectible && !excluded.contains(&s.id))
-            {
+            if cand_sec.stops.iter().any(|s| {
+                s.kind == RouteStopKind::Collectible
+                    && !is_excluded_in(
+                        &self.collected_ids,
+                        &self.skipped_ids,
+                        &self.blacklisted_ids,
+                        &s.id,
+                    )
+            }) {
                 next_idx_opt = Some(cand_idx);
                 break;
             }
@@ -3321,7 +3594,6 @@ impl NavigationController {
             return json!({ "active": false });
         };
         let sec_idx = self.active_section_idx.min(doc.sections.len().saturating_sub(1));
-        let excluded = self.excluded_ids();
         let enabled_section_count = doc.sections.iter().filter(|s| !s.disabled).count();
         let mut route_done = 0usize;
         let mut route_total = 0usize;
@@ -3334,7 +3606,7 @@ impl NavigationController {
                 let sec_done = sec
                     .stops
                     .iter()
-                    .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+                    .filter(|s| s.kind == RouteStopKind::Collectible && self.is_excluded(&s.id))
                     .count();
                 if !sec.disabled || enabled_section_count == 0 {
                     route_done += sec_done;
@@ -3361,7 +3633,7 @@ impl NavigationController {
             .map(|sec| {
                 sec.stops
                     .iter()
-                    .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+                    .filter(|s| s.kind == RouteStopKind::Collectible && self.is_excluded(&s.id))
                     .count()
             })
             .unwrap_or(0);
@@ -3507,84 +3779,16 @@ impl NavigationController {
         }
     }
 
-    fn eligible_for_space(&self, space_key: &SpaceKey) -> Vec<NavPin> {
-        let excluded = self.excluded_ids();
-        let mut same_space = Vec::new();
-        for pid in &self.pin_order {
-            if excluded.contains(pid) {
-                continue;
-            }
-            if let Some(pin) = self.pins_by_id.get(pid)
-                && is_same_floor_for_space(pin, space_key)
-            {
-                same_space.push(pin.clone());
-            }
-        }
-        if !same_space.is_empty() {
-            return same_space;
-        }
-        let mut same_map = Vec::new();
-        for pid in &self.pin_order {
-            if excluded.contains(pid) {
-                continue;
-            }
-            if let Some(pin) = self.pins_by_id.get(pid)
-                && pin.map_id == space_key.map_id
-            {
-                same_map.push(pin.clone());
-            }
-        }
-        same_map
-    }
-
-    fn ordered_for_space(
-        &mut self,
-        space_key: &SpaceKey,
-        player_pos: Option<(f64, f64)>,
+    fn nearest_of_refs<'a>(
+        candidates: &[&'a NavPin],
+        pos: Option<(f64, f64)>,
         view_heading_deg: Option<f64>,
-    ) -> Vec<NavPin> {
-        let eligible = self.eligible_for_space(space_key);
-        if eligible.is_empty() {
-            self.orders.remove(space_key);
-            return Vec::new();
-        }
-
-        let pos = player_pos.or_else(|| self.last_pos_by_space.get(space_key).copied());
-        let heading =
-            view_heading_deg.or_else(|| self.last_heading_by_space.get(space_key).copied());
-
-        let by_id: HashMap<&str, &NavPin> =
-            eligible.iter().map(|p| (p.id.as_str(), p)).collect();
-        let mut order = self.orders.get(space_key).cloned().unwrap_or_default();
-
-        if !order.iter().any(|pid| by_id.contains_key(pid.as_str())) {
-            let mut sorted_pins = eligible.clone();
-            if let Some((plat, plng)) = pos {
-                sorted_pins.sort_by_key(|p| pin_rank_key(p, plat, plng, heading));
-            }
-            order = sorted_pins.iter().map(|p| p.id.clone()).collect();
-            self.orders.insert(space_key.clone(), order.clone());
-        }
-
-        let mut ordered: Vec<NavPin> = order
+    ) -> Option<&'a NavPin> {
+        let (plat, plng) = pos?;
+        candidates
             .iter()
-            .filter_map(|pid| by_id.get(pid.as_str()).map(|p| (*p).clone()))
-            .collect();
-        let existing: HashSet<String> = ordered.iter().map(|p| p.id.clone()).collect();
-        let mut extras: Vec<NavPin> = eligible
-            .iter()
-            .filter(|p| !existing.contains(&p.id))
-            .cloned()
-            .collect();
-        if !extras.is_empty() {
-            if let Some((plat, plng)) = pos {
-                extras.sort_by_key(|p| pin_rank_key(p, plat, plng, heading));
-            }
-            ordered.extend(extras);
-            let new_order: Vec<String> = ordered.iter().map(|p| p.id.clone()).collect();
-            self.orders.insert(space_key.clone(), new_order);
-        }
-        ordered
+            .copied()
+            .min_by_key(|p| pin_rank_key_ref(p, plat, plng, view_heading_deg))
     }
 
     fn sync_route_index_forward(&mut self) -> Option<NavPin> {
@@ -3613,18 +3817,6 @@ impl NavigationController {
         None
     }
 
-    fn nearest_of(
-        candidates: &[NavPin],
-        pos: Option<(f64, f64)>,
-        view_heading_deg: Option<f64>,
-    ) -> Option<NavPin> {
-        let (plat, plng) = pos?;
-        candidates
-            .iter()
-            .min_by_key(|p| pin_rank_key(p, plat, plng, view_heading_deg))
-            .cloned()
-    }
-
     fn resolve_target(
         &mut self,
         space_key: &SpaceKey,
@@ -3644,12 +3836,10 @@ impl NavigationController {
             return Some(locked);
         }
 
-        let excluded = self.excluded_ids();
-
         if self.route_queue.is_some() {
             if self.auto_detour_nearby
                 && let Some(ref det_id) = self.auto_detour_pin_id
-                && !excluded.contains(det_id)
+                && !self.is_excluded(det_id)
                 && let Some(det_pin) = self.pins_by_id.get(det_id).cloned()
                 && det_pin.map_id == space_key.map_id
             {
@@ -3667,7 +3857,7 @@ impl NavigationController {
 
         if let Some(ref ov_id) = self.pinned_override_id.clone() {
             if let Some(override_pin) = self.pins_by_id.get(ov_id).cloned()
-                && !excluded.contains(&override_pin.id)
+                && !self.is_excluded(&override_pin.id)
                 && override_pin.map_id == space_key.map_id
             {
                 self.selected_by_space
@@ -3677,25 +3867,113 @@ impl NavigationController {
             self.pinned_override_id = None;
         }
 
-        let heading =
-            view_heading_deg.or_else(|| self.last_heading_by_space.get(space_key).copied());
-        let candidates = self.ordered_for_space(space_key, player_pos, heading);
-        if candidates.is_empty() {
-            self.selected_by_space.remove(space_key);
-            return None;
-        }
-
-        if let Some(selected_id) = self.selected_by_space.get(space_key)
-            && let Some(found) = candidates.iter().find(|p| &p.id == selected_id)
+        let cache_key = (
+            self.pins_generation,
+            self.excluded_generation,
+            self.collected_ids.len(),
+            self.skipped_ids.len(),
+            self.blacklisted_ids.len(),
+        );
+        if self.resolved_cache_key.get(space_key) == Some(&cache_key)
+            && self.orders.contains_key(space_key)
+            && let Some(selected_id) = self.selected_by_space.get(space_key)
+            && !self.is_excluded(selected_id)
+            && let Some(pin) = self.pins_by_id.get(selected_id)
         {
-            return Some(found.clone());
+            return Some(pin.clone());
         }
 
         let pos = player_pos.or_else(|| self.last_pos_by_space.get(space_key).copied());
-        let chosen = Self::nearest_of(&candidates, pos, heading)
-            .unwrap_or_else(|| candidates[0].clone());
-        self.selected_by_space
-            .insert(space_key.clone(), chosen.id.clone());
+        let heading =
+            view_heading_deg.or_else(|| self.last_heading_by_space.get(space_key).copied());
+        let eligible = eligible_for_space_in(
+            &self.pin_order,
+            &self.pins_by_id,
+            &self.collected_ids,
+            &self.skipped_ids,
+            &self.blacklisted_ids,
+            space_key,
+        );
+        if eligible.is_empty() {
+            self.orders.remove(space_key);
+            self.selected_by_space.remove(space_key);
+            self.resolved_cache_key.remove(space_key);
+            return None;
+        }
+
+        let mut by_id: HashMap<&str, &NavPin> = HashMap::with_capacity(eligible.len());
+        for &p in &eligible {
+            by_id.insert(p.id.as_str(), p);
+        }
+
+        let chosen_id: String = {
+            let need_rebuild = !self
+                .orders
+                .get(space_key)
+                .is_some_and(|ord| ord.iter().any(|pid| by_id.contains_key(pid.as_str())));
+            if need_rebuild {
+                let mut sorted_pins = eligible;
+                if let Some((plat, plng)) = pos {
+                    sorted_pins.sort_by_key(|p| pin_rank_key_ref(p, plat, plng, heading));
+                }
+                let new_order: Vec<String> = sorted_pins.iter().map(|p| p.id.clone()).collect();
+                let first_id = new_order[0].clone();
+                let selected = self
+                    .selected_by_space
+                    .get(space_key)
+                    .filter(|sid| by_id.contains_key(sid.as_str()))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Self::nearest_of_refs(&sorted_pins, pos, heading)
+                            .map(|p| p.id.clone())
+                            .unwrap_or(first_id)
+                    });
+                self.orders.insert(space_key.clone(), new_order);
+                selected
+            } else {
+                let mut order = self.orders.get(space_key).cloned().unwrap_or_default();
+                let existing: HashSet<&str> = order
+                    .iter()
+                    .filter(|pid| by_id.contains_key(pid.as_str()))
+                    .map(String::as_str)
+                    .collect();
+                let mut extras: Vec<&NavPin> = eligible
+                    .iter()
+                    .copied()
+                    .filter(|p| !existing.contains(p.id.as_str()))
+                    .collect();
+                if !extras.is_empty() {
+                    if let Some((plat, plng)) = pos {
+                        extras.sort_by_key(|p| pin_rank_key_ref(p, plat, plng, heading));
+                    }
+                    let mut rebuilt: Vec<String> = Vec::with_capacity(existing.len() + extras.len());
+                    for pid in &order {
+                        if by_id.contains_key(pid.as_str()) {
+                            rebuilt.push(pid.clone());
+                        }
+                    }
+                    for p in &extras {
+                        rebuilt.push(p.id.clone());
+                    }
+                    order = rebuilt;
+                    self.orders.insert(space_key.clone(), order.clone());
+                }
+                if let Some(selected_id) = self.selected_by_space.get(space_key)
+                    && by_id.contains_key(selected_id.as_str())
+                {
+                    selected_id.clone()
+                } else {
+                    Self::nearest_of_refs(&eligible, pos, heading)
+                        .map(|p| p.id.clone())
+                        .or_else(|| order.iter().find(|pid| by_id.contains_key(pid.as_str())).cloned())
+                        .unwrap_or_else(|| eligible[0].id.clone())
+                }
+            }
+        };
+
+        let chosen = self.pins_by_id.get(&chosen_id).cloned()?;
+        self.selected_by_space.insert(space_key.clone(), chosen_id);
+        self.resolved_cache_key.insert(space_key.clone(), cache_key);
         Some(chosen)
     }
 
@@ -3706,7 +3984,7 @@ impl NavigationController {
         if self.route_queue.is_some()
             && self.auto_detour_nearby
             && let Some(ref det_id) = self.auto_detour_pin_id
-            && !self.excluded_ids().contains(det_id)
+            && !self.is_excluded(det_id)
             && let Some(pin) = self.pins_by_id.get(det_id)
         {
             return Some(pin);
@@ -3721,16 +3999,15 @@ impl NavigationController {
             }
             return None;
         }
-        let excluded = self.excluded_ids();
         if let Some(ref ov_id) = self.pinned_override_id
-            && !excluded.contains(ov_id)
+            && !self.is_excluded(ov_id)
             && let Some(pin) = self.pins_by_id.get(ov_id)
         {
             return Some(pin);
         }
         let active = self.active_space.as_ref()?;
         let pid = self.selected_by_space.get(active)?;
-        if !excluded.contains(pid) {
+        if !self.is_excluded(pid) {
             self.pins_by_id.get(pid)
         } else {
             None
@@ -3744,7 +4021,7 @@ impl NavigationController {
         if self.route_queue.is_some() {
             if self.auto_detour_nearby
                 && let Some(ref det_id) = self.auto_detour_pin_id
-                && !self.excluded_ids().contains(det_id)
+                && !self.is_excluded(det_id)
                 && self.pins_by_id.contains_key(det_id)
             {
                 return self.pins_by_id.get(det_id);
@@ -3766,9 +4043,8 @@ impl NavigationController {
             return target_id.and_then(|id| self.pins_by_id.get(&id));
         }
 
-        let excluded = self.excluded_ids();
         if let Some(ref ov_id) = self.pinned_override_id
-            && !excluded.contains(ov_id)
+            && !self.is_excluded(ov_id)
             && self.pins_by_id.contains_key(ov_id)
         {
             return self.pins_by_id.get(ov_id);
@@ -3776,7 +4052,7 @@ impl NavigationController {
 
         let active = self.active_space.clone()?;
         if let Some(pid) = self.selected_by_space.get(&active)
-            && !excluded.contains(pid)
+            && !self.is_excluded(pid)
             && self.pins_by_id.contains_key(pid)
         {
             let pid_owned = pid.clone();
@@ -3787,30 +4063,62 @@ impl NavigationController {
     }
 
     pub fn summary(&self) -> NavigationSummary {
-        let ids: HashSet<String> = if let Some(ref rq) = self.route_queue {
-            rq.iter()
-                .filter(|pid| self.pins_by_id.contains_key(*pid))
-                .cloned()
-                .collect()
-        } else if let Some(ref active) = self.active_space {
-            let map_id = active.map_id;
-            self.pins_by_id
-                .iter()
-                .filter(|(_, p)| p.map_id == map_id)
-                .map(|(pid, _)| pid.clone())
-                .collect()
-        } else {
-            self.pins_by_id.keys().cloned().collect()
+        let mut total = 0usize;
+        let mut collected = 0usize;
+        let mut skipped = 0usize;
+        let mut blacklisted = 0usize;
+        let mut remaining = 0usize;
+
+        let mut count_id = |pid: &str| {
+            total += 1;
+            let is_col = self.collected_ids.contains(pid);
+            let is_skip = self.skipped_ids.contains(pid);
+            let is_bl = self.blacklisted_ids.contains(pid);
+            if is_col {
+                collected += 1;
+            }
+            if is_skip {
+                skipped += 1;
+            }
+            if is_bl {
+                blacklisted += 1;
+            }
+            if !is_col && !is_skip && !is_bl {
+                remaining += 1;
+            }
         };
 
-        let collected = ids.intersection(&self.collected_ids).count();
-        let skipped = ids.intersection(&self.skipped_ids).count();
-        let blacklisted = ids.intersection(&self.blacklisted_ids).count();
-        let excluded = self.excluded_ids();
-        let remaining = ids.difference(&excluded).count();
+        if let Some(ref rq) = self.route_queue {
+            if rq.len() > 1 {
+                let mut seen: HashSet<&str> = HashSet::with_capacity(rq.len());
+                for pid in rq {
+                    if self.pins_by_id.contains_key(pid) && seen.insert(pid.as_str()) {
+                        count_id(pid);
+                    }
+                }
+            } else {
+                for pid in rq {
+                    if self.pins_by_id.contains_key(pid) {
+                        count_id(pid);
+                    }
+                }
+            }
+        } else if let Some(ref active) = self.active_space {
+            let map_id = active.map_id;
+            for (pid, p) in &self.pins_by_id {
+                if p.map_id == map_id {
+                    count_id(pid);
+                }
+            }
+        } else {
+            for pid in self.pins_by_id.keys() {
+                count_id(pid);
+            }
+        }
+
         let rp = self.route_progress();
         NavigationSummary {
-            total: ids.len(),
+            total,
             collected,
             remaining,
             session_skipped: skipped,
@@ -3861,7 +4169,7 @@ impl NavigationController {
     }
 
     pub fn select_target(&mut self, pin_id: &str) -> Option<&NavPin> {
-        if !self.pins_by_id.contains_key(pin_id) || self.excluded_ids().contains(pin_id) {
+        if !self.pins_by_id.contains_key(pin_id) || self.is_excluded(pin_id) {
             return None;
         }
         let pin = self.pins_by_id.get(pin_id)?.clone();
@@ -3871,7 +4179,9 @@ impl NavigationController {
             if let Some(ref active) = self.active_space {
                 self.selected_by_space
                     .insert(active.clone(), pin_id.to_owned());
+                self.resolved_cache_key.remove(active);
             }
+            self.bump_state();
             return self.pins_by_id.get(pin_id);
         }
 
@@ -3886,6 +4196,8 @@ impl NavigationController {
         } else {
             self.pinned_override_id = None;
         }
+        self.resolved_cache_key.remove(&active);
+        self.bump_state();
         self.pins_by_id.get(pin_id)
     }
 
@@ -3980,17 +4292,6 @@ impl NavigationController {
     /// turn never sends the player back to a pin they just stepped past. Walking more than
     /// [`CYCLE_REANCHOR_M`], or a target set some other way, starts a new run.
     fn cycle_candidates(&mut self, active: &SpaceKey, current_id: Option<&str>) -> Vec<String> {
-        let excluded = self.excluded_ids();
-        let floor_pins = self.eligible_for_space(active);
-        let floor_ids: HashSet<&str> = floor_pins.iter().map(|p| p.id.as_str()).collect();
-        let other_floor: Vec<NavPin> = self
-            .pin_order
-            .iter()
-            .filter(|pid| !excluded.contains(*pid) && !floor_ids.contains(pid.as_str()))
-            .filter_map(|pid| self.pins_by_id.get(pid))
-            .filter(|pin| pin.map_id == active.map_id)
-            .cloned()
-            .collect();
         let pos = self.last_pos_by_space.get(active).copied();
         let heading = self
             .last_heading_by_space
@@ -3998,64 +4299,99 @@ impl NavigationController {
             .copied()
             .filter(|h| h.is_finite());
 
-        let pool: HashSet<&str> = floor_ids
-            .iter()
-            .copied()
-            .chain(other_floor.iter().map(|p| p.id.as_str()))
-            .collect();
-        if let Some(order) = &self.cycle_order
-            && current_id.is_some()
-            && order.space == *active
-            && order.last_pick.as_deref() == current_id
-            && !cycle_moved(order.anchor_pos, pos)
-            && let Some(cur_idx) = order.ids.iter().position(|id| Some(id.as_str()) == current_id)
-        {
-            let same_pins = order.ids.len() == pool.len()
-                && order.ids.iter().all(|id| pool.contains(id.as_str()));
-            if same_pins && !cycle_turned(order.anchor_heading, heading) {
-                return order.ids.clone();
-            }
-            // Keep the pins already stepped through, re-sort the rest for the new heading.
-            let visited: Vec<String> = order.ids[..=cur_idx]
-                .iter()
-                .filter(|id| pool.contains(id.as_str()))
-                .cloned()
-                .collect();
-            let anchor_pos = order.anchor_pos;
-            let seen: HashSet<&str> = visited.iter().map(String::as_str).collect();
-            let unvisited = |pins: &[NavPin]| -> Vec<NavPin> {
-                pins.iter()
-                    .filter(|p| !seen.contains(p.id.as_str()))
-                    .cloned()
-                    .collect()
-            };
-            let rest = build_cycle_order(
-                &unvisited(&floor_pins),
-                &unvisited(&other_floor),
-                None,
-                pos,
-                heading,
+        let (ids, next_order) = {
+            let floor_pins = eligible_for_space_in(
+                &self.pin_order,
+                &self.pins_by_id,
+                &self.collected_ids,
+                &self.skipped_ids,
+                &self.blacklisted_ids,
+                active,
             );
-            let mut ids = visited.clone();
-            ids.extend(rest);
-            self.cycle_order = Some(CycleOrder {
-                space: active.clone(),
-                ids: ids.clone(),
-                anchor_pos,
-                anchor_heading: heading,
-                last_pick: current_id.map(str::to_owned),
-            });
-            return ids;
-        }
+            let floor_ids: HashSet<&str> = floor_pins.iter().map(|p| p.id.as_str()).collect();
+            let other_floor: Vec<&NavPin> = self
+                .pin_order
+                .iter()
+                .filter(|pid| {
+                    !is_excluded_in(
+                        &self.collected_ids,
+                        &self.skipped_ids,
+                        &self.blacklisted_ids,
+                        pid,
+                    ) && !floor_ids.contains(pid.as_str())
+                })
+                .filter_map(|pid| self.pins_by_id.get(pid))
+                .filter(|pin| pin.map_id == active.map_id)
+                .collect();
 
-        let ids = build_cycle_order(&floor_pins, &other_floor, current_id, pos, heading);
-        self.cycle_order = Some(CycleOrder {
-            space: active.clone(),
-            ids: ids.clone(),
-            anchor_pos: pos,
-            anchor_heading: heading,
-            last_pick: current_id.map(str::to_owned),
-        });
+            let pool: HashSet<&str> = floor_ids
+                .iter()
+                .copied()
+                .chain(other_floor.iter().map(|p| p.id.as_str()))
+                .collect();
+            if let Some(order) = &self.cycle_order
+                && current_id.is_some()
+                && order.space == *active
+                && order.last_pick.as_deref() == current_id
+                && !cycle_moved(order.anchor_pos, pos)
+                && let Some(cur_idx) =
+                    order.ids.iter().position(|id| Some(id.as_str()) == current_id)
+            {
+                let same_pins = order.ids.len() == pool.len()
+                    && order.ids.iter().all(|id| pool.contains(id.as_str()));
+                if same_pins && !cycle_turned(order.anchor_heading, heading) {
+                    (order.ids.clone(), None)
+                } else {
+                    // Keep the pins already stepped through, re-sort the rest for the new heading.
+                    let visited: Vec<String> = order.ids[..=cur_idx]
+                        .iter()
+                        .filter(|id| pool.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    let anchor_pos = order.anchor_pos;
+                    let seen: HashSet<&str> = visited.iter().map(String::as_str).collect();
+                    fn unvisited_pins<'a>(
+                        pins: &[&'a NavPin],
+                        seen: &HashSet<&str>,
+                    ) -> Vec<&'a NavPin> {
+                        pins.iter()
+                            .copied()
+                            .filter(|p| !seen.contains(p.id.as_str()))
+                            .collect()
+                    }
+                    let rest = build_cycle_order(
+                        &unvisited_pins(&floor_pins, &seen),
+                        &unvisited_pins(&other_floor, &seen),
+                        None,
+                        pos,
+                        heading,
+                    );
+                    let mut ids = visited;
+                    ids.extend(rest);
+                    let ord = CycleOrder {
+                        space: active.clone(),
+                        ids: ids.clone(),
+                        anchor_pos,
+                        anchor_heading: heading,
+                        last_pick: current_id.map(str::to_owned),
+                    };
+                    (ids, Some(ord))
+                }
+            } else {
+                let ids = build_cycle_order(&floor_pins, &other_floor, current_id, pos, heading);
+                let ord = CycleOrder {
+                    space: active.clone(),
+                    ids: ids.clone(),
+                    anchor_pos: pos,
+                    anchor_heading: heading,
+                    last_pick: current_id.map(str::to_owned),
+                };
+                (ids, Some(ord))
+            }
+        };
+        if let Some(ord) = next_order {
+            self.cycle_order = Some(ord);
+        }
         ids
     }
 
@@ -4072,6 +4408,8 @@ impl NavigationController {
     fn step_target(&mut self, offset: isize) -> Option<&NavPin> {
         let pid = self.cycle(offset);
         self.user_locked_id = pid.clone();
+        self.resolved_cache_key.clear();
+        self.bump_state();
         if self.target_lock_pin.is_some()
             && self.route_queue.is_none()
             && let Some(pin) = pid.as_ref().and_then(|id| self.pins_by_id.get(id)).cloned()
@@ -4126,14 +4464,14 @@ impl NavigationController {
         max_radius_m: f64,
         same_floor_only: bool,
     ) -> Vec<NavPin> {
-        let excluded = self.excluded_ids();
         let (plat, plng) = player_pos;
         let in_route = self.is_route_mode();
-        let mut cands: Vec<(f64, NavPin)> = self
-            .pins()
-            .into_iter()
+        let mut cands: Vec<(f64, &NavPin)> = self
+            .pin_order
+            .iter()
+            .filter_map(|pid| self.pins_by_id.get(pid))
             .filter(|pin| {
-                if pin.map_id != space_key.map_id || excluded.contains(&pin.id) {
+                if pin.map_id != space_key.map_id || self.is_excluded(&pin.id) {
                     return false;
                 }
                 if same_floor_only && !is_same_floor_for_space(pin, space_key) {
@@ -4145,10 +4483,10 @@ impl NavigationController {
                 let d = (pin.lat - plat).hypot(pin.lng - plng);
                 d.is_finite() && d <= max_radius_m
             })
-            .map(|pin| ((pin.lat - plat).hypot(pin.lng - plng), (*pin).clone()))
+            .map(|pin| ((pin.lat - plat).hypot(pin.lng - plng), pin))
             .collect();
         cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-        cands.into_iter().map(|(_, p)| p).collect()
+        cands.into_iter().map(|(_, p)| p.clone()).collect()
     }
 
     /// Manual Quick Detour hotkey (`Alt+V`): locks the nearest off-route collectible within 150 m
@@ -4176,7 +4514,6 @@ impl NavigationController {
             return DetourLockResult::NoNearbyOffRoute;
         };
 
-        let excluded = self.excluded_ids();
         if let Some(locked_id) = self.target_lock_pin.as_ref().map(|p| p.id.clone())
             && let Some((ref cy_space, ref cy_ids)) = self.detour_cycle_order
             && *cy_space == space_key
@@ -4185,7 +4522,7 @@ impl NavigationController {
             let active_ids: Vec<String> = cy_ids
                 .iter()
                 .filter(|id| {
-                    !excluded.contains(*id)
+                    !self.is_excluded(id)
                         && self.pins_by_id.contains_key(*id)
                         && (!self.is_route_mode() || !self.is_active_route_stop_id(id))
                 })
@@ -4225,10 +4562,13 @@ impl NavigationController {
             return;
         }
         let (plat, plng) = player_pos;
-        let excluded = self.excluded_ids();
+        let pins_by_id = &self.pins_by_id;
+        let collected = &self.collected_ids;
+        let skipped = &self.skipped_ids;
+        let blacklisted = &self.blacklisted_ids;
         self.auto_detour_dismissed.retain(|pid| {
-            !excluded.contains(pid)
-                && self.pins_by_id.get(pid).is_some_and(|p| {
+            !is_excluded_in(collected, skipped, blacklisted, pid)
+                && pins_by_id.get(pid).is_some_and(|p| {
                     p.map_id == space_key.map_id
                         && (p.lat - plat).hypot(p.lng - plng) <= AUTO_DETOUR_DISMISS_RESET_M
                 })
@@ -4248,7 +4588,7 @@ impl NavigationController {
         };
 
         if let Some(cur_id) = self.auto_detour_pin_id.clone() {
-            let keep = !excluded.contains(&cur_id)
+            let keep = !self.is_excluded(&cur_id)
                 && !self.auto_detour_dismissed.contains(&cur_id)
                 && route_far_keep
                 && self.pins_by_id.get(&cur_id).is_some_and(|p| {
@@ -4310,124 +4650,165 @@ impl NavigationController {
             normalize_angle_delta(target_bearing, h).abs() > TAKEOVER_TARGET_AHEAD_DEG
         });
 
-        let mut closest_near: Option<NavPin> = None;
-        let mut closest_near_key: Option<(f64, i32, String)> = None;
-        let mut closest_near_dist = f64::INFINITY;
-        let mut best_ranked: Option<NavPin> = None;
-        let mut best_rank: Option<PinRankKey> = None;
-        let mut best_ahead: Option<(NavPin, PinRankKey)> = None;
-        let mut cand_bearings: HashMap<String, f64> = HashMap::new();
+        enum TakeoverOutcome {
+            ImmediateSwitch(String),
+            UpdateCandidate(String),
+            CompleteSwitch(String),
+            KeepCurrent,
+            ClearCandidate,
+        }
+        let outcome = {
+            let mut closest_near_id: Option<&str> = None;
+            let mut closest_near_bearing: f64 = 0.0;
+            let mut closest_near_key: Option<(f64, i32, &str)> = None;
+            let mut closest_near_dist = f64::INFINITY;
+            let mut best_ranked_id: Option<&str> = None;
+            let mut best_ranked_bearing: f64 = 0.0;
+            let mut best_rank: Option<PinRankRef<'_>> = None;
+            let mut best_ahead: Option<(&str, PinRankRef<'_>)> = None;
 
-        for pin in self.eligible_for_space(space_key) {
-            if pin.id == target.id || !is_same_floor_for_space(&pin, space_key) {
-                continue;
-            }
-            let (d, b) = compute_hoyolab_bearing(plat, plng, pin.lat, pin.lng);
-            cand_bearings.insert(pin.id.clone(), b);
-            let tier = pin_priority_tier(&pin);
-            let near_key = (d, -tier, pin.id.clone());
-            let near_better = match &closest_near_key {
-                None => true,
-                Some(prev) => {
-                    near_key.0.total_cmp(&prev.0)
-                        .then_with(|| near_key.1.cmp(&prev.1))
-                        .then_with(|| near_key.2.cmp(&prev.2))
-                        .is_lt()
+            for pin in eligible_for_space_in(
+                &self.pin_order,
+                &self.pins_by_id,
+                &self.collected_ids,
+                &self.skipped_ids,
+                &self.blacklisted_ids,
+                space_key,
+            ) {
+                if pin.id == target.id || !is_same_floor_for_space(pin, space_key) {
+                    continue;
                 }
-            };
-            if near_better {
-                closest_near_key = Some(near_key);
-                closest_near_dist = d;
-                closest_near = Some(pin.clone());
+                let (d, b) = compute_hoyolab_bearing(plat, plng, pin.lat, pin.lng);
+                let tier = pin_priority_tier(pin);
+                let near_key = (d, -tier, pin.id.as_str());
+                let near_better = match &closest_near_key {
+                    None => true,
+                    Some(prev) => {
+                        near_key.0.total_cmp(&prev.0)
+                            .then_with(|| near_key.1.cmp(&prev.1))
+                            .then_with(|| near_key.2.cmp(prev.2))
+                            .is_lt()
+                    }
+                };
+                if near_better {
+                    closest_near_key = Some(near_key);
+                    closest_near_dist = d;
+                    closest_near_bearing = b;
+                    closest_near_id = Some(pin.id.as_str());
+                }
+                let eff_d = pin_effective_distance(pin, d, Some(b), heading);
+                let rk = PinRankRef {
+                    eff_dist: eff_d,
+                    raw_dist: d,
+                    neg_tier: -tier,
+                    id: pin.id.as_str(),
+                };
+                let cand_ahead = heading.is_some_and(|h| {
+                    normalize_angle_delta(b, h).abs() <= TAKEOVER_TARGET_AHEAD_DEG
+                });
+                if cand_ahead && best_ahead.as_ref().is_none_or(|(_, prev)| rk < *prev) {
+                    best_ahead = Some((pin.id.as_str(), rk));
+                }
+                if best_rank.as_ref().is_none_or(|prev| rk < *prev) {
+                    best_rank = Some(rk);
+                    best_ranked_id = Some(pin.id.as_str());
+                    best_ranked_bearing = b;
+                }
             }
-            let eff_d = pin_effective_distance(&pin, d, Some(b), heading);
-            let rk = PinRankKey {
-                eff_dist: eff_d,
-                raw_dist: d,
-                neg_tier: -tier,
-                id: pin.id.clone(),
-            };
-            let cand_ahead = heading.is_some_and(|h| {
-                normalize_angle_delta(b, h).abs() <= TAKEOVER_TARGET_AHEAD_DEG
-            });
-            if cand_ahead && best_ahead.as_ref().is_none_or(|(_, prev)| rk < *prev) {
-                best_ahead = Some((pin.clone(), rk.clone()));
-            }
-            if best_rank.as_ref().is_none_or(|prev| rk < *prev) {
-                best_rank = Some(rk);
-                best_ranked = Some(pin);
-            }
-        }
 
-        if let Some(ref near) = closest_near
-            && closest_near_dist <= PROXIMITY_TAKEOVER_M
-            && target_dist > closest_near_dist + PROXIMITY_TAKEOVER_MARGIN_M
-        {
-            self.selected_by_space
-                .insert(space_key.clone(), near.id.clone());
-            self.closer_candidate = None;
-            return near.clone();
-        }
-
-        let mut candidate: Option<NavPin> = None;
-        if let Some(ref near) = closest_near {
-            let near_behind = heading.is_some_and(|h| {
-                cand_bearings
-                    .get(&near.id)
-                    .is_some_and(|&b| normalize_angle_delta(b, h).abs() > TAKEOVER_CAND_BEHIND_DEG)
-            });
-            let raw_closer = closest_near_dist <= CLOSER_RATIO * target_dist
-                && (target_dist - closest_near_dist) >= CLOSER_MARGIN_M;
-            if raw_closer && !(target_ahead && near_behind) {
-                candidate = Some(near.clone());
-            }
-        }
-        if candidate.is_none()
-            && let (Some(best), Some(rank)) = (best_ranked, best_rank)
-        {
-            let best_eff = rank.eff_dist;
-            let best_dist = rank.raw_dist;
-            let best_behind = heading.is_some_and(|h| {
-                cand_bearings
-                    .get(&best.id)
-                    .is_some_and(|&b| normalize_angle_delta(b, h).abs() > TAKEOVER_CAND_BEHIND_DEG)
-            });
-            let eff_closer = best_dist < target_dist
-                && best_eff <= CLOSER_RATIO * target_eff
-                && (target_eff - best_eff) >= CLOSER_MARGIN_M;
-            if eff_closer && !(target_ahead && best_behind) {
-                candidate = Some(best);
-            }
-        }
-        if candidate.is_none()
-            && target_off_axis
-            && let Some((ahead_pin, ahead_rank)) = best_ahead
-        {
-            let ahead_eff = ahead_rank.eff_dist;
-            let ahead_dist = ahead_rank.raw_dist;
-            if ahead_dist < target_dist
-                && ahead_eff <= OFF_AXIS_TARGET_CLOSER_RATIO * target_eff
-                && (target_eff - ahead_eff) >= OFF_AXIS_TARGET_CLOSER_MARGIN_M
+            if let Some(near_id) = closest_near_id
+                && closest_near_dist <= PROXIMITY_TAKEOVER_M
+                && target_dist > closest_near_dist + PROXIMITY_TAKEOVER_MARGIN_M
             {
-                candidate = Some(ahead_pin);
-            }
-        }
+                TakeoverOutcome::ImmediateSwitch(near_id.to_owned())
+            } else {
+                let mut candidate_id: Option<&str> = None;
+                if let Some(near_id) = closest_near_id {
+                    let near_behind = heading.is_some_and(|h| {
+                        normalize_angle_delta(closest_near_bearing, h).abs()
+                            > TAKEOVER_CAND_BEHIND_DEG
+                    });
+                    let raw_closer = closest_near_dist <= CLOSER_RATIO * target_dist
+                        && (target_dist - closest_near_dist) >= CLOSER_MARGIN_M;
+                    if raw_closer && !(target_ahead && near_behind) {
+                        candidate_id = Some(near_id);
+                    }
+                }
+                if candidate_id.is_none()
+                    && let (Some(best_id), Some(rank)) = (best_ranked_id, best_rank)
+                {
+                    let best_eff = rank.eff_dist;
+                    let best_dist = rank.raw_dist;
+                    let best_behind = heading.is_some_and(|h| {
+                        normalize_angle_delta(best_ranked_bearing, h).abs()
+                            > TAKEOVER_CAND_BEHIND_DEG
+                    });
+                    let eff_closer = best_dist < target_dist
+                        && best_eff <= CLOSER_RATIO * target_eff
+                        && (target_eff - best_eff) >= CLOSER_MARGIN_M;
+                    if eff_closer && !(target_ahead && best_behind) {
+                        candidate_id = Some(best_id);
+                    }
+                }
+                if candidate_id.is_none()
+                    && target_off_axis
+                    && let Some((ahead_id, ahead_rank)) = best_ahead
+                {
+                    let ahead_eff = ahead_rank.eff_dist;
+                    let ahead_dist = ahead_rank.raw_dist;
+                    if ahead_dist < target_dist
+                        && ahead_eff <= OFF_AXIS_TARGET_CLOSER_RATIO * target_eff
+                        && (target_eff - ahead_eff) >= OFF_AXIS_TARGET_CLOSER_MARGIN_M
+                    {
+                        candidate_id = Some(ahead_id);
+                    }
+                }
 
-        if let Some(cand) = candidate {
-            let now = (self.clock)();
-            if self.closer_candidate.as_deref() != Some(cand.id.as_str()) {
-                self.closer_candidate = Some(cand.id.clone());
-                self.closer_since = now;
-            } else if (now - self.closer_since) >= CLOSER_DWELL_S {
-                self.selected_by_space
-                    .insert(space_key.clone(), cand.id.clone());
-                self.closer_candidate = None;
-                return cand;
+                if let Some(cid) = candidate_id {
+                    if self.closer_candidate.as_deref() != Some(cid) {
+                        TakeoverOutcome::UpdateCandidate(cid.to_owned())
+                    } else if ((self.clock)() - self.closer_since) >= CLOSER_DWELL_S {
+                        TakeoverOutcome::CompleteSwitch(cid.to_owned())
+                    } else {
+                        TakeoverOutcome::KeepCurrent
+                    }
+                } else {
+                    TakeoverOutcome::ClearCandidate
+                }
             }
-            return target;
+        };
+
+        match outcome {
+            TakeoverOutcome::ImmediateSwitch(near_id) => {
+                if let Some(near_pin) = self.pins_by_id.get(&near_id).cloned() {
+                    self.selected_by_space
+                        .insert(space_key.clone(), near_id);
+                    self.closer_candidate = None;
+                    self.bump_state();
+                    return near_pin;
+                }
+                target
+            }
+            TakeoverOutcome::UpdateCandidate(cid) => {
+                self.closer_candidate = Some(cid);
+                self.closer_since = (self.clock)();
+                target
+            }
+            TakeoverOutcome::CompleteSwitch(cid) => {
+                if let Some(cand_pin) = self.pins_by_id.get(&cid).cloned() {
+                    self.selected_by_space.insert(space_key.clone(), cid);
+                    self.closer_candidate = None;
+                    self.bump_state();
+                    return cand_pin;
+                }
+                target
+            }
+            TakeoverOutcome::KeepCurrent => target,
+            TakeoverOutcome::ClearCandidate => {
+                self.closer_candidate = None;
+                target
+            }
         }
-        self.closer_candidate = None;
-        target
     }
 
     fn relock_after_jump(&mut self, space_key: &SpaceKey) {
@@ -4444,9 +4825,11 @@ impl NavigationController {
         }
         self.selected_by_space.remove(space_key);
         self.orders.remove(space_key);
+        self.resolved_cache_key.remove(space_key);
         self.closer_candidate = None;
         self.auto_detour_pin_id = None;
         self.detour_cycle_order = None;
+        self.bump_state();
     }
 
     fn advance_after_removal(
@@ -4455,6 +4838,7 @@ impl NavigationController {
         space_key: &SpaceKey,
         prefer_nearest: bool,
     ) -> Option<String> {
+        self.resolved_cache_key.remove(space_key);
         if self.auto_detour_pin_id.as_deref() == Some(removed_id) {
             self.auto_detour_pin_id = None;
         }
@@ -4486,32 +4870,49 @@ impl NavigationController {
         }
 
         if prefer_nearest {
-            let eligible = self.eligible_for_space(space_key);
             let pos = self.last_pos_by_space.get(space_key).copied();
             let heading = self.last_heading_by_space.get(space_key).copied();
-            if let Some(nearest) = Self::nearest_of(&eligible, pos, heading) {
-                self.selected_by_space
-                    .insert(space_key.clone(), nearest.id.clone());
+            let nearest_id = {
+                let eligible = eligible_for_space_in(
+                    &self.pin_order,
+                    &self.pins_by_id,
+                    &self.collected_ids,
+                    &self.skipped_ids,
+                    &self.blacklisted_ids,
+                    space_key,
+                );
+                Self::nearest_of_refs(&eligible, pos, heading).map(|p| p.id.clone())
+            };
+            if let Some(nid) = nearest_id {
+                self.selected_by_space.insert(space_key.clone(), nid);
                 return self.resolve_target(space_key, None, None).map(|p| p.id);
             }
         }
 
         let order = self.orders.get(space_key).cloned().unwrap_or_default();
         let idx = order.iter().position(|id| id == removed_id);
-        let eligible_ids: HashSet<String> = self
-            .eligible_for_space(space_key)
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
-        let rotated: Vec<String> = match idx {
+        let eligible_ids: HashSet<&str> = eligible_for_space_in(
+            &self.pin_order,
+            &self.pins_by_id,
+            &self.collected_ids,
+            &self.skipped_ids,
+            &self.blacklisted_ids,
+            space_key,
+        )
+        .into_iter()
+        .map(|p| p.id.as_str())
+        .collect();
+        let next_id = match idx {
             Some(i) => order[i + 1..]
                 .iter()
                 .chain(order[..=i].iter())
-                .cloned()
-                .collect(),
-            None => order,
+                .find(|pid| eligible_ids.contains(pid.as_str()))
+                .cloned(),
+            None => order
+                .iter()
+                .find(|pid| eligible_ids.contains(pid.as_str()))
+                .cloned(),
         };
-        let next_id = rotated.into_iter().find(|pid| eligible_ids.contains(pid));
         match next_id {
             None => {
                 self.selected_by_space.remove(space_key);
@@ -4540,6 +4941,7 @@ impl NavigationController {
         let prev_sec_idx = self.active_route.as_ref().map(|_| self.active_section_idx);
         let skip_id = target.id.clone();
         self.skipped_ids.insert(skip_id.clone());
+        self.bump_excluded();
         self.push_history_entry(
             HistoryEntry {
                 action: HistoryAction::Skip,
@@ -4573,6 +4975,7 @@ impl NavigationController {
         let prev_sec_idx = self.active_route.as_ref().map(|_| self.active_section_idx);
         let bl_id = target.id.clone();
         self.blacklisted_ids.insert(bl_id.clone());
+        self.bump_excluded();
         self.push_history_entry(
             HistoryEntry {
                 action: HistoryAction::Blacklist,
@@ -4611,6 +5014,7 @@ impl NavigationController {
         let tid = target.id.clone();
         self.passed_waypoint_ids
             .insert((self.active_section_idx, tid.clone()));
+        self.bump_state();
         self.push_history_entry(
             HistoryEntry {
                 action: HistoryAction::PassedWaypoint,
@@ -4660,6 +5064,7 @@ impl NavigationController {
             let tid = target.id.clone();
             if self.insert_collected_id_bounded(&tid) {
                 self.record_collected_tracking(&tid, now);
+                self.bump_excluded();
             }
             self.push_history_entry(
                 HistoryEntry {
@@ -4679,6 +5084,7 @@ impl NavigationController {
         let tid = target.id.clone();
         if self.insert_collected_id_bounded(&tid) {
             self.record_collected_tracking(&tid, now);
+            self.bump_excluded();
         }
         self.push_history_entry(
             HistoryEntry {
@@ -4744,6 +5150,7 @@ impl NavigationController {
         {
             self.pins_by_id.insert(pin_id.to_owned(), hist_pin);
             self.pin_order.push(pin_id.to_owned());
+            self.bump_pins();
         }
         for idx in (0..self.history.len()).rev() {
             if self.history[idx].action == HistoryAction::Collected
@@ -4760,6 +5167,7 @@ impl NavigationController {
             let _ = self.sync_route_index_forward();
         }
         self.sync_section_completion_timestamps_now();
+        self.bump_excluded();
         true
     }
 
@@ -4843,6 +5251,8 @@ impl NavigationController {
             self.route_index = prev_idx.min(rq.len() - 1);
         }
         self.sync_section_completion_timestamps_now();
+        self.bump_excluded();
+        self.bump_pins();
         self.current_target()
     }
 
@@ -4854,13 +5264,12 @@ impl NavigationController {
             return (0, 0, 0);
         }
         let sec_idx = self.active_section_idx.min(doc.sections.len() - 1);
-        let excluded = self.excluded_ids();
         let sec = &doc.sections[sec_idx];
         let total = sec.collectible_count();
         let done = sec
             .stops
             .iter()
-            .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+            .filter(|s| s.kind == RouteStopKind::Collectible && self.is_excluded(&s.id))
             .count();
         (done, total, doc.sections.len())
     }
@@ -4874,6 +5283,7 @@ impl NavigationController {
         {
             self.pins_by_id.insert(pin_id.to_owned(), hist_pin);
             self.pin_order.push(pin_id.to_owned());
+            self.bump_pins();
         }
         self.collected_ids.remove(pin_id);
         self.clear_collected_tracking(pin_id);
@@ -4904,6 +5314,8 @@ impl NavigationController {
             }
         }
         self.sync_section_completion_timestamps_now();
+        self.bump_excluded();
+        self.bump_pins();
         self.pins_by_id.get(pin_id)
     }
 
@@ -4929,11 +5341,10 @@ impl NavigationController {
         self.pinned_override_id = None;
         if let Some(ref rq) = self.route_queue {
             let pos = self.last_pos_by_space.get(&active).copied();
-            let excluded = self.excluded_ids();
             let mut best_idx: Option<usize> = None;
             let mut best_dist = f64::INFINITY;
             for (idx, pid) in rq.iter().enumerate() {
-                if excluded.contains(pid) {
+                if self.is_excluded(pid) {
                     continue;
                 }
                 let Some(pin) = self.pins_by_id.get(pid) else {
@@ -4951,6 +5362,8 @@ impl NavigationController {
             if let Some(idx) = best_idx {
                 self.route_index = idx;
                 let pid = self.route_queue.as_ref()?[idx].clone();
+                self.resolved_cache_key.remove(&active);
+                self.bump_state();
                 return self.pins_by_id.get(&pid);
             }
             return None;
@@ -4958,6 +5371,8 @@ impl NavigationController {
 
         self.orders.remove(&active);
         self.selected_by_space.remove(&active);
+        self.resolved_cache_key.remove(&active);
+        self.bump_state();
         let pos = self.last_pos_by_space.get(&active).copied();
         let heading = self.last_heading_by_space.get(&active).copied();
         let resolved_id = self.resolve_target(&active, pos, heading).map(|p| p.id)?;
@@ -5177,6 +5592,8 @@ impl NavigationController {
 
         if self.active_space.as_ref() != Some(&space_key) {
             self.orders.remove(&space_key);
+            self.resolved_cache_key.remove(&space_key);
+            self.bump_state();
         }
         self.active_space = Some(space_key.clone());
 
@@ -8673,5 +9090,73 @@ mod tests {
         )
         .unwrap();
         assert!(legacy.section_completed_at_ms.is_empty());
+    }
+
+    #[test]
+    fn wave1_cache_invalidation_priority_tier_takeover_and_exclusions() {
+        // 1. TIER6_OCULUS_LABEL_IDS fast-path + text fallback.
+        let mut tier6_label = make_pin("o1", "Misc Pin", 10.0, 0.0);
+        tier6_label.label_id = Some(TIER6_OCULUS_LABEL_IDS[0]);
+        tier6_label.category = "Generic".to_owned();
+        assert_eq!(pin_priority_tier(&tier6_label), 6);
+
+        let tier6_unicode = make_pin("o2", "Anemoculus North", 10.0, 0.0);
+        assert_eq!(pin_priority_tier(&tier6_unicode), 6);
+
+        // 2. resolve_target cache hit + direct `collected_ids.insert` invalidation + summary().
+        let p1 = make_pin("p1", "Near Pin", 10.0, 0.0);
+        let p2 = make_pin("p2", "Next Pin", 50.0, 0.0);
+        let mut nav = NavigationController::with_pins(vec![p1, p2]);
+        let sk = SpaceKey::new(2, None, false);
+
+        assert_eq!(
+            nav.resolve_target(&sk, Some((0.0, 0.0)), None)
+                .map(|p| p.id),
+            Some("p1".to_owned())
+        );
+        assert!(nav.resolved_cache_key.contains_key(&sk));
+        // Cache hit on unchanged state + same quantized player cell.
+        assert_eq!(
+            nav.resolve_target(&sk, Some((0.0, 0.0)), None)
+                .map(|p| p.id),
+            Some("p1".to_owned())
+        );
+
+        // Direct mutation of `collected_ids` without bumping `excluded_generation` must still
+        // invalidate `resolved_cache_key` via the `.len()` guard.
+        nav.collected_ids.insert("p1".to_owned());
+        assert_eq!(
+            nav.resolve_target(&sk, Some((0.0, 0.0)), None)
+                .map(|p| p.id),
+            Some("p2".to_owned())
+        );
+
+        let sum = nav.summary();
+        assert_eq!(sum.total, 2);
+        assert_eq!(sum.collected, 1);
+        assert_eq!(sum.remaining, 1);
+        assert_eq!(sum.session_skipped, 0);
+        assert_eq!(sum.blacklisted, 0);
+
+        // 3. clear_exclusions_for_ids restores selective exclusions.
+        nav.skipped_ids.insert("p2".to_owned());
+        nav.excluded_generation = nav.excluded_generation.wrapping_add(1);
+        assert!(nav.is_excluded("p2"));
+        assert!(nav.resolve_target(&sk, Some((0.0, 0.0)), None).is_none());
+
+        nav.clear_exclusions_for_ids(&["p2".to_owned()]);
+        assert!(!nav.is_excluded("p2"));
+        assert_eq!(
+            nav.resolve_target(&sk, Some((0.0, 0.0)), None)
+                .map(|p| p.id),
+            Some("p2".to_owned())
+        );
+
+        // 4. proximity_takeover switches cleanly to very close ahead pin.
+        let far = make_pin("far", "Far Target", 0.0, 120.0);
+        let near = make_pin("near", "Very Close", 0.0, 8.0);
+        let mut takeover_nav = NavigationController::with_pins(vec![far.clone(), near]);
+        let chosen = takeover_nav.proximity_takeover(&sk, far, (0.0, 0.0), Some(90.0));
+        assert_eq!(chosen.id, "near");
     }
 }

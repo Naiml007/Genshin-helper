@@ -8,22 +8,23 @@
 //! 4. `GET/POST /cross_map_import_history` managing atomic 1-click Undo Rollback snapshots.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::hoyo_pts_stream::StreamedHoyoPoints;
 use gh_core::atomic_io::{
-    create_dir_all_no_reparse, is_reparse_or_symlink, open_file_no_follow_read,
-    read_to_string_no_follow_bounded, write_bytes_atomic,
+    create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
+    open_file_no_follow_read, read_to_string_no_follow_bounded, write_bytes_atomic,
 };
 use gh_core::cross_map_import::{
     AppsampleMarkerLite, HoyolabPointLite, KongyingMarkerLite, MapImportPlan, PERMANENT_MAP_IDS,
     classify_kongying_item_name, kongying_area_code_to_hoyolab_map_id,
     match_appsample_map_to_hoyolab, match_appsample_map_to_kongying, match_hoyolab_map_to_appsample,
     match_hoyolab_map_to_kongying, match_kongying_map_to_appsample, match_kongying_map_to_hoyolab,
-    parse_appsample_markers_v5, parse_hoyolab_points_lite,
+    parse_appsample_markers_v5, parse_hoyolab_points_lite, puzzle_chest_label_ids_from_tree,
 };
 use gh_core::{CoreError, CoreResult};
 use reqwest::{Client, Url, redirect};
@@ -184,6 +185,60 @@ fn file_is_fresh(path: &Path, ttl_secs: u64) -> bool {
 // HoYoLAB Public Static Point/Tree Cache
 // ---------------------------------------------------------------------------
 
+fn read_cached_hoyo_points_stream(path: &Path) -> Option<StreamedHoyoPoints> {
+    ensure_no_reparse_in_path(path).ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_HOYOLAB_POINTS_BYTES as u64 {
+        return None;
+    }
+    let file = open_file_no_follow_read(path).ok()?;
+    serde_json::from_reader(BufReader::new(file.take(MAX_HOYOLAB_POINTS_BYTES as u64))).ok()
+}
+
+fn streamed_to_hoyolab_points_lite(
+    parsed: StreamedHoyoPoints,
+    label_tree_envelope: Option<&Value>,
+) -> CoreResult<Vec<HoyolabPointLite>> {
+    let mut label_names: HashMap<i64, String> = HashMap::with_capacity(parsed.label_list.len());
+    for lbl in parsed.label_list {
+        if let Some(id) = lbl.id {
+            let name = lbl.name.unwrap_or_default().replace('\u{00a0}', " ");
+            label_names.insert(id, name);
+        }
+    }
+    let puzzle_lids = puzzle_chest_label_ids_from_tree(label_tree_envelope);
+    let raw_points = parsed.point_list.ok_or_else(|| {
+        CoreError::InvalidData("Missing point_list array in HoYoLAB payload".into())
+    })?;
+    let mut out = Vec::with_capacity(raw_points.len());
+    for pt in raw_points {
+        let Some(id) = pt.id else { continue };
+        let Some(label_id) = pt.label_id else { continue };
+        let Some(x_pos) = pt.x_pos else { continue };
+        let Some(y_pos) = pt.y_pos else { continue };
+        let (group_id, floor_id) = match pt.point_group {
+            Some(pg) => (pg.group_id.or(pg.id), pg.floor_id),
+            None => (None, pt.floor_id),
+        };
+        let label_name = label_names.get(&label_id).cloned().unwrap_or_default();
+        let is_puzzle_chest = puzzle_lids.contains(&label_id);
+        out.push(HoyolabPointLite {
+            id,
+            label_id,
+            x_pos,
+            y_pos,
+            group_id,
+            floor_id,
+            label_name,
+            is_puzzle_chest,
+        });
+    }
+    Ok(out)
+}
+
 async fn fetch_hoyolab_map_points_cached(
     client: &Client,
     cache_dir: &Path,
@@ -192,10 +247,18 @@ async fn fetch_hoyolab_map_points_cached(
     let pt_cache = cache_dir.join(format!("crossmap_hoyo_pts_map{map_id}_v1.json"));
     let tree_cache = cache_dir.join(format!("crossmap_hoyo_tree_map{map_id}_v1.json"));
 
-    let pt_val: Value = if file_is_fresh(&pt_cache, HOYOLAB_CACHE_TTL_SECS)
-        && let Some(v) = read_cached_json_bounded(&pt_cache)
-    {
-        v
+    let cached_pt: Option<StreamedHoyoPoints> = if file_is_fresh(&pt_cache, HOYOLAB_CACHE_TTL_SECS) {
+        let p = pt_cache.clone();
+        tokio::task::spawn_blocking(move || read_cached_hoyo_points_stream(&p))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let streamed_pts: StreamedHoyoPoints = if let Some(parsed) = cached_pt {
+        parsed
     } else {
         let url = format!(
             "{HOYOLAB_STATIC_BASE}/v2/map/point/list?map_id={map_id}&app_sn=ys_obc&lang=en-us"
@@ -212,15 +275,23 @@ async fn fetch_hoyolab_map_points_cached(
             &format!("HoYoLAB point/list map={map_id}"),
         )
         .await?;
-        let v: Value = serde_json::from_slice(&bytes)?;
+        let parsed: StreamedHoyoPoints = serde_json::from_slice(&bytes)?;
         let _ = create_dir_all_no_reparse(cache_dir);
         let _ = write_bytes_atomic(&pt_cache, &bytes);
-        v
+        parsed
     };
 
-    let tree_val: Option<Value> = if file_is_fresh(&tree_cache, HOYOLAB_CACHE_TTL_SECS)
-        && let Some(v) = read_cached_json_bounded(&tree_cache)
-    {
+    let cached_tree: Option<Value> = if file_is_fresh(&tree_cache, HOYOLAB_CACHE_TTL_SECS) {
+        let p = tree_cache.clone();
+        tokio::task::spawn_blocking(move || read_cached_json_bounded(&p))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let tree_val: Option<Value> = if let Some(v) = cached_tree {
         Some(v)
     } else {
         let url = format!(
@@ -253,7 +324,7 @@ async fn fetch_hoyolab_map_points_cached(
         }
     };
 
-    parse_hoyolab_points_lite(&pt_val, tree_val.as_ref())
+    streamed_to_hoyolab_points_lite(streamed_pts, tree_val.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -793,11 +864,18 @@ async fn load_or_fetch_kongying_map_catalog(
         }
     }
 
+#[derive(Serialize)]
+struct KongyingMapCatalogCacheRef<'a> {
+    fetched_at: u64,
+    map_id: i64,
+    markers: &'a [KongyingMarkerLite],
+}
+
     let markers: Vec<KongyingMarkerLite> = markers_by_id.into_values().collect();
-    let cache = KongyingMapCatalogCache {
+    let cache = KongyingMapCatalogCacheRef {
         fetched_at: now_unix_secs(),
         map_id,
-        markers: markers.clone(),
+        markers: &markers,
     };
     let _ = create_dir_all_no_reparse(cache_dir);
     if let Ok(bytes) = serde_json::to_vec(&cache) {
@@ -928,8 +1006,8 @@ fn extract_kongying_ids(req: &Map<String, Value>) -> Vec<i64> {
         }
     }
     if let Some(payload) = req.get("kongying_payload").or_else(|| req.get("payload")) {
-        if let Some(arr) = payload.as_array() {
-            return parse_i64_array_loose(&Value::Array(arr.clone()));
+        if payload.is_array() {
+            return parse_i64_array_loose(payload);
         }
         if let Some(obj) = payload.as_object() {
             if let Some(v) = obj.get("Data_KYJG") {

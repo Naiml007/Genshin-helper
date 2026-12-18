@@ -500,6 +500,102 @@ impl NpzArchive {
         NpyArray::from_npy_reader_with_max_bytes(&mut entry, max_bytes)
     }
 
+    pub fn read_many_from_file(path: &Path, keys: &[&str]) -> CoreResult<Vec<NpyArray>> {
+        let file = atomic_io::open_file_no_follow_read(path)?;
+        let mut archive = ZipArchive::new(BufReader::new(file))?;
+        if archive.len() > MAX_NPZ_ENTRIES {
+            return Err(CoreError::InvalidData(format!(
+                "NPZ archive entry count {} exceeds limit ({MAX_NPZ_ENTRIES})",
+                archive.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        let mut total_bytes: usize = 0;
+        for &key in keys {
+            let clean = key.strip_suffix(".npy").unwrap_or(key);
+            let entry_name = format!("{clean}.npy");
+            let mut entry = match archive.by_name(&entry_name) {
+                Ok(f) => f,
+                Err(zip::result::ZipError::FileNotFound) => {
+                    return Err(CoreError::NotFound(format!(
+                        "NPZ entry '{entry_name}' not found in {}",
+                        path.display()
+                    )));
+                }
+                Err(e) => return Err(CoreError::Zip(e)),
+            };
+            let remaining = MAX_NPZ_TOTAL_BYTES.saturating_sub(total_bytes);
+            let max_entry_bytes = MAX_NPY_ARRAY_BYTES.min(remaining);
+            if entry.size() > max_entry_bytes.saturating_add(MAX_NPY_HEADER_BYTES + 64) as u64 {
+                return Err(CoreError::InvalidData(format!(
+                    "NPZ entry '{entry_name}' declared size ({}) exceeds archive budget",
+                    entry.size()
+                )));
+            }
+            let arr = NpyArray::from_npy_reader_with_max_bytes(&mut entry, max_entry_bytes)?;
+            let payload_bytes = arr.elem_count().saturating_mul(arr.dtype().item_size());
+            total_bytes = total_bytes
+                .checked_add(payload_bytes)
+                .filter(|&sum| sum <= MAX_NPZ_TOTAL_BYTES)
+                .ok_or_else(|| {
+                    CoreError::InvalidData(format!(
+                        "NPZ cumulative payload exceeds limit ({MAX_NPZ_TOTAL_BYTES} bytes)"
+                    ))
+                })?;
+            out.push(arr);
+        }
+        Ok(out)
+    }
+
+    pub fn for_each_in_file<F>(path: &Path, mut f: F) -> CoreResult<()>
+    where
+        F: FnMut(&str, NpyArray) -> CoreResult<()>,
+    {
+        let file = atomic_io::open_file_no_follow_read(path)?;
+        let mut archive = ZipArchive::new(BufReader::new(file))?;
+        if archive.len() > MAX_NPZ_ENTRIES {
+            return Err(CoreError::InvalidData(format!(
+                "NPZ archive entry count {} exceeds limit ({MAX_NPZ_ENTRIES})",
+                archive.len()
+            )));
+        }
+        let mut total_bytes: usize = 0;
+        for idx in 0..archive.len() {
+            let (key_owned, arr) = {
+                let mut entry = archive.by_index(idx)?;
+                let name = entry.name()?.into_owned();
+                if entry.is_dir() {
+                    continue;
+                }
+                let key = name.strip_suffix(".npy").ok_or_else(|| {
+                    CoreError::InvalidData(format!("NPZ entry '{name}' does not end with .npy"))
+                })?;
+                let remaining = MAX_NPZ_TOTAL_BYTES.saturating_sub(total_bytes);
+                let max_entry_bytes = MAX_NPY_ARRAY_BYTES.min(remaining);
+                if entry.size() > max_entry_bytes.saturating_add(MAX_NPY_HEADER_BYTES + 64) as u64 {
+                    return Err(CoreError::InvalidData(format!(
+                        "NPZ entry '{name}' declared size ({}) exceeds archive budget",
+                        entry.size()
+                    )));
+                }
+                let key_owned = key.to_owned();
+                let arr = NpyArray::from_npy_reader_with_max_bytes(&mut entry, max_entry_bytes)?;
+                let payload_bytes = arr.elem_count().saturating_mul(arr.dtype().item_size());
+                total_bytes = total_bytes
+                    .checked_add(payload_bytes)
+                    .filter(|&sum| sum <= MAX_NPZ_TOTAL_BYTES)
+                    .ok_or_else(|| {
+                        CoreError::InvalidData(format!(
+                            "NPZ cumulative payload exceeds limit ({MAX_NPZ_TOTAL_BYTES} bytes)"
+                        ))
+                    })?;
+                (key_owned, arr)
+            };
+            f(&key_owned, arr)?;
+        }
+        Ok(())
+    }
+
     pub fn list_keys_from_file(path: &Path) -> CoreResult<Vec<String>> {
         let file = atomic_io::open_file_no_follow_read(path)?;
         let archive = ZipArchive::new(BufReader::new(file))?;
@@ -1006,6 +1102,29 @@ mod tests {
         let expected: Vec<String> = full.keys().map(str::to_owned).collect();
         assert_eq!(listed, expected);
         assert_eq!(listed, vec!["alpha", "map_2_gray", "zeta"]);
+
+        let many = NpzArchive::read_many_from_file(&tmp, &["zeta", "alpha", "map_2_gray"])
+            .expect("read_many_from_file");
+        assert_eq!(many.len(), 3);
+        assert_eq!(many[0].as_u8().unwrap(), &[1, 2]);
+        assert_eq!(many[1].to_scalar_i32().unwrap(), 42);
+        assert_eq!(many[2].as_u8().unwrap(), &[7]);
+
+        let err = NpzArchive::read_many_from_file(&tmp, &["zeta", "missing"])
+            .expect_err("missing key must fail");
+        assert!(matches!(err, CoreError::NotFound(_)));
+
+        let mut streamed = BTreeMap::new();
+        NpzArchive::for_each_in_file(&tmp, |k, arr| {
+            streamed.insert(k.to_owned(), (arr.dtype(), arr.shape().to_vec()));
+            Ok(())
+        })
+        .expect("for_each_in_file");
+        assert_eq!(streamed.len(), full.len());
+        for k in full.keys() {
+            let orig = full.get(k).unwrap();
+            assert_eq!(streamed[k], (orig.dtype(), orig.shape().to_vec()));
+        }
 
         let _ = std::fs::remove_file(&tmp);
     }

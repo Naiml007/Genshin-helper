@@ -44,6 +44,7 @@ pub const BADGE_STEP_DEG: i32 = 4;
 pub const BADGE_COUNT: i32 = 90;
 pub const MAX_BADGE_CACHE_BYTES: usize = 480 * 1024; // 491_520 bytes (< 0.5 MB)
 pub const MAX_CARD_CACHE_ENTRIES: usize = 32;
+pub const MAX_CARD_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_THUMB_CACHE_ENTRIES: usize = 30;
 pub const MAX_GUIDE_CACHE_ENTRIES: usize = 6;
 pub const MAX_GUIDE_ANIM_BYTES: usize = 16 * 1024 * 1024;
@@ -69,6 +70,7 @@ pub const WM_APP_EDIT: u32 = WM_APP + 0x14; // 0x8014
 pub const TIMER_RENDER: usize = 101;
 pub const TIMER_GUIDE_ANIM: usize = 103;
 pub const RENDER_TICK_MS: u32 = 33;
+const IDLE_HOVER_TICK_MS: u32 = 125;
 pub const EDIT_TIMEOUT_S: f64 = 120.0;
 pub const HOVER_FADE_FULL_ALPHA: u8 = 255;
 pub const HOVER_FADE_MIN_ALPHA: u8 = 78;
@@ -578,6 +580,13 @@ impl SpringAngleSmoother {
         self.value = Some(cur + self.velocity * dt);
         self.value()
     }
+
+    pub fn is_settled(&self) -> bool {
+        match (self.goal, self.value()) {
+            (Some(g), Some(v)) => wrap_deg_signed(g - v).abs() < 0.05 && self.velocity.abs() < 0.5,
+            _ => true,
+        }
+    }
 }
 
 /// Frame-rate independent exponential smoother for distances (meters).
@@ -585,6 +594,7 @@ impl SpringAngleSmoother {
 pub struct ScalarSmoother {
     tau_s: f64,
     value: Option<f64>,
+    last_target: Option<f64>,
     last_ts_s: Option<f64>,
     origin: Instant,
 }
@@ -605,6 +615,7 @@ impl ScalarSmoother {
         Self {
             tau_s: tau,
             value: None,
+            last_target: None,
             last_ts_s: None,
             origin: Instant::now(),
         }
@@ -616,7 +627,15 @@ impl ScalarSmoother {
 
     pub fn reset(&mut self) {
         self.value = None;
+        self.last_target = None;
         self.last_ts_s = None;
+    }
+
+    pub fn is_settled(&self) -> bool {
+        match (self.last_target, self.value) {
+            (Some(t), Some(v)) => (t - v).abs() < 0.05,
+            _ => true,
+        }
     }
 
     pub fn update(&mut self, target: Option<f64>) -> Option<f64> {
@@ -626,11 +645,13 @@ impl ScalarSmoother {
 
     pub fn update_at(&mut self, target: Option<f64>, now_s: f64) -> Option<f64> {
         let Some(t) = target.filter(|v| v.is_finite()) else {
+            self.last_target = None;
             return self.value;
         };
         if !now_s.is_finite() {
             return self.value;
         }
+        self.last_target = Some(t);
         match (self.value, self.last_ts_s) {
             (Some(cur), Some(prev)) if (t - cur).abs() <= 60.0 => {
                 let dt = (now_s - prev).clamp(0.0, 0.5);
@@ -2356,6 +2377,8 @@ pub struct NavHudRenderer {
     badge_cache: ByteBoundedBadgeLru,
     radar_cache: LruMap<RadarKey, Arc<Pixmap>>,
     card_cache: LruMap<CardKey, CachedCard>,
+    card_cache_bytes: usize,
+    guide_resized_cache: LruMap<(u64, u32, u32), Arc<Pixmap>>,
     image_cache: Arc<Mutex<NavHudImageCache>>,
     anim_player: Option<StreamingAnimPlayer>,
     label_resolver: Option<LabelResolver>,
@@ -2377,6 +2400,7 @@ impl NavHudRenderer {
     pub const BADGE_COUNT: i32 = BADGE_COUNT;
     pub const MAX_BADGE_CACHE_BYTES: usize = MAX_BADGE_CACHE_BYTES;
     pub const MAX_CARD_CACHE_ENTRIES: usize = MAX_CARD_CACHE_ENTRIES;
+    pub const MAX_CARD_CACHE_BYTES: usize = MAX_CARD_CACHE_BYTES;
     pub const MAX_THUMB_CACHE_ENTRIES: usize = MAX_THUMB_CACHE_ENTRIES;
     pub const MAX_GUIDE_CACHE_ENTRIES: usize = MAX_GUIDE_CACHE_ENTRIES;
     pub const THUMB_SIZE: (u32, u32) = THUMB_SIZE;
@@ -2396,6 +2420,8 @@ impl NavHudRenderer {
             badge_cache: ByteBoundedBadgeLru::new(MAX_BADGE_CACHE_BYTES),
             radar_cache: LruMap::new(MAX_RADAR_CACHE_ENTRIES),
             card_cache: LruMap::new(MAX_CARD_CACHE_ENTRIES),
+            card_cache_bytes: 0,
+            guide_resized_cache: LruMap::new(MAX_GUIDE_CACHE_ENTRIES),
             image_cache,
             anim_player: None,
             label_resolver: None,
@@ -2420,10 +2446,32 @@ impl NavHudRenderer {
         self.label_resolver = resolver;
     }
 
+    fn insert_card_bounded(&mut self, key: CardKey, val: CachedCard) {
+        if let Some(old) = self.card_cache.remove(&key) {
+            self.card_cache_bytes = self.card_cache_bytes.saturating_sub(old.pixmap.data().len());
+        }
+        let add_bytes = val.pixmap.data().len();
+        while !self.card_cache.is_empty()
+            && (self.card_cache.len() >= self.card_cache.cap
+                || self.card_cache_bytes.saturating_add(add_bytes) > MAX_CARD_CACHE_BYTES)
+        {
+            if let Some((_, evicted)) = self.card_cache.evict_oldest_kv() {
+                self.card_cache_bytes =
+                    self.card_cache_bytes.saturating_sub(evicted.pixmap.data().len());
+            } else {
+                break;
+            }
+        }
+        self.card_cache_bytes = self.card_cache_bytes.saturating_add(add_bytes);
+        self.card_cache.insert(key, val);
+    }
+
     pub fn clear_caches(&mut self) {
         self.badge_cache.clear();
         self.radar_cache.clear();
         self.card_cache.clear();
+        self.card_cache_bytes = 0;
+        self.guide_resized_cache.clear();
         self.anim_player = None;
         self.image_cache
             .lock()
@@ -2960,6 +3008,7 @@ impl NavHudRenderer {
         guide_zoomed: bool,
         max_guide_w: Option<u32>,
         max_guide_h: Option<u32>,
+        guide_gen_id: Option<u64>,
     ) -> HudResult<CachedCard> {
         let s = scale.clamp(0.85, 1.8);
         let pal = palette.colors();
@@ -3100,7 +3149,7 @@ impl NavHudRenderer {
         let thumb_gap = (10.0 * s).round() as i32;
 
         let mut total_w = pill_w;
-        let mut guide_pixmap: Option<Pixmap> = None;
+        let mut guide_pixmap: Option<Arc<Pixmap>> = None;
         let mut guide_img_layout: Option<(i32, i32)> = None;
         let mut guide_lines: Vec<String> = Vec::new();
         let mut guide_footer = String::new();
@@ -3144,12 +3193,25 @@ impl NavHudRenderer {
                 let gh_u = gh.max(1) as u32;
                 guide_img_layout = Some((gw_u as i32, gh_u as i32));
                 if let Some(src_large) = media.as_static() {
-                    let resized = if gw_u == sw && gh_u == sh {
-                        src_large.clone()
+                    if let Some(cached) = guide_gen_id
+                        .and_then(|gid| self.guide_resized_cache.get(&(gid, gw_u, gh_u)))
+                    {
+                        guide_pixmap = Some(Arc::clone(cached));
                     } else {
-                        image::imageops::resize(src_large, gw_u, gh_u, FilterType::Lanczos3)
-                    };
-                    guide_pixmap = rgba_image_to_premultiplied_pixmap(&resized);
+                        let resized = if gw_u == sw && gh_u == sh {
+                            src_large.clone()
+                        } else {
+                            image::imageops::resize(src_large, gw_u, gh_u, FilterType::Lanczos3)
+                        };
+                        if let Some(pm) = rgba_image_to_premultiplied_pixmap(&resized) {
+                            let arc_pm = Arc::new(pm);
+                            if let Some(gid) = guide_gen_id {
+                                self.guide_resized_cache
+                                    .insert((gid, gw_u, gh_u), Arc::clone(&arc_pm));
+                            }
+                            guide_pixmap = Some(arc_pm);
+                        }
+                    }
                 }
             }
 
@@ -3416,7 +3478,7 @@ impl NavHudRenderer {
                 pixmap.draw_pixmap(
                     gx,
                     cur_y,
-                    gp.as_ref(),
+                    Pixmap::as_ref(gp),
                     &PixmapPaint::default(),
                     Transform::identity(),
                     None,
@@ -3818,6 +3880,7 @@ impl NavHudRenderer {
             max_guide_h: san_guide_h,
         };
 
+        let guide_gen_id = thumb_token.and_then(|(is_g, gid)| is_g.then_some(gid));
         let (base_card, badge_xy, badge_px, has_spot, guide_rect, card_hit) =
             if let Some(hit) = self.card_cache.get(&card_key) {
                 (
@@ -3848,6 +3911,7 @@ impl NavHudRenderer {
                     eff_guide_zoomed,
                     san_guide_w,
                     san_guide_h,
+                    guide_gen_id,
                 )?;
                 let res = (
                     Arc::clone(&built.pixmap),
@@ -3857,7 +3921,7 @@ impl NavHudRenderer {
                     built.guide_rect,
                     false,
                 );
-                self.card_cache.insert(card_key, built);
+                self.insert_card_bounded(card_key, built);
                 res
             };
 
@@ -4512,6 +4576,32 @@ impl NavHudOffscreen {
     }
 }
 
+struct CachedNavSnapshot {
+    want_visible: bool,
+    guidance: Option<NavGuidance>,
+    window_rect: Option<RectI32>,
+    work_area: Option<(i32, i32, i32, i32)>,
+    position_mode: PositionMode,
+    custom_pos: Option<[f64; 2]>,
+    gamepad_mode: bool,
+    lang: Option<String>,
+    hotkey_label: String,
+    guide_label: String,
+    layout_label: String,
+    hold_progress: f32,
+    spot_image: Option<Arc<Vec<u8>>>,
+    state_version: u64,
+    flash: Option<FlashState>,
+    guide_open: bool,
+    guide_zoomed: bool,
+    guide_zoom_mode: GuideZoomMode,
+    guide_status: String,
+    guide_suggestion: Option<(String, usize, usize)>,
+    guide_next_label: String,
+    edit_mode: bool,
+    auto_fade_enabled: bool,
+}
+
 struct NavHandler {
     shared: Arc<Mutex<NavHudShared>>,
     render_cv: Arc<Condvar>,
@@ -4521,7 +4611,9 @@ struct NavHandler {
     hover_fade: HoverFadeController,
     last_hud_screen_rect: Option<RectI32>,
     last_target_id: Option<String>,
-    render_timer_active: bool,
+    render_timer_interval_ms: u32,
+    cached_snap: Option<CachedNavSnapshot>,
+    cached_state_ver: u64,
     last_uploaded_sig: Option<UploadedSig>,
     applied_resolver_version: u64,
     anim_guide_gen: Option<u64>,
@@ -4543,20 +4635,42 @@ impl NavHandler {
         ok && point_in_rect(pt.x, pt.y, rect)
     }
 
-    fn update_hover_fade(
+    fn set_render_timer(&mut self, ctx: &LayeredWindowCtx<'_>, interval_ms: u32) {
+        if self.render_timer_interval_ms == interval_ms {
+            return;
+        }
+        if interval_ms == 0 {
+            ctx.kill_timer(TIMER_RENDER);
+        } else {
+            ctx.set_timer(TIMER_RENDER, interval_ms);
+        }
+        self.render_timer_interval_ms = interval_ms;
+    }
+
+    fn step_hover_fade(
         &mut self,
         ctx: &LayeredWindowCtx<'_>,
         suppressed: bool,
         allow_step: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         if suppressed || !self.hover_fade.is_enabled() {
-            return self.hover_fade.tick(false, true).is_some();
-        }
-        if !allow_step {
-            return false;
+            let changed = self.hover_fade.tick(false, true).is_some();
+            let anim = changed || self.hover_fade.current_alpha() != self.hover_fade.full_alpha();
+            return (changed, anim);
         }
         let hovered = ctx.is_visible() && self.cursor_over_hud();
-        self.hover_fade.tick(hovered, false).is_some()
+        let target = if hovered {
+            self.hover_fade.faded_alpha()
+        } else {
+            self.hover_fade.full_alpha()
+        };
+        let changed = if allow_step {
+            self.hover_fade.tick(hovered, false).is_some()
+        } else {
+            false
+        };
+        let anim = changed || self.hover_fade.current_alpha() != target;
+        (changed, anim)
     }
 
     fn stop_guide_anim(&mut self, ctx: &LayeredWindowCtx<'_>) {
@@ -4655,33 +4769,7 @@ impl NavHandler {
         let now = Instant::now();
         let now_s = self.origin.elapsed().as_secs_f64();
 
-        let (
-            want_visible,
-            guidance_opt,
-            win_rect,
-            work_area,
-            pos_mode,
-            custom_pos,
-            gp_mode,
-            lang,
-            hotkey_label,
-            guide_label,
-            layout_label,
-            hold_progress,
-            spot_image,
-            mut state_ver,
-            flash,
-            guide_open,
-            mut guide_zoomed,
-            guide_zoom_mode,
-            guide_status,
-            guide_suggestion_raw,
-            guide_next_label,
-            edit_mode,
-            auto_fade_enabled,
-            force_inv,
-            resolver_update,
-        ) = {
+        let (force_inv, resolver_update, refreshed) = {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             if let Some(fl) = &g.flash
                 && now >= fl.expires_at
@@ -4700,47 +4788,71 @@ impl NavHandler {
             } else {
                 None
             };
-            (
-                g.want_visible,
-                g.guidance.clone(),
-                g.window_rect,
-                g.work_area,
-                g.position_mode,
-                g.custom_pos,
-                g.gamepad_mode,
-                g.lang.clone(),
-                g.hotkey_label.clone(),
-                g.guide_hotkey_label.clone(),
-                g.layout_hotkey_label.clone(),
-                g.hold_progress,
-                g.spot_image.clone(),
-                g.state_version,
-                g.flash.clone(),
-                g.guide_open,
-                g.guide_zoomed,
-                g.guide_zoom_mode,
-                g.guide_status.clone(),
-                g.guide_suggestion.clone(),
-                g.guide_next_hotkey_label.clone(),
-                g.edit_mode,
-                g.auto_fade_enabled,
-                force_inv,
-                res_upd,
-            )
+            let need_snap = self.cached_snap.is_none() || g.state_version != self.cached_state_ver;
+            let refreshed = if need_snap {
+                Some(CachedNavSnapshot {
+                    want_visible: g.want_visible,
+                    guidance: g.guidance.clone(),
+                    window_rect: g.window_rect,
+                    work_area: g.work_area,
+                    position_mode: g.position_mode,
+                    custom_pos: g.custom_pos,
+                    gamepad_mode: g.gamepad_mode,
+                    lang: g.lang.clone(),
+                    hotkey_label: g.hotkey_label.clone(),
+                    guide_label: g.guide_hotkey_label.clone(),
+                    layout_label: g.layout_hotkey_label.clone(),
+                    hold_progress: g.hold_progress,
+                    spot_image: g.spot_image.clone(),
+                    state_version: g.state_version,
+                    flash: g.flash.clone(),
+                    guide_open: g.guide_open,
+                    guide_zoomed: g.guide_zoomed,
+                    guide_zoom_mode: g.guide_zoom_mode,
+                    guide_status: g.guide_status.clone(),
+                    guide_suggestion: g.guide_suggestion.clone(),
+                    guide_next_label: g.guide_next_hotkey_label.clone(),
+                    edit_mode: g.edit_mode,
+                    auto_fade_enabled: g.auto_fade_enabled,
+                })
+            } else {
+                None
+            };
+            (force_inv, res_upd, refreshed)
         };
-
-        self.hover_fade.set_enabled(auto_fade_enabled);
 
         if let Some((res, ver)) = resolver_update {
             self.renderer.set_label_resolver(res);
             self.applied_resolver_version = ver;
         }
-
-        if ctx.is_edit_mode() != edit_mode {
-            ctx.set_edit_mode(edit_mode);
+        if let Some(next_snap) = refreshed {
+            self.cached_state_ver = next_snap.state_version;
+            self.cached_snap = Some(next_snap);
         }
 
-        if !edit_mode && (!want_visible || guidance_opt.is_none()) {
+        let mut snap = self.cached_snap.take().expect("cached_snap initialized");
+        self.render_tick_with_snap(ctx, force, from_render_timer, force_inv, &mut snap, now, now_s);
+        self.cached_snap = Some(snap);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_tick_with_snap(
+        &mut self,
+        ctx: &mut LayeredWindowCtx<'_>,
+        force: bool,
+        from_render_timer: bool,
+        force_inv: bool,
+        snap: &mut CachedNavSnapshot,
+        now: Instant,
+        now_s: f64,
+    ) {
+        self.hover_fade.set_enabled(snap.auto_fade_enabled);
+
+        if ctx.is_edit_mode() != snap.edit_mode {
+            ctx.set_edit_mode(snap.edit_mode);
+        }
+
+        if !snap.edit_mode && (!snap.want_visible || snap.guidance.is_none()) {
             if ctx.is_visible() {
                 ctx.hide();
                 self.last_uploaded_sig = None;
@@ -4748,41 +4860,39 @@ impl NavHandler {
             self.hover_fade.reset();
             self.last_hud_screen_rect = None;
             self.stop_guide_anim(ctx);
-            if self.render_timer_active {
-                ctx.kill_timer(TIMER_RENDER);
-                self.render_timer_active = false;
-            }
+            self.set_render_timer(ctx, 0);
             return;
         }
 
-        let guidance = match guidance_opt {
-            Some(g) if want_visible || !edit_mode => g,
-            _ => NavGuidance::default(),
+        let fallback_guidance;
+        let guidance: &NavGuidance = match snap.guidance.as_ref() {
+            Some(g) if snap.want_visible || !snap.edit_mode => g,
+            _ => {
+                fallback_guidance = NavGuidance::default();
+                &fallback_guidance
+            }
         };
 
-        if !self.render_timer_active {
-            ctx.set_timer(TIMER_RENDER, RENDER_TICK_MS);
-            self.render_timer_active = true;
-        }
-
-        let target_id = guidance.target.as_ref().map(|t| t.id.clone());
-        if target_id != self.last_target_id {
+        let target_changed = guidance.target.as_ref().map(|t| t.id.as_str())
+            != self.last_target_id.as_deref();
+        if target_changed {
             self.distance_smoother.reset();
-            self.last_target_id = target_id;
+            self.last_target_id = guidance.target.as_ref().map(|t| t.id.clone());
             self.stop_guide_anim(ctx);
-            if guide_zoomed {
+            if snap.guide_zoomed {
                 let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
                 g.guide_zoomed = false;
                 g.state_version += 1;
-                state_ver = g.state_version;
-                guide_zoomed = false;
+                snap.state_version = g.state_version;
+                snap.guide_zoomed = false;
+                self.cached_state_ver = g.state_version;
             }
         }
 
         let (smoothed_dist, smoothed_delta) = smooth_hud_motion(
             &mut self.smoother,
             &mut self.distance_smoother,
-            &guidance,
+            guidance,
             now_s,
         );
 
@@ -4799,41 +4909,59 @@ impl NavHandler {
         };
 
         let (scale, max_guide_w, max_guide_h) =
-            hud_scale_and_guide_limits(win_rect, WindowFinder::get_screen_dimensions());
+            hud_scale_and_guide_limits(snap.window_rect, WindowFinder::get_screen_dimensions());
 
-        let guide_frame_index = self.sync_guide_anim(ctx, now, guide_open, &guidance);
+        let guide_frame_index = self.sync_guide_anim(ctx, now, snap.guide_open, guidance);
 
         let sig = UploadedSig {
-            state_version: state_ver,
+            state_version: snap.state_version,
             visual_key,
             dist_round: smoothed_dist.map(|d| d.round() as i32),
-            win_rect,
-            work_area,
-            pos_mode,
-            custom_pos,
-            gamepad_mode: gp_mode,
+            win_rect: snap.window_rect,
+            work_area: snap.work_area,
+            pos_mode: snap.position_mode,
+            custom_pos: snap.custom_pos,
+            gamepad_mode: snap.gamepad_mode,
             dragging: ctx.is_dragging(),
-            guide_open,
-            guide_zoomed,
-            guide_zoom_mode,
+            guide_open: snap.guide_open,
+            guide_zoomed: snap.guide_zoomed,
+            guide_zoom_mode: snap.guide_zoom_mode,
             guide_frame_index,
         };
 
-        let fade_suppressed = edit_mode || guide_open || ctx.is_dragging();
+        let fade_suppressed = snap.edit_mode || snap.guide_open || ctx.is_dragging();
+        let (hover_changed, hover_animating) =
+            self.step_hover_fade(ctx, fade_suppressed, from_render_timer);
+        let smoothers_settled = self.smoother.is_settled()
+            && (guidance.distance_opt_m().is_none() || self.distance_smoother.is_settled());
+        let desired_timer_ms = if smoothers_settled
+            && snap.flash.is_none()
+            && !snap.edit_mode
+            && !hover_animating
+        {
+            if snap.auto_fade_enabled && !fade_suppressed {
+                IDLE_HOVER_TICK_MS
+            } else {
+                0
+            }
+        } else {
+            RENDER_TICK_MS
+        };
 
         if !force && !force_inv && ctx.is_visible() && self.last_uploaded_sig.as_ref() == Some(&sig)
         {
-            if self.update_hover_fade(ctx, fade_suppressed, from_render_timer) {
+            if hover_changed {
                 let _ = ctx.present_alpha(self.hover_fade.current_alpha());
             }
+            self.set_render_timer(ctx, desired_timer_ms);
             return;
         }
 
-        let edit_hint = if edit_mode {
+        let edit_hint = if snap.edit_mode {
             t_lang(
                 "hud.edit.hint",
-                lang.as_deref(),
-                &[("hotkey", layout_label.as_str())],
+                snap.lang.as_deref(),
+                &[("hotkey", snap.layout_label.as_str())],
             )
         } else {
             String::new()
@@ -4841,44 +4969,44 @@ impl NavHandler {
 
         let opts = NavRenderOptions {
             delta_deg: smoothed_delta,
-            lang: lang.as_deref(),
+            lang: snap.lang.as_deref(),
             scale,
-            hotkey_label: &hotkey_label,
-            hold_progress,
-            spot_image: spot_image.as_deref().map(|v| v.as_slice()),
+            hotkey_label: &snap.hotkey_label,
+            hold_progress: snap.hold_progress,
+            spot_image: snap.spot_image.as_deref().map(|v| v.as_slice()),
             distance_m: smoothed_dist,
-            guide_hotkey_label: &guide_label,
-            guide_open,
-            guide_zoomed,
-            guide_zoom_mode,
+            guide_hotkey_label: &snap.guide_label,
+            guide_open: snap.guide_open,
+            guide_zoomed: snap.guide_zoomed,
+            guide_zoom_mode: snap.guide_zoom_mode,
             max_guide_w: Some(max_guide_w),
             max_guide_h: Some(max_guide_h),
-            guide_status: &guide_status,
+            guide_status: &snap.guide_status,
             guide_frame_index,
-            guide_suggestion: guide_suggestion_for_target(guide_suggestion_raw.as_ref(), &guidance),
-            guide_next_hotkey_label: &guide_next_label,
-            flash_text: flash.as_ref().map(|f| f.text.as_str()).unwrap_or(""),
-            flash_kind: flash.as_ref().map(|f| f.kind).unwrap_or(HudPalette::Info),
-            edit_mode,
+            guide_suggestion: guide_suggestion_for_target(snap.guide_suggestion.as_ref(), guidance),
+            guide_next_hotkey_label: &snap.guide_next_label,
+            flash_text: snap.flash.as_ref().map(|f| f.text.as_str()).unwrap_or(""),
+            flash_kind: snap.flash.as_ref().map(|f| f.kind).unwrap_or(HudPalette::Info),
+            edit_mode: snap.edit_mode,
             edit_hint: &edit_hint,
         };
 
         let Ok((w, h)) = self
             .renderer
-            .render_into(&guidance, &opts, &mut self.frame_pm_rgba)
+            .render_into(guidance, &opts, &mut self.frame_pm_rgba)
         else {
+            self.set_render_timer(ctx, desired_timer_ms);
             return;
         };
         let (x, y) = compute_hud_position(
             w as i32,
             h as i32,
-            win_rect,
-            pos_mode,
-            gp_mode,
-            work_area,
-            custom_pos,
+            snap.window_rect,
+            snap.position_mode,
+            snap.gamepad_mode,
+            snap.work_area,
+            snap.custom_pos,
         );
-        let _ = self.update_hover_fade(ctx, fade_suppressed, from_render_timer);
         let global_alpha = self.hover_fade.current_alpha();
         if ctx
             .present_premultiplied_rgba(
@@ -4911,6 +5039,7 @@ impl NavHandler {
             drop(g);
             self.render_cv.notify_all();
         }
+        self.set_render_timer(ctx, desired_timer_ms);
     }
 }
 
@@ -4950,10 +5079,7 @@ impl LayeredHandler for NavHandler {
                     self.render_cv.notify_all();
                     return Some(0);
                 }
-                if self.render_timer_active {
-                    ctx.kill_timer(TIMER_RENDER);
-                    self.render_timer_active = false;
-                }
+                self.set_render_timer(ctx, 0);
                 self.stop_guide_anim(ctx);
                 if ctx.is_visible() {
                     ctx.hide();
@@ -4961,6 +5087,7 @@ impl LayeredHandler for NavHandler {
                 self.hover_fade.reset();
                 self.last_hud_screen_rect = None;
                 self.last_uploaded_sig = None;
+                self.cached_snap = None;
                 let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
                 g.hide_ack_seq = g.hide_ack_seq.wrapping_add(1);
                 g.render_seq = g.render_seq.wrapping_add(1);
@@ -4969,10 +5096,7 @@ impl LayeredHandler for NavHandler {
                 Some(0)
             }
             WM_APP_CLOSE => {
-                if self.render_timer_active {
-                    ctx.kill_timer(TIMER_RENDER);
-                    self.render_timer_active = false;
-                }
+                self.set_render_timer(ctx, 0);
                 self.stop_guide_anim(ctx);
                 // SAFETY: Valid HWND on owning UI thread; post asynchronously so `layered_wnd_proc`
                 // finishes releasing `&mut self` / `&mut WindowState` before `DestroyWindow` runs.
@@ -5027,10 +5151,8 @@ impl LayeredHandler for NavHandler {
     }
 
     fn on_destroy(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
-        if self.render_timer_active {
-            ctx.kill_timer(TIMER_RENDER);
-            self.render_timer_active = false;
-        }
+        self.set_render_timer(ctx, 0);
+        self.cached_snap = None;
         self.stop_guide_anim(ctx);
     }
 }
@@ -5139,6 +5261,7 @@ impl NavMiniHud {
         {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             g.auto_fade_enabled = enabled;
+            g.state_version += 1;
         }
         let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
     }
@@ -5171,7 +5294,9 @@ impl NavMiniHud {
             hover_fade: HoverFadeController::default(),
             last_hud_screen_rect: None,
             last_target_id: None,
-            render_timer_active: false,
+            render_timer_interval_ms: 0,
+            cached_snap: None,
+            cached_state_ver: u64::MAX,
             last_uploaded_sig: None,
             applied_resolver_version: 0,
             anim_guide_gen: None,
@@ -5769,10 +5894,11 @@ impl NavMiniHud {
 
     pub fn set_window_rect(&self, window_rect: Option<RectI32>) {
         if let Some(wr) = window_rect {
-            self.shared
-                .lock()
-                .expect("nav hud shared lock poisoned")
-                .window_rect = Some(wr);
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if g.window_rect != Some(wr) {
+                g.window_rect = Some(wr);
+                g.state_version += 1;
+            }
         }
     }
 
@@ -5781,6 +5907,7 @@ impl NavMiniHud {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             g.want_visible = false;
             g.guide_zoomed = false;
+            g.state_version += 1;
         }
         self.host.post_message(WM_APP_HIDE, 0, 0)
     }
@@ -5791,6 +5918,7 @@ impl NavMiniHud {
             g.closed = true;
             g.want_visible = false;
             g.edit_mode = false;
+            g.state_version += 1;
         }
         self.host.close();
     }
@@ -8366,5 +8494,79 @@ mod tests {
 
         assert!(gif_bomb.len() < 1024);
         assert!(decode_guide_bundle(&gif_bomb).is_none());
+    }
+
+    #[test]
+    fn card_cache_enforces_byte_budget_and_reuses_resized_guide_pixmap() {
+        let mut r = NavHudRenderer::new();
+        let url = "https://example.invalid/guide_zoom_large.png";
+        let w = 960u32;
+        let h = 600u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, chunk) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            chunk[0] = ((i * 7) % 251) as u8;
+            chunk[1] = ((i * 13) % 241) as u8;
+            chunk[2] = ((i * 19) % 239) as u8;
+            chunk[3] = 255;
+        }
+        assert!(r.put_guide_image_rgba(url, w, h, &rgba));
+
+        let mut pin = NavPin::new("g_zoom_1", "Guide Zoom Pin", 0.0, 0.0);
+        pin.image_url = url.to_owned();
+        pin.description = "Zoomed guide".to_owned();
+
+        let opts = NavRenderOptions {
+            delta_deg: Some(0.0),
+            lang: Some("en"),
+            scale: 1.0,
+            guide_open: true,
+            guide_zoomed: true,
+            max_guide_w: Some(760),
+            max_guide_h: Some(520),
+            ..Default::default()
+        };
+
+        let mut g1 = NavigationController::with_pins(vec![pin.clone()]).compute_guidance(
+            0.0,
+            -25.0,
+            Some(0.0),
+            2,
+            None,
+            false,
+            "TRACKING",
+            "",
+        );
+        g1.distance_m = 25.0;
+        let _ = r.render(&g1, &opts).expect("render dist 25");
+        assert_eq!(r.guide_resized_cache.len(), 1);
+        let ptr_first = {
+            let entry = r.guide_resized_cache.map.values().next().unwrap();
+            Arc::as_ptr(&entry.0)
+        };
+
+        for d in 26..58 {
+            g1.distance_m = d as f64;
+            let _ = r.render(&g1, &opts).expect("render step");
+            assert!(
+                !r.last_meta().card_cache_hit,
+                "each meter change misses card_cache"
+            );
+            assert!(
+                r.card_cache_bytes <= MAX_CARD_CACHE_BYTES,
+                "card_cache_bytes={} exceeded {}",
+                r.card_cache_bytes,
+                MAX_CARD_CACHE_BYTES
+            );
+            assert_eq!(r.guide_resized_cache.len(), 1);
+            let ptr_cur = {
+                let entry = r.guide_resized_cache.map.values().next().unwrap();
+                Arc::as_ptr(&entry.0)
+            };
+            assert!(
+                std::ptr::eq(ptr_first, ptr_cur),
+                "resized guide Arc<Pixmap> must be reused across meter changes"
+            );
+        }
+        assert!(r.card_cache.len() < 32);
     }
 }

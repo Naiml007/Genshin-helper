@@ -777,12 +777,14 @@ impl MMapOverlayController {
     }
 
     pub fn hide(&self) {
-        {
+        let was_active = {
             let mut g = self.shared.lock().expect("mmap overlay lock poisoned");
+            let had = g.desired.is_some() || g.last_update.is_some();
             g.desired = None;
             g.last_update = None;
-        }
-        if self.host.is_thread_running() {
+            had
+        };
+        if was_active && self.host.is_thread_running() {
             let _ = self.host.post_message(WM_APP_MMAP_HIDE, 0, 0);
         }
     }

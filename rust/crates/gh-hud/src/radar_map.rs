@@ -29,7 +29,9 @@ use gh_core::config::{
 use gh_core::frame::RectI32;
 use gh_core::multimap::{FloorOverlayRecord, MultimapDb};
 use gh_core::ui_layout::compute_ui_layout;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -48,10 +50,12 @@ pub const WM_APP_RADAR_ASSET_READY: u32 = WM_APP + 44;
 
 pub const TIMER_ID_RADAR_ANIM: usize = 301;
 pub const TIMER_ID_RADAR_LEASE: usize = 302;
+pub const TIMER_ID_RADAR_PERSIST: usize = 303;
 
 pub const RADAR_ANIM_TICK_MS: u32 = 16;
 pub const RADAR_LEASE_MS: u64 = 400;
 const RADAR_LEASE_CHECK_MS: u32 = 140;
+const RADAR_PERSIST_DEBOUNCE_MS: u32 = 300;
 
 pub const RADAR_MIN_SIZE: (i32, i32) = (220, 200);
 pub const RADAR_MAX_SIZE: (i32, i32) = (960, 800);
@@ -82,6 +86,7 @@ const _: () = assert!(WM_APP_RADAR_EDIT != crate::layered::CAPTURE_AFFINITY_MSG)
 const _: () = assert!(WM_APP_RADAR_ASSET_READY != crate::layered::CAPTURE_AFFINITY_MSG);
 const _: () = assert!(TIMER_ID_RADAR_ANIM != crate::layered::TIMER_ID_WDA_REFRESH);
 const _: () = assert!(TIMER_ID_RADAR_LEASE != crate::layered::TIMER_ID_WDA_REFRESH);
+const _: () = assert!(TIMER_ID_RADAR_PERSIST != crate::layered::TIMER_ID_WDA_REFRESH);
 
 /// Compact pin entry parsed once from `/lan_pins` (zero JSON parsing on the 60 Hz render thread).
 #[derive(Debug, Clone, PartialEq)]
@@ -175,13 +180,29 @@ const PLACEHOLDER_MAP_ID: i32 = -1;
 #[derive(Debug, Clone)]
 enum RadarFrame {
     Hide,
-    Live(RadarScene),
+    Live(Arc<RadarScene>),
     /// Edit Mode without any scene: empty card plus a centre status line instead of the arrow.
-    Placeholder(RadarScene, String),
+    Placeholder(Arc<RadarScene>, String),
 }
 
-/// Picks the frame to draw. Outside Edit Mode only a fresh scene shows. In Edit Mode the Radar
-/// stays up whatever the tracker does: the last scene, stale or not, or else the placeholder card.
+/// Picks the frame to draw using `Arc::clone` instead of deep-cloning `RadarScene`.
+fn choose_radar_frame_arc(
+    scene: Option<&Arc<RadarScene>>,
+    scene_fresh: bool,
+    edit_mode: bool,
+    placeholder: Option<&RadarEditPlaceholder>,
+) -> RadarFrame {
+    match (scene, edit_mode) {
+        (Some(s), true) => RadarFrame::Live(Arc::clone(s)),
+        (Some(s), false) if scene_fresh => RadarFrame::Live(Arc::clone(s)),
+        (None, true) => placeholder.map_or(RadarFrame::Hide, |p| {
+            RadarFrame::Placeholder(Arc::new(placeholder_scene(p)), p.status.clone())
+        }),
+        _ => RadarFrame::Hide,
+    }
+}
+
+#[cfg(test)]
 fn choose_radar_frame(
     scene: Option<&RadarScene>,
     scene_fresh: bool,
@@ -189,10 +210,10 @@ fn choose_radar_frame(
     placeholder: Option<&RadarEditPlaceholder>,
 ) -> RadarFrame {
     match (scene, edit_mode) {
-        (Some(s), true) => RadarFrame::Live(s.clone()),
-        (Some(s), false) if scene_fresh => RadarFrame::Live(s.clone()),
+        (Some(s), true) => RadarFrame::Live(Arc::new(s.clone())),
+        (Some(s), false) if scene_fresh => RadarFrame::Live(Arc::new(s.clone())),
         (None, true) => placeholder.map_or(RadarFrame::Hide, |p| {
-            RadarFrame::Placeholder(placeholder_scene(p), p.status.clone())
+            RadarFrame::Placeholder(Arc::new(placeholder_scene(p)), p.status.clone())
         }),
         _ => RadarFrame::Hide,
     }
@@ -366,6 +387,22 @@ pub fn radar_overlaps_cv_zones(radar_rect: RectI32, game_rect: RectI32) -> bool 
     false
 }
 
+/// North-Up world-to-screen projection using precomputed `scale_px_per_world = 2f64.powf(zoom)`.
+#[inline]
+fn world_to_radar_px_scaled(
+    wx: f64,
+    wy: f64,
+    center_wx: f64,
+    center_wy: f64,
+    scale_px_per_world: f64,
+    cx: f32,
+    cy: f32,
+) -> (f32, f32) {
+    let sx = cx as f64 + (wx - center_wx) * scale_px_per_world;
+    let sy = cy as f64 + (wy - center_wy) * scale_px_per_world;
+    (sx as f32, sy as f32)
+}
+
 /// North-Up world-to-screen projection (exact match with HoYoLAB / LAN Companion).
 #[inline]
 pub fn world_to_radar_px(
@@ -377,10 +414,7 @@ pub fn world_to_radar_px(
     cx: f32,
     cy: f32,
 ) -> (f32, f32) {
-    let s = 2f64.powf(zoom);
-    let sx = cx as f64 + (wx - center_wx) * s;
-    let sy = cy as f64 + (wy - center_wy) * s;
-    (sx as f32, sy as f32)
+    world_to_radar_px_scaled(wx, wy, center_wx, center_wy, 2f64.powf(zoom), cx, cy)
 }
 
 /// Clips a 2D line segment `p0 -> p1` against `bounds = [left, top, right, bottom]`
@@ -436,13 +470,13 @@ fn soften_done_route_color(color: [u8; 4], alpha: u8) -> [u8; 4] {
     [blend(color[0], 210), blend(color[1], 220), blend(color[2], 232), alpha]
 }
 
-/// Transforms an underground `FloorOverlayRecord` onto Radar pixel space, returning
-/// `(dst_x, dst_y, dst_w, dst_h, reflect_y)`.
-pub fn underground_overlay_screen_box(
+/// Transforms an underground `FloorOverlayRecord` onto Radar pixel space using precomputed
+/// `scale_px_per_world = 2f64.powf(zoom)`, returning `(dst_x, dst_y, dst_w, dst_h, reflect_y)`.
+fn underground_overlay_screen_box_scaled(
     rec: &FloorOverlayRecord,
     center_wx: f64,
     center_wy: f64,
-    zoom: f64,
+    scale_px_per_world: f64,
     cx: f32,
     cy: f32,
 ) -> Option<(f32, f32, f32, f32, bool)> {
@@ -456,8 +490,10 @@ pub fn underground_overlay_screen_box(
     {
         return None;
     }
-    let (x0, y0) = world_to_radar_px(min_lng, min_lat, center_wx, center_wy, zoom, cx, cy);
-    let (x1, y1) = world_to_radar_px(max_lng, max_lat, center_wx, center_wy, zoom, cx, cy);
+    let (x0, y0) =
+        world_to_radar_px_scaled(min_lng, min_lat, center_wx, center_wy, scale_px_per_world, cx, cy);
+    let (x1, y1) =
+        world_to_radar_px_scaled(max_lng, max_lat, center_wx, center_wy, scale_px_per_world, cx, cy);
     let dx = x0.min(x1);
     let dy = y0.min(y1);
     let dw = (x1 - x0).abs();
@@ -466,6 +502,26 @@ pub fn underground_overlay_screen_box(
         return None;
     }
     Some((dx, dy, dw, dh, rec.overlay.reflect_y.unwrap_or(false)))
+}
+
+/// Transforms an underground `FloorOverlayRecord` onto Radar pixel space, returning
+/// `(dst_x, dst_y, dst_w, dst_h, reflect_y)`.
+pub fn underground_overlay_screen_box(
+    rec: &FloorOverlayRecord,
+    center_wx: f64,
+    center_wy: f64,
+    zoom: f64,
+    cx: f32,
+    cy: f32,
+) -> Option<(f32, f32, f32, f32, bool)> {
+    underground_overlay_screen_box_scaled(
+        rec,
+        center_wx,
+        center_wy,
+        2f64.powf(zoom),
+        cx,
+        cy,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -747,7 +803,7 @@ pub(crate) fn step_critically_damped_axis(
 // ---------------------------------------------------------------------------
 
 struct RadarShared {
-    scene: Option<RadarScene>,
+    scene: Option<Arc<RadarScene>>,
     last_scene_at: Option<Instant>,
     /// Counts `update` calls, so an off-screen renderer can tell a new scene from an old one on
     /// its own clock.
@@ -805,6 +861,73 @@ fn radar_window_config(screen_offset: (i32, i32)) -> LayeredWindowConfig {
     }
 }
 
+struct CachedMapMeta {
+    map_id: i32,
+    db: Arc<MultimapDb>,
+    floor_meta: HashMap<i32, (i32, usize)>,
+    floor_overlays: Vec<FloorOverlayRecord>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_render_signature(
+    w: u32,
+    h: u32,
+    scene: &RadarScene,
+    rx: f64,
+    ry: f64,
+    body_deg: f64,
+    cam_deg: f64,
+    zoom: f64,
+    edit_mode: bool,
+    status: Option<&str>,
+    cur_tile_gen: u64,
+    cur_icon_gen: u64,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    w.hash(&mut hasher);
+    h.hash(&mut hasher);
+    scene.game_rect.x.hash(&mut hasher);
+    scene.game_rect.y.hash(&mut hasher);
+    scene.game_rect.width.hash(&mut hasher);
+    scene.game_rect.height.hash(&mut hasher);
+    scene.map_id.hash(&mut hasher);
+    rx.to_bits().hash(&mut hasher);
+    ry.to_bits().hash(&mut hasher);
+    body_deg.to_bits().hash(&mut hasher);
+    cam_deg.to_bits().hash(&mut hasher);
+    zoom.to_bits().hash(&mut hasher);
+    edit_mode.hash(&mut hasher);
+    status.hash(&mut hasher);
+    cur_tile_gen.hash(&mut hasher);
+    cur_icon_gen.hash(&mut hasher);
+    scene.is_underground.hash(&mut hasher);
+    scene.group_id.hash(&mut hasher);
+    scene.floor_id.hash(&mut hasher);
+    scene.floor_short.hash(&mut hasher);
+    scene.edit_hint.hash(&mut hasher);
+    (Arc::as_ptr(&scene.pins) as usize, scene.pins.len()).hash(&mut hasher);
+    (Arc::as_ptr(&scene.excluded_ids) as usize, scene.excluded_ids.len()).hash(&mut hasher);
+    (Arc::as_ptr(&scene.route_legs) as usize, scene.route_legs.len()).hash(&mut hasher);
+    let hash_hint = |hash: &mut DefaultHasher, opt: Option<&RadarTargetHint>| {
+        if let Some(t) = opt {
+            true.hash(hash);
+            t.id.hash(hash);
+            t.lat.to_bits().hash(hash);
+            t.lng.to_bits().hash(hash);
+            t.is_locked.hash(hash);
+            t.is_underground.hash(hash);
+            t.floor_id.hash(hash);
+            t.is_route_stop.hash(hash);
+            t.accent.hash(hash);
+        } else {
+            false.hash(hash);
+        }
+    };
+    hash_hint(&mut hasher, scene.target.as_ref());
+    hash_hint(&mut hasher, scene.route_anchor.as_ref());
+    hasher.finish()
+}
+
 struct RadarUiState {
     shared: Arc<Mutex<RadarShared>>,
     assets: Arc<dyn RadarAssetSource>,
@@ -816,6 +939,11 @@ struct RadarUiState {
     pixmap: Option<Pixmap>,
     clip_mask: Option<Mask>,
     clip_mask_size: (u32, u32),
+    fallback_mask: Option<Mask>,
+    fallback_mask_size: (u32, u32),
+    cached_map_meta: Option<Arc<CachedMapMeta>>,
+    n_badge_cache: Option<(bool, Pixmap)>,
+    floor_pill_cache: Option<(String, Pixmap)>,
     // 60 Hz smoother state (C¹ critically-damped position spring + snappy rotation EMA)
     smooth_wx: Option<f64>,
     smooth_wy: Option<f64>,
@@ -827,8 +955,11 @@ struct RadarUiState {
     last_anim_ts: Option<Instant>,
     anim_timer_active: bool,
     lease_timer_active: bool,
+    pending_persist: bool,
     hover_fade: HoverFadeController,
     last_presented_rect: Option<RectI32>,
+    last_presented_alpha: Option<u8>,
+    last_rendered_sig: Option<u64>,
     last_forced_wda_exclude: Option<bool>,
     last_effective_alpha: u8,
     live_interaction_rect: Option<RectI32>,
@@ -1083,10 +1214,44 @@ impl RadarUiState {
         }
     }
 
+    fn ensure_cached_map_meta(&mut self, map_id: i32, db: &Arc<MultimapDb>) -> Arc<CachedMapMeta> {
+        if let Some(ref cached) = self.cached_map_meta
+            && cached.map_id == map_id
+            && Arc::ptr_eq(&cached.db, db)
+        {
+            return Arc::clone(cached);
+        }
+        let built = Arc::new(CachedMapMeta {
+            map_id,
+            db: Arc::clone(db),
+            floor_meta: build_floor_vertical_meta(db, map_id),
+            floor_overlays: db.floor_overlays_for_map(map_id),
+        });
+        self.cached_map_meta = Some(Arc::clone(&built));
+        built
+    }
+
+    fn schedule_persist_layout(&mut self, ctx: &LayeredWindowCtx<'_>) {
+        self.pending_persist = true;
+        ctx.set_timer(TIMER_ID_RADAR_PERSIST, RADAR_PERSIST_DEBOUNCE_MS);
+    }
+
+    fn flush_pending_persist(&mut self, ctx: &LayeredWindowCtx<'_>) {
+        if self.pending_persist {
+            ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
+            self.pending_persist = false;
+            self.persist_layout(None);
+        }
+    }
+
     fn hide_clean(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
         self.ensure_anim_timer(ctx, false);
         self.ensure_lease_timer(ctx, false);
+        self.flush_pending_persist(ctx);
         self.live_interaction_rect = None;
+        self.last_presented_rect = None;
+        self.last_presented_alpha = None;
+        self.last_rendered_sig = None;
         ctx.hide();
     }
 
@@ -1171,7 +1336,7 @@ impl RadarUiState {
                 .last_scene_at
                 .is_some_and(|t0| t0.elapsed() <= Duration::from_millis(RADAR_LEASE_MS));
             (
-                choose_radar_frame(
+                choose_radar_frame_arc(
                     g.scene.as_ref(),
                     scene_fresh,
                     g.edit_mode,
@@ -1280,15 +1445,35 @@ impl RadarUiState {
             .or(scene.body_heading)
             .map(|t| wrap_deg_signed(t - cam_deg).abs())
             .unwrap_or(0.0);
-        let still_animating =
-            pos_err_px > 0.25 || speed_px > 1.5 || body_err > 0.15 || cam_err > 0.15 || hover_animating;
+        let motion_animating =
+            pos_err_px > 0.25 || speed_px > 1.5 || body_err > 0.15 || cam_err > 0.15;
+        let still_animating = motion_animating || hover_animating;
 
         let rect_changed = self.last_presented_rect != Some(rect);
-        let need_draw = force_redraw || rect_changed || still_animating || assets_bumped || !ctx.is_visible();
+        let w = rect.width.max(32) as u32;
+        let h = rect.height.max(32) as u32;
+        let frame_sig = frame_render_signature(
+            w,
+            h,
+            &scene,
+            rx,
+            ry,
+            body_deg,
+            cam_deg,
+            zoom,
+            edit_mode,
+            status.as_deref(),
+            cur_tile_gen,
+            cur_icon_gen,
+        );
+        let need_draw = force_redraw
+            || rect_changed
+            || motion_animating
+            || assets_bumped
+            || !ctx.is_visible()
+            || self.last_rendered_sig != Some(frame_sig);
 
         if need_draw {
-            let w = rect.width.max(32) as u32;
-            let h = rect.height.max(32) as u32;
             self.render_frame_into_pixmap(
                 w,
                 h,
@@ -1316,9 +1501,14 @@ impl RadarUiState {
                     .is_ok()
             {
                 self.last_presented_rect = Some(rect);
+                self.last_presented_alpha = Some(effective_alpha);
+                self.last_rendered_sig = Some(frame_sig);
             }
-        } else if ctx.is_visible() {
-            let _ = ctx.present_alpha(effective_alpha);
+        } else if ctx.is_visible()
+            && self.last_presented_alpha != Some(effective_alpha)
+            && ctx.present_alpha(effective_alpha)
+        {
+            self.last_presented_alpha = Some(effective_alpha);
         }
 
         // Dynamic timers: 0% CPU when converged & stationary! The lease timer also runs in Edit
@@ -1405,7 +1595,10 @@ impl RadarUiState {
 
         // 3. Draw North-Up HoYoLAB Color Tiles with zero-blank parent fallback.
         let maps_db = self.assets.maps_db();
+        let map_meta = self.ensure_cached_map_meta(scene.map_id, &maps_db);
         let mut tiles_to_prefetch: Vec<(i32, i32, i32)> = Vec::new();
+        let mut fallback_mask = self.fallback_mask.take();
+        let mut fallback_mask_size = self.fallback_mask_size;
         if let Some(mdata) = maps_db.map(scene.map_id)
             && let Some(ref d2) = mdata.detail_v2
             && !d2.map_version.trim().is_empty()
@@ -1437,7 +1630,15 @@ impl RadarUiState {
                 for tx in tx0..=tx1.min(max_tx) {
                     let tile_wx = (tx as f64 * 256.0) / tz_scale - ox;
                     let tile_wy = (ty as f64 * 256.0) / tz_scale - oy;
-                    let (sx, sy) = world_to_radar_px(tile_wx, tile_wy, rx, ry, zoom, cx, cy);
+                    let (sx, sy) = world_to_radar_px_scaled(
+                        tile_wx,
+                        tile_wy,
+                        rx,
+                        ry,
+                        scale_px_per_world,
+                        cx,
+                        cy,
+                    );
 
                     let exact = {
                         let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
@@ -1468,12 +1669,16 @@ impl RadarUiState {
                                 let sub_y = (ty - (pty << shift)) as f32 * sub_h;
                                 let sx_scale = dst_tile_px / sub_w.max(1.0);
                                 let sy_scale = dst_tile_px / sub_h.max(1.0);
-                                // Crop sub-tile by clipping to the destination tile rect (tiny-skia).
-                                let mut sub_mask = Mask::new(w, h);
-                                if let Some(ref mut sm) = sub_mask
+                                // Reuse cached sub-tile clip mask to avoid per-tile heap allocation.
+                                if fallback_mask_size != (w, h) || fallback_mask.is_none() {
+                                    fallback_mask = Mask::new(w, h);
+                                    fallback_mask_size = (w, h);
+                                }
+                                if let Some(ref mut sm) = fallback_mask
                                     && let Some(tile_rect_path) =
                                         build_rounded_rect_path(sx, sy, dst_tile_px + 0.6, dst_tile_px + 0.6, 0.0)
                                 {
+                                    sm.data_mut().fill(0);
                                     sm.fill_path(
                                         &tile_rect_path,
                                         FillRule::Winding,
@@ -1523,6 +1728,8 @@ impl RadarUiState {
                 }
             }
         }
+        self.fallback_mask = fallback_mask;
+        self.fallback_mask_size = fallback_mask_size;
         if !tiles_to_prefetch.is_empty() {
             self.assets
                 .prefetch_color_tiles_async(scene.map_id, &tiles_to_prefetch);
@@ -1537,15 +1744,25 @@ impl RadarUiState {
                 p.set_color_rgba8(10, 12, 18, 143); // rgba(10,12,18,0.56)
                 pm.fill_path(&dim_path, &p, FillRule::Winding, Transform::identity(), self.clip_mask.as_ref());
             }
-            if let Some(rec) = resolve_active_floor_overlay(&maps_db, scene, rx, ry) {
+            if let Some(rec) = resolve_active_floor_overlay_from_records(
+                &map_meta.floor_overlays,
+                scene,
+                rx,
+                ry,
+            ) {
                 let ug_pm = {
                     let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
                     b.ug.get(&(rec.map_id, rec.group_id, rec.floor_id))
                 };
                 if let Some(ug_img) = ug_pm {
-                    if let Some((dx, dy, dw, dh, reflect_y)) =
-                        underground_overlay_screen_box(&rec, rx, ry, zoom, cx, cy)
-                    {
+                    if let Some((dx, dy, dw, dh, reflect_y)) = underground_overlay_screen_box_scaled(
+                        rec,
+                        rx,
+                        ry,
+                        scale_px_per_world,
+                        cx,
+                        cy,
+                    ) {
                         let sx = dw / ug_img.width().max(1) as f32;
                         let sy = dh / ug_img.height().max(1) as f32;
                         let tf = if reflect_y {
@@ -1577,8 +1794,24 @@ impl RadarUiState {
                 .chain(scene.route_legs.iter().filter(|l| l.emphasized && !l.done));
 
             for leg in ordered_legs {
-                let (x0, y0) = world_to_radar_px(leg.from_lng, leg.from_lat, rx, ry, zoom, cx, cy);
-                let (x1, y1) = world_to_radar_px(leg.to_lng, leg.to_lat, rx, ry, zoom, cx, cy);
+                let (x0, y0) = world_to_radar_px_scaled(
+                    leg.from_lng,
+                    leg.from_lat,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
+                let (x1, y1) = world_to_radar_px_scaled(
+                    leg.to_lng,
+                    leg.to_lat,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
                 if (x0 < -24.0 && x1 < -24.0)
                     || (x0 > wf + 24.0 && x1 > wf + 24.0)
                     || (y0 < -24.0 && y1 < -24.0)
@@ -1772,7 +2005,7 @@ impl RadarUiState {
             let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             b.ui_sprites.clone()
         };
-        let floor_meta = build_floor_vertical_meta(&maps_db, scene.map_id);
+        let floor_meta = &map_meta.floor_meta;
         let mut target_rendered = false;
         let mut anchor_rendered = false;
         if let Some(mdata) = maps_db.map(scene.map_id) {
@@ -1789,7 +2022,15 @@ impl RadarUiState {
                 if !wp.is_primary || wp.label_id <= 0 {
                     continue;
                 }
-                let (sx, sy) = world_to_radar_px(wp.x_pos, wp.y_pos, rx, ry, zoom, cx, cy);
+                let (sx, sy) = world_to_radar_px_scaled(
+                    wp.x_pos,
+                    wp.y_pos,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
                 if sx < -28.0 || sx > wf + 28.0 || sy < -28.0 || sy > hf + 40.0 {
                     continue;
                 }
@@ -1862,7 +2103,7 @@ impl RadarUiState {
                     scene.floor_id,
                     wp_is_ug,
                     wp_fid_str.as_deref(),
-                    &floor_meta,
+                    floor_meta,
                 );
                 let opacity = if wp_same_floor { 0.95 } else { 0.40 };
                 draw_hoyolab_marker(
@@ -1891,7 +2132,7 @@ impl RadarUiState {
                     scene.floor_id,
                     wp_is_ug,
                     wp_fid_str.as_deref(),
-                    &floor_meta,
+                    floor_meta,
                 );
                 let wp_icon = self.resolve_pin_icon(scene.map_id, wp.label_id, None, cur_icon_gen);
                 let eff_sign = if wp.icon_sign != 0 {
@@ -1944,7 +2185,15 @@ impl RadarUiState {
             if pin.marked || scene.excluded_ids.contains(&pin.id) {
                 continue;
             }
-            let (sx, sy) = world_to_radar_px(pin.lng, pin.lat, rx, ry, zoom, cx, cy);
+            let (sx, sy) = world_to_radar_px_scaled(
+                pin.lng,
+                pin.lat,
+                rx,
+                ry,
+                scale_px_per_world,
+                cx,
+                cy,
+            );
             if sx < -26.0 || sx > wf + 26.0 || sy < -26.0 || sy > hf + 42.0 {
                 continue;
             }
@@ -2006,7 +2255,7 @@ impl RadarUiState {
                 scene.floor_id,
                 pin.is_underground,
                 pin.floor_id.as_deref(),
-                &floor_meta,
+                floor_meta,
             );
             draw_hoyolab_marker(
                 &mut pm,
@@ -2036,8 +2285,24 @@ impl RadarUiState {
                 .chain(scene.route_legs.iter().filter(|l| l.emphasized && !l.done));
 
             for leg in ordered_threads {
-                let (x0, y0) = world_to_radar_px(leg.from_lng, leg.from_lat, rx, ry, zoom, cx, cy);
-                let (x1, y1) = world_to_radar_px(leg.to_lng, leg.to_lat, rx, ry, zoom, cx, cy);
+                let (x0, y0) = world_to_radar_px_scaled(
+                    leg.from_lng,
+                    leg.from_lat,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
+                let (x1, y1) = world_to_radar_px_scaled(
+                    leg.to_lng,
+                    leg.to_lat,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
                 if (x0 < -24.0 && x1 < -24.0)
                     || (x0 > wf + 24.0 && x1 > wf + 24.0)
                     || (y0 < -24.0 && y1 < -24.0)
@@ -2084,7 +2349,15 @@ impl RadarUiState {
 
         // 7b. On-screen glowing beacon for non-pin route targets/anchors (e.g. walking waypoints or custom teleports).
         let draw_hint_beacon = |pm: &mut Pixmap, hint: &RadarTargetHint, radius: f32| {
-            let (tx, ty) = world_to_radar_px(hint.lng, hint.lat, rx, ry, zoom, cx, cy);
+            let (tx, ty) = world_to_radar_px_scaled(
+                hint.lng,
+                hint.lat,
+                rx,
+                ry,
+                scale_px_per_world,
+                cx,
+                cy,
+            );
             if tx >= 6.0 && tx <= wf - 6.0 && ty >= 6.0 && ty <= hf - 6.0 {
                 let accent = hint.accent.unwrap_or(DEFAULT_RADAR_ROUTE_COLOR);
                 draw_target_beacon_ring(pm, tx, ty, radius, accent, self.clip_mask.as_ref());
@@ -2112,7 +2385,15 @@ impl RadarUiState {
 
         // Off-screen locked/active target edge pointer tucked neatly inside card border.
         if let Some(ref tgt) = scene.target {
-            let (tx, ty) = world_to_radar_px(tgt.lng, tgt.lat, rx, ry, zoom, cx, cy);
+            let (tx, ty) = world_to_radar_px_scaled(
+                tgt.lng,
+                tgt.lat,
+                rx,
+                ry,
+                scale_px_per_world,
+                cx,
+                cy,
+            );
             let margin = 16.0;
             if tx < margin || tx > wf - margin || ty < margin || ty > hf - margin {
                 draw_offscreen_target_edge_arrow(
@@ -2144,7 +2425,7 @@ impl RadarUiState {
         draw_celestial_frame(&mut pm, pad, wf, hf, radius, edit_mode);
 
         // 11. Minimalist contextual micro-badges (`N` pip, underground floor pill, Edit Mode overlay).
-        self.draw_micro_badges(&mut pm, wf, hf, pad, scene, zoom, edit_mode);
+        self.draw_micro_badges(&mut pm, w, wf, hf, pad, scene, zoom, edit_mode);
 
         self.pixmap = Some(pm);
     }
@@ -2153,6 +2434,7 @@ impl RadarUiState {
     fn draw_micro_badges(
         &mut self,
         pm: &mut Pixmap,
+        w: u32,
         wf: f32,
         hf: f32,
         pad: f32,
@@ -2160,68 +2442,118 @@ impl RadarUiState {
         zoom: f64,
         edit_mode: bool,
     ) {
-        // Subtle `N` compass pip at top-center (North-Up orientation cue).
-        let n_style = TextStyle::new(10.5, FontWeightRole::Bold, [236, 229, 216, 175])
-            .with_line_height(12.0);
-        let n_fx = TextEffect::Shadow {
-            offset_x: 1,
-            offset_y: 1,
-            color: [6, 9, 16, 210],
-        };
-        let _ = self.fonts.draw_text(
-            &mut pm.as_mut(),
-            "N",
-            wf * 0.5 - 10.0,
-            pad + 3.0,
-            Some(20.0),
-            TextAlign::Center,
-            Wrap::None,
-            Ellipsize::None,
-            n_style,
-            n_fx,
-        );
-
-        // Underground floor pill (top-left) ONLY when underground.
-        if scene.is_underground && !scene.floor_short.is_empty() {
-            let pill_w = (scene.floor_short.chars().count() as f32 * 7.5 + 14.0).clamp(28.0, 66.0);
-            let pill_h = 18.0;
-            let px = pad + 8.0;
-            let py = pad + 7.0;
-            if let Some(bg) = build_rounded_rect_path(px, py, pill_w, pill_h, 6.0) {
-                let mut p = Paint {
-                anti_alias: true,
-                ..Default::default()
+        // Subtle `N` compass pip at top-center (North-Up orientation cue, cached as tight 26x20 pixmap).
+        let w_is_odd = (w & 1) == 1;
+        let cache_hit = self
+            .n_badge_cache
+            .as_ref()
+            .is_some_and(|(odd, _)| *odd == w_is_odd);
+        if !cache_hit && let Some(mut n_pm) = Pixmap::new(26, 20) {
+            let n_style = TextStyle::new(10.5, FontWeightRole::Bold, [236, 229, 216, 175])
+                .with_line_height(12.0);
+            let n_fx = TextEffect::Shadow {
+                offset_x: 1,
+                offset_y: 1,
+                color: [6, 9, 16, 210],
             };
-                p.set_color_rgba8(14, 18, 28, 195);
-                pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                let mut rim = Paint {
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                rim.set_color_rgba8(211, 188, 142, 130);
-                let st = Stroke {
-                    width: 1.0,
-                    ..Stroke::default()
-                };
-                pm.stroke_path(&bg, &rim, &st, Transform::identity(), None);
-            }
-            let fl_style = TextStyle::new(10.5, FontWeightRole::Bold, [211, 188, 142, 245])
-                .with_line_height(14.0);
-            let fl_line = self
-                .fonts
-                .truncate_line(&scene.floor_short, fl_style, (pill_w - 4.0).max(12.0));
+            let bx = if w_is_odd { 1.5 } else { 1.0 };
             let _ = self.fonts.draw_text(
-                &mut pm.as_mut(),
-                &fl_line,
-                px,
-                py + 2.0,
-                Some(pill_w),
+                &mut n_pm.as_mut(),
+                "N",
+                bx,
+                2.0,
+                Some(20.0),
                 TextAlign::Center,
                 Wrap::None,
                 Ellipsize::None,
-                fl_style,
-                TextEffect::None,
+                n_style,
+                n_fx,
             );
+            self.n_badge_cache = Some((w_is_odd, n_pm));
+        }
+        if let Some((_, ref n_pm)) = self.n_badge_cache {
+            let paint = PixmapPaint::default();
+            pm.draw_pixmap(
+                (w as i32) / 2 - 11,
+                pad.round() as i32 + 1,
+                n_pm.as_ref(),
+                &paint,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        // Underground floor pill (top-left) ONLY when underground (cached per `floor_short`).
+        if scene.is_underground && !scene.floor_short.is_empty() {
+            let pill_hit = self
+                .floor_pill_cache
+                .as_ref()
+                .is_some_and(|(txt, _)| txt == &scene.floor_short);
+            if !pill_hit {
+                let pill_w =
+                    (scene.floor_short.chars().count() as f32 * 7.5 + 14.0).clamp(28.0, 66.0);
+                let pill_h = 18.0;
+                if let Some(mut pill_pm) = Pixmap::new((pill_w.ceil() as u32) + 4, 22) {
+                    if let Some(bg) = build_rounded_rect_path(2.0, 2.0, pill_w, pill_h, 6.0) {
+                        let mut p = Paint {
+                            anti_alias: true,
+                            ..Default::default()
+                        };
+                        p.set_color_rgba8(14, 18, 28, 195);
+                        pill_pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
+                        let mut rim = Paint {
+                            anti_alias: true,
+                            ..Default::default()
+                        };
+                        rim.set_color_rgba8(211, 188, 142, 130);
+                        let st = Stroke {
+                            width: 1.0,
+                            ..Stroke::default()
+                        };
+                        pill_pm.stroke_path(
+                            &bg,
+                            &rim,
+                            &st,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                    let fl_style =
+                        TextStyle::new(10.5, FontWeightRole::Bold, [211, 188, 142, 245])
+                            .with_line_height(14.0);
+                    let fl_line = self.fonts.truncate_line(
+                        &scene.floor_short,
+                        fl_style,
+                        (pill_w - 4.0).max(12.0),
+                    );
+                    let _ = self.fonts.draw_text(
+                        &mut pill_pm.as_mut(),
+                        &fl_line,
+                        2.0,
+                        4.0,
+                        Some(pill_w),
+                        TextAlign::Center,
+                        Wrap::None,
+                        Ellipsize::None,
+                        fl_style,
+                        TextEffect::None,
+                    );
+                    self.floor_pill_cache = Some((scene.floor_short.clone(), pill_pm));
+                }
+            }
+            if let Some((_, ref pill_pm)) = self.floor_pill_cache {
+                let px = pad + 8.0;
+                let py = pad + 7.0;
+                let paint = PixmapPaint::default();
+                pm.draw_pixmap(
+                    (px - 2.0).round() as i32,
+                    (py - 2.0).round() as i32,
+                    pill_pm.as_ref(),
+                    &paint,
+                    Transform::identity(),
+                    None,
+                );
+            }
         }
 
         // Edit Mode size/zoom badge + 1-line hint.
@@ -2325,7 +2657,7 @@ impl RadarUiState {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let (Some(w_rect), Some(anchor)) = (
                 rect,
-                layout_anchor_rect(g.scene.as_ref(), g.edit_placeholder.as_ref()),
+                layout_anchor_rect(g.scene.as_deref(), g.edit_placeholder.as_ref()),
             ) && let Some(new_rel) = radar_rect_to_relative(w_rect, anchor)
             {
                 g.rel_rect = Some(new_rel);
@@ -2352,7 +2684,11 @@ impl LayeredHandler for RadarUiState {
         _lparam: isize,
     ) -> Option<isize> {
         match msg {
-            WM_APP_RADAR_UPDATE | WM_APP_RADAR_ASSET_READY => {
+            WM_APP_RADAR_UPDATE => {
+                self.step_and_render(ctx, false);
+                Some(0)
+            }
+            WM_APP_RADAR_ASSET_READY => {
                 self.step_and_render(ctx, true);
                 Some(0)
             }
@@ -2397,6 +2733,8 @@ impl LayeredHandler for RadarUiState {
             } else if !edit_mode && expired {
                 self.hide_clean(ctx);
             }
+        } else if timer_id == TIMER_ID_RADAR_PERSIST {
+            self.flush_pending_persist(ctx);
         }
     }
 
@@ -2413,6 +2751,10 @@ impl LayeredHandler for RadarUiState {
 
     fn on_drag_end(&mut self, ctx: &mut LayeredWindowCtx<'_>, window_rect: RectI32) {
         self.live_interaction_rect = None;
+        if self.pending_persist {
+            ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
+            self.pending_persist = false;
+        }
         if window_rect.width > 0 && window_rect.height > 0 {
             self.persist_layout(Some(window_rect));
         }
@@ -2446,15 +2788,25 @@ impl LayeredHandler for RadarUiState {
                     / 100.0;
             }
         }
-        self.persist_layout(None);
+        self.schedule_persist_layout(ctx);
         self.step_and_render(ctx, true);
     }
 
     fn on_destroy(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
         self.ensure_anim_timer(ctx, false);
         self.ensure_lease_timer(ctx, false);
+        self.flush_pending_persist(ctx);
         self.pixmap = None;
         self.clip_mask = None;
+        self.clip_mask_size = (0, 0);
+        self.fallback_mask = None;
+        self.fallback_mask_size = (0, 0);
+        self.cached_map_meta = None;
+        self.n_badge_cache = None;
+        self.floor_pill_cache = None;
+        self.last_presented_rect = None;
+        self.last_presented_alpha = None;
+        self.last_rendered_sig = None;
         self.bank.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
@@ -2596,6 +2948,11 @@ impl RadarMapController {
             pixmap: None,
             clip_mask: None,
             clip_mask_size: (0, 0),
+            fallback_mask: None,
+            fallback_mask_size: (0, 0),
+            cached_map_meta: None,
+            n_badge_cache: None,
+            floor_pill_cache: None,
             smooth_wx: None,
             smooth_wy: None,
             smooth_vx: 0.0,
@@ -2606,8 +2963,11 @@ impl RadarMapController {
             last_anim_ts: None,
             anim_timer_active: false,
             lease_timer_active: false,
+            pending_persist: false,
             hover_fade: HoverFadeController::default(),
             last_presented_rect: None,
+            last_presented_alpha: None,
+            last_rendered_sig: None,
             last_forced_wda_exclude: None,
             last_effective_alpha: 240,
             live_interaction_rect: None,
@@ -2678,7 +3038,7 @@ impl RadarMapController {
                     .scene_fresh_at_s
                     .is_some_and(|t0| now_s - t0 <= RADAR_LEASE_MS as f64 / 1000.0);
             (
-                choose_radar_frame(
+                choose_radar_frame_arc(
                     g.scene.as_ref(),
                     scene_fresh,
                     g.edit_mode,
@@ -2736,7 +3096,7 @@ impl RadarMapController {
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.capture_visible = scene.capture_visible;
-            g.scene = Some(scene);
+            g.scene = Some(Arc::new(scene));
             g.last_scene_at = Some(Instant::now());
             g.scene_seq = g.scene_seq.wrapping_add(1);
         }
@@ -2934,6 +3294,11 @@ impl HeadlessRadarRenderer {
             pixmap: None,
             clip_mask: None,
             clip_mask_size: (0, 0),
+            fallback_mask: None,
+            fallback_mask_size: (0, 0),
+            cached_map_meta: None,
+            n_badge_cache: None,
+            floor_pill_cache: None,
             smooth_wx: None,
             smooth_wy: None,
             smooth_vx: 0.0,
@@ -2944,8 +3309,11 @@ impl HeadlessRadarRenderer {
             last_anim_ts: None,
             anim_timer_active: false,
             lease_timer_active: false,
+            pending_persist: false,
             hover_fade: HoverFadeController::default(),
             last_presented_rect: None,
+            last_presented_alpha: None,
+            last_rendered_sig: None,
             last_forced_wda_exclude: None,
             last_effective_alpha: 240,
             live_interaction_rect: None,
@@ -3053,13 +3421,12 @@ fn is_pin_same_floor(pin: &RadarPin, player_ug: bool, player_fid: Option<&str>) 
     }
 }
 
-fn resolve_active_floor_overlay(
-    db: &MultimapDb,
+fn resolve_active_floor_overlay_from_records<'a>(
+    records: &'a [FloorOverlayRecord],
     scene: &RadarScene,
     rx: f64,
     ry: f64,
-) -> Option<FloorOverlayRecord> {
-    let records = db.floor_overlays_for_map(scene.map_id);
+) -> Option<&'a FloorOverlayRecord> {
     if records.is_empty() {
         return None;
     }
@@ -3068,15 +3435,15 @@ fn resolve_active_floor_overlay(
             .iter()
             .find(|r| r.group_id == gid && r.floor_id == fid)
     {
-        return Some(rec.clone());
+        return Some(rec);
     }
     if let Some(fid) = scene.floor_id
         && let Some(rec) = records.iter().find(|r| r.floor_id == fid)
     {
-        return Some(rec.clone());
+        return Some(rec);
     }
     // Fallback: closest overlapping floor containing `(rx, ry)`.
-    records.into_iter().find(|r| {
+    records.iter().find(|r| {
         let (min_lng, max_lng, min_lat, max_lat) = r.overlay.bounds();
         rx >= min_lng - 25.0 && rx <= max_lng + 25.0 && ry >= min_lat - 25.0 && ry <= max_lat + 25.0
     })
@@ -5844,5 +6211,164 @@ mod tests {
             locked_gold >= 30,
             "locked selected marker must emit vivid gold reticle/crown pixels, got {locked_gold}"
         );
+    }
+
+    #[test]
+    fn radar_headless_reuses_map_meta_and_micro_badge_caches() {
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut r = HeadlessRadarRenderer::new(assets);
+        let mut scene = RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            map_id: 2,
+            world_x: 100.0,
+            world_y: 120.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(45.0),
+            camera_heading: Some(45.0),
+            is_underground: true,
+            group_id: Some(1),
+            floor_id: Some(10),
+            floor_short: "B1".to_owned(),
+            pins: Arc::new(Vec::new()),
+            excluded_ids: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+
+        let sig1 = frame_render_signature(
+            320,
+            260,
+            &scene,
+            scene.world_x,
+            scene.world_y,
+            45.0,
+            45.0,
+            DEFAULT_RADAR_ZOOM,
+            false,
+            None,
+            1,
+            1,
+        );
+        let _ = r
+            .render_scene(&scene, 320, 260, DEFAULT_RADAR_ZOOM, false)
+            .expect("first render");
+        let meta_ptr_1 = Arc::as_ptr(r.ui.cached_map_meta.as_ref().expect("map meta cached"));
+        let n_ptr_1 = r
+            .ui
+            .n_badge_cache
+            .as_ref()
+            .expect("n badge cached")
+            .1
+            .data()
+            .as_ptr();
+        let pill_ptr_1 = r
+            .ui
+            .floor_pill_cache
+            .as_ref()
+            .expect("floor pill cached")
+            .1
+            .data()
+            .as_ptr();
+
+        // Identical scene and floor_short: signature, Arc<CachedMapMeta>, and both micro-badge buffers stay reused.
+        let sig2 = frame_render_signature(
+            320,
+            260,
+            &scene,
+            scene.world_x,
+            scene.world_y,
+            45.0,
+            45.0,
+            DEFAULT_RADAR_ZOOM,
+            false,
+            None,
+            1,
+            1,
+        );
+        assert_eq!(sig1, sig2);
+        let _ = r
+            .render_scene(&scene, 320, 260, DEFAULT_RADAR_ZOOM, false)
+            .expect("second render");
+        let meta_ptr_2 = Arc::as_ptr(r.ui.cached_map_meta.as_ref().expect("map meta still cached"));
+        let n_ptr_2 = r.ui.n_badge_cache.as_ref().unwrap().1.data().as_ptr();
+        let pill_ptr_2 = r.ui.floor_pill_cache.as_ref().unwrap().1.data().as_ptr();
+        assert!(std::ptr::eq(meta_ptr_1, meta_ptr_2));
+        assert!(std::ptr::eq(n_ptr_1, n_ptr_2));
+        assert!(std::ptr::eq(pill_ptr_1, pill_ptr_2));
+
+        // Changing floor_short updates signature and floor pill cache while keeping map_meta and N badge cached.
+        scene.floor_short = "B2".to_owned();
+        let sig3 = frame_render_signature(
+            320,
+            260,
+            &scene,
+            scene.world_x,
+            scene.world_y,
+            45.0,
+            45.0,
+            DEFAULT_RADAR_ZOOM,
+            false,
+            None,
+            1,
+            1,
+        );
+        assert_ne!(sig1, sig3);
+        let _ = r
+            .render_scene(&scene, 320, 260, DEFAULT_RADAR_ZOOM, false)
+            .expect("third render");
+        assert!(std::ptr::eq(
+            meta_ptr_1,
+            Arc::as_ptr(r.ui.cached_map_meta.as_ref().unwrap())
+        ));
+        assert!(std::ptr::eq(
+            n_ptr_1,
+            r.ui.n_badge_cache.as_ref().unwrap().1.data().as_ptr()
+        ));
+        assert_eq!(r.ui.floor_pill_cache.as_ref().unwrap().0, "B2");
+    }
+
+    #[test]
+    fn underground_overlay_screen_box_matches_scaled_projection() {
+        let rec = FloorOverlayRecord {
+            map_id: 2,
+            group_id: 1,
+            floor_id: 10,
+            floor_index: 0,
+            floor_short: "B1".to_owned(),
+            floor_name: "B1".to_owned(),
+            overlay: gh_core::multimap::FloorOverlayMeta {
+                url: "https://example.invalid/ov.png".to_owned(),
+                l_x: -100.0,
+                r_x: 100.0,
+                l_y: -80.0,
+                r_y: 80.0,
+                reflect_y: Some(true),
+                ..Default::default()
+            },
+            lx: -100.0,
+            rx: 100.0,
+            ly: -80.0,
+            ry: 80.0,
+        };
+        let zoom = 0.37f64;
+        let a = underground_overlay_screen_box(&rec, 12.5, -7.25, zoom, 160.0, 130.0);
+        let b = underground_overlay_screen_box_scaled(
+            &rec,
+            12.5,
+            -7.25,
+            2f64.powf(zoom),
+            160.0,
+            130.0,
+        );
+        assert_eq!(a, b);
     }
 }

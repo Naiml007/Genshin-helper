@@ -14,10 +14,15 @@ use gh_core::npz::{NpyData, NpzArchive};
 use gh_core::paths::AppPaths;
 use gh_core::traits::{TileProvider, UndergroundOverlaySource};
 use ndarray::{Array2, ArrayView2, s};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+thread_local! {
+    static MOSAIC_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 pub const LRU_TILE_CAPACITY: usize = 72;
 pub const DEFAULT_MAX_TILES: usize = 16;
@@ -266,13 +271,25 @@ pub fn decoded_image_to_gray_alpha_zeroed(img: &DecodedImage) -> CvResult<Array2
                 return Err(CvError::EmptyInput("invalid bgra image".into()));
             }
             let mut out = Array2::<u8>::zeros((h, w));
-            for y in 0..h {
-                for x in 0..w {
-                    let a = arr[[y, x, 3]];
-                    if a < ALPHA_TRANSPARENT_CUTOFF {
-                        out[[y, x]] = 0;
+            let out_s = out.as_slice_mut().expect("contiguous");
+            if let Some(src_s) = arr.as_slice() {
+                for (dst, px) in out_s.iter_mut().zip(src_s.chunks_exact(c)) {
+                    *dst = if px[3] < ALPHA_TRANSPARENT_CUTOFF {
+                        0
                     } else {
-                        out[[y, x]] = bgr_px_to_gray(arr[[y, x, 0]], arr[[y, x, 1]], arr[[y, x, 2]]);
+                        bgr_px_to_gray(px[0], px[1], px[2])
+                    };
+                }
+            } else {
+                for y in 0..h {
+                    let dst_row = &mut out_s[y * w..(y + 1) * w];
+                    for (x, dst) in dst_row.iter_mut().enumerate() {
+                        let a = arr[[y, x, 3]];
+                        *dst = if a < ALPHA_TRANSPARENT_CUTOFF {
+                            0
+                        } else {
+                            bgr_px_to_gray(arr[[y, x, 0]], arr[[y, x, 1]], arr[[y, x, 2]])
+                        };
                     }
                 }
             }
@@ -296,25 +313,22 @@ pub fn frame_view_to_gray_alpha_zeroed(view: FrameView<'_>) -> CvResult<Array2<u
         return Err(CvError::ShapeMismatch("FrameView buffer truncated".into()));
     }
     let mut out = Array2::<u8>::zeros((h, w));
+    let out_s = out.as_slice_mut().expect("contiguous");
     for y in 0..h {
         let row = &view.data[y * view.stride..y * view.stride + w * ch];
+        let dst_row = &mut out_s[y * w..(y + 1) * w];
         match view.format {
             PixelFormat::Gray8 => {
-                out.row_mut(y)
-                    .as_slice_mut()
-                    .expect("contiguous")
-                    .copy_from_slice(row);
+                dst_row.copy_from_slice(row);
             }
             PixelFormat::Bgr8 => {
-                for x in 0..w {
-                    let px = &row[x * 3..];
-                    out[[y, x]] = bgr_px_to_gray(px[0], px[1], px[2]);
+                for (dst, px) in dst_row.iter_mut().zip(row.as_chunks::<3>().0) {
+                    *dst = bgr_px_to_gray(px[0], px[1], px[2]);
                 }
             }
             PixelFormat::Bgra8 => {
-                for x in 0..w {
-                    let px = &row[x * 4..];
-                    out[[y, x]] = if px[3] < ALPHA_TRANSPARENT_CUTOFF {
+                for (dst, px) in dst_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                    *dst = if px[3] < ALPHA_TRANSPARENT_CUTOFF {
                         0
                     } else {
                         bgr_px_to_gray(px[0], px[1], px[2])
@@ -322,9 +336,8 @@ pub fn frame_view_to_gray_alpha_zeroed(view: FrameView<'_>) -> CvResult<Array2<u
                 }
             }
             PixelFormat::Rgba8 => {
-                for x in 0..w {
-                    let px = &row[x * 4..];
-                    out[[y, x]] = if px[3] < ALPHA_TRANSPARENT_CUTOFF {
+                for (dst, px) in dst_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                    *dst = if px[3] < ALPHA_TRANSPARENT_CUTOFF {
                         0
                     } else {
                         bgr_px_to_gray(px[2], px[1], px[0])
@@ -367,12 +380,30 @@ pub fn decoded_image_to_gray_and_alpha(img: &DecodedImage) -> CvResult<(Array2<u
             }
             let mut gray = Array2::<u8>::zeros((h, w));
             let mut alpha = Array2::<u8>::zeros((h, w));
-            for y in 0..h {
-                for x in 0..w {
-                    let a = arr[[y, x, 3]];
-                    alpha[[y, x]] = a;
+            let g_s = gray.as_slice_mut().expect("contiguous");
+            let a_s = alpha.as_slice_mut().expect("contiguous");
+            if let Some(src_s) = arr.as_slice() {
+                for ((g_dst, a_dst), px) in g_s
+                    .iter_mut()
+                    .zip(a_s.iter_mut())
+                    .zip(src_s.chunks_exact(c))
+                {
+                    let a = px[3];
+                    *a_dst = a;
                     if a >= ALPHA_TRANSPARENT_CUTOFF {
-                        gray[[y, x]] = bgr_px_to_gray(arr[[y, x, 0]], arr[[y, x, 1]], arr[[y, x, 2]]);
+                        *g_dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    let g_row = &mut g_s[y * w..(y + 1) * w];
+                    let a_row = &mut a_s[y * w..(y + 1) * w];
+                    for x in 0..w {
+                        let a = arr[[y, x, 3]];
+                        a_row[x] = a;
+                        if a >= ALPHA_TRANSPARENT_CUTOFF {
+                            g_row[x] = bgr_px_to_gray(arr[[y, x, 0]], arr[[y, x, 1]], arr[[y, x, 2]]);
+                        }
                     }
                 }
             }
@@ -1206,8 +1237,12 @@ impl LruTerrainTileCache {
         }
         let gray_key = format!("map_{map_id}_gray");
         let meta_key = format!("map_{map_id}_meta");
-        let gray_arr = NpzArchive::read_single_from_file(npz_path, &gray_key).ok()?;
-        let meta_arr = NpzArchive::read_single_from_file(npz_path, &meta_key).ok()?;
+        let mut arrays = NpzArchive::read_many_from_file(npz_path, &[&gray_key, &meta_key]).ok()?;
+        if arrays.len() != 2 {
+            return None;
+        }
+        let meta_arr = arrays.pop()?;
+        let gray_arr = arrays.pop()?;
         let parsed_meta = parse_meta_from_npy(&meta_arr).ok()?;
         if gray_arr.shape.len() != 2 {
             return None;
@@ -1472,24 +1507,6 @@ impl LruTerrainTileCache {
         let ty_min = ty_min_i64 as i32;
         let ty_max = ty_max_i64 as i32;
 
-        let mut mosaic = Array2::<u8>::zeros((rows as usize * ts, cols as usize * ts));
-        let mut loaded_any = false;
-        for ty in ty_min..=ty_max {
-            let ry = (ty - ty_min) as usize * ts;
-            for tx in tx_min..=tx_max {
-                if let Some(tile) = self.get_tile(map_id, z_src, tx, ty) {
-                    let rx = (tx - tx_min) as usize * ts;
-                    mosaic
-                        .slice_mut(s![ry..ry + ts, rx..rx + ts])
-                        .assign(tile.as_ref());
-                    loaded_any = true;
-                }
-            }
-        }
-        if !loaded_any {
-            return (None, meta_out, Some(z_src));
-        }
-
         let scale_ratio = s_src / target_px_per_unit;
         let off_x = (origin_wx + map_meta.orig_x) * s_src - (tx_min as f64) * ts_f
             + 0.5 * (scale_ratio - 1.0);
@@ -1497,29 +1514,99 @@ impl LruTerrainTileCache {
             + 0.5 * (scale_ratio - 1.0);
 
         let m = [scale_ratio, 0.0, off_x, 0.0, scale_ratio, off_y];
-        if !scale_ratio.is_finite()
-            || !off_x.is_finite()
-            || !off_y.is_finite()
-            || !affine_corners_safe(&m, out_size)
-        {
-            return (None, meta_out, Some(z_src));
-        }
+        let m_valid = scale_ratio.is_finite()
+            && off_x.is_finite()
+            && off_y.is_finite()
+            && affine_corners_safe(&m, out_size);
         let interp = if scale_ratio > SCALE_AREA_THRESHOLD {
             Interpolation::Area
         } else {
             Interpolation::Linear
         };
-        let patch = warp_affine_u8(
-            mosaic.view(),
-            &m,
-            out_size,
-            out_size,
-            interp,
-            true,
-            BorderMode::Constant(0.0),
-        )
-        .ok();
-        (patch, meta_out, Some(z_src))
+
+        if rows == 1 && cols == 1 {
+            let Some(tile) = self.get_tile(map_id, z_src, tx_min, ty_min) else {
+                return (None, meta_out, Some(z_src));
+            };
+            if !m_valid {
+                return (None, meta_out, Some(z_src));
+            }
+            let patch = warp_affine_u8(
+                tile.view(),
+                &m,
+                out_size,
+                out_size,
+                interp,
+                true,
+                BorderMode::Constant(0.0),
+            )
+            .ok();
+            return (patch, meta_out, Some(z_src));
+        }
+
+        let mosaic_h = rows as usize * ts;
+        let mosaic_w = cols as usize * ts;
+        let total_px = mosaic_h * mosaic_w;
+        MOSAIC_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < total_px {
+                buf.resize(total_px, 0);
+            }
+            let mosaic_slice = &mut buf[..total_px];
+            let mut loaded_any = false;
+            for ty in ty_min..=ty_max {
+                let ry = (ty - ty_min) as usize * ts;
+                for tx in tx_min..=tx_max {
+                    let rx = (tx - tx_min) as usize * ts;
+                    if let Some(tile) = self.get_tile(map_id, z_src, tx, ty) {
+                        if let Some(src_s) = tile.as_slice() {
+                            for dy in 0..ts {
+                                let dst_off = (ry + dy) * mosaic_w + rx;
+                                let src_off = dy * ts;
+                                mosaic_slice[dst_off..dst_off + ts]
+                                    .copy_from_slice(&src_s[src_off..src_off + ts]);
+                            }
+                        } else {
+                            for dy in 0..ts {
+                                let dst_row =
+                                    &mut mosaic_slice[(ry + dy) * mosaic_w + rx..(ry + dy) * mosaic_w + rx + ts];
+                                for (dx, dst) in dst_row.iter_mut().enumerate() {
+                                    *dst = tile[[dy, dx]];
+                                }
+                            }
+                        }
+                        loaded_any = true;
+                    } else {
+                        for dy in 0..ts {
+                            let dst_off = (ry + dy) * mosaic_w + rx;
+                            mosaic_slice[dst_off..dst_off + ts].fill(0);
+                        }
+                    }
+                }
+            }
+            if !loaded_any || !m_valid {
+                if buf.capacity() > 4 * 1024 * 1024 {
+                    *buf = Vec::new();
+                }
+                return (None, meta_out, Some(z_src));
+            }
+            let mosaic_view =
+                ArrayView2::from_shape((mosaic_h, mosaic_w), mosaic_slice).expect("mosaic shape");
+            let patch = warp_affine_u8(
+                mosaic_view,
+                &m,
+                out_size,
+                out_size,
+                interp,
+                true,
+                BorderMode::Constant(0.0),
+            )
+            .ok();
+            if buf.capacity() > 4 * 1024 * 1024 {
+                *buf = Vec::new();
+            }
+            (patch, meta_out, Some(z_src))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

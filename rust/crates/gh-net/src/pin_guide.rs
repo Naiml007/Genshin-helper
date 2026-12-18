@@ -65,7 +65,7 @@ pub struct PinGuide {
     pub pin_id: String,
     pub description: String,
     pub image_url: String,
-    pub image_bytes: Option<Vec<u8>>,
+    pub image_bytes: Option<Arc<[u8]>>,
     pub ok: bool,
     pub lang: String,
     /// `(index, total)`, 1-based, when this guide is one of several community suggestions
@@ -451,7 +451,7 @@ fn pop_promote_cache(st: &mut PinGuideState, key: &(String, String)) -> Option<P
 
 #[inline]
 fn guide_image_bytes(guide: &PinGuide) -> usize {
-    guide.image_bytes.as_ref().map_or(0, Vec::len)
+    guide.image_bytes.as_ref().map_or(0, |b| b.len())
 }
 
 struct PinGuideInner {
@@ -1195,11 +1195,11 @@ fn fetch_sync_inner(
             Ok(bytes)
         };
         if let Ok(bytes) = fetch_img(&resized, resized_timeout) {
-            image_bytes = Some(bytes);
+            image_bytes = Some(Arc::from(bytes));
         } else if resized != img_url
             && let Ok(bytes) = fetch_img(&img_url, img_total_timeout)
         {
-            image_bytes = Some(bytes);
+            image_bytes = Some(Arc::from(bytes));
         }
     }
 
@@ -1265,7 +1265,7 @@ fn fetch_inline_image_inner(
         if let Ok(bytes) = bytes_res
             && !bytes.is_empty()
         {
-            image_bytes = Some(bytes);
+            image_bytes = Some(Arc::from(bytes));
         }
     }
     PinGuide {
@@ -1312,7 +1312,7 @@ fn fetch_community_inner(
     advance: bool,
 ) -> PinGuide {
     let key = (lang_tag.to_owned(), pin_id.to_owned());
-    let guide = |description: String, image_url: String, image_bytes: Option<Vec<u8>>, ok: bool, pos| PinGuide {
+    let guide = |description: String, image_url: String, image_bytes: Option<Arc<[u8]>>, ok: bool, pos| PinGuide {
         pin_id: pin_id.to_owned(),
         description,
         image_url,
@@ -1348,7 +1348,7 @@ fn fetch_community_inner(
     } else {
         thread.index.min(thread.suggestions.len() - 1)
     };
-    let mut bytes: Option<Vec<u8>> = None;
+    let mut bytes: Option<Arc<[u8]>> = None;
     let mut attempts = 0usize;
     while !thread.suggestions.is_empty() {
         let cand = thread.suggestions[idx].clone();
@@ -1361,7 +1361,7 @@ fn fetch_community_inner(
         attempts += 1;
         match download_provider_image(inner, &cand.image_url) {
             Ok(b) if cand.official || looks_like_screenshot(&b) => {
-                bytes = Some(b);
+                bytes = Some(Arc::from(b));
                 break;
             }
             Ok(_) => {
@@ -1602,17 +1602,22 @@ impl LabelCatalogInner {
         Some(dir.join(format!("map_locale_{safe}.json")))
     }
 
-    fn ensure_disk_loaded_locked(&self, st: &mut LabelCatalogState, short: &str) {
+    fn ensure_disk_loaded(&self, short: &str) {
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.disk_loaded_langs.contains(short) {
+                return;
+            }
+        }
+        let parsed = self
+            .disk_cache_path(short)
+            .and_then(|path| std::fs::read_to_string(&path).ok())
+            .and_then(|raw| serde_json::from_str::<DiskMapLocaleCache>(&raw).ok());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.disk_loaded_langs.insert(short.to_owned()) {
             return;
         }
-        let Some(path) = self.disk_cache_path(short) else {
-            return;
-        };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(parsed) = serde_json::from_str::<DiskMapLocaleCache>(&raw) else {
+        let Some(parsed) = parsed else {
             return;
         };
         for (mid, floors) in parsed.floors {
@@ -2045,9 +2050,9 @@ impl HoYoLABLabelCatalog {
             }
         }
 
+        self.inner.ensure_disk_loaded(&short);
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.inner.ensure_disk_loaded_locked(&mut st, &short);
             let key = (map_id, short.clone());
             st.floor_names.insert(key.clone(), parsed_floors.clone());
             if !parsed_areas.is_empty() {
@@ -2067,9 +2072,9 @@ impl HoYoLABLabelCatalog {
         }
         let short = short_lang(lang).to_owned();
         let key = (map_id, short.clone());
+        self.inner.ensure_disk_loaded(&short);
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.inner.ensure_disk_loaded_locked(&mut st, &short);
             if st.map_locale_network_fetched.contains(&key)
                 || st.map_locale_inflight.contains(&key)
             {
@@ -2126,9 +2131,9 @@ impl HoYoLABLabelCatalog {
         }
         let short = short_lang(lang);
         let key = (map_id, short.to_owned());
+        self.inner.ensure_disk_loaded(short);
         let (cached, should_prefetch) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.inner.ensure_disk_loaded_locked(&mut st, short);
+            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let found = st
                 .floor_names
                 .get(&key)
@@ -2155,8 +2160,8 @@ impl HoYoLABLabelCatalog {
             return None;
         }
         let short = short_lang(lang);
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.inner.ensure_disk_loaded_locked(&mut st, short);
+        self.inner.ensure_disk_loaded(short);
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.area_names
             .get(&(map_id, short.to_owned()))
             .and_then(|m| m.get(&area_id).cloned())
@@ -2446,6 +2451,7 @@ struct PinIconInner {
     timeout: Duration,
     offline: bool,
     generation: AtomicU64,
+    url_write_count: AtomicUsize,
     state: Mutex<PinIconState>,
     url_cv: Condvar,
     worker_tx: Mutex<Option<mpsc::SyncSender<IconWorkerJob>>>,
@@ -2496,6 +2502,7 @@ impl PinIconCache {
                 timeout: timeout.max(Duration::from_millis(50)),
                 offline,
                 generation: AtomicU64::new(0),
+                url_write_count: AtomicUsize::new(0),
                 state: Mutex::new(PinIconState::default()),
                 url_cv: Condvar::new(),
                 worker_tx: Mutex::new(None),
@@ -2623,56 +2630,97 @@ impl PinIconCache {
         self.inner.fetch_and_save_ui_asset_sync(asset)
     }
 
-    fn ensure_worker_and_send(&self, job: IconWorkerJob) -> bool {
-        let mut tx_guard = self.inner.worker_tx.lock().unwrap_or_else(|e| e.into_inner());
-        if tx_guard.is_none() {
-            let (tx, rx) = mpsc::sync_channel::<IconWorkerJob>(ICON_WORKER_QUEUE_CAP);
-            let inner = Arc::clone(&self.inner);
-            let spawned = std::thread::Builder::new()
-                .name("gh-pin-icon-worker".to_owned())
-                .spawn(move || {
-                    for req in rx {
-                        let is_closed = {
-                            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.closed
-                        };
-                        match req {
-                            IconWorkerJob::Label(mid, lid) => {
-                                if is_closed {
-                                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.inflight.remove(&(mid, lid));
-                                    continue;
+    fn spawn_icon_worker(inner: Arc<PinIconInner>) -> Option<mpsc::SyncSender<IconWorkerJob>> {
+        const ICON_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+        let (tx, rx) = mpsc::sync_channel::<IconWorkerJob>(ICON_WORKER_QUEUE_CAP);
+        let inner_worker = Arc::clone(&inner);
+        let spawned = std::thread::Builder::new()
+            .name("gh-pin-icon-worker".to_owned())
+            .spawn(move || {
+                loop {
+                    let req = match rx.recv_timeout(ICON_WORKER_IDLE_TIMEOUT) {
+                        Ok(req) => req,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let mut tx_guard = inner_worker
+                                .worker_tx
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            match rx.try_recv() {
+                                Ok(req) => req,
+                                Err(_) => {
+                                    *tx_guard = None;
+                                    break;
                                 }
-                                inner.fetch_and_save_one(mid, lid);
-                            }
-                            IconWorkerJob::Url(url) => {
-                                if is_closed {
-                                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.url_inflight.remove(&url);
-                                    continue;
-                                }
-                                inner.fetch_and_save_url(&url);
-                            }
-                            IconWorkerJob::UiAsset(asset) => {
-                                if is_closed {
-                                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.ui_inflight.remove(&asset);
-                                    continue;
-                                }
-                                inner.fetch_and_save_ui_asset(asset);
                             }
                         }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let is_closed = {
+                        let st = inner_worker
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        st.closed
+                    };
+                    match req {
+                        IconWorkerJob::Label(mid, lid) => {
+                            if is_closed {
+                                let mut st = inner_worker
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st.inflight.remove(&(mid, lid));
+                                continue;
+                            }
+                            inner_worker.fetch_and_save_one(mid, lid);
+                        }
+                        IconWorkerJob::Url(url) => {
+                            if is_closed {
+                                let mut st = inner_worker
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st.url_inflight.remove(&url);
+                                continue;
+                            }
+                            inner_worker.fetch_and_save_url(&url);
+                        }
+                        IconWorkerJob::UiAsset(asset) => {
+                            if is_closed {
+                                let mut st = inner_worker
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st.ui_inflight.remove(&asset);
+                                continue;
+                            }
+                            inner_worker.fetch_and_save_ui_asset(asset);
+                        }
                     }
-                });
-            if spawned.is_ok() {
-                *tx_guard = Some(tx);
-            } else {
-                return false;
+                }
+            });
+        spawned.ok().map(|_| tx)
+    }
+
+    fn ensure_worker_and_send(&self, job: IconWorkerJob) -> bool {
+        let mut tx_guard = self.inner.worker_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut job = job;
+        if let Some(ref tx) = *tx_guard {
+            match tx.try_send(job) {
+                Ok(()) => return true,
+                Err(mpsc::TrySendError::Full(_)) => return false,
+                Err(mpsc::TrySendError::Disconnected(returned)) => {
+                    job = returned;
+                    *tx_guard = None;
+                }
             }
         }
-        tx_guard
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(job).is_ok())
+        let Some(tx) = Self::spawn_icon_worker(Arc::clone(&self.inner)) else {
+            return false;
+        };
+        let sent = tx.try_send(job).is_ok();
+        *tx_guard = Some(tx);
+        sent
     }
 
     /// Enqueues an async background download for `(map_id, label_id)` if not cached/inflight/missing.
@@ -3073,7 +3121,13 @@ impl PinIconInner {
             .disk_dir
             .join(format!("url_{}.img", url_icon_cache_key(trimmed)));
         if atomic_io::write_bytes_atomic(&path, &bytes).is_ok() {
-            prune_url_icon_disk_cache(&self.disk_dir);
+            if self
+                .url_write_count
+                .fetch_add(1, AtomicOrdering::Relaxed)
+                .is_multiple_of(32)
+            {
+                prune_url_icon_disk_cache(&self.disk_dir);
+            }
             self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         }
         Some(bytes)

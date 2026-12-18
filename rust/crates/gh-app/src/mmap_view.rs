@@ -448,6 +448,22 @@ impl MMapViewEngine {
         }
     }
 
+    /// Releases idle `ViewTracker`/`ShiftEstimator` pool + FFT buffers and worker TLS scratch.
+    pub fn release_idle_resources(&self) {
+        self.shared.active.store(false, Ordering::Release);
+        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.trim_pending.store(true, Ordering::Release);
+        self.shared
+            .tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_idle_resources();
+        self.clear_stats();
+        if let Some(ref tx) = *self.jobs.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = tx.try_send(WorkerCmd::TrimScratch);
+        }
+    }
+
     /// One log line per ~10 s of M-Map guidance (`None` until then).
     pub fn take_stats_line(&self) -> Option<String> {
         let mut guard = self.shared.stats.lock().unwrap_or_else(|e| e.into_inner());

@@ -1402,7 +1402,11 @@
   let routeBarEl = null;
   let lastObservedMapId = null;
   let lastCalibratedKey = '';
+  let lastCalibrationCheckTs = 0;
+  let lastCalibrationCheckMapId = null;
   let calibrationInFlight = false;
+  let lastHiddenPanTs = 0;
+  let pendingVisiblePanLl = null;
   let prevArrowAngle = null;
   let prevFovAngle = null;
   let isActiveOwnerTab = false;
@@ -2459,6 +2463,17 @@
   async function ensureCalibrated(ctx, force = false) {
     if (!ctx || calibrationInFlight) return;
     const mapId = activeAdapter.getCurrentMapId(ctx);
+    const nowTs = Date.now();
+    if (
+      !force &&
+      lastCalibrationCheckMapId === mapId &&
+      lastCalibratedKey.startsWith(`${activeAdapter.id}:${mapId}:`) &&
+      (nowTs - lastCalibrationCheckTs) < 15000
+    ) {
+      return;
+    }
+    lastCalibrationCheckTs = nowTs;
+    lastCalibrationCheckMapId = mapId;
     const anchors = activeAdapter.collectCalibrationAnchors(ctx, mapId);
     const key = `${activeAdapter.id}:${mapId}:${anchors.length}`;
     if (!force && key === lastCalibratedKey) return;
@@ -2997,13 +3012,22 @@
     lastNearbyPos = { lat: refLat, lng: refLng };
 
     const allVisible = activeAdapter.collectVisiblePins(ctx, tf);
-    const uncollected = allVisible.filter((p) => !p.marked);
     const radius = 260;
-    const nearby = uncollected
-      .map((p) => ({ ...p, distance: Math.hypot(p.lat - refLat, p.lng - refLng) }))
-      .filter((p) => p.distance <= radius)
-      .sort((a, b) => a.distance - b.distance)
-      .slice(0, 40);
+    const r2 = radius * radius;
+    const nearby = [];
+    for (let i = 0; i < allVisible.length; i++) {
+      const p = allVisible[i];
+      if (p.marked) continue;
+      const dLat = p.lat - refLat;
+      const dLng = p.lng - refLng;
+      if (Math.abs(dLat) > radius || Math.abs(dLng) > radius) continue;
+      const d2 = dLat * dLat + dLng * dLng;
+      if (d2 <= r2) {
+        nearby.push({ ...p, distance: Math.sqrt(d2) });
+      }
+    }
+    nearby.sort((a, b) => a.distance - b.distance);
+    if (nearby.length > 40) nearby.length = 40;
 
     const userInitiated = Boolean(opts.userInitiated);
     extRequest('/nearby_pins', {
@@ -3067,16 +3091,26 @@
     const limited = hasRef
       ? selectLanPinsForSnapshot(visiblePins, refLat, refLng, MAX_LAN_PINS)
       : visiblePins.slice(0, MAX_LAN_PINS);
+    let markedCount = 0;
+    for (let i = 0; i < limited.length; i++) {
+      if (limited[i].marked) markedCount += 1;
+    }
+    const firstId = limited.length > 0 ? limited[0].id : '';
+    const lastId = limited.length > 0 ? limited[limited.length - 1].id : '';
+    const fp = `${activeAdapter.id}:${mapId}:${filterSig}:${limited.length}:${markedCount}:${firstId}:${lastId}`;
+    if (!force && fp === lastLanPinsFp) {
+      lastLanPinsTs = now;
+      if (hasRef) lastLanPinsPos = { mapId, lat: refLat, lng: refLng };
+      return;
+    }
     const names = [];
     const nameIdx = new Map();
     const iconUrls = [];
     const iconIdxMap = new Map();
     const catMap = new Map();
     const packed = [];
-    let markedCount = 0;
 
     for (const p of limited) {
-      if (p.marked) markedCount += 1;
       const nm = p.name || p.id;
       let ni = nameIdx.get(nm);
       if (ni === undefined) {
@@ -3125,14 +3159,6 @@
         zLevel,
         ii
       ]);
-    }
-    const firstId = packed.length > 0 ? packed[0][0] : '';
-    const lastId = packed.length > 0 ? packed[packed.length - 1][0] : '';
-    const fp = `${activeAdapter.id}:${mapId}:${filterSig}:${packed.length}:${markedCount}:${firstId}:${lastId}`;
-    if (!force && fp === lastLanPinsFp) {
-      lastLanPinsTs = now;
-      if (hasRef) lastLanPinsPos = { mapId, lat: refLat, lng: refLng };
-      return;
     }
     lastLanPinsFp = fp;
     lastLanPinsTs = now;
@@ -5119,7 +5145,21 @@
         ctx.map.setView(ll, targetZoom, { animate: true, duration: 0.25 });
       }
     } else if (autoPanPinned) {
-      ctx.map.panTo(ll, { animate: false });
+      const curC = typeof ctx.map.getCenter === 'function' ? ctx.map.getCenter() : null;
+      const alreadyAtPos = Boolean(curC && Math.abs(curC.lat - ll[0]) < 1e-5 && Math.abs(curC.lng - ll[1]) < 1e-5);
+      if (!alreadyAtPos) {
+        if (document.hidden) {
+          pendingVisiblePanLl = ll;
+          const nowPan = Date.now();
+          if (nowPan - lastHiddenPanTs >= 1000) {
+            lastHiddenPanTs = nowPan;
+            ctx.map.panTo(ll, { animate: false });
+          }
+        } else {
+          pendingVisiblePanLl = null;
+          ctx.map.panTo(ll, { animate: false });
+        }
+      }
     }
 
     pushNearbyPins(ctx, { force: isManualSync, userInitiated: isManualSync });
@@ -5659,6 +5699,14 @@
     const nowVisible = !document.hidden;
     const focused = typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false;
     reportTabVisibility(nowVisible && focused, false);
+    if (nowVisible && pendingVisiblePanLl && autoPanPinned && !routeInspecting) {
+      const llSnap = pendingVisiblePanLl;
+      pendingVisiblePanLl = null;
+      const ctx = getLiveContext();
+      if (ctx && ctx.map && typeof ctx.map.panTo === 'function') {
+        ctx.map.panTo(llSnap, { animate: false });
+      }
+    }
   };
   const onFocus = () => {
     reportTabVisibility(true, false);
@@ -5692,7 +5740,65 @@
   window.addEventListener('popstate', onRouteNavChange);
   document.addEventListener('click', onClick, true);
 
-  const popupObserver = new MutationObserver(() => syncPopupNavigateButton());
+  let popupSyncTimer = null;
+  function isIgnoredPopupElement(el) {
+    if (!el || el.nodeType !== 1) return true;
+    const id = typeof el.id === 'string' ? el.id : '';
+    if (
+      id === 'gh-popup-navigate-btn' ||
+      id === 'gh-mini-toast' ||
+      id === 'gh-player-marker-dom' ||
+      id === 'gh-target-reticle-dom' ||
+      id === 'gh-tsp-route-svg'
+    ) {
+      return true;
+    }
+    if (typeof el.matches === 'function' && el.matches(
+      '.gh-player-marker-wrap, .gh-player-leaflet-icon, .gh-target-reticle-wrap, .gh-target-reticle-leaflet-icon, .leaflet-tile, .leaflet-tile-pane, .leaflet-map-pane, .leaflet-proxy'
+    )) {
+      return true;
+    }
+    if (typeof el.closest === 'function' && el.closest(
+      '#gh-player-marker-dom, .gh-player-marker-wrap, .gh-player-leaflet-icon, #gh-target-reticle-dom, .gh-target-reticle-wrap, #gh-tsp-route-svg, .leaflet-tile, .leaflet-tile-pane'
+    )) {
+      return true;
+    }
+    return false;
+  }
+  function isPopupRelevantMutation(mutations) {
+    if (!Array.isArray(mutations)) return true;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (!m) continue;
+      if (m.type === 'attributes') {
+        if (m.attributeName === 'data-marker-id') return true;
+        if (!isIgnoredPopupElement(m.target)) return true;
+        continue;
+      }
+      if (m.type === 'childList') {
+        const lists = [m.addedNodes, m.removedNodes];
+        for (let l = 0; l < lists.length; l++) {
+          const nodes = lists[l];
+          if (!nodes) continue;
+          for (let j = 0; j < nodes.length; j++) {
+            const node = nodes[j];
+            if (node && node.nodeType === 1 && !isIgnoredPopupElement(node)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+  const popupObserver = new MutationObserver((mutations) => {
+    if (!isPopupRelevantMutation(mutations)) return;
+    if (popupSyncTimer) clearTimeout(popupSyncTimer);
+    popupSyncTimer = setTimeout(() => {
+      popupSyncTimer = null;
+      syncPopupNavigateButton();
+    }, 25);
+  });
   if (document.body) {
     popupObserver.observe(document.body, {
       childList: true,
@@ -5902,6 +6008,10 @@
   window.__gh_provider_teardown = () => {
     clearInterval(visTimer);
     clearInterval(stateTimer);
+    if (popupSyncTimer) {
+      clearTimeout(popupSyncTimer);
+      popupSyncTimer = null;
+    }
     popupObserver.disconnect();
     window.removeEventListener('message', onWindowMessage);
     document.removeEventListener('visibilitychange', onVis);

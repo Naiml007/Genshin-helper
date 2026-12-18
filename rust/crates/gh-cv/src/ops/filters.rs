@@ -123,7 +123,7 @@ pub fn gaussian_blur_f32(
             }
         }
     };
-    if h * w >= 16_384 {
+    if h * w >= 262_144 {
         tmp.par_chunks_mut(w).enumerate().for_each(|(y, trow)| {
             blur_horiz_row(y, trow);
         });
@@ -161,7 +161,7 @@ pub fn gaussian_blur_f32(
             }
         }
     };
-    if h * w >= 16_384 {
+    if h * w >= 262_144 {
         out_s.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
             blur_vert_row(y, out_row);
         });

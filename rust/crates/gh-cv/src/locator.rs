@@ -36,7 +36,7 @@ use serde_json::{Map as JsonMap, Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 mod view_registration;
 pub use view_registration::{ViewHint, ViewOptions, ViewRegistration};
@@ -753,14 +753,53 @@ type Hyp2p<'a> = (f64, Vec<InlierPair<'a>>, f64, [f64; 2]);
 #[derive(Debug, Clone)]
 struct MapSpatialIndex {
     n_wps: usize,
-    nb_id_sets: Vec<HashSet<usize>>,
+    nb_words: usize,
+    nb_bits: Vec<u64>,
+    nb_lists: Vec<Vec<usize>>,
     angles: Vec<f64>,
     dists: Vec<f64>,
     w1_dense: Vec<usize>,
     w2_dense: Vec<usize>,
     orig_order: Vec<usize>,
-    grid: HashMap<(i32, i32), Vec<usize>>,
+    grid_min_gx: i32,
+    grid_min_gy: i32,
+    grid_w: usize,
+    grid_h: usize,
+    cell_offsets: Vec<u32>,
+    cell_items: Vec<u32>,
+    grid_fallback: Option<HashMap<(i32, i32), Vec<u32>>>,
     grid_cell: f64,
+}
+
+impl MapSpatialIndex {
+    #[inline]
+    fn has_neighbor(&self, w1: usize, w2: usize) -> bool {
+        if w1 >= self.n_wps || w2 >= self.n_wps || self.nb_words == 0 {
+            return false;
+        }
+        (self.nb_bits[w1 * self.nb_words + (w2 >> 6)] & (1u64 << (w2 & 63))) != 0
+    }
+
+    #[inline]
+    fn grid_bucket(&self, gx: i32, gy: i32) -> &[u32] {
+        if let Some(ref fb) = self.grid_fallback {
+            return fb.get(&(gx, gy)).map_or(&[], Vec::as_slice);
+        }
+        let rx = gx - self.grid_min_gx;
+        let ry = gy - self.grid_min_gy;
+        if rx < 0 || ry < 0 {
+            return &[];
+        }
+        let ux = rx as usize;
+        let uy = ry as usize;
+        if ux >= self.grid_w || uy >= self.grid_h {
+            return &[];
+        }
+        let cidx = uy * self.grid_w + ux;
+        let start = self.cell_offsets[cidx] as usize;
+        let end = self.cell_offsets[cidx + 1] as usize;
+        &self.cell_items[start..end]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -905,7 +944,7 @@ struct LocatorSharedAssets {
     lazy_terrain_map_ids: HashSet<i32>,
     ui_anchors: HashMap<String, Array3<u8>>,
     initial_floor_label_index: HashMap<(i32, String), String>,
-    submap_terrain_cache: Mutex<HashMap<i32, Arc<TerrainRaster>>>,
+    submap_terrain_cache: Mutex<HashMap<i32, Weak<TerrainRaster>>>,
     elev_tpl_cache: Mutex<HashMap<usize, [Array3<u8>; 4]>>,
     elev_fft_cache: Mutex<ElevFftCacheMap>,
 }
@@ -1057,17 +1096,27 @@ fn build_spatial_index(waypoints: &[WaypointEntry]) -> MapSpatialIndex {
     let n = waypoints.len();
     let grid_cell = 32.0f64;
     let inv_cell = 1.0 / grid_cell;
-    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-    let mut nb_id_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    let nb_words = if n == 0 { 0 } else { n.div_ceil(64) };
+    let mut nb_bits = vec![0u64; n * nb_words];
+    let mut nb_lists: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut raw_angles = Vec::new();
     let mut raw_dists = Vec::new();
     let mut raw_w1_dense = Vec::new();
     let mut raw_w2_dense = Vec::new();
+    let mut wp_cells = Vec::with_capacity(n);
+    let mut min_gx = i32::MAX;
+    let mut max_gx = i32::MIN;
+    let mut min_gy = i32::MAX;
+    let mut max_gy = i32::MIN;
 
     for (i, w1) in waypoints.iter().enumerate() {
         let gx = (w1.x_pos * inv_cell).floor() as i32;
         let gy = (w1.y_pos * inv_cell).floor() as i32;
-        grid.entry((gx, gy)).or_default().push(i);
+        wp_cells.push((gx, gy));
+        min_gx = min_gx.min(gx);
+        max_gx = max_gx.max(gx);
+        min_gy = min_gy.min(gy);
+        max_gy = max_gy.max(gy);
 
         let w1_major = w1.label_id == 2 || w1.label_id == 154;
         for (j, w2) in waypoints.iter().enumerate() {
@@ -1083,7 +1132,8 @@ fn build_spatial_index(waypoints: &[WaypointEntry]) -> MapSpatialIndex {
                 2500.0
             };
             if (35.0..=max_d).contains(&dist) {
-                nb_id_sets[i].insert(j);
+                nb_bits[i * nb_words + (j >> 6)] |= 1u64 << (j & 63);
+                nb_lists[i].push(j);
                 raw_angles.push(dw_y.atan2(dw_x));
                 raw_dists.push(dist);
                 raw_w1_dense.push(i);
@@ -1091,6 +1141,48 @@ fn build_spatial_index(waypoints: &[WaypointEntry]) -> MapSpatialIndex {
             }
         }
     }
+
+    let (grid_min_gx, grid_min_gy, grid_w, grid_h, cell_offsets, cell_items, grid_fallback) =
+        if n == 0 {
+            (0, 0, 0, 0, Vec::new(), Vec::new(), None)
+        } else {
+            let span_x = max_gx as i64 - min_gx as i64 + 1;
+            let span_y = max_gy as i64 - min_gy as i64 + 1;
+            if span_x > 0
+                && span_y > 0
+                && (span_x as u64).saturating_mul(span_y as u64) <= 262_144
+            {
+                let gw = span_x as usize;
+                let gh = span_y as usize;
+                let n_cells = gw * gh;
+                let mut counts = vec![0u32; n_cells + 1];
+                for &(gx, gy) in &wp_cells {
+                    let cx = (gx - min_gx) as usize;
+                    let cy = (gy - min_gy) as usize;
+                    counts[cy * gw + cx + 1] += 1;
+                }
+                for cidx in 1..=n_cells {
+                    counts[cidx] += counts[cidx - 1];
+                }
+                let mut cursor = counts.clone();
+                let mut items = vec![0u32; n];
+                for (i, &(gx, gy)) in wp_cells.iter().enumerate() {
+                    let cx = (gx - min_gx) as usize;
+                    let cy = (gy - min_gy) as usize;
+                    let cidx = cy * gw + cx;
+                    let pos = cursor[cidx] as usize;
+                    items[pos] = i as u32;
+                    cursor[cidx] += 1;
+                }
+                (min_gx, min_gy, gw, gh, counts, items, None)
+            } else {
+                let mut fb: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+                for (i, &(gx, gy)) in wp_cells.iter().enumerate() {
+                    fb.entry((gx, gy)).or_default().push(i as u32);
+                }
+                (0, 0, 0, 0, Vec::new(), Vec::new(), Some(fb))
+            }
+        };
 
     let m = raw_angles.len();
     let mut order: Vec<usize> = (0..m).collect();
@@ -1111,13 +1203,21 @@ fn build_spatial_index(waypoints: &[WaypointEntry]) -> MapSpatialIndex {
 
     MapSpatialIndex {
         n_wps: n,
-        nb_id_sets,
+        nb_words,
+        nb_bits,
+        nb_lists,
         angles,
         dists,
         w1_dense,
         w2_dense,
         orig_order,
-        grid,
+        grid_min_gx,
+        grid_min_gy,
+        grid_w,
+        grid_h,
+        cell_offsets,
+        cell_items,
+        grid_fallback,
         grid_cell,
     }
 }
@@ -1129,16 +1229,19 @@ fn query_edge_index(
     ang_tol: f64,
     min_w_dist: f64,
     max_w_dist: f64,
-) -> Vec<usize> {
+    hits: &mut Vec<usize>,
+) {
+    hits.clear();
     let angles = &edge_idx.angles;
     if angles.is_empty() {
-        return Vec::new();
+        return;
     }
     let eps = 1e-9;
     let a_lo = angle_s - ang_tol - eps;
     let a_hi = angle_s + ang_tol + eps;
     let two_pi = 2.0 * std::f64::consts::PI;
-    let mut slices: Vec<(usize, usize)> = Vec::new();
+    let mut slices = [(0usize, 0usize); 3];
+    let mut n_slices = 0usize;
 
     let p_lo = (-std::f64::consts::PI).max(a_lo);
     let p_hi = std::f64::consts::PI.min(a_hi);
@@ -1146,26 +1249,28 @@ fn query_edge_index(
         let lo = angles.partition_point(|&a| a < p_lo);
         let hi = angles.partition_point(|&a| a <= p_hi);
         if hi > lo {
-            slices.push((lo, hi));
+            slices[n_slices] = (lo, hi);
+            n_slices += 1;
         }
     }
     if a_lo < -std::f64::consts::PI {
         let w_lo = a_lo + two_pi;
         let lo = angles.partition_point(|&a| a < w_lo);
         if angles.len() > lo {
-            slices.push((lo, angles.len()));
+            slices[n_slices] = (lo, angles.len());
+            n_slices += 1;
         }
     }
     if a_hi > std::f64::consts::PI {
         let w_hi = a_hi - two_pi;
         let hi = angles.partition_point(|&a| a <= w_hi);
         if hi > 0 {
-            slices.push((0, hi));
+            slices[n_slices] = (0, hi);
+            n_slices += 1;
         }
     }
 
-    let mut hits = Vec::new();
-    for (lo, hi) in slices {
+    for &(lo, hi) in &slices[..n_slices] {
         for idx in lo..hi {
             let d = edge_idx.dists[idx];
             if d >= min_w_dist && d <= max_w_dist && w1_allowed[edge_idx.w1_dense[idx]] {
@@ -1177,7 +1282,6 @@ fn query_edge_index(
         hits.sort_by_key(|&idx| edge_idx.orig_order[idx]);
         hits.dedup();
     }
-    hits
 }
 
 fn into_u8_2d(arr: NpyArray) -> Option<Array2<u8>> {
@@ -1226,8 +1330,12 @@ fn load_single_terrain_raster_from_file(
 ) -> Option<Arc<TerrainRaster>> {
     let gray_key = format!("map_{map_id}_gray");
     let meta_key = format!("map_{map_id}_meta");
-    let gray_arr = NpzArchive::read_single_from_file(path, &gray_key).ok()?;
-    let meta_arr = NpzArchive::read_single_from_file(path, &meta_key).ok()?;
+    let mut arrays = NpzArchive::read_many_from_file(path, &[&gray_key, &meta_key]).ok()?;
+    if arrays.len() != 2 {
+        return None;
+    }
+    let meta_arr = arrays.pop()?;
+    let gray_arr = arrays.pop()?;
     let gray = into_u8_2d(gray_arr)?;
     let meta = npy_to_terrain_meta(&meta_arr)?;
     Some(Arc::new(TerrainRaster { gray, meta }))
@@ -1300,27 +1408,23 @@ impl MapLocator {
             legacy_ug_groups = groups;
         }
 
-        // Cave alpha masks (bit-packed 1 bit/pixel)
+        // Cave alpha masks (bit-packed 1 bit/pixel, streamed one entry at a time)
         let mut cave_masks = HashMap::new();
         let masks_path = paths
             .cave_masks_npz_path
             .unwrap_or_else(|| resolve_data_asset("cave_masks_v4.npz"));
-        if masks_path.is_file()
-            && let Ok(archive) = NpzArchive::read_file(&masks_path)
-        {
-            for k in archive.keys() {
-                if let Some(arr) = archive.get(k) {
-                    let sh = arr.shape();
-                    if sh.len() == 2
-                        && sh[0] > 0
-                        && sh[1] > 0
-                        && let Ok(data) = arr.as_u8()
-                    {
-                        cave_masks
-                            .insert(k.to_owned(), CaveBitMask::from_u8_slice(sh[0], sh[1], data));
-                    }
+        if masks_path.is_file() {
+            let _ = NpzArchive::for_each_in_file(&masks_path, |k, arr| {
+                let sh = arr.shape();
+                if sh.len() == 2
+                    && sh[0] > 0
+                    && sh[1] > 0
+                    && let Ok(data) = arr.as_u8()
+                {
+                    cave_masks.insert(k.to_owned(), CaveBitMask::from_u8_slice(sh[0], sh[1], data));
                 }
-            }
+                Ok(())
+            });
         }
 
         // Terrain rasters: eagerly load only map 2 (Teyvat), index sub-maps lazily via NPZ keys.
@@ -1384,25 +1488,20 @@ impl MapLocator {
 
         if db_path.is_file()
             && let Ok(raw) = std::fs::read_to_string(&db_path)
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
         {
-            if let Some(obj) = val.as_object()
-                && obj.contains_key("maps")
-            {
+            let trimmed = raw.trim_start();
+            if trimmed.starts_with('{') {
                 if let Ok(parsed) = MultimapDb::from_json_str(&raw) {
                     db = parsed;
-                    if let Some(maps_obj) = obj.get("maps").and_then(Value::as_object) {
-                        for k in maps_obj.keys() {
-                            if let Ok(mid) = k.trim().parse::<i32>()
-                                && db.maps.contains_key(&mid)
-                            {
-                                map_order.push(mid);
-                            }
-                        }
+                    let mut mids: Vec<(String, i32)> =
+                        db.maps.keys().map(|&mid| (mid.to_string(), mid)).collect();
+                    mids.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, mid) in mids {
+                        map_order.push(mid);
                     }
                 }
-            } else if val.is_array()
-                && let Ok(wps) = serde_json::from_value::<Vec<WaypointEntry>>(val)
+            } else if trimmed.starts_with('[')
+                && let Ok(wps) = serde_json::from_str::<Vec<WaypointEntry>>(&raw)
             {
                 let mut m2 = MapMeta {
                     id: 2,
@@ -1603,12 +1702,13 @@ impl MapLocator {
             return Some(Arc::clone(raster));
         }
         if let Ok(guard) = self.shared.submap_terrain_cache.lock()
-            && let Some(raster) = guard.get(&map_id)
+            && let Some(weak) = guard.get(&map_id)
+            && let Some(raster) = weak.upgrade()
         {
             if let Ok(mut slot) = self.lazy_terrain_slot.lock() {
-                *slot = Some((map_id, Arc::clone(raster)));
+                *slot = Some((map_id, Arc::clone(&raster)));
             }
-            return Some(Arc::clone(raster));
+            return Some(raster);
         }
         let npz_path = self.shared.terrain_npz_path.as_ref()?;
         if !npz_path.is_file() {
@@ -1616,7 +1716,10 @@ impl MapLocator {
         }
         let raster = load_single_terrain_raster_from_file(npz_path, map_id)?;
         if let Ok(mut shared_guard) = self.shared.submap_terrain_cache.lock() {
-            shared_guard.entry(map_id).or_insert_with(|| Arc::clone(&raster));
+            if shared_guard.len() >= 8 {
+                shared_guard.retain(|_, w| w.strong_count() > 0);
+            }
+            shared_guard.insert(map_id, Arc::downgrade(&raster));
         }
         if let Ok(mut guard) = self.lazy_terrain_slot.lock() {
             *guard = Some((map_id, Arc::clone(&raster)));
@@ -2284,90 +2387,18 @@ impl MapLocator {
             if ws.mask_buf.len() < n_px {
                 ws.mask_buf.resize(n_px, 0);
             }
-            let mask_buf = &mut ws.mask_buf[..n_px];
+            if ws.row_nz.len() < h {
+                ws.row_nz.resize(h, 0);
+            }
+            let ws_ref = &mut *ws;
+            let mask_buf = &mut ws_ref.mask_buf[..n_px];
+            let row_nz = &mut ws_ref.row_nz[..h];
+            row_nz.fill(0);
             let y_top = (h as f64 * 0.12) as usize;
             let y_bot = ((h as f64 * 0.92) as usize).min(h);
             mask_buf[..(y_top * w).min(n_px)].fill(0);
             if y_bot < h {
                 mask_buf[y_bot * w..n_px].fill(0);
-            }
-            if let Some(hsv) = hsv_opt {
-                let hsv_cow = hsv.as_standard_layout();
-                let Some(hsv_s) = hsv_cow.as_slice() else {
-                    return Vec::new();
-                };
-                for y in y_top..y_bot {
-                    let row_px = y * w;
-                    let dst_row = &mut mask_buf[row_px..row_px + w];
-                    let src_row = &hsv_s[row_px * 3..(row_px + w) * 3];
-                    for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
-                        *dst = if (88..=99).contains(&px[0]) && px[1] >= 215 && px[2] >= 230 {
-                            255
-                        } else {
-                            0
-                        };
-                    }
-                }
-            } else if let Some(s) = frame_bgr.as_slice() {
-                for y in y_top..y_bot {
-                    let row_px = y * w;
-                    let dst_row = &mut mask_buf[row_px..row_px + w];
-                    let src_row = &s[row_px * c..(row_px + w) * c];
-                    match c {
-                        3 => {
-                            for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
-                                *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
-                            }
-                        }
-                        4 => {
-                            for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
-                                *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
-                            }
-                        }
-                        _ => {
-                            for (dst, px) in dst_row.iter_mut().zip(src_row.chunks_exact(c)) {
-                                *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
-                            }
-                        }
-                    }
-                }
-            } else {
-                for y in y_top..y_bot {
-                    let row_px = y * w;
-                    let dst_row = &mut mask_buf[row_px..row_px + w];
-                    let row_v = frame_bgr.index_axis(ndarray::Axis(0), y);
-                    if let Some(rs) = row_v.as_slice() {
-                        match c {
-                            3 => {
-                                for (dst, px) in dst_row.iter_mut().zip(rs.as_chunks::<3>().0) {
-                                    *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
-                                }
-                            }
-                            4 => {
-                                for (dst, px) in dst_row.iter_mut().zip(rs.as_chunks::<4>().0) {
-                                    *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
-                                }
-                            }
-                            _ => {
-                                for (dst, px) in dst_row.iter_mut().zip(rs.chunks_exact(c)) {
-                                    *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
-                                }
-                            }
-                        }
-                    } else {
-                        for (x, dst) in dst_row.iter_mut().enumerate() {
-                            *dst = if bgr_matches_arrow(
-                                frame_bgr[[y, x, 0]],
-                                frame_bgr[[y, x, 1]],
-                                frame_bgr[[y, x, 2]],
-                            ) {
-                                255
-                            } else {
-                                0
-                            };
-                        }
-                    }
-                }
             }
             let c1_inset = ultrawide_hud_inset_x_px(w, h) * inv_ui_scale_1440(w, h);
             let (_, _, c1_x1, c1_y1) = ReferenceRect {
@@ -2378,9 +2409,6 @@ impl MapLocator {
                 anchor: Anchor9::TopLeft,
             }
             .resolve_in_frame(w, h, 2560.0, 1440.0);
-            for y in y_top..c1_y1.min(y_bot) {
-                mask_buf[y * w..y * w + c1_x1].fill(0);
-            }
             let (c2_x0, c2_y0, c2_x1, c2_y1) = ReferenceRect {
                 x: 2099.0,
                 y: 1152.0,
@@ -2389,11 +2417,199 @@ impl MapLocator {
                 anchor: Anchor9::BottomRight,
             }
             .resolve_in_frame(w, h, 2560.0, 1440.0);
-            for y in c2_y0.max(y_top)..c2_y1.min(y_bot) {
-                mask_buf[y * w + c2_x0..y * w + c2_x1].fill(0);
+
+            #[inline]
+            fn row_allowed_spans(
+                y: usize,
+                w: usize,
+                c1_x1_y1: [usize; 2],
+                c2_rect: [usize; 4],
+                dst_row: &mut [u8],
+            ) -> [(usize, usize); 2] {
+                let [c1_x1, c1_y1] = c1_x1_y1;
+                let [c2_x0, c2_y0, c2_x1, c2_y1] = c2_rect;
+                let x_start = if y < c1_y1 {
+                    let ex = c1_x1.min(w);
+                    dst_row[..ex].fill(0);
+                    ex
+                } else {
+                    0
+                };
+                if y >= c2_y0 && y < c2_y1 && c2_x1 > c2_x0 {
+                    let cx0 = c2_x0.min(w);
+                    let cx1 = c2_x1.min(w);
+                    dst_row[cx0..cx1].fill(0);
+                    let first_end = cx0.max(x_start);
+                    let second_start = cx1.max(x_start);
+                    [(x_start, first_end), (second_start, w)]
+                } else {
+                    [(x_start, w), (w, w)]
+                }
             }
-            extract_filtered_contours_external_slice(
+
+            if let Some(hsv) = hsv_opt {
+                let hsv_cow = hsv.as_standard_layout();
+                let Some(hsv_s) = hsv_cow.as_slice() else {
+                    return Vec::new();
+                };
+                for (y, nz_slot) in row_nz.iter_mut().enumerate().take(y_bot).skip(y_top) {
+                    let row_px = y * w;
+                    let dst_row = &mut mask_buf[row_px..row_px + w];
+                    let spans = row_allowed_spans(
+                        y, w, [c1_x1, c1_y1], [c2_x0, c2_y0, c2_x1, c2_y1], dst_row,
+                    );
+                    let mut any = false;
+                    for (sx0, sx1) in spans {
+                        if sx1 <= sx0 {
+                            continue;
+                        }
+                        let src_row = &hsv_s[(row_px + sx0) * 3..(row_px + sx1) * 3];
+                        for (dst, px) in dst_row[sx0..sx1].iter_mut().zip(src_row.as_chunks::<3>().0)
+                        {
+                            if (88..=99).contains(&px[0]) && px[1] >= 215 && px[2] >= 230 {
+                                *dst = 255;
+                                any = true;
+                            } else {
+                                *dst = 0;
+                            }
+                        }
+                    }
+                    if any {
+                        *nz_slot = 1;
+                    }
+                }
+            } else if let Some(s) = frame_bgr.as_slice() {
+                for (y, nz_slot) in row_nz.iter_mut().enumerate().take(y_bot).skip(y_top) {
+                    let row_px = y * w;
+                    let dst_row = &mut mask_buf[row_px..row_px + w];
+                    let spans = row_allowed_spans(
+                        y, w, [c1_x1, c1_y1], [c2_x0, c2_y0, c2_x1, c2_y1], dst_row,
+                    );
+                    let mut any = false;
+                    for (sx0, sx1) in spans {
+                        if sx1 <= sx0 {
+                            continue;
+                        }
+                        let src_row = &s[(row_px + sx0) * c..(row_px + sx1) * c];
+                        match c {
+                            3 => {
+                                for (dst, px) in
+                                    dst_row[sx0..sx1].iter_mut().zip(src_row.as_chunks::<3>().0)
+                                {
+                                    if bgr_matches_arrow(px[0], px[1], px[2]) {
+                                        *dst = 255;
+                                        any = true;
+                                    } else {
+                                        *dst = 0;
+                                    }
+                                }
+                            }
+                            4 => {
+                                for (dst, px) in
+                                    dst_row[sx0..sx1].iter_mut().zip(src_row.as_chunks::<4>().0)
+                                {
+                                    if bgr_matches_arrow(px[0], px[1], px[2]) {
+                                        *dst = 255;
+                                        any = true;
+                                    } else {
+                                        *dst = 0;
+                                    }
+                                }
+                            }
+                            _ => {
+                                for (dst, px) in dst_row[sx0..sx1].iter_mut().zip(src_row.chunks_exact(c)) {
+                                    if bgr_matches_arrow(px[0], px[1], px[2]) {
+                                        *dst = 255;
+                                        any = true;
+                                    } else {
+                                        *dst = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if any {
+                        *nz_slot = 1;
+                    }
+                }
+            } else {
+                for y in y_top..y_bot {
+                    let row_px = y * w;
+                    let dst_row = &mut mask_buf[row_px..row_px + w];
+                    let spans = row_allowed_spans(
+                        y, w, [c1_x1, c1_y1], [c2_x0, c2_y0, c2_x1, c2_y1], dst_row,
+                    );
+                    let row_v = frame_bgr.index_axis(ndarray::Axis(0), y);
+                    let mut any = false;
+                    if let Some(rs) = row_v.as_slice() {
+                        for (sx0, sx1) in spans {
+                            if sx1 <= sx0 {
+                                continue;
+                            }
+                            let src_row = &rs[sx0 * c..sx1 * c];
+                            match c {
+                                3 => {
+                                    for (dst, px) in
+                                        dst_row[sx0..sx1].iter_mut().zip(src_row.as_chunks::<3>().0)
+                                    {
+                                        if bgr_matches_arrow(px[0], px[1], px[2]) {
+                                            *dst = 255;
+                                            any = true;
+                                        } else {
+                                            *dst = 0;
+                                        }
+                                    }
+                                }
+                                4 => {
+                                    for (dst, px) in
+                                        dst_row[sx0..sx1].iter_mut().zip(src_row.as_chunks::<4>().0)
+                                    {
+                                        if bgr_matches_arrow(px[0], px[1], px[2]) {
+                                            *dst = 255;
+                                            any = true;
+                                        } else {
+                                            *dst = 0;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    for (dst, px) in
+                                        dst_row[sx0..sx1].iter_mut().zip(src_row.chunks_exact(c))
+                                    {
+                                        if bgr_matches_arrow(px[0], px[1], px[2]) {
+                                            *dst = 255;
+                                            any = true;
+                                        } else {
+                                            *dst = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (sx0, sx1) in spans {
+                            for x in sx0..sx1 {
+                                if bgr_matches_arrow(
+                                    frame_bgr[[y, x, 0]],
+                                    frame_bgr[[y, x, 1]],
+                                    frame_bgr[[y, x, 2]],
+                                ) {
+                                    dst_row[x] = 255;
+                                    any = true;
+                                } else {
+                                    dst_row[x] = 0;
+                                }
+                            }
+                        }
+                    }
+                    if any {
+                        row_nz[y] = 1;
+                    }
+                }
+            }
+            extract_filtered_contours_external_slice_sparse(
                 mask_buf,
+                Some(row_nz),
                 h,
                 w,
                 min_area,
@@ -2447,34 +2663,51 @@ impl MapLocator {
                 v_disc.clear();
                 let mut dark_cnt = 0usize;
                 let mut yel_ptr = 0usize;
+                let r22_sq = 22.0 * 22.0 * sf;
+                let r38_sq = 38.0 * 38.0 * sf;
+                let r44_sq = 44.0 * 44.0 * sf;
+                let r74_sq = 74.0 * 74.0 * sf;
                 for y in y0..y1 {
                     let dy = y as f64 - ccy;
+                    let dy_sq = dy * dy;
+                    let bgr_row = frame_bgr.index_axis(ndarray::Axis(0), y);
+                    let bgr_rs = bgr_row.as_slice();
+                    let hsv_row = hsv_opt.as_ref().map(|hsv| hsv.index_axis(ndarray::Axis(0), y));
+                    let hsv_rs = hsv_row.as_ref().and_then(|r| r.as_slice());
                     for x in x0..x1 {
                         let dx = x as f64 - ccx;
-                        let dist = dx.hypot(dy) / su;
-                        if (22.0..=38.0).contains(&dist) {
-                            let v = if let Some(hsv) = hsv_opt {
-                                hsv[[y, x, 2]]
+                        let d2 = dx * dx + dy_sq;
+                        if d2 >= r22_sq && d2 <= r38_sq {
+                            let v = if let Some(hs) = hsv_rs {
+                                hs[x * 3 + 2]
+                            } else if let Some(hsv_r) = &hsv_row {
+                                hsv_r[[x, 2]]
+                            } else if let Some(bs) = bgr_rs {
+                                let o = x * c;
+                                bs[o].max(bs[o + 1]).max(bs[o + 2])
                             } else {
-                                frame_bgr[[y, x, 0]]
-                                    .max(frame_bgr[[y, x, 1]])
-                                    .max(frame_bgr[[y, x, 2]])
+                                bgr_row[[x, 0]].max(bgr_row[[x, 1]]).max(bgr_row[[x, 2]])
                             };
                             if v < 65 {
                                 dark_cnt += 1;
                             }
                             v_disc.push(v);
-                        } else if (44.0..=74.0).contains(&dist) {
-                            let is_yel = if let Some(hsv) = hsv_opt {
-                                let hh = hsv[[y, x, 0]];
-                                let ss = hsv[[y, x, 1]];
-                                let vv = hsv[[y, x, 2]];
-                                (18..=34).contains(&hh) && ss >= 140 && vv >= 200
+                        } else if d2 >= r44_sq && d2 <= r74_sq {
+                            let is_yel = if let Some(hs) = hsv_rs {
+                                let o = x * 3;
+                                (18..=34).contains(&hs[o]) && hs[o + 1] >= 140 && hs[o + 2] >= 200
+                            } else if let Some(hsv_r) = &hsv_row {
+                                (18..=34).contains(&hsv_r[[x, 0]])
+                                    && hsv_r[[x, 1]] >= 140
+                                    && hsv_r[[x, 2]] >= 200
+                            } else if let Some(bs) = bgr_rs {
+                                let o = x * c;
+                                bgr_matches_yellow_ptr(bs[o], bs[o + 1], bs[o + 2])
                             } else {
                                 bgr_matches_yellow_ptr(
-                                    frame_bgr[[y, x, 0]],
-                                    frame_bgr[[y, x, 1]],
-                                    frame_bgr[[y, x, 2]],
+                                    bgr_row[[x, 0]],
+                                    bgr_row[[x, 1]],
+                                    bgr_row[[x, 2]],
                                 )
                             };
                             if is_yel {
@@ -4433,7 +4666,7 @@ impl MapLocator {
                 }
             }
             for idx in seeds {
-                for &nb_idx in &edge_idx.nb_id_sets[idx] {
+                for &nb_idx in &edge_idx.nb_lists[idx] {
                     area_valid[nb_idx] = true;
                 }
             }
@@ -4491,6 +4724,7 @@ impl MapLocator {
         }
         let mut hyps_3p: HashMap<[usize; 3], Hyp3p<'a>> = HashMap::new();
 
+        let mut hits = Vec::new();
         for i in 0..cand_lim {
             let s1 = candidates[i];
             let (s1x, s1y, _) = s1;
@@ -4505,8 +4739,16 @@ impl MapLocator {
                 let min_w_dist = min_scale * dist_s;
                 let max_w_dist = max_scale * dist_s;
 
-                let hits = query_edge_index(edge_idx, &w1_allowed, angle_s, 0.048, min_w_dist, max_w_dist);
-                for hidx in hits {
+                query_edge_index(
+                    edge_idx,
+                    &w1_allowed,
+                    angle_s,
+                    0.048,
+                    min_w_dist,
+                    max_w_dist,
+                    &mut hits,
+                );
+                for &hidx in &hits {
                     let w1_idx = edge_idx.w1_dense[hidx];
                     let w2_idx = edge_idx.w2_dense[hidx];
                     let dist_w = edge_idx.dists[hidx];
@@ -4530,7 +4772,7 @@ impl MapLocator {
                     used.push(w1_idx);
                     used.push(w2_idx);
                     let box_tol = 6.0f64.max(12.0 * scale);
-                    let nb_ids = &edge_idx.nb_id_sets[w1_idx];
+                    let box_tol_sq = box_tol * box_tol;
 
                     for (k, &sk) in candidates.iter().enumerate().take(cand_lim) {
                         if k == i || k == j {
@@ -4544,16 +4786,15 @@ impl MapLocator {
                         let gy0 = ((exp_wy - box_tol) * inv_cell).floor() as i32;
                         let gy1 = ((exp_wy + box_tol) * inv_cell).floor() as i32;
 
-                        let mut closest_d = 99999.0f64;
+                        let mut closest_d2 = box_tol_sq.min(99999.0 * 99999.0);
                         let mut closest_idx: Option<usize> = None;
 
                         for gx in gx0..=gx1 {
                             for gy in gy0..=gy1 {
-                                let Some(bucket) = edge_idx.grid.get(&(gx, gy)) else {
-                                    continue;
-                                };
-                                for &wc_idx in bucket {
-                                    if used.contains(&wc_idx) || !nb_ids.contains(&wc_idx) {
+                                for &wc_u32 in edge_idx.grid_bucket(gx, gy) {
+                                    let wc_idx = wc_u32 as usize;
+                                    if used.contains(&wc_idx) || !edge_idx.has_neighbor(w1_idx, wc_idx)
+                                    {
                                         continue;
                                     }
                                     let wc = &all_wps[wc_idx];
@@ -4565,16 +4806,16 @@ impl MapLocator {
                                     if dy >= box_tol || dy <= -box_tol {
                                         continue;
                                     }
-                                    let d = dx.hypot(dy);
-                                    if d < closest_d {
-                                        closest_d = d;
+                                    let d2 = dx * dx + dy * dy;
+                                    if d2 < closest_d2 {
+                                        closest_d2 = d2;
                                         closest_idx = Some(wc_idx);
                                     }
                                 }
                             }
                         }
 
-                        if closest_d < box_tol
+                        if closest_d2 < box_tol_sq
                             && let Some(cidx) = closest_idx
                         {
                             inliers.push((sk, &all_wps[cidx]));
@@ -4823,6 +5064,7 @@ impl MapLocator {
                 0.35
             };
             let mut hyps_2p: Vec<Hyp2p<'a>> = Vec::new();
+            let mut hits2 = Vec::new();
 
             for i in 0..cand_lim2 {
                 let s1 = candidates[i];
@@ -4834,15 +5076,16 @@ impl MapLocator {
                         continue;
                     }
                     let angle_s = ds_y.atan2(ds_x);
-                    let hits = query_edge_index(
+                    query_edge_index(
                         edge_idx,
                         &w1_allowed,
                         angle_s,
                         0.035,
                         min_scale * dist_s,
                         max_scale * dist_s,
+                        &mut hits2,
                     );
-                    for hidx in hits {
+                    for &hidx in &hits2 {
                         let w1 = &all_wps[edge_idx.w1_dense[hidx]];
                         let w2 = &all_wps[edge_idx.w2_dense[hidx]];
                         let dist_w = edge_idx.dists[hidx];
@@ -8364,6 +8607,9 @@ pub fn release_thread_scratch() {
             *fs = LocatorFftScratch::default();
         }
     });
+    crate::ops::resize::release_thread_scratch();
+    crate::ops::ncc::release_thread_scratch();
+    crate::heading360::release_thread_scratch();
 }
 
 fn compute_coarse_valid_mask(
@@ -8425,6 +8671,7 @@ fn compute_coarse_valid_mask(
     Some(valid)
 }
 
+#[cfg(test)]
 fn extract_filtered_contours_external_slice(
     m: &[u8],
     h: usize,
@@ -8850,6 +9097,20 @@ struct LocatorFftScratch {
     scratch: Vec<Complex<f32>>,
 }
 
+impl LocatorFftScratch {
+    fn trim_if_huge(&mut self) {
+        const MAX_CAP: usize = 262_144;
+        if self.z.capacity() > MAX_CAP {
+            self.z = Vec::new();
+            self.tmp = Vec::new();
+        }
+        if self.int_i.capacity() > MAX_CAP {
+            self.int_i = Vec::new();
+            self.int_i2 = Vec::new();
+        }
+    }
+}
+
 thread_local! {
     static LOCATOR_FFT_PLANNER: RefCell<FftPlanner<f32>> = RefCell::new(FftPlanner::new());
     static LOCATOR_FFT_SCRATCH: RefCell<LocatorFftScratch> = RefCell::new(LocatorFftScratch::default());
@@ -9104,28 +9365,36 @@ fn fast_match_template_ccoeff_f32(
         for c in 0..fw {
             col_fwd.process_with_scratch(&mut tmp[c * fh..(c + 1) * fh], scratch);
         }
-        transpose_c32_blocked(tmp, z, fw, fh);
 
-        for r in 0..fh {
-            let r_neg = if r == 0 { 0 } else { fh - r };
-            let zrow = r * fw;
-            let nrow = r_neg * fw;
-            for c in 0..fw {
-                let c_neg = if c == 0 { 0 } else { fw - c };
-                let f = z[zrow + c];
-                let f_neg = z[nrow + c_neg].conj();
-                let f_img = Complex::new(0.5 * (f.re + f_neg.re), 0.5 * (f.im + f_neg.im));
-                let f_kern_conj = Complex::new(0.5 * (f.im - f_neg.im), 0.5 * (f.re - f_neg.re));
-                tmp[zrow + c] = f_img * f_kern_conj;
+        // Unpack dual-real spectrum directly from transposed `tmp[c * fh + r]` into row-major `z`,
+        // skipping the second full-matrix transpose while preserving exact bitwise arithmetic.
+        const BLK: usize = 16;
+        for r0 in (0..fh).step_by(BLK) {
+            let r1 = (r0 + BLK).min(fh);
+            for c0 in (0..fw).step_by(BLK) {
+                let c1 = (c0 + BLK).min(fw);
+                for r in r0..r1 {
+                    let r_neg = if r == 0 { 0 } else { fh - r };
+                    let zrow = r * fw;
+                    for c in c0..c1 {
+                        let c_neg = if c == 0 { 0 } else { fw - c };
+                        let f = tmp[c * fh + r];
+                        let f_neg = tmp[c_neg * fh + r_neg].conj();
+                        let f_img = Complex::new(0.5 * (f.re + f_neg.re), 0.5 * (f.im + f_neg.im));
+                        let f_kern_conj =
+                            Complex::new(0.5 * (f.im - f_neg.im), 0.5 * (f.re - f_neg.re));
+                        z[zrow + c] = f_img * f_kern_conj;
+                    }
+                }
             }
         }
 
         for r in 0..fh {
-            row_inv.process_with_scratch(&mut tmp[r * fw..(r + 1) * fw], scratch);
+            row_inv.process_with_scratch(&mut z[r * fw..(r + 1) * fw], scratch);
         }
-        transpose_c32_blocked_cols(tmp, z, fh, fw, ow);
+        transpose_c32_blocked_cols(z, tmp, fh, fw, ow);
         for c in 0..ow {
-            col_inv.process_with_scratch(&mut z[c * fh..(c + 1) * fh], scratch);
+            col_inv.process_with_scratch(&mut tmp[c * fh..(c + 1) * fh], scratch);
         }
 
         let norm = 1.0 / ((fh * fw) as f64);
@@ -9143,8 +9412,8 @@ fn fast_match_template_ccoeff_f32(
                 let s1 = int_i[row1 + x1] - int_i[row0 + x1] - int_i[row1 + x0] + int_i[row0 + x0];
                 let s2 =
                     int_i2[row1 + x1] - int_i2[row0 + x1] - int_i2[row1 + x0] + int_i2[row0 + x0];
-                // Read directly from transposed `z[ox * fh + oy]` to save one transpose!
-                let dot = z[ox * fh + oy].re as f64 * norm;
+                // Read directly from transposed `tmp[ox * fh + oy]` to save one transpose!
+                let dot = tmp[ox * fh + oy].re as f64 * norm;
                 let var_i = (s2 - (s1 * s1) / n_tpl).max(0.0);
                 let denom = (var_i * t_sq_sum).sqrt();
                 let val = if denom <= 1e-12 || var_i <= 1e-12 * n_tpl {
@@ -9155,6 +9424,7 @@ fn fast_match_template_ccoeff_f32(
                 out_slice[orow + ox] = if val.is_finite() { val as f32 } else { 0.0 };
             }
         }
+        sc_ref.trim_if_huge();
         Some(out)
     })
 }

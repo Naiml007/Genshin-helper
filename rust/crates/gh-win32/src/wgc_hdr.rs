@@ -10,13 +10,14 @@
 //! Strictly read-only — zero `SendInput`, zero external DLLs beyond standard Windows OS libraries.
 
 use crate::hdr_tonemap::{
-    DEFAULT_SDR_WHITE_LEVEL_NITS, sdr_white_level_from_windows_raw, tonemap_rgba16f_to_bgra8,
+    DEFAULT_SDR_WHITE_LEVEL_NITS, sdr_white_level_from_windows_raw, tonemap_rgba16f_to_bgr8,
+    tonemap_rgba16f_to_bgra8,
 };
 use gh_core::frame::{FrameBuf, PixelFormat};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Graphics::Capture::{
@@ -31,7 +32,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE, HWND, POINT, RECT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -49,7 +50,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
     IDXGIOutput6,
 };
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -201,12 +202,12 @@ fn query_sdr_white_levels_by_device_name() -> HashMap<String, f32> {
 
 /// Enumerates all active DXGI outputs and returns their HDR state, desktop rects, and SDR white levels.
 pub fn enumerate_monitors_hdr_info() -> Vec<MonitorHdrInfo> {
-    let mut monitors = Vec::new();
+    let mut raw_entries: Vec<(MonitorHdrInfo, String)> = Vec::new();
     // SAFETY: Standard DXGI 1.1 factory enumeration (read-only).
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-        return monitors;
+        return Vec::new();
     };
-    let sdr_levels = query_sdr_white_levels_by_device_name();
+    let mut any_hdr = false;
 
     let mut adapter_idx = 0u32;
     loop {
@@ -241,21 +242,41 @@ pub fn enumerate_monitors_hdr_info() -> Vec<MonitorHdrInfo> {
                 continue;
             }
             let dev_name = utf16_cstr_to_string(&desc.DeviceName).to_ascii_uppercase();
-            let sdr_white_nits = sdr_levels
-                .get(&dev_name)
-                .copied()
-                .unwrap_or(DEFAULT_SDR_WHITE_LEVEL_NITS);
             let is_hdr = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            any_hdr |= is_hdr;
 
-            monitors.push(MonitorHdrInfo {
-                hmonitor: desc.Monitor.0 as isize,
-                rect: (r.left, r.top, w, h),
-                is_hdr,
-                sdr_white_nits,
-            });
+            raw_entries.push((
+                MonitorHdrInfo {
+                    hmonitor: desc.Monitor.0 as isize,
+                    rect: (r.left, r.top, w, h),
+                    is_hdr,
+                    sdr_white_nits: DEFAULT_SDR_WHITE_LEVEL_NITS,
+                },
+                dev_name,
+            ));
         }
     }
-    monitors
+
+    if raw_entries.is_empty() {
+        return Vec::new();
+    }
+    let sdr_levels = if any_hdr {
+        query_sdr_white_levels_by_device_name()
+    } else {
+        HashMap::new()
+    };
+
+    raw_entries
+        .into_iter()
+        .map(|(mut info, dev_name)| {
+            if info.is_hdr
+                && let Some(&nits) = sdr_levels.get(&dev_name)
+            {
+                info.sdr_white_nits = nits;
+            }
+            info
+        })
+        .collect()
 }
 
 struct CachedHdrTopology {
@@ -266,6 +287,39 @@ struct CachedHdrTopology {
 
 static HDR_TOPOLOGY_CACHE: OnceLock<Mutex<Option<CachedHdrTopology>>> = OnceLock::new();
 static HDR_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static TOPO_EPOCH: OnceLock<Instant> = OnceLock::new();
+static TOPO_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static ANY_HDR_CACHED: AtomicBool = AtomicBool::new(false);
+static NEXT_TOPO_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn topo_monotonic_ms() -> u64 {
+    TOPO_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn sync_topo_fast_flags(topo: Option<&CachedHdrTopology>) {
+    match topo {
+        Some(t) => {
+            ANY_HDR_CACHED.store(t.any_hdr, Ordering::Release);
+            let age = t.last_refresh.elapsed();
+            let next_ms = if age >= HDR_TOPOLOGY_TTL {
+                0
+            } else {
+                topo_monotonic_ms().saturating_add((HDR_TOPOLOGY_TTL - age).as_millis() as u64)
+            };
+            NEXT_TOPO_REFRESH_MS.store(next_ms, Ordering::Release);
+            TOPO_INITIALIZED.store(true, Ordering::Release);
+        }
+        None => {
+            TOPO_INITIALIZED.store(false, Ordering::Release);
+            ANY_HDR_CACHED.store(false, Ordering::Release);
+            NEXT_TOPO_REFRESH_MS.store(0, Ordering::Release);
+        }
+    }
+}
 
 fn build_cached_hdr_topology() -> CachedHdrTopology {
     let list = enumerate_monitors_hdr_info();
@@ -294,6 +348,7 @@ fn spawn_async_hdr_topology_refresh() {
             let fresh = build_cached_hdr_topology();
             if let Some(cache) = HDR_TOPOLOGY_CACHE.get() {
                 let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                sync_topo_fast_flags(Some(&fresh));
                 *guard = Some(fresh);
             }
             HDR_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
@@ -309,19 +364,24 @@ fn with_cached_hdr_topology<R>(f: impl FnOnce(&CachedHdrTopology) -> R) -> R {
     match guard.as_ref() {
         None => {
             // Initial synchronous probe once at startup so the first capture knows HDR state.
-            *guard = Some(build_cached_hdr_topology());
+            let built = build_cached_hdr_topology();
+            sync_topo_fast_flags(Some(&built));
+            *guard = Some(built);
         }
         Some(c) if c.last_refresh.elapsed() >= HDR_TOPOLOGY_TTL => {
             // Non-blocking background refresh eliminates periodic 15-40ms DXGI stalls on the 60 Hz capture loop.
             spawn_async_hdr_topology_refresh();
         }
-        Some(_) => {}
+        Some(c) => {
+            sync_topo_fast_flags(Some(c));
+        }
     }
     f(guard.as_ref().expect("topology cache initialized"))
 }
 
 /// Forces the cached DXGI monitor HDR topology to refresh on the next probe.
 pub fn invalidate_hdr_topology_cache() {
+    sync_topo_fast_flags(None);
     if let Some(cache) = HDR_TOPOLOGY_CACHE.get()
         && let Ok(mut guard) = cache.lock()
     {
@@ -331,7 +391,7 @@ pub fn invalidate_hdr_topology_cache() {
 
 /// Returns [`MonitorHdrInfo`] if the requested screen region lies wholly inside an active HDR monitor.
 ///
-/// Fast-paths in `< 1 µs` on SDR-only desktops without touching D3D11 or WinRT.
+/// Fast-paths lock-free in `< 100 ns` on SDR-only desktops without touching D3D11 or WinRT.
 pub fn probe_hdr_monitor_for_region(
     left: i32,
     top: i32,
@@ -341,23 +401,20 @@ pub fn probe_hdr_monitor_for_region(
     if width <= 0 || height <= 0 {
         return None;
     }
+    if TOPO_INITIALIZED.load(Ordering::Acquire)
+        && !ANY_HDR_CACHED.load(Ordering::Acquire)
+        && topo_monotonic_ms() < NEXT_TOPO_REFRESH_MS.load(Ordering::Acquire)
+    {
+        return None;
+    }
     with_cached_hdr_topology(|topo| {
         if !topo.any_hdr {
             return None;
         }
-        let cx = left.saturating_add(width / 2);
-        let cy = top.saturating_add(height / 2);
-        // SAFETY: `MonitorFromPoint` is a read-only Win32 query.
-        let hmon = unsafe { MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONULL) };
-        if hmon.is_invalid() {
-            return None;
-        }
-        let info = topo.monitors.get(&(hmon.0 as isize)).copied()?;
-        if info.is_hdr && info.contains_region(left, top, width, height) {
-            Some(info)
-        } else {
-            None
-        }
+        topo.monitors
+            .values()
+            .copied()
+            .find(|info| info.is_hdr && info.contains_region(left, top, width, height))
     })
 }
 
@@ -390,7 +447,114 @@ pub fn is_wgc_supported() -> bool {
 struct StagingSlot {
     width: u32,
     height: u32,
-    tex: ID3D11Texture2D,
+    _tex: ID3D11Texture2D,
+    res: ID3D11Resource,
+}
+
+fn create_staging_slot(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Option<StagingSlot> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut tex: Option<ID3D11Texture2D> = None;
+    // SAFETY: Creating CPU-readable staging texture for ROI readback.
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+    }
+    let tex = tex?;
+    let res = tex.cast::<ID3D11Resource>().ok()?;
+    Some(StagingSlot {
+        width,
+        height,
+        _tex: tex,
+        res,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_bgra_or_bgr_from_mapped(
+    src_bytes: &[u8],
+    w: u32,
+    h: u32,
+    row_pitch: usize,
+    is_hdr: bool,
+    sdr_white_nits: f32,
+    bgra: bool,
+    dst: &mut FrameBuf,
+) -> Result<(), &'static str> {
+    let fmt = if bgra {
+        PixelFormat::Bgra8
+    } else {
+        PixelFormat::Bgr8
+    };
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    dst.width = w;
+    dst.height = h;
+    dst.format = fmt;
+    dst.stride = w_usize * fmt.channels();
+
+    if is_hdr {
+        if bgra {
+            tonemap_rgba16f_to_bgra8(src_bytes, w, h, row_pitch, sdr_white_nits, &mut dst.data)
+                .map_err(|_| "tonemap_failed")?;
+        } else {
+            tonemap_rgba16f_to_bgr8(src_bytes, w, h, row_pitch, sdr_white_nits, &mut dst.data)
+                .map_err(|_| "tonemap_failed")?;
+        }
+        return Ok(());
+    }
+
+    let total = dst.stride * h_usize;
+    if dst.data.len() > total {
+        dst.data.truncate(total);
+    } else if dst.data.len() < total {
+        dst.data.resize(total, 0);
+    }
+    let min_row_bytes = w_usize * 4;
+    if bgra {
+        for y in 0..h_usize {
+            let src_row = &src_bytes[y * row_pitch..y * row_pitch + min_row_bytes];
+            let dst_row = &mut dst.data[y * dst.stride..y * dst.stride + min_row_bytes];
+            for (src_px, dst_px) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst_px[0] = src_px[0];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[2];
+                dst_px[3] = 255;
+            }
+        }
+    } else if row_pitch == min_row_bytes {
+        crate::capture::bgra_to_bgr_into(&src_bytes[..min_row_bytes * h_usize], &mut dst.data);
+    } else {
+        let dst_row_bytes = w_usize * 3;
+        for y in 0..h_usize {
+            let src_row = &src_bytes[y * row_pitch..y * row_pitch + min_row_bytes];
+            let dst_row = &mut dst.data[y * dst.stride..y * dst.stride + dst_row_bytes];
+            crate::capture::bgra_to_bgr_into(src_row, dst_row);
+        }
+    }
+    Ok(())
 }
 
 /// Persistent free-threaded WGC `R16G16B16A16Float` capture session bound to one `HMONITOR`.
@@ -399,14 +563,17 @@ pub struct WgcHdrMonitorSession {
     session: GraphicsCaptureSession,
     frame_pool: Direct3D11CaptureFramePool,
     _item: GraphicsCaptureItem,
-    latest_gpu_tex: Option<ID3D11Texture2D>,
+    latest_gpu_tex: Option<(ID3D11Texture2D, ID3D11Resource)>,
     staging_slots: Vec<StagingSlot>,
     winrt_device: IDirect3DDevice,
     context: ID3D11DeviceContext,
     device: ID3D11Device,
     content_size: SizeInt32,
     latest_tex_dims: (u32, u32),
-    tonemap_bgra: Vec<u8>,
+    frame_seq: u64,
+    latest_gpu_seq: u64,
+    full_staging_seq: Option<u64>,
+    last_staged_key: Option<(u64, u32, u32, u32, u32)>,
     closed: bool,
 }
 
@@ -502,7 +669,10 @@ impl WgcHdrMonitorSession {
             device,
             content_size,
             latest_tex_dims: (0, 0),
-            tonemap_bgra: Vec::new(),
+            frame_seq: 0,
+            latest_gpu_seq: 0,
+            full_staging_seq: None,
+            last_staged_key: None,
             closed: false,
         })
     }
@@ -530,55 +700,36 @@ impl WgcHdrMonitorSession {
                 .CreateTexture2D(&desc, None, Some(&mut tex))
                 .ok()?;
         }
-        self.latest_gpu_tex = tex;
+        let tex = tex?;
+        let res = tex.cast::<ID3D11Resource>().ok()?;
+        self.latest_gpu_tex = Some((tex, res));
         self.latest_tex_dims = (width, height);
         Some(())
     }
 
-    fn get_or_create_staging(&mut self, width: u32, height: u32) -> Option<ID3D11Texture2D> {
+    fn get_or_create_staging_idx(&mut self, width: u32, height: u32) -> Option<usize> {
         if let Some(pos) = self
             .staging_slots
             .iter()
             .position(|s| s.width == width && s.height == height)
         {
-            let entry = self.staging_slots.remove(pos);
-            let tex = entry.tex.clone();
-            self.staging_slots.push(entry);
-            return Some(tex);
+            if pos + 1 < self.staging_slots.len() {
+                let entry = self.staging_slots.remove(pos);
+                self.staging_slots.push(entry);
+            }
+            return Some(self.staging_slots.len() - 1);
         }
         while self.staging_slots.len() >= WGC_STAGING_POOL_SLOTS {
             self.staging_slots.remove(0);
         }
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut tex: Option<ID3D11Texture2D> = None;
-        // SAFETY: Creating CPU-readable staging texture for ROI readback.
-        unsafe {
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut tex))
-                .ok()?;
-        }
-        let tex = tex?;
-        self.staging_slots.push(StagingSlot {
-            width,
-            height,
-            tex: tex.clone(),
-        });
-        Some(tex)
+        let slot = create_staging_slot(&self.device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        self.staging_slots.push(slot);
+        Some(self.staging_slots.len() - 1)
     }
 
-    /// Drains all queued WGC frames and copies the newest `RGBA16F` frame into `latest_gpu_tex`.
-    fn drain_latest_frame(&mut self) -> Result<bool, ()> {
+    /// Drains all queued WGC frames and copies the newest `RGBA16F` frame into either full-frame
+    /// staging directly (when capturing full monitor) or `latest_gpu_tex`.
+    fn drain_latest_frame_for_roi(&mut self, req_roi: (u32, u32, u32, u32)) -> Result<bool, ()> {
         let mut newest = None;
         let mut resized_to: Option<SizeInt32> = None;
         while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
@@ -610,13 +761,32 @@ impl WgcHdrMonitorSession {
             {
                 return Err(());
             }
-            self.ensure_latest_gpu_tex(desc.Width, desc.Height).ok_or(())?;
-            let dst_tex = self.latest_gpu_tex.as_ref().ok_or(())?;
-            let dst_res: ID3D11Resource = dst_tex.cast().map_err(|_| ())?;
             let src_res: ID3D11Resource = src_tex.cast().map_err(|_| ())?;
-            // SAFETY: Both textures share identical dimensions and `R16G16B16A16_FLOAT` format.
-            unsafe {
-                self.context.CopyResource(&dst_res, &src_res);
+            let next_seq = self.frame_seq.wrapping_add(1).max(1);
+            let is_full_monitor = req_roi == (0, 0, desc.Width, desc.Height);
+            if is_full_monitor {
+                let s_idx = self
+                    .get_or_create_staging_idx(desc.Width, desc.Height)
+                    .ok_or(())?;
+                let dst_res = &self.staging_slots[s_idx].res;
+                // SAFETY: `dst_res` staging texture matches `(desc.Width, desc.Height)` and format.
+                unsafe {
+                    self.context.CopyResource(dst_res, &src_res);
+                }
+                self.latest_tex_dims = (desc.Width, desc.Height);
+                self.frame_seq = next_seq;
+                self.full_staging_seq = Some(next_seq);
+                self.last_staged_key = Some((next_seq, 0, 0, desc.Width, desc.Height));
+            } else {
+                self.ensure_latest_gpu_tex(desc.Width, desc.Height).ok_or(())?;
+                let dst_res = &self.latest_gpu_tex.as_ref().ok_or(())?.1;
+                // SAFETY: Both textures share identical dimensions and `R16G16B16A16_FLOAT` format.
+                unsafe {
+                    self.context.CopyResource(dst_res, &src_res);
+                }
+                self.frame_seq = next_seq;
+                self.latest_gpu_seq = next_seq;
+                self.full_staging_seq = None;
             }
             Ok(())
         })();
@@ -637,6 +807,128 @@ impl WgcHdrMonitorSession {
     }
 
     /// Captures monitor-relative ROI `(rx, ry, rw, rh)` from the latest WGC `RGBA16F` surface
+    /// and tonemaps directly into caller-owned `dst` without intermediate full-frame buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_roi_into(
+        &mut self,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        sdr_white_nits: f32,
+        bgra: bool,
+        dst: &mut FrameBuf,
+    ) -> Option<()> {
+        if self.closed || rw == 0 || rh == 0 {
+            return None;
+        }
+        if self.drain_latest_frame_for_roi((rx, ry, rw, rh)).is_err() {
+            return None;
+        }
+        if self.frame_seq == 0 {
+            let deadline = Instant::now() + WGC_FIRST_FRAME_WAIT;
+            while self.frame_seq == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(4));
+                if self.drain_latest_frame_for_roi((rx, ry, rw, rh)).is_err() {
+                    return None;
+                }
+            }
+        }
+        if self.frame_seq == 0 {
+            return None;
+        }
+        let (tex_w, tex_h) = self.latest_tex_dims;
+        if rx.checked_add(rw)? > tex_w || ry.checked_add(rh)? > tex_h {
+            return None;
+        }
+
+        let (staging_idx, crop_rx, crop_ry) = if self.full_staging_seq == Some(self.frame_seq)
+            && self.latest_gpu_seq != self.frame_seq
+            && let Some(full_idx) = self
+                .staging_slots
+                .iter()
+                .position(|s| s.width == tex_w && s.height == tex_h)
+        {
+            (full_idx, rx, ry)
+        } else {
+            if self.latest_gpu_seq != self.frame_seq {
+                return None;
+            }
+            let staging_idx = self.get_or_create_staging_idx(rw, rh)?;
+            let stage_key = (self.frame_seq, rx, ry, rw, rh);
+            if self.last_staged_key != Some(stage_key) {
+                let src_res = &self.latest_gpu_tex.as_ref()?.1;
+                let dst_res = &self.staging_slots[staging_idx].res;
+                let src_box = D3D11_BOX {
+                    left: rx,
+                    top: ry,
+                    front: 0,
+                    right: rx + rw,
+                    bottom: ry + rh,
+                    back: 1,
+                };
+                // SAFETY: `src_box` is strictly within `[0..tex_w, 0..tex_h]` and matches staging `(rw, rh)`.
+                unsafe {
+                    self.context
+                        .CopySubresourceRegion(dst_res, 0, 0, 0, 0, src_res, 0, Some(&src_box));
+                }
+                self.last_staged_key = Some(stage_key);
+            }
+            (staging_idx, 0u32, 0u32)
+        };
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: Mapping staging texture for synchronous CPU readback.
+        let stage_res = self.staging_slots[staging_idx].res.clone();
+        unsafe {
+            self.context
+                .Map(&stage_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+        }
+        let _unmap_guard = MappedTextureGuard {
+            context: &self.context,
+            resource: &stage_res,
+        };
+
+        if mapped.pData.is_null() {
+            return None;
+        }
+        let row_pitch = mapped.RowPitch as usize;
+        let slot_w = self.staging_slots[staging_idx].width as usize;
+        let slot_min_row = slot_w.checked_mul(8)?;
+        let min_row_bytes = (rw as usize).checked_mul(8)?;
+        if row_pitch < slot_min_row || row_pitch < min_row_bytes {
+            return None;
+        }
+        let crop_byte_off = (crop_ry as usize)
+            .checked_mul(row_pitch)?
+            .checked_add((crop_rx as usize).checked_mul(8)?)?;
+        let needed_from_crop = (rh as usize)
+            .saturating_sub(1)
+            .checked_mul(row_pitch)?
+            .checked_add(min_row_bytes)?;
+        let total_slot_bytes = crop_byte_off.checked_add(needed_from_crop)?;
+        // SAFETY: `mapped.pData` points to at least `total_slot_bytes` readable staging bytes
+        // until `_unmap_guard` calls `Unmap`.
+        let mapped_bytes =
+            unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_slot_bytes) };
+        let src_bytes = &mapped_bytes[crop_byte_off..];
+
+        write_bgra_or_bgr_from_mapped(
+            src_bytes,
+            rw,
+            rh,
+            row_pitch,
+            true,
+            sdr_white_nits,
+            bgra,
+            dst,
+        )
+        .ok()?;
+        Some(())
+    }
+
+    /// Captures monitor-relative ROI `(rx, ry, rw, rh)` from the latest WGC `RGBA16F` surface
     /// and tonemaps it to SDR `Bgra8` (or `Bgr8` when `bgra == false`).
     pub fn capture_roi(
         &mut self,
@@ -647,104 +939,14 @@ impl WgcHdrMonitorSession {
         sdr_white_nits: f32,
         bgra: bool,
     ) -> Option<FrameBuf> {
-        if self.closed || rw == 0 || rh == 0 {
-            return None;
-        }
-        if self.drain_latest_frame().is_err() {
-            return None;
-        }
-        if self.latest_gpu_tex.is_none() {
-            let deadline = Instant::now() + WGC_FIRST_FRAME_WAIT;
-            while self.latest_gpu_tex.is_none() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(4));
-                if self.drain_latest_frame().is_err() {
-                    return None;
-                }
-            }
-        }
-        let (tex_w, tex_h) = self.latest_tex_dims;
-        if rx.checked_add(rw)? > tex_w || ry.checked_add(rh)? > tex_h {
-            return None;
-        }
-
-        let staging = self.get_or_create_staging(rw, rh)?;
-        let gpu_tex = self.latest_gpu_tex.as_ref()?;
-        let dst_res: ID3D11Resource = staging.cast().ok()?;
-        let src_res: ID3D11Resource = gpu_tex.cast().ok()?;
-
-        let src_box = D3D11_BOX {
-            left: rx,
-            top: ry,
-            front: 0,
-            right: rx + rw,
-            bottom: ry + rh,
-            back: 1,
-        };
-        // SAFETY: `src_box` is strictly within `[0..tex_w, 0..tex_h]` and matches staging `(rw, rh)`.
-        unsafe {
-            self.context
-                .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, Some(&src_box));
-        }
-
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: Mapping staging texture for synchronous CPU readback.
-        unsafe {
-            self.context
-                .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .ok()?;
-        }
-        let _unmap_guard = MappedTextureGuard {
-            context: &self.context,
-            resource: &dst_res,
-        };
-
-        if mapped.pData.is_null() {
-            return None;
-        }
-        let row_pitch = mapped.RowPitch as usize;
-        let min_row_bytes = (rw as usize).checked_mul(8)?;
-        if row_pitch < min_row_bytes {
-            return None;
-        }
-        let total_src_bytes = (rh as usize)
-            .saturating_sub(1)
-            .checked_mul(row_pitch)?
-            .checked_add(min_row_bytes)?;
-        // SAFETY: `mapped.pData` points to at least `total_src_bytes` readable staging bytes
-        // until `_unmap_guard` calls `Unmap`.
-        let src_bytes =
-            unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_src_bytes) };
-
-        tonemap_rgba16f_to_bgra8(
-            src_bytes,
-            rw,
-            rh,
-            row_pitch,
-            sdr_white_nits,
-            &mut self.tonemap_bgra,
-        )
-        .ok()?;
-        drop(_unmap_guard);
-
-        if bgra {
-            let mut out = FrameBuf::new_zeroed(rw, rh, PixelFormat::Bgra8);
-            out.data.copy_from_slice(&self.tonemap_bgra);
-            Some(out)
+        let fmt = if bgra {
+            PixelFormat::Bgra8
         } else {
-            let mut out = FrameBuf::new_zeroed(rw, rh, PixelFormat::Bgr8);
-            for (src_px, dst_px) in self
-                .tonemap_bgra
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(out.data.as_chunks_mut::<3>().0.iter_mut())
-            {
-                dst_px[0] = src_px[0];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[2];
-            }
-            Some(out)
-        }
+            PixelFormat::Bgr8
+        };
+        let mut out = FrameBuf::new_zeroed(0, 0, fmt);
+        self.capture_roi_into(rx, ry, rw, rh, sdr_white_nits, bgra, &mut out)?;
+        Some(out)
     }
 
     pub fn close(&mut self) {
@@ -752,6 +954,10 @@ impl WgcHdrMonitorSession {
             return;
         }
         self.closed = true;
+        self.frame_seq = 0;
+        self.latest_gpu_seq = 0;
+        self.full_staging_seq = None;
+        self.last_staged_key = None;
         self.staging_slots.clear();
         self.latest_gpu_tex = None;
         let _ = self.session.Close();
@@ -772,6 +978,7 @@ struct WgcMonitorEntry {
 
 /// Manages lazy per-monitor WGC HDR capture sessions with automatic GDI fallback cooldown.
 pub struct WgcHdrManager {
+    has_sessions: AtomicBool,
     entries: Mutex<HashMap<isize, WgcMonitorEntry>>,
 }
 
@@ -784,8 +991,92 @@ impl Default for WgcHdrManager {
 impl WgcHdrManager {
     pub fn new() -> Self {
         Self {
+            has_sessions: AtomicBool::new(false),
             entries: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Closes active monitor WGC sessions when HDR was disabled or capture is idle.
+    pub fn close_if_active(&self) {
+        if self.has_sessions.load(Ordering::Acquire) {
+            self.close();
+        }
+    }
+
+    /// Attempts HDR WGC capture into reusable `dst`. Returns `false` on SDR monitors or
+    /// transient WGC errors so caller falls back to GDI.
+    pub fn try_capture_hdr_region_into(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        bgra: bool,
+        dst: &mut FrameBuf,
+    ) -> bool {
+        let Some(info) = probe_hdr_monitor_for_region(left, top, width, height) else {
+            if self.has_sessions.load(Ordering::Acquire)
+                && !ANY_HDR_CACHED.load(Ordering::Acquire)
+                && !with_cached_hdr_topology(|t| t.any_hdr)
+            {
+                self.close();
+            }
+            return false;
+        };
+        let (Ok(rx), Ok(ry), Ok(rw), Ok(rh)) = (
+            u32::try_from(left - info.rect.0),
+            u32::try_from(top - info.rect.1),
+            u32::try_from(width),
+            u32::try_from(height),
+        ) else {
+            return false;
+        };
+
+        let Ok(mut map) = self.entries.lock() else {
+            return false;
+        };
+        let entry = map
+            .entry(info.hmonitor)
+            .or_insert_with(|| WgcMonitorEntry {
+                session: None,
+                retry_after: None,
+            });
+        if entry.session.is_none() {
+            if entry
+                .retry_after
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return false;
+            }
+            match WgcHdrMonitorSession::try_open_monitor(info.hmonitor) {
+                Some(sess) => {
+                    entry.session = Some(sess);
+                    entry.retry_after = None;
+                    self.has_sessions.store(true, Ordering::Release);
+                }
+                None => {
+                    entry.retry_after = Some(Instant::now() + WGC_RETRY_COOLDOWN);
+                    return false;
+                }
+            }
+        }
+
+        let captured = entry
+            .session
+            .as_mut()
+            .and_then(|s| s.capture_roi_into(rx, ry, rw, rh, info.sdr_white_nits, bgra, dst));
+        if captured.is_some() {
+            return true;
+        }
+
+        // Device reset or monitor disconnect: tear down and cool down so GDI takes over cleanly.
+        if let Some(mut sess) = entry.session.take() {
+            sess.close();
+        }
+        entry.retry_after = Some(Instant::now() + WGC_RETRY_COOLDOWN);
+        self.has_sessions
+            .store(map.values().any(|e| e.session.is_some()), Ordering::Release);
+        false
     }
 
     /// Attempts HDR WGC capture if `(left, top, width, height)` sits wholly inside an active HDR
@@ -798,55 +1089,21 @@ impl WgcHdrManager {
         height: i32,
         bgra: bool,
     ) -> Option<FrameBuf> {
-        let info = probe_hdr_monitor_for_region(left, top, width, height)?;
-        let rx = u32::try_from(left - info.rect.0).ok()?;
-        let ry = u32::try_from(top - info.rect.1).ok()?;
-        let rw = u32::try_from(width).ok()?;
-        let rh = u32::try_from(height).ok()?;
-
-        let mut map = self.entries.lock().ok()?;
-        let entry = map
-            .entry(info.hmonitor)
-            .or_insert_with(|| WgcMonitorEntry {
-                session: None,
-                retry_after: None,
-            });
-        if entry.session.is_none() {
-            if entry
-                .retry_after
-                .is_some_and(|until| Instant::now() < until)
-            {
-                return None;
-            }
-            match WgcHdrMonitorSession::try_open_monitor(info.hmonitor) {
-                Some(sess) => {
-                    entry.session = Some(sess);
-                    entry.retry_after = None;
-                }
-                None => {
-                    entry.retry_after = Some(Instant::now() + WGC_RETRY_COOLDOWN);
-                    return None;
-                }
-            }
+        let fmt = if bgra {
+            PixelFormat::Bgra8
+        } else {
+            PixelFormat::Bgr8
+        };
+        let mut out = FrameBuf::new_zeroed(0, 0, fmt);
+        if self.try_capture_hdr_region_into(left, top, width, height, bgra, &mut out) {
+            Some(out)
+        } else {
+            None
         }
-
-        let captured = entry
-            .session
-            .as_mut()
-            .and_then(|s| s.capture_roi(rx, ry, rw, rh, info.sdr_white_nits, bgra));
-        if captured.is_some() {
-            return captured;
-        }
-
-        // Device reset or monitor disconnect: tear down and cool down so GDI takes over cleanly.
-        if let Some(mut sess) = entry.session.take() {
-            sess.close();
-        }
-        entry.retry_after = Some(Instant::now() + WGC_RETRY_COOLDOWN);
-        None
     }
 
     pub fn close(&self) {
+        self.has_sessions.store(false, Ordering::Release);
         if let Ok(mut map) = self.entries.lock() {
             for (_, mut entry) in map.drain() {
                 if let Some(mut sess) = entry.session.take() {
@@ -901,8 +1158,7 @@ pub struct WgcWindowSession {
     session: GraphicsCaptureSession,
     frame_pool: Direct3D11CaptureFramePool,
     _item: GraphicsCaptureItem,
-    latest_gpu_tex: Option<ID3D11Texture2D>,
-    staging_slots: Vec<StagingSlot>,
+    staging_slot: Option<StagingSlot>,
     winrt_device: IDirect3DDevice,
     context: ID3D11DeviceContext,
     device: ID3D11Device,
@@ -914,7 +1170,7 @@ pub struct WgcWindowSession {
     first_frame_ms: Option<u64>,
     last_error: Option<String>,
     latest_tex_dims: (u32, u32),
-    tonemap_bgra: Vec<u8>,
+    has_frame: bool,
     closed: bool,
 }
 
@@ -1035,8 +1291,7 @@ impl WgcWindowSession {
             session,
             frame_pool,
             _item: item,
-            latest_gpu_tex: None,
-            staging_slots: Vec::with_capacity(WGC_STAGING_POOL_SLOTS),
+            staging_slot: None,
             winrt_device,
             context,
             device,
@@ -1048,7 +1303,7 @@ impl WgcWindowSession {
             first_frame_ms: None,
             last_error: None,
             latest_tex_dims: (0, 0),
-            tonemap_bgra: Vec::new(),
+            has_frame: false,
             closed: false,
         })
     }
@@ -1058,77 +1313,19 @@ impl WgcWindowSession {
         Self::try_open_window_detailed(hwnd, is_hdr).ok()
     }
 
-    fn ensure_latest_gpu_tex(&mut self, width: u32, height: u32) -> Option<()> {
-        if self.latest_gpu_tex.is_some() && self.latest_tex_dims == (width, height) {
-            return Some(());
+    fn ensure_staging_slot(&mut self, width: u32, height: u32) -> Option<&StagingSlot> {
+        let matches = self
+            .staging_slot
+            .as_ref()
+            .is_some_and(|s| s.width == width && s.height == height);
+        if !matches {
+            self.staging_slot = None;
+            self.staging_slot = create_staging_slot(&self.device, width, height, self.dxgi_format);
         }
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: self.dxgi_format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: 0,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut tex: Option<ID3D11Texture2D> = None;
-        // SAFETY: Creating GPU-only copy target matching WGC surface format.
-        unsafe {
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut tex))
-                .ok()?;
-        }
-        self.latest_gpu_tex = tex;
-        self.latest_tex_dims = (width, height);
-        Some(())
+        self.staging_slot.as_ref()
     }
 
-    fn get_or_create_staging(&mut self, width: u32, height: u32) -> Option<ID3D11Texture2D> {
-        if let Some(pos) = self
-            .staging_slots
-            .iter()
-            .position(|s| s.width == width && s.height == height)
-        {
-            let entry = self.staging_slots.remove(pos);
-            let tex = entry.tex.clone();
-            self.staging_slots.push(entry);
-            return Some(tex);
-        }
-        while self.staging_slots.len() >= WGC_STAGING_POOL_SLOTS {
-            self.staging_slots.remove(0);
-        }
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: self.dxgi_format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut tex: Option<ID3D11Texture2D> = None;
-        // SAFETY: Creating CPU-readable staging texture matching window surface format.
-        unsafe {
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut tex))
-                .ok()?;
-        }
-        let tex = tex?;
-        self.staging_slots.push(StagingSlot {
-            width,
-            height,
-            tex: tex.clone(),
-        });
-        Some(tex)
-    }
-
-    fn drain_latest_frame(&mut self) -> Result<bool, ()> {
+    fn drain_latest_frame_for_client(&mut self, client_w: u32, client_h: u32) -> Result<bool, &'static str> {
         let mut newest = None;
         let mut resized_to: Option<SizeInt32> = None;
         while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
@@ -1148,25 +1345,43 @@ impl WgcWindowSession {
             return Ok(false);
         };
 
-        let copy_res = (|| -> Result<(), ()> {
-            let surface = frame.Surface().map_err(|_| ())?;
-            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|_| ())?;
+        let mut crop_err: Option<(u32, u32)> = None;
+        let copy_res = (|| -> Result<(), &'static str> {
+            let surface = frame.Surface().map_err(|_| "surface_failed")?;
+            let access: IDirect3DDxgiInterfaceAccess =
+                surface.cast().map_err(|_| "dxgi_access_failed")?;
             // SAFETY: Extracting `ID3D11Texture2D` backing the WGC frame surface.
-            let src_tex: ID3D11Texture2D = unsafe { access.GetInterface().map_err(|_| ())? };
+            let src_tex: ID3D11Texture2D =
+                unsafe { access.GetInterface().map_err(|_| "get_interface_failed")? };
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: Querying texture descriptor on valid `ID3D11Texture2D`.
             unsafe { src_tex.GetDesc(&mut desc) };
             if desc.Format != self.dxgi_format || desc.Width == 0 || desc.Height == 0 {
-                return Err(());
+                return Err("format_mismatch");
             }
-            self.ensure_latest_gpu_tex(desc.Width, desc.Height).ok_or(())?;
-            let dst_tex = self.latest_gpu_tex.as_ref().ok_or(())?;
-            let dst_res: ID3D11Resource = dst_tex.cast().map_err(|_| ())?;
-            let src_res: ID3D11Resource = src_tex.cast().map_err(|_| ())?;
-            // SAFETY: Both textures share identical dimensions and DXGI format.
+            self.latest_tex_dims = (desc.Width, desc.Height);
+            let Some((rx, ry)) = compute_window_client_crop(desc.Width, desc.Height, client_w, client_h) else {
+                crop_err = Some((desc.Width, desc.Height));
+                return Err("crop_mismatch");
+            };
+            let src_res: ID3D11Resource = src_tex.cast().map_err(|_| "cast_src_resource")?;
+            self.ensure_staging_slot(client_w, client_h)
+                .ok_or("staging_alloc_failed")?;
+            let dst_res = &self.staging_slot.as_ref().ok_or("staging_alloc_failed")?.res;
+            let src_box = D3D11_BOX {
+                left: rx,
+                top: ry,
+                front: 0,
+                right: rx + client_w,
+                bottom: ry + client_h,
+                back: 1,
+            };
+            // SAFETY: `src_box` is strictly inside `(desc.Width, desc.Height)` and matches staging `(client_w, client_h)`.
             unsafe {
-                self.context.CopyResource(&dst_res, &src_res);
+                self.context
+                    .CopySubresourceRegion(dst_res, 0, 0, 0, 0, &src_res, 0, Some(&src_box));
             }
+            self.has_frame = true;
             Ok(())
         })();
 
@@ -1179,38 +1394,49 @@ impl WgcWindowSession {
                 .Recreate(&self.winrt_device, self.pixel_format, 2, new_sz);
         }
 
+        if let Some((tw, th)) = crop_err {
+            self.last_error = Some(format!(
+                "crop_mismatch(tex={tw}x{th},client={client_w}x{client_h})"
+            ));
+            return Err("crop_mismatch");
+        }
         copy_res.map(|()| true)
     }
 
-    /// Captures the `(client_w, client_h)` client region of the target window, distinguishing
-    /// non-destructive initial DWM warm-up (`WarmingUp`) from real capture failures (`Failed`).
-    pub fn capture_client_outcome(
+    /// Captures the `(client_w, client_h)` client region of the target window reusing `dst.data`,
+    /// distinguishing initial DWM warm-up (`WarmingUp`) from real capture failures (`Failed`).
+    pub fn capture_client_outcome_into(
         &mut self,
         client_w: u32,
         client_h: u32,
         sdr_white_nits: f32,
         bgra: bool,
         wait_first_frame: bool,
+        dst: &mut FrameBuf,
     ) -> WgcWindowCaptureOutcome {
         if self.closed || client_w == 0 || client_h == 0 {
             self.last_error = Some("session_closed_or_zero_size".to_owned());
             return WgcWindowCaptureOutcome::Failed;
         }
-        if self.drain_latest_frame().is_err() {
-            self.last_error = Some("drain_frame_failed".to_owned());
+        if let Err(err_key) = self.drain_latest_frame_for_client(client_w, client_h) {
+            if self.last_error.is_none() {
+                self.last_error = Some(err_key.to_owned());
+            }
             return WgcWindowCaptureOutcome::Failed;
         }
-        if self.latest_gpu_tex.is_none() && wait_first_frame {
+        if !self.has_frame && wait_first_frame {
             let deadline = Instant::now() + WGC_WINDOW_BLOCKING_WAIT;
-            while self.latest_gpu_tex.is_none() && Instant::now() < deadline {
+            while !self.has_frame && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(3));
-                if self.drain_latest_frame().is_err() {
-                    self.last_error = Some("drain_frame_wait_failed".to_owned());
+                if let Err(err_key) = self.drain_latest_frame_for_client(client_w, client_h) {
+                    if self.last_error.is_none() {
+                        self.last_error = Some(err_key.to_owned());
+                    }
                     return WgcWindowCaptureOutcome::Failed;
                 }
             }
         }
-        if self.latest_gpu_tex.is_none() {
+        if !self.has_frame {
             let elapsed = self.opened_at.elapsed();
             if elapsed < WGC_WINDOW_WARMUP_TIMEOUT {
                 return WgcWindowCaptureOutcome::WarmingUp;
@@ -1222,57 +1448,28 @@ impl WgcWindowSession {
             self.first_frame_ms = Some(self.opened_at.elapsed().as_millis() as u64);
         }
 
-        let (tex_w, tex_h) = self.latest_tex_dims;
-        let Some((rx, ry)) = compute_window_client_crop(tex_w, tex_h, client_w, client_h) else {
-            self.last_error = Some(format!(
-                "crop_mismatch(tex={tex_w}x{tex_h},client={client_w}x{client_h})"
-            ));
+        let Some(stage_res) = self
+            .staging_slot
+            .as_ref()
+            .filter(|s| s.width == client_w && s.height == client_h)
+            .map(|s| s.res.clone())
+        else {
+            self.last_error = Some("staging_size_mismatch".to_owned());
             return WgcWindowCaptureOutcome::Failed;
         };
-
-        let Some(staging) = self.get_or_create_staging(client_w, client_h) else {
-            self.last_error = Some("staging_alloc_failed".to_owned());
-            return WgcWindowCaptureOutcome::Failed;
-        };
-        let Some(gpu_tex) = self.latest_gpu_tex.as_ref() else {
-            self.last_error = Some("missing_gpu_tex".to_owned());
-            return WgcWindowCaptureOutcome::Failed;
-        };
-        let Ok(dst_res) = staging.cast::<ID3D11Resource>() else {
-            self.last_error = Some("cast_dst_resource".to_owned());
-            return WgcWindowCaptureOutcome::Failed;
-        };
-        let Ok(src_res) = gpu_tex.cast::<ID3D11Resource>() else {
-            self.last_error = Some("cast_src_resource".to_owned());
-            return WgcWindowCaptureOutcome::Failed;
-        };
-
-        let src_box = D3D11_BOX {
-            left: rx,
-            top: ry,
-            front: 0,
-            right: rx + client_w,
-            bottom: ry + client_h,
-            back: 1,
-        };
-        // SAFETY: `src_box` is validated within `[0..tex_w, 0..tex_h]` by `compute_window_client_crop`.
-        unsafe {
-            self.context
-                .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, Some(&src_box));
-        }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: Mapping staging texture for synchronous CPU readback.
         if let Err(e) = unsafe {
             self.context
-                .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(&stage_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         } {
             self.last_error = Some(format!("Map({:#010X})", e.code().0 as u32));
             return WgcWindowCaptureOutcome::Failed;
         }
         let _unmap_guard = MappedTextureGuard {
             context: &self.context,
-            resource: &dst_res,
+            resource: &stage_res,
         };
 
         if mapped.pData.is_null() {
@@ -1301,81 +1498,62 @@ impl WgcWindowSession {
         let src_bytes =
             unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_src_bytes) };
 
-        let frame = if self.is_hdr {
-            if tonemap_rgba16f_to_bgra8(
-                src_bytes,
-                client_w,
-                client_h,
-                row_pitch,
-                sdr_white_nits,
-                &mut self.tonemap_bgra,
-            )
-            .is_err()
-            {
-                self.last_error = Some("tonemap_failed".to_owned());
-                return WgcWindowCaptureOutcome::Failed;
-            }
-            drop(_unmap_guard);
-            if bgra {
-                let mut out = FrameBuf::new_zeroed(client_w, client_h, PixelFormat::Bgra8);
-                out.data.copy_from_slice(&self.tonemap_bgra);
-                out
+        let mut work = FrameBuf {
+            width: 0,
+            height: 0,
+            stride: 0,
+            format: if bgra {
+                PixelFormat::Bgra8
             } else {
-                let mut out = FrameBuf::new_zeroed(client_w, client_h, PixelFormat::Bgr8);
-                for (src_px, dst_px) in self
-                    .tonemap_bgra
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(out.data.as_chunks_mut::<3>().0.iter_mut())
-                {
-                    dst_px[0] = src_px[0];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[2];
-                }
-                out
-            }
-        } else if bgra {
-            let mut out = FrameBuf::new_zeroed(client_w, client_h, PixelFormat::Bgra8);
-            let dst_stride = out.stride;
-            for y in 0..client_h as usize {
-                let src_row = &src_bytes[y * row_pitch..y * row_pitch + min_row_bytes];
-                let dst_row = &mut out.data[y * dst_stride..y * dst_stride + min_row_bytes];
-                for (src_px, dst_px) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    dst_px[0] = src_px[0];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[2];
-                    dst_px[3] = 255;
-                }
-            }
-            out
-        } else {
-            let mut out = FrameBuf::new_zeroed(client_w, client_h, PixelFormat::Bgr8);
-            let dst_stride = out.stride;
-            let dst_row_bytes = (client_w as usize) * 3;
-            for y in 0..client_h as usize {
-                let src_row = &src_bytes[y * row_pitch..y * row_pitch + min_row_bytes];
-                let dst_row = &mut out.data[y * dst_stride..y * dst_stride + dst_row_bytes];
-                for (src_px, dst_px) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
-                {
-                    dst_px[0] = src_px[0];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[2];
-                }
-            }
-            out
+                PixelFormat::Bgr8
+            },
+            data: std::mem::take(&mut dst.data),
         };
+        if let Err(err_msg) = write_bgra_or_bgr_from_mapped(
+            src_bytes,
+            client_w,
+            client_h,
+            row_pitch,
+            self.is_hdr,
+            sdr_white_nits,
+            bgra,
+            &mut work,
+        ) {
+            dst.data = work.data;
+            self.last_error = Some(err_msg.to_owned());
+            return WgcWindowCaptureOutcome::Failed;
+        }
         self.last_error = None;
-        WgcWindowCaptureOutcome::Frame(frame)
+        WgcWindowCaptureOutcome::Frame(work)
+    }
+
+    /// Captures the `(client_w, client_h)` client region of the target window, distinguishing
+    /// non-destructive initial DWM warm-up (`WarmingUp`) from real capture failures (`Failed`).
+    pub fn capture_client_outcome(
+        &mut self,
+        client_w: u32,
+        client_h: u32,
+        sdr_white_nits: f32,
+        bgra: bool,
+        wait_first_frame: bool,
+    ) -> WgcWindowCaptureOutcome {
+        let mut scratch = FrameBuf::new_zeroed(
+            0,
+            0,
+            if bgra {
+                PixelFormat::Bgra8
+            } else {
+                PixelFormat::Bgr8
+            },
+        );
+        self.capture_client_outcome_into(
+            client_w,
+            client_h,
+            sdr_white_nits,
+            bgra,
+            wait_first_frame,
+            &mut scratch,
+        )
     }
 
     /// Captures the `(client_w, client_h)` client region synchronously (waits briefly for frame 1).
@@ -1397,8 +1575,8 @@ impl WgcWindowSession {
             return;
         }
         self.closed = true;
-        self.staging_slots.clear();
-        self.latest_gpu_tex = None;
+        self.has_frame = false;
+        self.staging_slot = None;
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }
@@ -1451,10 +1629,9 @@ impl WgcWindowManager {
             .unwrap_or_else(|_| "lock_poisoned".to_owned())
     }
 
-    /// Non-blocking per-tick window capture: opens a borderless `CreateForWindow` session and keeps
-    /// it alive while DWM delivers frame 1 (`WarmingUp`, up to `WGC_WINDOW_WARMUP_TIMEOUT`), so
-    /// 60 Hz loops never stall or thrash on cold start.
-    pub fn try_capture_window_client_outcome(
+    /// Non-blocking per-tick window capture reusing `dst.data`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_capture_window_client_outcome_into(
         &self,
         hwnd: isize,
         left: i32,
@@ -1462,6 +1639,7 @@ impl WgcWindowManager {
         width: i32,
         height: i32,
         bgra: bool,
+        dst: &mut FrameBuf,
     ) -> WgcWindowCaptureOutcome {
         if hwnd == 0 || width <= 0 || height <= 0 {
             return WgcWindowCaptureOutcome::Failed;
@@ -1509,7 +1687,8 @@ impl WgcWindowManager {
 
         let (outcome, first_ms, err_opt) = match slot.session.as_mut() {
             Some(sess) => {
-                let out = sess.capture_client_outcome(cw, ch, sdr_white_nits, bgra, false);
+                let out =
+                    sess.capture_client_outcome_into(cw, ch, sdr_white_nits, bgra, false, dst);
                 (out, sess.first_frame_ms, sess.last_error.clone())
             }
             None => (WgcWindowCaptureOutcome::Failed, None, Some("missing_session".to_owned())),
@@ -1540,6 +1719,38 @@ impl WgcWindowManager {
         }
     }
 
+    /// Non-blocking per-tick window capture: opens a borderless `CreateForWindow` session and keeps
+    /// it alive while DWM delivers frame 1 (`WarmingUp`, up to `WGC_WINDOW_WARMUP_TIMEOUT`), so
+    /// 60 Hz loops never stall or thrash on cold start.
+    pub fn try_capture_window_client_outcome(
+        &self,
+        hwnd: isize,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        bgra: bool,
+    ) -> WgcWindowCaptureOutcome {
+        let mut scratch = FrameBuf::new_zeroed(
+            0,
+            0,
+            if bgra {
+                PixelFormat::Bgra8
+            } else {
+                PixelFormat::Bgr8
+            },
+        );
+        self.try_capture_window_client_outcome_into(
+            hwnd,
+            left,
+            top,
+            width,
+            height,
+            bgra,
+            &mut scratch,
+        )
+    }
+
     /// Captures `(width, height)` client pixels directly from `hwnd` (excluding all topmost
     /// overlays). Returns `None` while warming up or when borderless WGC is unavailable.
     pub fn try_capture_window_client(
@@ -1555,6 +1766,10 @@ impl WgcWindowManager {
             WgcWindowCaptureOutcome::Frame(f) => Some(f),
             WgcWindowCaptureOutcome::WarmingUp | WgcWindowCaptureOutcome::Failed => None,
         }
+    }
+
+    pub fn close_if_active(&self) {
+        self.close();
     }
 
     pub fn close(&self) {

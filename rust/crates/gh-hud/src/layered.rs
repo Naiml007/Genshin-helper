@@ -212,10 +212,22 @@ pub struct LayeredDibSurface {
     bits_ptr: *mut u8,
     width: i32,
     height: i32,
+    alloc_width: i32,
+    alloc_height: i32,
     realloc_count: usize,
 }
 
 impl LayeredDibSurface {
+    #[inline]
+    const fn round_up_64(n: i32) -> i32 {
+        if n <= 64 {
+            64
+        } else {
+            let aligned = n.saturating_add(63) & !63;
+            if aligned <= 0 { i32::MAX & !63 } else { aligned }
+        }
+    }
+
     pub const fn new() -> Self {
         Self {
             memdc: HDC(null_mut()),
@@ -224,6 +236,8 @@ impl LayeredDibSurface {
             bits_ptr: null_mut(),
             width: 0,
             height: 0,
+            alloc_width: 0,
+            alloc_height: 0,
             realloc_count: 0,
         }
     }
@@ -240,7 +254,8 @@ impl LayeredDibSurface {
         !self.memdc.is_invalid() && !self.hbmp.is_invalid() && !self.bits_ptr.is_null()
     }
 
-    /// Ensures the DIBSection matches `(width, height)`, reusing existing GDI handles when possible.
+    /// Ensures the DIBSection covers `(width, height)`, reusing existing GDI handles when
+    /// within the 64-px size bucket (and keeping `memdc` alive across bitmap reallocations).
     /// Returns `Ok(true)` if a new DIBSection was allocated, `Ok(false)` if reused.
     pub fn ensure_size(&mut self, width: i32, height: i32) -> HudResult<bool> {
         if width <= 0 || height <= 0 {
@@ -248,24 +263,55 @@ impl LayeredDibSurface {
                 "invalid surface dimensions {width}x{height}"
             )));
         }
-        if self.width == width && self.height == height && self.is_ready() {
+        let over_w = self.alloc_width >= 256 && width.saturating_mul(2) < self.alloc_width;
+        let over_h = self.alloc_height >= 256 && height.saturating_mul(2) < self.alloc_height;
+        if self.is_ready()
+            && width <= self.alloc_width
+            && height <= self.alloc_height
+            && !over_w
+            && !over_h
+        {
+            self.width = width;
+            self.height = height;
             return Ok(false);
         }
 
-        self.release();
+        let new_alloc_w = Self::round_up_64(width);
+        let new_alloc_h = Self::round_up_64(height);
 
-        // SAFETY: Creating a memory DC and top-down 32-bit BI_RGB DIBSection on the owning thread.
+        // SAFETY: Keep `self.memdc` alive across resizes on the owning thread and only replace
+        // the top-down 32-bit BI_RGB DIBSection HBITMAP.
         unsafe {
-            let memdc = CreateCompatibleDC(None);
-            if memdc.is_invalid() {
-                return Err(HudError::Win32("CreateCompatibleDC failed".into()));
+            if !self.memdc.is_invalid() && !self.old_obj.is_invalid() {
+                let _ = SelectObject(self.memdc, self.old_obj);
+                self.old_obj = HGDIOBJ(null_mut());
             }
+            if !self.hbmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.hbmp.0));
+                self.hbmp = HBITMAP(null_mut());
+            }
+            self.bits_ptr = null_mut();
+            self.width = 0;
+            self.height = 0;
+            self.alloc_width = 0;
+            self.alloc_height = 0;
+
+            let memdc = if !self.memdc.is_invalid() {
+                self.memdc
+            } else {
+                let dc = CreateCompatibleDC(None);
+                if dc.is_invalid() {
+                    return Err(HudError::Win32("CreateCompatibleDC failed".into()));
+                }
+                self.memdc = dc;
+                dc
+            };
 
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    biHeight: -height, // top-down DIB
+                    biWidth: new_alloc_w,
+                    biHeight: -new_alloc_h, // top-down DIB
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -282,13 +328,11 @@ impl LayeredDibSurface {
                     if !bmp.is_invalid() {
                         let _ = DeleteObject(HGDIOBJ(bmp.0));
                     }
-                    let _ = DeleteDC(memdc);
                     return Err(HudError::Win32(
                         "CreateDIBSection returned null bits pointer".into(),
                     ));
                 }
                 Err(err) => {
-                    let _ = DeleteDC(memdc);
                     return Err(HudError::Win32(format!("CreateDIBSection failed: {err}")));
                 }
             };
@@ -296,35 +340,53 @@ impl LayeredDibSurface {
             let old_obj = SelectObject(memdc, HGDIOBJ(hbmp.0));
             if old_obj.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(hbmp.0));
-                let _ = DeleteDC(memdc);
                 return Err(HudError::Win32(
                     "SelectObject failed for DIBSection".into(),
                 ));
             }
 
-            self.memdc = memdc;
             self.hbmp = hbmp;
             self.old_obj = old_obj;
             self.bits_ptr = bits.cast::<u8>();
             self.width = width;
             self.height = height;
+            self.alloc_width = new_alloc_w;
+            self.alloc_height = new_alloc_h;
             self.realloc_count += 1;
         }
         Ok(true)
     }
 
     fn dib_slice_mut(&mut self) -> HudResult<&mut [u8]> {
-        if !self.is_ready() || self.width <= 0 || self.height <= 0 {
+        if !self.is_ready()
+            || self.width <= 0
+            || self.height <= 0
+            || self.alloc_width < self.width
+            || self.alloc_height < self.height
+        {
             return Err(HudError::InvalidBuffer(
                 "DIBSection surface is not initialized".into(),
             ));
         }
-        let byte_len = (self.width as usize)
-            .checked_mul(self.height as usize)
+        let byte_len = (self.alloc_width as usize)
+            .checked_mul(self.alloc_height as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| HudError::InvalidBuffer("surface byte size overflow".into()))?;
-        // SAFETY: `bits_ptr` points to a valid `width * height * 4` DIBSection buffer owned by `self`.
+        // SAFETY: `bits_ptr` points to a valid `alloc_width * alloc_height * 4` DIBSection buffer owned by `self`.
         Ok(unsafe { std::slice::from_raw_parts_mut(self.bits_ptr, byte_len) })
+    }
+
+    fn validate_upload_len(width: i32, height: i32, len: usize) -> HudResult<usize> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| HudError::InvalidBuffer("upload byte size overflow".into()))?;
+        if len != expected {
+            return Err(HudError::InvalidBuffer(format!(
+                "input length {len} does not match expected {width}x{height} BGRA size {expected}"
+            )));
+        }
+        Ok(expected)
     }
 
     /// Uploads `tiny-skia` premultiplied RGBA8 pixels directly into the DIBSection.
@@ -335,8 +397,20 @@ impl LayeredDibSurface {
         pm_rgba: &[u8],
     ) -> HudResult<()> {
         self.ensure_size(width, height)?;
+        let expected = Self::validate_upload_len(width, height, pm_rgba.len())?;
+        let alloc_w = self.alloc_width;
         let dst = self.dib_slice_mut()?;
-        premultiplied_rgba_to_bgra_into(pm_rgba, dst)?;
+        if alloc_w == width {
+            premultiplied_rgba_to_bgra_into(pm_rgba, &mut dst[..expected])?;
+        } else {
+            let src_stride = (width as usize) * 4;
+            let dst_stride = (alloc_w as usize) * 4;
+            for y in 0..height as usize {
+                let srow = &pm_rgba[y * src_stride..(y + 1) * src_stride];
+                let drow = &mut dst[y * dst_stride..y * dst_stride + src_stride];
+                premultiplied_rgba_to_bgra_into(srow, drow)?;
+            }
+        }
         // SAFETY: Flushes GDI pipeline after writing directly to DIBSection bits.
         unsafe {
             let _ = GdiFlush();
@@ -347,8 +421,20 @@ impl LayeredDibSurface {
     /// Uploads straight RGBA8 pixels, premultiplying and swizzling to BGRA8 into the DIBSection.
     pub fn upload_straight_rgba(&mut self, width: i32, height: i32, rgba: &[u8]) -> HudResult<()> {
         self.ensure_size(width, height)?;
+        let expected = Self::validate_upload_len(width, height, rgba.len())?;
+        let alloc_w = self.alloc_width;
         let dst = self.dib_slice_mut()?;
-        rgba_to_premultiplied_bgra_into(rgba, dst)?;
+        if alloc_w == width {
+            rgba_to_premultiplied_bgra_into(rgba, &mut dst[..expected])?;
+        } else {
+            let src_stride = (width as usize) * 4;
+            let dst_stride = (alloc_w as usize) * 4;
+            for y in 0..height as usize {
+                let srow = &rgba[y * src_stride..(y + 1) * src_stride];
+                let drow = &mut dst[y * dst_stride..y * dst_stride + src_stride];
+                rgba_to_premultiplied_bgra_into(srow, drow)?;
+            }
+        }
         // SAFETY: Flushes GDI pipeline after writing directly to DIBSection bits.
         unsafe {
             let _ = GdiFlush();
@@ -364,15 +450,20 @@ impl LayeredDibSurface {
         bgra: &[u8],
     ) -> HudResult<()> {
         self.ensure_size(width, height)?;
+        let expected = Self::validate_upload_len(width, height, bgra.len())?;
+        let alloc_w = self.alloc_width;
         let dst = self.dib_slice_mut()?;
-        if bgra.len() != dst.len() {
-            return Err(HudError::InvalidBuffer(format!(
-                "BGRA length {} does not match surface length {}",
-                bgra.len(),
-                dst.len()
-            )));
+        if alloc_w == width {
+            dst[..expected].copy_from_slice(bgra);
+        } else {
+            let src_stride = (width as usize) * 4;
+            let dst_stride = (alloc_w as usize) * 4;
+            for y in 0..height as usize {
+                let srow = &bgra[y * src_stride..(y + 1) * src_stride];
+                let drow = &mut dst[y * dst_stride..y * dst_stride + src_stride];
+                drow.copy_from_slice(srow);
+            }
         }
-        dst.copy_from_slice(bgra);
         // SAFETY: Flushes GDI pipeline after writing directly to DIBSection bits.
         unsafe {
             let _ = GdiFlush();
@@ -499,6 +590,8 @@ impl LayeredDibSurface {
         self.bits_ptr = null_mut();
         self.width = 0;
         self.height = 0;
+        self.alloc_width = 0;
+        self.alloc_height = 0;
     }
 }
 
@@ -2438,5 +2531,52 @@ mod tests {
         assert_eq!(app_calls.load(Ordering::Acquire), 1);
         host.close();
         assert_eq!(destroy_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn strided_dib_surface_reuses_64px_bucket_and_writes_exact_scanlines() {
+        let mut surf = LayeredDibSurface::new();
+        let (w1, h1) = (130i32, 50i32); // bucket 192x64
+        let mut rgba1 = vec![0u8; (w1 * h1 * 4) as usize];
+        for y in 0..h1 as usize {
+            for x in 0..w1 as usize {
+                let off = (y * w1 as usize + x) * 4;
+                rgba1[off] = (x % 251) as u8;
+                rgba1[off + 1] = (y % 241) as u8;
+                rgba1[off + 2] = ((x + y) % 239) as u8;
+                rgba1[off + 3] = 200;
+            }
+        }
+        surf.upload_premultiplied_rgba(w1, h1, &rgba1).expect("upload 1");
+        assert_eq!(surf.realloc_count(), 1);
+        assert_eq!((surf.alloc_width, surf.alloc_height), (192, 64));
+        let pitch = (surf.alloc_width as usize) * 4;
+        {
+            let slice = surf.dib_slice_mut().expect("dib slice");
+            for y in 0..h1 as usize {
+                for x in 0..w1 as usize {
+                    let s = (y * w1 as usize + x) * 4;
+                    let d = y * pitch + x * 4;
+                    assert_eq!(slice[d], rgba1[s + 2].min(200));
+                    assert_eq!(slice[d + 1], rgba1[s + 1].min(200));
+                    assert_eq!(slice[d + 2], rgba1[s].min(200));
+                    assert_eq!(slice[d + 3], 200);
+                }
+            }
+        }
+
+        // Resizing within the same 192x64 bucket must reuse the DIBSection with zero reallocs.
+        let (w2, h2) = (180i32, 60i32);
+        let bgra2 = vec![77u8; (w2 * h2 * 4) as usize];
+        surf.upload_premultiplied_bgra(w2, h2, &bgra2).expect("upload 2");
+        assert_eq!(surf.realloc_count(), 1);
+        assert_eq!(surf.size(), (w2, h2));
+        let slice = surf.dib_slice_mut().expect("dib slice 2");
+        for y in 0..h2 as usize {
+            for x in 0..w2 as usize {
+                let d = y * pitch + x * 4;
+                assert_eq!(&slice[d..d + 4], &[77, 77, 77, 77]);
+            }
+        }
     }
 }

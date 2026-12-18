@@ -7,42 +7,24 @@ use cosmic_text::{
     SwashCache, SwashContent, Weight, Wrap, fontdb,
 };
 use gh_win32::locale::detect_windows_locale_name;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{PixmapMut, PremultipliedColorU8};
 
-type FontBytesPool = OnceLock<Mutex<HashMap<PathBuf, Vec<Arc<Vec<u8>>>>>>;
-static TARGET_FONT_BYTES_CACHE: FontBytesPool = OnceLock::new();
-static CJK_FONT_BYTES_CACHE: FontBytesPool = OnceLock::new();
-
-fn load_cached_font_files(
-    pool: &FontBytesPool,
+fn load_font_files_into_db(
+    db: &mut fontdb::Database,
     fonts_dir: &Path,
     files: &[&str],
-) -> Vec<Arc<Vec<u8>>> {
-    let cache = pool.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(fonts_dir)
-    {
-        return hit.clone();
-    }
-    let mut loaded = Vec::new();
+) -> usize {
+    let mut loaded = 0usize;
     for file_name in files {
         let path = fonts_dir.join(file_name);
-        if path.is_file()
-            && let Ok(bytes) = std::fs::read(&path)
-        {
-            loaded.push(Arc::new(bytes));
+        let before = db.len();
+        if path.is_file() && db.load_font_file(&path).is_ok() && db.len() > before {
+            loaded += 1;
         }
     }
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(fonts_dir.to_path_buf())
-        .or_insert_with(|| loaded)
-        .clone()
+    loaded
 }
 
 const TARGET_FONT_FILES: [&str; 8] = [
@@ -56,14 +38,8 @@ const TARGET_FONT_FILES: [&str; 8] = [
     "seguisym.ttf",
 ];
 
-const CJK_FONT_FILES: [&str; 6] = [
-    "YuGothR.ttc",
-    "YuGothM.ttc",
-    "YuGothB.ttc",
-    "meiryo.ttc",
-    "meiryob.ttc",
-    "msgothic.ttc",
-];
+const CJK_PRIMARY_FONT_FILES: [&str; 3] = ["YuGothR.ttc", "YuGothM.ttc", "YuGothB.ttc"];
+const CJK_FALLBACK_FONT_FILES: [&str; 3] = ["meiryo.ttc", "meiryob.ttc", "msgothic.ttc"];
 
 #[inline]
 fn is_cjk_or_kana_char(ch: char) -> bool {
@@ -218,26 +194,16 @@ impl HudFonts {
         let fonts_dir = windir.join("Fonts");
 
         let mut db = fontdb::Database::new();
-        let cached_fonts = load_cached_font_files(&TARGET_FONT_BYTES_CACHE, &fonts_dir, &TARGET_FONT_FILES);
-        let mut loaded_files = 0usize;
-        for bytes in cached_fonts {
-            let src_arc: Arc<dyn AsRef<[u8]> + Sync + Send> = bytes;
-            let ids = db.load_font_source(fontdb::Source::Binary(src_arc));
-            if !ids.is_empty() {
-                loaded_files += 1;
-            }
-        }
+        let mut loaded_files = load_font_files_into_db(&mut db, &fonts_dir, &TARGET_FONT_FILES);
 
         let locale = detect_windows_locale_name().unwrap_or_else(|| "en-US".to_owned());
         let mut cjk_loaded = false;
         if locale.to_ascii_lowercase().starts_with("ja") {
-            let cjk_fonts = load_cached_font_files(&CJK_FONT_BYTES_CACHE, &fonts_dir, &CJK_FONT_FILES);
-            for bytes in cjk_fonts {
-                let src_arc: Arc<dyn AsRef<[u8]> + Sync + Send> = bytes;
-                let ids = db.load_font_source(fontdb::Source::Binary(src_arc));
-                if !ids.is_empty() {
-                    loaded_files += 1;
-                }
+            let primary = load_font_files_into_db(&mut db, &fonts_dir, &CJK_PRIMARY_FONT_FILES);
+            loaded_files += primary;
+            if primary == 0 {
+                loaded_files +=
+                    load_font_files_into_db(&mut db, &fonts_dir, &CJK_FALLBACK_FONT_FILES);
             }
             cjk_loaded = true;
         }
@@ -291,15 +257,12 @@ impl HudFonts {
             return;
         }
         self.cjk_loaded = true;
-        let cjk_fonts =
-            load_cached_font_files(&CJK_FONT_BYTES_CACHE, &self.fonts_dir, &CJK_FONT_FILES);
         let db = self.font_system.db_mut();
-        for bytes in cjk_fonts {
-            let src_arc: Arc<dyn AsRef<[u8]> + Sync + Send> = bytes;
-            let ids = db.load_font_source(fontdb::Source::Binary(src_arc));
-            if !ids.is_empty() {
-                self.loaded_files += 1;
-            }
+        let primary = load_font_files_into_db(db, &self.fonts_dir, &CJK_PRIMARY_FONT_FILES);
+        self.loaded_files += primary;
+        if primary == 0 {
+            self.loaded_files +=
+                load_font_files_into_db(db, &self.fonts_dir, &CJK_FALLBACK_FONT_FILES);
         }
         for face in db.faces() {
             for (family_name, _) in &face.families {
@@ -634,6 +597,14 @@ impl HudFonts {
                     continue;
                 }
                 let pg = glyph.physical((origin_x, line_origin_y), 1.0);
+                const MAX_SWASH_IMAGE_ENTRIES: usize = 2048;
+                const MAX_SWASH_OUTLINE_ENTRIES: usize = 512;
+                if self.swash_cache.image_cache.len() >= MAX_SWASH_IMAGE_ENTRIES {
+                    self.swash_cache.image_cache.clear();
+                }
+                if self.swash_cache.outline_command_cache.len() >= MAX_SWASH_OUTLINE_ENTRIES {
+                    self.swash_cache.outline_command_cache.clear();
+                }
                 let Some(img) = self
                     .swash_cache
                     .get_image(&mut self.font_system, pg.cache_key)
@@ -1359,6 +1330,34 @@ mod tests {
                 .measure_text(line, style, None, Wrap::None, Ellipsize::None)
                 .width;
             assert!(lw <= 150.5, "wrapped line exceeded max_width 150: {lw} ({line})");
+        }
+    }
+
+    #[test]
+    fn swash_cache_stays_bounded_below_cap() {
+        let mut fonts = HudFonts::new();
+        let mut pm = Pixmap::new(320, 64).expect("pixmap");
+        let mut pm_mut = pm.as_mut();
+        let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        for sz in 10..56 {
+            let style = TextStyle::new(sz as f32, FontWeightRole::Regular, [255, 255, 255, 255]);
+            let _ = fonts.draw_text(
+                &mut pm_mut,
+                sample,
+                4.0,
+                4.0,
+                None,
+                TextAlign::Left,
+                Wrap::None,
+                Ellipsize::None,
+                style,
+                TextEffect::None,
+            );
+            assert!(
+                fonts.swash_cache.image_cache.len() <= 2048,
+                "swash image_cache exceeded 2048: {}",
+                fonts.swash_cache.image_cache.len()
+            );
         }
     }
 }

@@ -16,6 +16,7 @@
 //! Zero `unsafe`, zero external dependencies beyond `gh-core`.
 
 use gh_core::frame::{FrameBuf, PixelFormat};
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 /// Windows scRGB reference SDR white level (80 nits = `1.0` linear in scRGB).
@@ -45,6 +46,42 @@ const SRGB_LUT_LAST: usize = SRGB_LUT_LEN - 1;
 
 static F16_TO_F32_LUT: OnceLock<Box<[f32; 65_536]>> = OnceLock::new();
 static LINEAR_TO_SRGB_LUT: OnceLock<Box<[u8; SRGB_LUT_LEN]>> = OnceLock::new();
+
+thread_local! {
+    static FUSED_F16_SRGB_LUT: RefCell<Option<(u32, Box<[u8; 65_536]>)>> =
+        const { RefCell::new(None) };
+}
+
+fn build_fused_f16_srgb_lut(clean_nits: f32) -> Box<[u8; 65_536]> {
+    let inv_sdr_scale = DEFAULT_SDR_WHITE_LEVEL_NITS / clean_nits;
+    let srgb = srgb_lut();
+    let mut table = vec![0u8; 65_536].into_boxed_slice();
+    // Only non-negative finite/saturated half-floats (`0x0000..=0x7C00`) can produce > 0 output.
+    for bits in 0u16..=0x7C00u16 {
+        let lin = decode_f16_exact(bits);
+        table[usize::from(bits)] = tonemap_finite_scrgb_to_srgb_u8(lin, inv_sdr_scale, srgb);
+    }
+    table
+        .try_into()
+        .expect("fused f16->sRGB LUT always has 65536 elements")
+}
+
+fn with_fused_f16_srgb_lut<R>(sdr_white_nits: f32, f: impl FnOnce(&[u8; 65_536]) -> R) -> R {
+    let clean_nits = sanitize_sdr_white_nits(sdr_white_nits);
+    let key = clean_nits.to_bits();
+    FUSED_F16_SRGB_LUT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_rebuild = match slot.as_ref() {
+            Some((cached_key, _)) => *cached_key != key,
+            None => true,
+        };
+        if needs_rebuild {
+            *slot = Some((key, build_fused_f16_srgb_lut(clean_nits)));
+        }
+        let table = &slot.as_ref().expect("fused LUT initialized").1;
+        f(table)
+    })
+}
 
 /// Convert `DISPLAYCONFIG_SDR_WHITE_LEVEL.SDRWhiteLevel` (`raw_level * 80 / 1000`)
 /// into SDR white nits clamped to `[MIN_SDR_WHITE_LEVEL_NITS, MAX_SDR_WHITE_LEVEL_NITS]`.
@@ -214,19 +251,13 @@ fn tonemap_finite_scrgb_to_srgb_u8(
     lut[idx.min(SRGB_LUT_LAST)]
 }
 
-/// Convert a row-strided `RGBA16F` scRGB buffer into tightly packed `Bgra8` (`A = 255`).
-///
-/// Validates `row_pitch_bytes >= width * 8` and ensures `rgba16f_bytes` contains all rows
-/// (`(height - 1) * row_pitch_bytes + width * 8` bytes when `height > 0`). Reuses `out_bgra`
-/// capacity across frames to avoid per-frame allocations.
-pub fn tonemap_rgba16f_to_bgra8(
+fn validate_tonemap_layout(
     rgba16f_bytes: &[u8],
     width: u32,
     height: u32,
     row_pitch_bytes: usize,
-    sdr_white_nits: f32,
-    out_bgra: &mut Vec<u8>,
-) -> Result<(), String> {
+    dst_channels: usize,
+) -> Result<(usize, usize, usize, usize), String> {
     let width_usize = width as usize;
     let height_usize = height as usize;
 
@@ -240,15 +271,14 @@ pub fn tonemap_rgba16f_to_bgra8(
     }
 
     let dst_row_bytes = width_usize
-        .checked_mul(4)
-        .ok_or_else(|| format!("BGRA8 row byte width overflow for width={width}"))?;
+        .checked_mul(dst_channels)
+        .ok_or_else(|| format!("dst row byte width overflow for width={width}"))?;
     let dst_total_bytes = dst_row_bytes
         .checked_mul(height_usize)
-        .ok_or_else(|| format!("BGRA8 buffer size overflow for {width}x{height}"))?;
+        .ok_or_else(|| format!("dst buffer size overflow for {width}x{height}"))?;
 
     if width_usize == 0 || height_usize == 0 {
-        out_bgra.clear();
-        return Ok(());
+        return Ok((0, min_row_bytes, dst_row_bytes, 0));
     }
 
     let required_src_bytes = (height_usize - 1)
@@ -268,35 +298,136 @@ pub fn tonemap_rgba16f_to_bgra8(
         ));
     }
 
-    let inv_sdr_scale = DEFAULT_SDR_WHITE_LEVEL_NITS / sanitize_sdr_white_nits(sdr_white_nits);
-    let f16 = f16_lut();
-    let srgb = srgb_lut();
+    Ok((height_usize, min_row_bytes, dst_row_bytes, dst_total_bytes))
+}
 
-    out_bgra.resize(dst_total_bytes, 0);
-
-    for y in 0..height_usize {
-        let src_offset = y * row_pitch_bytes;
-        let src_row = &rgba16f_bytes[src_offset..src_offset + min_row_bytes];
-        let dst_offset = y * dst_row_bytes;
-        let dst_row = &mut out_bgra[dst_offset..dst_offset + dst_row_bytes];
-
-        for (src_px, dst_px) in src_row
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let r_bits = u16::from_le_bytes([src_px[0], src_px[1]]);
-            let g_bits = u16::from_le_bytes([src_px[2], src_px[3]]);
-            let b_bits = u16::from_le_bytes([src_px[4], src_px[5]]);
-
-            let r = tonemap_finite_scrgb_to_srgb_u8(f16[usize::from(r_bits)], inv_sdr_scale, srgb);
-            let g = tonemap_finite_scrgb_to_srgb_u8(f16[usize::from(g_bits)], inv_sdr_scale, srgb);
-            let b = tonemap_finite_scrgb_to_srgb_u8(f16[usize::from(b_bits)], inv_sdr_scale, srgb);
-
-            *dst_px = [b, g, r, 255];
-        }
+#[inline]
+fn resize_dst_reuse(dst: &mut Vec<u8>, total_bytes: usize) {
+    if dst.len() > total_bytes {
+        dst.truncate(total_bytes);
+    } else if dst.len() < total_bytes {
+        dst.resize(total_bytes, 0);
     }
+}
+
+/// Convert a row-strided `RGBA16F` scRGB buffer into tightly packed `Bgra8` (`A = 255`).
+///
+/// Validates `row_pitch_bytes >= width * 8` and ensures `rgba16f_bytes` contains all rows
+/// (`(height - 1) * row_pitch_bytes + width * 8` bytes when `height > 0`). Reuses `out_bgra`
+/// capacity across frames to avoid per-frame allocations.
+pub fn tonemap_rgba16f_to_bgra8(
+    rgba16f_bytes: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch_bytes: usize,
+    sdr_white_nits: f32,
+    out_bgra: &mut Vec<u8>,
+) -> Result<(), String> {
+    let (height_usize, min_row_bytes, dst_row_bytes, dst_total_bytes) =
+        validate_tonemap_layout(rgba16f_bytes, width, height, row_pitch_bytes, 4)?;
+    if height_usize == 0 {
+        out_bgra.clear();
+        return Ok(());
+    }
+    resize_dst_reuse(out_bgra, dst_total_bytes);
+
+    with_fused_f16_srgb_lut(sdr_white_nits, |lut| {
+        for y in 0..height_usize {
+            let src_offset = y * row_pitch_bytes;
+            let src_row = &rgba16f_bytes[src_offset..src_offset + min_row_bytes];
+            let dst_offset = y * dst_row_bytes;
+            let dst_row = &mut out_bgra[dst_offset..dst_offset + dst_row_bytes];
+
+            let (src_quads, src_tail) = src_row.as_chunks::<32>();
+            let (dst_quads, dst_tail) = dst_row.as_chunks_mut::<16>();
+            for (sq, dq) in src_quads.iter().zip(dst_quads.iter_mut()) {
+                let r0 = lut[usize::from(u16::from_le_bytes([sq[0], sq[1]]))];
+                let g0 = lut[usize::from(u16::from_le_bytes([sq[2], sq[3]]))];
+                let b0 = lut[usize::from(u16::from_le_bytes([sq[4], sq[5]]))];
+                let r1 = lut[usize::from(u16::from_le_bytes([sq[8], sq[9]]))];
+                let g1 = lut[usize::from(u16::from_le_bytes([sq[10], sq[11]]))];
+                let b1 = lut[usize::from(u16::from_le_bytes([sq[12], sq[13]]))];
+                let r2 = lut[usize::from(u16::from_le_bytes([sq[16], sq[17]]))];
+                let g2 = lut[usize::from(u16::from_le_bytes([sq[18], sq[19]]))];
+                let b2 = lut[usize::from(u16::from_le_bytes([sq[20], sq[21]]))];
+                let r3 = lut[usize::from(u16::from_le_bytes([sq[24], sq[25]]))];
+                let g3 = lut[usize::from(u16::from_le_bytes([sq[26], sq[27]]))];
+                let b3 = lut[usize::from(u16::from_le_bytes([sq[28], sq[29]]))];
+                *dq = [
+                    b0, g0, r0, 255, b1, g1, r1, 255, b2, g2, r2, 255, b3, g3, r3, 255,
+                ];
+            }
+            for (src_px, dst_px) in src_tail
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(dst_tail.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let r = lut[usize::from(u16::from_le_bytes([src_px[0], src_px[1]]))];
+                let g = lut[usize::from(u16::from_le_bytes([src_px[2], src_px[3]]))];
+                let b = lut[usize::from(u16::from_le_bytes([src_px[4], src_px[5]]))];
+                *dst_px = [b, g, r, 255];
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// Convert a row-strided `RGBA16F` scRGB buffer directly into tightly packed `Bgr8`.
+pub fn tonemap_rgba16f_to_bgr8(
+    rgba16f_bytes: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch_bytes: usize,
+    sdr_white_nits: f32,
+    out_bgr: &mut Vec<u8>,
+) -> Result<(), String> {
+    let (height_usize, min_row_bytes, dst_row_bytes, dst_total_bytes) =
+        validate_tonemap_layout(rgba16f_bytes, width, height, row_pitch_bytes, 3)?;
+    if height_usize == 0 {
+        out_bgr.clear();
+        return Ok(());
+    }
+    resize_dst_reuse(out_bgr, dst_total_bytes);
+
+    with_fused_f16_srgb_lut(sdr_white_nits, |lut| {
+        for y in 0..height_usize {
+            let src_offset = y * row_pitch_bytes;
+            let src_row = &rgba16f_bytes[src_offset..src_offset + min_row_bytes];
+            let dst_offset = y * dst_row_bytes;
+            let dst_row = &mut out_bgr[dst_offset..dst_offset + dst_row_bytes];
+
+            let (src_quads, src_tail) = src_row.as_chunks::<32>();
+            let (dst_quads, dst_tail) = dst_row.as_chunks_mut::<12>();
+            for (sq, dq) in src_quads.iter().zip(dst_quads.iter_mut()) {
+                let r0 = lut[usize::from(u16::from_le_bytes([sq[0], sq[1]]))];
+                let g0 = lut[usize::from(u16::from_le_bytes([sq[2], sq[3]]))];
+                let b0 = lut[usize::from(u16::from_le_bytes([sq[4], sq[5]]))];
+                let r1 = lut[usize::from(u16::from_le_bytes([sq[8], sq[9]]))];
+                let g1 = lut[usize::from(u16::from_le_bytes([sq[10], sq[11]]))];
+                let b1 = lut[usize::from(u16::from_le_bytes([sq[12], sq[13]]))];
+                let r2 = lut[usize::from(u16::from_le_bytes([sq[16], sq[17]]))];
+                let g2 = lut[usize::from(u16::from_le_bytes([sq[18], sq[19]]))];
+                let b2 = lut[usize::from(u16::from_le_bytes([sq[20], sq[21]]))];
+                let r3 = lut[usize::from(u16::from_le_bytes([sq[24], sq[25]]))];
+                let g3 = lut[usize::from(u16::from_le_bytes([sq[26], sq[27]]))];
+                let b3 = lut[usize::from(u16::from_le_bytes([sq[28], sq[29]]))];
+                *dq = [b0, g0, r0, b1, g1, r1, b2, g2, r2, b3, g3, r3];
+            }
+            for (src_px, dst_px) in src_tail
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(dst_tail.as_chunks_mut::<3>().0.iter_mut())
+            {
+                let r = lut[usize::from(u16::from_le_bytes([src_px[0], src_px[1]]))];
+                let g = lut[usize::from(u16::from_le_bytes([src_px[2], src_px[3]]))];
+                let b = lut[usize::from(u16::from_le_bytes([src_px[4], src_px[5]]))];
+                *dst_px = [b, g, r];
+            }
+        }
+    });
 
     Ok(())
 }
@@ -680,5 +811,46 @@ mod tests {
 
         // Error: completely empty buffer for non-empty dimensions
         assert!(tonemap_rgba16f_frame(&[], 2, 2, 16, 80.0).is_err());
+    }
+
+    #[test]
+    fn fused_f16_srgb_lut_matches_tonemap_pipeline_0_lsb_and_bgr8_parity() {
+        let srgb = srgb_lut();
+        for &nits in &[80.0f32, 200.0, 240.0, 400.0] {
+            let inv_sdr_scale = DEFAULT_SDR_WHITE_LEVEL_NITS / sanitize_sdr_white_nits(nits);
+            with_fused_f16_srgb_lut(nits, |fused| {
+                for raw in 0u32..=65_535u32 {
+                    let bits = raw as u16;
+                    let lin = f16_to_f32(bits);
+                    let expected = tonemap_finite_scrgb_to_srgb_u8(lin, inv_sdr_scale, srgb);
+                    assert_eq!(
+                        fused[raw as usize], expected,
+                        "0-LSB mismatch at nits={nits}, bits={bits:#06x}"
+                    );
+                }
+            });
+        }
+
+        // Verify tonemap_rgba16f_to_bgr8 matches BGRA8 RGB channels identically across 1x1..7x3.
+        let mut src = Vec::with_capacity(7 * 3 * 8);
+        for i in 0..(7 * 3) {
+            let base = (i as f32) * 0.15 - 0.1;
+            push_rgba16f_pixel(&mut src, base, base + 0.3, base + 1.2, 1.0);
+        }
+        let mut out_bgra = Vec::new();
+        let mut out_bgr = Vec::new();
+        tonemap_rgba16f_to_bgra8(&src, 7, 3, 7 * 8, 240.0, &mut out_bgra).unwrap();
+        tonemap_rgba16f_to_bgr8(&src, 7, 3, 7 * 8, 240.0, &mut out_bgr).unwrap();
+        assert_eq!(out_bgra.len(), 7 * 3 * 4);
+        assert_eq!(out_bgr.len(), 7 * 3 * 3);
+        for (px4, px3) in out_bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out_bgr.as_chunks::<3>().0.iter())
+        {
+            assert_eq!(px4[3], 255);
+            assert_eq!(&px4[..3], px3);
+        }
     }
 }

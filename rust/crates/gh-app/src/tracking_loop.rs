@@ -3,7 +3,8 @@
 use crate::mmap_view::ViewFrame;
 use crate::session_recorder::SessionFrameMeta;
 use crate::state::{
-    AppState, WINDOW_TITLES, json_f64, json_i64, json_truthy, localize_locate_payload,
+    AppState, NavDiagSnapshot, WINDOW_TITLES, json_f64, json_i64, json_truthy,
+    localize_locate_payload,
 };
 use gh_core::config::{AppConfig, AudioCue};
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
@@ -126,6 +127,51 @@ struct HudSig {
     guide_label: String,
     desc: String,
     image_url: String,
+}
+
+impl HudSig {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        guidance: &gh_core::nav_controller::NavGuidance,
+        game_rect: RectI32,
+        position: &str,
+        cur_lang: &str,
+        sync_label: &str,
+        guide_label: &str,
+    ) -> bool {
+        let target_id = guidance.target.as_ref().map(|t| t.id.as_str());
+        let desc = guidance
+            .target
+            .as_ref()
+            .map(|t| t.description.as_str())
+            .unwrap_or("");
+        let image_url = guidance
+            .target
+            .as_ref()
+            .map(|t| t.image_url.as_str())
+            .unwrap_or("");
+        self.state == guidance.state
+            && self.target_id.as_deref() == target_id
+            && self.dist_tenth == Some((guidance.distance_m * 10.0).round() as i64)
+            && self.delta_tenth == guidance.delta_deg.map(|d| (d * 10.0).round() as i64)
+            && self.floor_mismatch == guidance.floor_mismatch
+            && self.route_target_name == guidance.route_target_name
+            && self.route_step == guidance.route_step
+            && self.route_total == guidance.route_total
+            && self.route_target_map_id == guidance.route_target_map_id
+            && self.route_section_label == guidance.route_section_label
+            && self.route_stop_kind == guidance.route_stop_kind
+            && self.remaining_count == guidance.remaining_count
+            && self.show_spot_card == guidance.show_spot_card
+            && self.rect == (game_rect.x, game_rect.y, game_rect.width, game_rect.height)
+            && self.position == position
+            && self.lang == cur_lang
+            && self.sync_label == sync_label
+            && self.guide_label == guide_label
+            && self.desc == desc
+            && self.image_url == image_url
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +375,7 @@ pub struct PostTickContext {
     pub session_rec_active: bool,
     /// `true` in live `run_tracking_loop`; `false` in headless deterministic `gh-sim` replay
     /// so state transitions, `pending_verify`, `gate_reject_streak`, `hdr_clip_streak`,
-    /// `apply_map_m_anchor`, `nav_controller`, and `nav_state_snapshot` all execute without
+    /// `apply_map_m_anchor`, `nav_controller`, and `nav_diag_state` all execute without
     /// spawning Win32 overlay windows or online guide fetches.
     pub enable_ui_side_effects: bool,
 }
@@ -420,23 +466,59 @@ pub struct TickParams {
     pub session_rec_active: bool,
 }
 
-fn crop_top_left_bgra(full: &FrameBuf, w: usize, h: usize) -> Option<FrameBuf> {
+struct TickCaptureScratch {
+    mm_fast: FrameBuf,
+    probe_roi: FrameBuf,
+    hud_bgra: FrameBuf,
+}
+
+impl Default for TickCaptureScratch {
+    fn default() -> Self {
+        Self {
+            mm_fast: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgra8),
+            probe_roi: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8),
+            hud_bgra: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgra8),
+        }
+    }
+}
+
+impl TickCaptureScratch {
+    fn clear(&mut self) {
+        self.mm_fast.data.clear();
+        self.mm_fast.data.shrink_to_fit();
+        self.probe_roi.data.clear();
+        self.probe_roi.data.shrink_to_fit();
+        self.hud_bgra.data.clear();
+        self.hud_bgra.data.shrink_to_fit();
+    }
+}
+
+fn crop_top_left_bgra_into(full: &FrameBuf, w: usize, h: usize, dst: &mut FrameBuf) -> bool {
     if full.format != PixelFormat::Bgra8 || w == 0 || h == 0 {
-        return None;
+        return false;
     }
     let cw = w.min(full.width as usize);
     let ch = h.min(full.height as usize);
     if cw == 0 || ch == 0 {
-        return None;
+        return false;
     }
-    let mut out = FrameBuf::new_zeroed(cw as u32, ch as u32, PixelFormat::Bgra8);
     let row_bytes = cw * 4;
+    let total = row_bytes * ch;
+    dst.width = cw as u32;
+    dst.height = ch as u32;
+    dst.stride = row_bytes;
+    dst.format = PixelFormat::Bgra8;
+    if dst.data.len() > total {
+        dst.data.truncate(total);
+    } else if dst.data.len() < total {
+        dst.data.resize(total, 0);
+    }
     for y in 0..ch {
         let s_off = y * full.stride;
-        let d_off = y * out.stride;
-        out.data[d_off..d_off + row_bytes].copy_from_slice(&full.data[s_off..s_off + row_bytes]);
+        let d_off = y * dst.stride;
+        dst.data[d_off..d_off + row_bytes].copy_from_slice(&full.data[s_off..s_off + row_bytes]);
     }
-    Some(out)
+    true
 }
 
 #[inline]
@@ -510,6 +592,55 @@ fn step_map_frame(
 }
 
 pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
+    let mut scratch = TickCaptureScratch::default();
+    run_tick_worker_with_scratch(state, p, &mut scratch, None)
+}
+
+fn capture_map_frame_into(
+    state: &AppState,
+    p: &TickParams,
+    scratch_frame: &mut FrameBuf,
+) -> (Option<FrameBuf>, bool) {
+    let cl = p.cl;
+    let ct = p.ct;
+    let cw = p.cw;
+    let ch = p.ch;
+    if p.want_window_capture && p.game_hwnd != 0 {
+        match state
+            .capturer
+            .capture_window_client_outcome_into(p.game_hwnd, cl, ct, cw, ch, scratch_frame)
+        {
+            gh_win32::wgc_hdr::WgcWindowCaptureOutcome::Frame(wf) => (Some(wf), true),
+            gh_win32::wgc_hdr::WgcWindowCaptureOutcome::WarmingUp
+            | gh_win32::wgc_hdr::WgcWindowCaptureOutcome::Failed => {
+                if !p.is_closed && state.mmap_overlay.capture_visible() {
+                    // Zero-frame CV safety guard: switch overlay back to WDA_EXCLUDEFROMCAPTURE and
+                    // skip this single transition frame rather than feeding overlay pixels into CV.
+                    state.mmap_overlay.set_capture_visible(false);
+                    (None, false)
+                } else if state.capturer.capture_region_into(cl, ct, cw, ch, scratch_frame) {
+                    (Some(std::mem::replace(scratch_frame, FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8))), false)
+                } else {
+                    (None, false)
+                }
+            }
+        }
+    } else if !p.is_closed && state.mmap_overlay.capture_visible() {
+        state.mmap_overlay.set_capture_visible(false);
+        (None, false)
+    } else if state.capturer.capture_region_into(cl, ct, cw, ch, scratch_frame) {
+        (Some(std::mem::replace(scratch_frame, FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8))), false)
+    } else {
+        (None, false)
+    }
+}
+
+fn run_tick_worker_with_scratch(
+    state: &AppState,
+    p: TickParams,
+    scratch: &mut TickCaptureScratch,
+    recycled_mmap: Option<FrameBuf>,
+) -> TickOutput {
     let TickParams {
         cl,
         ct,
@@ -533,11 +664,12 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             && rx_rect.width > 0
             && rx_rect.height > 0
         {
-            let mm_fast = state.capturer.capture_region_bgra(
+            let got_fast = state.capturer.capture_region_bgra_into(
                 cl + rx_rect.x,
                 ct + rx_rect.y,
                 rx_rect.width,
                 rx_rect.height,
+                &mut scratch.mm_fast,
             );
             let now = resolve_tick_ts(state, p.now_s);
             let fast_pose = {
@@ -545,7 +677,10 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                 tr_guard.as_mut().and_then(|(tr, last_ts)| {
                     let ts = if now < *last_ts { *last_ts } else { now };
                     *last_ts = ts;
-                    tr.step_headings_only(mm_fast.as_ref().map(|f| f.as_view()), Some(ts))
+                    tr.step_headings_only(
+                        got_fast.then(|| scratch.mm_fast.as_view()),
+                        Some(ts),
+                    )
                 })
             };
             if let Some(pose) = fast_pose {
@@ -578,41 +713,44 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .is_some_and(|(tr, _)| tr.active_gamepad_hud());
-        let probe_hit = {
-            let mut sm = state
-                .state_machine
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if sm.has_anchor_templates() && !gamepad_hud_active {
-                let pr = MapScreenStateMachine::get_close_probe_rect(cl, ct, cw, ch);
-                if pr.width > 0 && pr.height > 0 {
-                    let roi = state
-                        .capturer
-                        .capture_region(pr.x, pr.y, pr.width, pr.height);
-                    sm.is_close_x_probe_frame(
-                        roi.as_ref().map(|f| f.as_view()),
-                        ch as usize,
-                        CLOSE_PROBE_DEFAULT_THRESHOLD,
-                    )
-                    .0
-                } else {
-                    false
-                }
+        let has_anchors = state
+            .state_machine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_anchor_templates();
+        let probe_hit = if has_anchors && !gamepad_hud_active {
+            let pr = MapScreenStateMachine::get_close_probe_rect(cl, ct, cw, ch);
+            if pr.width > 0 && pr.height > 0 {
+                let got_roi = state
+                    .capturer
+                    .capture_region_into(pr.x, pr.y, pr.width, pr.height, &mut scratch.probe_roi);
+                let mut sm = state
+                    .state_machine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                sm.is_close_x_probe_frame(
+                    got_roi.then(|| scratch.probe_roi.as_view()),
+                    ch as usize,
+                    CLOSE_PROBE_DEFAULT_THRESHOLD,
+                )
+                .0
             } else {
-                let pr = MapScreenStateMachine::get_slider_probe_rect(cl, ct, cw, ch);
-                if pr.width > 0 && pr.height > 0 {
-                    let roi = state
-                        .capturer
-                        .capture_region(pr.x, pr.y, pr.width, pr.height);
-                    MapScreenStateMachine::is_slider_probe_frame(
-                        roi.as_ref().map(|f| f.as_view()),
-                        cw as usize,
-                        ch as usize,
-                    )
-                    .0
-                } else {
-                    false
-                }
+                false
+            }
+        } else {
+            let pr = MapScreenStateMachine::get_slider_probe_rect(cl, ct, cw, ch);
+            if pr.width > 0 && pr.height > 0 {
+                let got_roi = state
+                    .capturer
+                    .capture_region_into(pr.x, pr.y, pr.width, pr.height, &mut scratch.probe_roi);
+                MapScreenStateMachine::is_slider_probe_frame(
+                    got_roi.then(|| scratch.probe_roi.as_view()),
+                    cw as usize,
+                    ch as usize,
+                )
+                .0
+            } else {
+                false
             }
         };
 
@@ -620,21 +758,10 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             let pause_ts = resolve_tick_ts(state, p.now_s);
             state.pause_minimap_tracker_at(pause_ts, "map_m_probe");
             if do_auto_sync {
-                let (frame_opt, overlay_capture_safe) = if p.want_window_capture && p.game_hwnd != 0
-                {
-                    match state
-                        .capturer
-                        .capture_window_client_outcome(p.game_hwnd, cl, ct, cw, ch)
-                    {
-                        gh_win32::wgc_hdr::WgcWindowCaptureOutcome::Frame(wf) => (Some(wf), true),
-                        gh_win32::wgc_hdr::WgcWindowCaptureOutcome::WarmingUp
-                        | gh_win32::wgc_hdr::WgcWindowCaptureOutcome::Failed => {
-                            (state.capturer.capture_region(cl, ct, cw, ch), false)
-                        }
-                    }
-                } else {
-                    (state.capturer.capture_region(cl, ct, cw, ch), false)
-                };
+                let mut mmap_buf = recycled_mmap
+                    .unwrap_or_else(|| FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8));
+                let (frame_opt, overlay_capture_safe) =
+                    capture_map_frame_into(state, &p, &mut mmap_buf);
                 let Some(frame) = frame_opt else {
                     return TickOutput {
                         mode: TickMode::MapM,
@@ -644,12 +771,12 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                         pose: None,
                         view: None,
                         overlay_capture_safe: false,
-                            tick_ts: pause_ts,
-                            session_frame: None,
-                            session_capture_path: None,
-                            active_gamepad_hud: None,
-                        };
+                        tick_ts: pause_ts,
+                        session_frame: None,
+                        session_capture_path: None,
+                        active_gamepad_hud: None,
                     };
+                };
                 return step_map_frame(state, frame, &p, overlay_capture_safe);
             }
             let (session_frame, session_capture_path) = if capture_session_frame {
@@ -699,7 +826,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             }
             // Single-capture guarantee when SessionRecorder is active: capture the full client
             // frame once and slice `hud_bgra` from that exact buffer (zero timestamp/pixel skew).
-            let (hud_bgra, session_frame, session_capture_path) = if capture_session_frame {
+            let (has_hud, session_frame, session_capture_path) = if capture_session_frame {
                 let full_bgra = if cw > 0 && ch > 0 {
                     state.capturer.capture_region_bgra(cl, ct, cw, ch)
                 } else {
@@ -712,22 +839,32 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                         "gdi"
                     }
                 });
-                let hud_crop = if hud_w > 0 && hud_h > 0 {
-                    full_bgra
-                        .as_ref()
-                        .and_then(|f| crop_top_left_bgra(f, hud_w as usize, hud_h as usize))
+                let hud_ok = if hud_w > 0 && hud_h > 0 {
+                    full_bgra.as_ref().is_some_and(|f| {
+                        crop_top_left_bgra_into(
+                            f,
+                            hud_w as usize,
+                            hud_h as usize,
+                            &mut scratch.hud_bgra,
+                        )
+                    })
                 } else {
-                    None
+                    false
                 };
-                (hud_crop, full_bgra.map(Arc::new), cap_path)
+                (hud_ok, full_bgra.map(Arc::new), cap_path)
             } else {
-                let hud = if hud_w > 0 && hud_h > 0 {
-                    state.capturer.capture_region_bgra(cl, ct, hud_w, hud_h)
-                } else {
-                    None
-                };
-                (hud, None, None)
+                let hud_ok = hud_w > 0
+                    && hud_h > 0
+                    && state.capturer.capture_region_bgra_into(
+                        cl,
+                        ct,
+                        hud_w,
+                        hud_h,
+                        &mut scratch.hud_bgra,
+                    );
+                (hud_ok, None, None)
             };
+            let hud_bgra_ref: Option<&FrameBuf> = has_hud.then_some(&scratch.hud_bgra);
 
             let rec_opt = state
                 .minimap_recorder
@@ -747,7 +884,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                     let was_locked = tr.manual_floor_locked();
                     let pose = tr
                         .step_from_hud(
-                            hud_bgra.as_ref().map(|f| f.as_view()),
+                            hud_bgra_ref.map(|f| f.as_view()),
                             cw as u32,
                             ch as u32,
                             Some(ts),
@@ -776,7 +913,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                         meta.insert("view".to_owned(), json!(pose.view_heading));
                         meta.insert("cal_dx_px".to_owned(), json!(pose.cal_dx_px));
                         meta.insert("cal_dy_px".to_owned(), json!(pose.cal_dy_px));
-                        rec.add(hud_bgra.as_ref(), cw, ch, ts, Some(meta));
+                        rec.add(hud_bgra_ref, cw, ch, ts, Some(meta));
                     }
                     Some((pose, ts, eff_gp))
                 })
@@ -792,13 +929,13 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
 
             if let Some((pose, ts, eff_gp)) = pose_opt {
                 // Keep a 4 Hz (or immediate non-tracking) RAM ring of minimap crops for Alt+F12.
-                if let Some(hud_frame) = hud_bgra
+                if let Some(hud_frame) = hud_bgra_ref
                     && (pose.state != TrackerState::Tracking
                         || (ts * 4.0).floor() != (prev_ts_for_ring * 4.0).floor())
                 {
                     state.minimap_ring.push(
                         ts,
-                        hud_frame,
+                        hud_frame.clone(),
                         json!({
                             "state": pose.state.as_str(),
                             "match_method": pose.match_method,
@@ -859,30 +996,9 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
 
     let open_ts = resolve_tick_ts(state, p.now_s);
     state.pause_minimap_tracker_at(open_ts, "map_m_open");
-    let (frame_opt, overlay_capture_safe) = if p.want_window_capture && p.game_hwnd != 0 {
-        match state
-            .capturer
-            .capture_window_client_outcome(p.game_hwnd, cl, ct, cw, ch)
-        {
-            gh_win32::wgc_hdr::WgcWindowCaptureOutcome::Frame(wf) => (Some(wf), true),
-            gh_win32::wgc_hdr::WgcWindowCaptureOutcome::WarmingUp
-            | gh_win32::wgc_hdr::WgcWindowCaptureOutcome::Failed => {
-                if state.mmap_overlay.capture_visible() {
-                    // Zero-frame CV safety guard: switch overlay back to WDA_EXCLUDEFROMCAPTURE and
-                    // skip this single transition frame rather than feeding overlay pixels into CV.
-                    state.mmap_overlay.set_capture_visible(false);
-                    (None, false)
-                } else {
-                    (state.capturer.capture_region(cl, ct, cw, ch), false)
-                }
-            }
-        }
-    } else if state.mmap_overlay.capture_visible() {
-        state.mmap_overlay.set_capture_visible(false);
-        (None, false)
-    } else {
-        (state.capturer.capture_region(cl, ct, cw, ch), false)
-    };
+    let mut mmap_buf =
+        recycled_mmap.unwrap_or_else(|| FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8));
+    let (frame_opt, overlay_capture_safe) = capture_map_frame_into(state, &p, &mut mmap_buf);
     let Some(frame) = frame_opt else {
         return TickOutput {
             mode: TickMode::MapM,
@@ -949,6 +1065,29 @@ pub fn apply_tick_output(
     tick_out: TickOutput,
     locate_res: Option<(PendingLocateKind, Option<LocateResult>)>,
     on_hide_mmap_overlay: &mut dyn FnMut(),
+) -> TickPostSummary {
+    apply_tick_output_inner(
+        state,
+        rt,
+        cfg_snap,
+        ctx,
+        tick_out,
+        locate_res,
+        on_hide_mmap_overlay,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_tick_output_inner(
+    state: &Arc<AppState>,
+    rt: &mut LoopRuntimeState,
+    cfg_snap: &AppConfig,
+    ctx: &PostTickContext,
+    mut tick_out: TickOutput,
+    locate_res: Option<(PendingLocateKind, Option<LocateResult>)>,
+    on_hide_mmap_overlay: &mut dyn FnMut(),
+    recycle_mmap_dst: Option<&mut Option<FrameBuf>>,
 ) -> TickPostSummary {
     let mut summary = TickPostSummary::default();
     let game_rect = ctx.game_rect;
@@ -1299,12 +1438,16 @@ pub fn apply_tick_output(
                     );
 
                 if pose_valid && (should_bc_pos || allow_heading_only) {
-                    let prev_last = state
-                        .game_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_pos
-                        .clone();
+                    let prev_last = if !should_bc_pos && allow_heading_only {
+                        state
+                            .game_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_pos
+                            .clone()
+                    } else {
+                        None
+                    };
 
                     let heading_val = pose.body_heading.or(pose.view_heading);
                     let cam_val = pose.camera_heading.or(pose.view_heading);
@@ -1573,12 +1716,16 @@ pub fn apply_tick_output(
                     }
                 } else {
                     rt.gate_reject_streak = 0;
-                    let fallback_pos = state
-                        .game_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_pos
-                        .clone();
+                    let fallback_pos = if pose.lat.is_none() {
+                        state
+                            .game_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_pos
+                            .clone()
+                    } else {
+                        None
+                    };
                     let use_fallback = pose.lat.is_none()
                         && fallback_pos
                             .as_ref()
@@ -1658,12 +1805,12 @@ pub fn apply_tick_output(
                     }
 
                     let fid_str = eff_floor_id.map(|f| f.to_string());
-                    let (mut guidance, nearby_snap) = {
+                    let mut guidance = {
                         let mut nav = state
                             .nav_controller
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        let g = nav.compute_guidance(
+                        nav.compute_guidance(
                             eff_lat,
                             eff_lng,
                             eff_heading,
@@ -1672,9 +1819,7 @@ pub fn apply_tick_output(
                             eff_is_ug,
                             pose.state.as_str(),
                             &eff_floor_name,
-                        );
-                        let nb = nav.nearby_snapshot(eff_lat, eff_lng, eff_map_id, 6);
-                        (g, nb)
+                        )
                     };
                     if guidance.target_is_underground
                         && let Some(fid) = guidance
@@ -1702,41 +1847,32 @@ pub fn apply_tick_output(
                     summary.nav_state = Some(guidance.state.as_str().to_owned());
 
                     {
-                        let tgt = guidance.target.as_ref();
-                        let snap = json!({
-                            "state": guidance.state.as_str(),
-                            "target_id": tgt.map(|t| t.id.as_str()),
-                            "target_name": tgt.map(|t| state.resolve_pin_display_name(t, &cur_lang)),
-                            "target_category": tgt.map(|t| t.category.as_str()),
-                            "target_lat": tgt.map(|t| t.lat),
-                            "target_lng": tgt.map(|t| t.lng),
-                            "distance_m": guidance.distance_m,
-                            "bearing_deg": guidance.bearing_deg,
-                            "delta_deg": guidance.delta_deg,
-                            "route_mode": guidance.route_mode.as_str(),
-                            "floor_mismatch": guidance.floor_mismatch,
-                            "remaining_count": guidance.remaining_count,
-                            "player": {
-                                "lat": eff_lat,
-                                "lng": eff_lng,
-                                "map_id": eff_map_id,
-                                "floor_id": eff_floor_id,
-                                "floor_name": eff_floor_name,
-                                "is_underground": eff_is_ug,
-                            },
-                            "heading": {
-                                "view": pose.view_heading,
-                                "camera": pose.camera_heading,
-                                "body": pose.body_heading,
-                                "used": eff_heading,
-                            },
-                            "hud_visible": rt.nav_hud_visible,
-                            "nearby": nearby_snap,
-                        });
+                        let diag = NavDiagSnapshot {
+                            state: guidance.state,
+                            target_pin: guidance.target.clone(),
+                            distance_m: guidance.distance_m,
+                            bearing_deg: guidance.bearing_deg,
+                            delta_deg: guidance.delta_deg,
+                            route_mode: guidance.route_mode,
+                            floor_mismatch: guidance.floor_mismatch,
+                            remaining_count: guidance.remaining_count,
+                            player_lat: eff_lat,
+                            player_lng: eff_lng,
+                            player_map_id: eff_map_id,
+                            player_floor_id: eff_floor_id,
+                            player_floor_name: eff_floor_name.clone(),
+                            player_is_underground: eff_is_ug,
+                            view_heading: pose.view_heading,
+                            camera_heading: pose.camera_heading,
+                            body_heading: pose.body_heading,
+                            used_heading: eff_heading,
+                            hud_visible: rt.nav_hud_visible,
+                            lang: cur_lang.clone(),
+                        };
                         *state
-                            .nav_state_snapshot
+                            .nav_diag_state
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                            .unwrap_or_else(|e| e.into_inner()) = Some(diag);
                     }
 
                     let cur_target_id = guidance.target.as_ref().map(|t| t.id.clone());
@@ -1770,7 +1906,7 @@ pub fn apply_tick_output(
                                 guidance.route_target_name = idle_hint;
                             }
 
-                            let (sync_label, guide_label, _, _) = state.resolve_nav_hud_labels();
+                            let (sync_label, guide_label, _, _) = state.cached_nav_hud_labels();
                             update_nav_hud_if_changed(
                                 state,
                                 &mut rt.nav_hud_visible,
@@ -1841,7 +1977,7 @@ pub fn apply_tick_output(
                     }
                     if emit_ui {
                         let cur_lang = get_language();
-                        let (sync_label, guide_label, _, _) = state.resolve_nav_hud_labels();
+                        let (sync_label, guide_label, _, _) = state.cached_nav_hud_labels();
                         update_nav_hud_if_changed(
                             state,
                             &mut rt.nav_hud_visible,
@@ -1865,6 +2001,14 @@ pub fn apply_tick_output(
 
     summary.gate_reject_streak = rt.gate_reject_streak;
     summary.hdr_clip_streak = rt.hdr_clip_streak;
+    drop(tick_out.session_frame);
+    if let Some(slot) = recycle_mmap_dst
+        && let Some(frame_arc) = tick_out.full_frame.take()
+        && let Ok(mut buf) = Arc::try_unwrap(frame_arc)
+    {
+        buf.data.clear();
+        *slot = Some(buf);
+    }
     summary
 }
 
@@ -1894,6 +2038,19 @@ fn update_nav_hud_if_changed(
     sync_label: String,
     guide_label: String,
 ) {
+    if last_hud_sig.as_ref().is_some_and(|prev| {
+        prev.matches(
+            &guidance,
+            game_rect,
+            position,
+            &cur_lang,
+            &sync_label,
+            &guide_label,
+        )
+    }) {
+        return;
+    }
+
     let sig = HudSig {
         state: guidance.state,
         target_id: guidance.target.as_ref().map(|t| t.id.clone()),
@@ -1925,32 +2082,31 @@ fn update_nav_hud_if_changed(
             .unwrap_or_default(),
     };
 
-    if last_hud_sig.as_ref() != Some(&sig) {
-        let wa = query_monitor_work_area(
-            game_rect.x + game_rect.width / 2,
-            game_rect.y + game_rect.height / 2,
-        );
-        state.nav_hud.update(
-            guidance,
-            Some(game_rect),
-            Some(wa),
-            None,
-            Some(position),
-            Some(&cur_lang),
-            Some(&sync_label),
-            0.0,
-            None,
-            Some(&guide_label),
-        );
-        *nav_hud_visible = true;
-        *last_hud_sig = Some(sig);
-    }
+    let wa = query_monitor_work_area(
+        game_rect.x + game_rect.width / 2,
+        game_rect.y + game_rect.height / 2,
+    );
+    state.nav_hud.update(
+        guidance,
+        Some(game_rect),
+        Some(wa),
+        None,
+        Some(position),
+        Some(&cur_lang),
+        Some(&sync_label),
+        0.0,
+        None,
+        Some(&guide_label),
+    );
+    *nav_hud_visible = true;
+    *last_hud_sig = Some(sig);
 }
 
 enum TrackCmd {
     Tick {
         state: Arc<AppState>,
         params: TickParams,
+        recycled_mmap: Option<FrameBuf>,
         reply: tokio::sync::oneshot::Sender<TickOutput>,
     },
     LocatePlayer {
@@ -1973,14 +2129,21 @@ impl TrackingWorker {
         let handle = std::thread::Builder::new()
             .name("gh-track-worker".to_owned())
             .spawn(move || {
+                let mut scratch = TickCaptureScratch::default();
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         TrackCmd::Tick {
                             state,
                             params,
+                            recycled_mmap,
                             reply,
                         } => {
-                            let out = run_tick_worker(&state, params);
+                            let out = run_tick_worker_with_scratch(
+                                &state,
+                                params,
+                                &mut scratch,
+                                recycled_mmap,
+                            );
                             let _ = reply.send(out);
                         }
                         TrackCmd::LocatePlayer {
@@ -1998,10 +2161,12 @@ impl TrackingWorker {
                             let _ = reply.send(res);
                         }
                         TrackCmd::ReleaseScratch => {
+                            scratch.clear();
                             gh_cv::locator::release_thread_scratch();
                         }
                     }
                 }
+                scratch.clear();
                 gh_cv::locator::release_thread_scratch();
             })
             .ok()?;
@@ -2011,13 +2176,19 @@ impl TrackingWorker {
         })
     }
 
-    async fn run_tick(&self, state: Arc<AppState>, params: TickParams) -> Option<TickOutput> {
+    async fn run_tick(
+        &self,
+        state: Arc<AppState>,
+        params: TickParams,
+        recycled_mmap: Option<FrameBuf>,
+    ) -> Option<TickOutput> {
         let tx = self.tx.as_ref()?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if tx
             .send(TrackCmd::Tick {
                 state,
                 params,
+                recycled_mmap,
                 reply: reply_tx,
             })
             .is_err()
@@ -2082,6 +2253,17 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let mut last_full_step_mono: Option<Instant> = None;
     let mut cached_win_info: Option<(isize, i32, i32, i32, i32)> = None;
     let mut cached_win_mono: Option<Instant> = None;
+    let mut in_standby = false;
+    let mut idle_capture_since: Option<Instant> = None;
+    let mut captures_released_idle = false;
+    let mut mmap_closed_since: Option<Instant> = None;
+    let mut mmap_idle_released = false;
+    let mut recycled_mmap: Option<FrameBuf> = None;
+    let mmap_overlay_dirty = std::sync::atomic::AtomicBool::new(false);
+    let mut cached_cfg: (u64, AppConfig) = (
+        state.config_gen.load(Ordering::Acquire),
+        state.config.read().expect("config lock poisoned").clone(),
+    );
     let mut rt = LoopRuntimeState::new();
 
     let mut rate_win_start: Option<Instant> = None;
@@ -2100,6 +2282,10 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     };
 
     let mut hide_mmap_overlay = || {
+        if !mmap_overlay_dirty.load(Ordering::Relaxed) {
+            return;
+        }
+        mmap_overlay_dirty.store(false, Ordering::Relaxed);
         state.mmap_overlay.hide();
         state.mmap_overlay.set_capture_visible(false);
         state.capturer.release_window_capture();
@@ -2113,35 +2299,68 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
 
     while state.server.is_running() && !*shutdown_rx.borrow() {
         if !state.engine_active.load(Ordering::Acquire) {
-            if window_attached {
-                window_attached = false;
-                last_res = None;
+            if !in_standby {
+                if window_attached {
+                    window_attached = false;
+                    last_res = None;
+                }
+                state
+                    .state_machine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reset();
+                rt.reset_bcast_and_verify();
+                paused_minimap_streak = 0;
+                uipi_checked_hwnd = None;
+                state.pause_minimap_tracker("standby");
+                state.trim_minimap_ug_overlay_cache(0);
+                rt.hide_nav_hud(&state, true);
+                state.hide_radar();
+                rt.reset_mmap_overlay_state();
+                hide_mmap_overlay();
+                if let Some(engine) = state.mmap_view.as_ref() {
+                    engine.release_idle_resources();
+                }
+                if let Some(ref w) = worker {
+                    w.release_scratch();
+                }
+                mmap_closed_since = None;
+                mmap_idle_released = true;
+                if !captures_released_idle {
+                    state.capturer.release_idle_captures();
+                    recycled_mmap = None;
+                    captures_released_idle = true;
+                }
+                idle_capture_since = None;
+                hires_timer.set(false);
+                reset_rate_window(
+                    &mut rate_win_start,
+                    &mut rate_minimap_full,
+                    &mut rate_minimap_fast,
+                    &mut rate_work_ms,
+                );
+                in_standby = true;
             }
-            state
-                .state_machine
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset();
-            rt.reset_bcast_and_verify();
-            paused_minimap_streak = 0;
-            uipi_checked_hwnd = None;
-            state.pause_minimap_tracker("standby");
-            rt.hide_nav_hud(&state, true);
-            state.hide_radar();
-            rt.reset_mmap_overlay_state();
-            hide_mmap_overlay();
-            hires_timer.set(false);
-            reset_rate_window(
-                &mut rate_win_start,
-                &mut rate_minimap_full,
-                &mut rate_minimap_fast,
-                &mut rate_work_ms,
-            );
-            if sleep_or_shutdown(Duration::from_millis(350), &mut shutdown_rx).await {
-                break;
+            let notified = state.engine_wake.notified();
+            tokio::pin!(notified);
+            if state.engine_active.load(Ordering::Acquire) {
+                in_standby = false;
+                continue;
             }
-            continue;
+            tokio::select! {
+                _ = &mut notified => {
+                    in_standby = false;
+                    continue;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
         }
+        in_standby = false;
 
         let tick_start = Instant::now();
         let win_info = if let (Some(cached), Some(ts)) = (cached_win_info, cached_win_mono)
@@ -2192,6 +2411,21 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             // Game closed (e.g. Alt+F4 with M-Map open): the M-Map overlay windows are
             // independent topmost windows and would otherwise linger over the desktop.
             hide_mmap_overlay();
+            if let Some(engine) = state.mmap_view.as_ref() {
+                engine.release_idle_resources();
+            }
+            if let Some(ref w) = worker {
+                w.release_scratch();
+            }
+            mmap_closed_since = None;
+            mmap_idle_released = true;
+            if !captures_released_idle {
+                state.capturer.release_idle_captures();
+                recycled_mmap = None;
+                captures_released_idle = true;
+            }
+            idle_capture_since = None;
+            hires_timer.set(false);
             reset_rate_window(
                 &mut rate_win_start,
                 &mut rate_minimap_full,
@@ -2230,6 +2464,25 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             state.hide_radar();
             rt.reset_mmap_overlay_state();
             hide_mmap_overlay();
+            let now_idle = Instant::now();
+            let since = *idle_capture_since.get_or_insert(now_idle);
+            if !captures_released_idle && now_idle.duration_since(since) >= Duration::from_secs(10) {
+                state.capturer.release_idle_captures();
+                recycled_mmap = None;
+                captures_released_idle = true;
+            }
+            let closed_since = *mmap_closed_since.get_or_insert(now_idle);
+            if !mmap_idle_released && now_idle.duration_since(closed_since) >= Duration::from_secs(30)
+            {
+                if let Some(engine) = state.mmap_view.as_ref() {
+                    engine.release_idle_resources();
+                }
+                if let Some(ref w) = worker {
+                    w.release_scratch();
+                }
+                mmap_idle_released = true;
+            }
+            hires_timer.set(false);
             reset_rate_window(
                 &mut rate_win_start,
                 &mut rate_minimap_full,
@@ -2278,7 +2531,14 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             }
         }
 
-        let cfg_snap = state.config.read().expect("config lock poisoned").clone();
+        let cur_cfg_gen = state.config_gen.load(Ordering::Acquire);
+        if cur_cfg_gen != cached_cfg.0 {
+            cached_cfg = (
+                cur_cfg_gen,
+                state.config.read().expect("config lock poisoned").clone(),
+            );
+        }
+        let cfg_snap = &cached_cfg.1;
         let has_tracker = state
             .tracker
             .lock()
@@ -2296,10 +2556,26 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 .reset();
             rt.clear_pending_verify();
             state.pause_minimap_tracker("disabled");
+            state.trim_minimap_ug_overlay_cache(0);
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
             rt.reset_mmap_overlay_state();
             hide_mmap_overlay();
+            if let Some(engine) = state.mmap_view.as_ref() {
+                engine.release_idle_resources();
+            }
+            if let Some(ref w) = worker {
+                w.release_scratch();
+            }
+            mmap_closed_since = None;
+            mmap_idle_released = true;
+            if !captures_released_idle {
+                state.capturer.release_idle_captures();
+                recycled_mmap = None;
+                captures_released_idle = true;
+            }
+            idle_capture_since = None;
+            hires_timer.set(false);
             reset_rate_window(
                 &mut rate_win_start,
                 &mut rate_minimap_full,
@@ -2335,6 +2611,24 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             hires_timer.set(false);
             rt.reset_mmap_overlay_state();
             hide_mmap_overlay();
+            let now_idle = Instant::now();
+            let since = *idle_capture_since.get_or_insert(now_idle);
+            if !captures_released_idle && now_idle.duration_since(since) >= Duration::from_secs(10) {
+                state.capturer.release_idle_captures();
+                recycled_mmap = None;
+                captures_released_idle = true;
+            }
+            let closed_since = *mmap_closed_since.get_or_insert(now_idle);
+            if !mmap_idle_released && now_idle.duration_since(closed_since) >= Duration::from_secs(30)
+            {
+                if let Some(engine) = state.mmap_view.as_ref() {
+                    engine.release_idle_resources();
+                }
+                if let Some(ref w) = worker {
+                    w.release_scratch();
+                }
+                mmap_idle_released = true;
+            }
             reset_rate_window(
                 &mut rate_win_start,
                 &mut rate_minimap_full,
@@ -2413,13 +2707,13 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             recorder_active || want_session_frame,
         );
         let do_auto_sync = want_mmap_probe;
-        let guide_map = if route_needs_mmap {
+        let guide_map = if !in_closed_state && route_needs_mmap {
             state.mmap_guide_map_id()
         } else {
             2
         };
 
-        let cursor_client = if route_needs_mmap || session_rec_active {
+        let cursor_client = if (!in_closed_state && route_needs_mmap) || session_rec_active {
             WindowFinder::cursor_screen_pos()
                 .map(|(x, y)| (f64::from(x - left), f64::from(y - top)))
                 .filter(|&(x, y)| x >= 0.0 && y >= 0.0 && x < f64::from(width) && y < f64::from(height))
@@ -2447,15 +2741,29 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             capture_session_frame: want_session_frame,
             session_rec_active,
         };
+        idle_capture_since = None;
+        captures_released_idle = false;
+        let mmap_scratch_in = recycled_mmap.take();
         let mut tick_out = if let Some(ref w) = worker {
-            match w.run_tick(Arc::clone(&state), tick_params).await {
+            match w
+                .run_tick(Arc::clone(&state), tick_params, mmap_scratch_in)
+                .await
+            {
                 Some(out) => out,
                 None => continue,
             }
         } else {
             let st_for_worker = Arc::clone(&state);
-            match tokio::task::spawn_blocking(move || run_tick_worker(&st_for_worker, tick_params))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                let mut local_scratch = TickCaptureScratch::default();
+                run_tick_worker_with_scratch(
+                    &st_for_worker,
+                    tick_params,
+                    &mut local_scratch,
+                    mmap_scratch_in,
+                )
+            })
+            .await
             {
                 Ok(out) => out,
                 Err(_) => continue,
@@ -2560,7 +2868,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             }
         }
 
-        let locate_res = if let Some(kind) = prepare_tick_locate(&mut rt, &cfg_snap, &tick_out)
+        let locate_res = if let Some(kind) = prepare_tick_locate(&mut rt, cfg_snap, &tick_out)
             && let Some(ref loc) = state.locator
             && let Some(ref frame_arc) = tick_out.full_frame
         {
@@ -2607,14 +2915,18 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 )
             });
         let cap_path_for_perf = tick_out.session_capture_path;
-        let _ = apply_tick_output(
+        if rec_tick_mode == TickMode::MapM || locate_res.is_some() {
+            mmap_overlay_dirty.store(true, Ordering::Relaxed);
+        }
+        let _ = apply_tick_output_inner(
             &state,
             &mut rt,
-            &cfg_snap,
+            cfg_snap,
             &post_ctx,
             tick_out,
             locate_res,
             &mut hide_mmap_overlay,
+            Some(&mut recycled_mmap),
         );
         if tick_is_paused_minimap {
             paused_minimap_streak = paused_minimap_streak.saturating_add(1);
@@ -2672,6 +2984,24 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .state();
+        if cur_state == MapState::Closed {
+            let now_mono = Instant::now();
+            let closed_since = *mmap_closed_since.get_or_insert(now_mono);
+            if !mmap_idle_released
+                && now_mono.duration_since(closed_since) >= Duration::from_secs(30)
+            {
+                if let Some(engine) = state.mmap_view.as_ref() {
+                    engine.release_idle_resources();
+                }
+                if let Some(ref w) = worker {
+                    w.release_scratch();
+                }
+                mmap_idle_released = true;
+            }
+        } else {
+            mmap_closed_since = None;
+            mmap_idle_released = false;
+        }
         let live_minimap = cur_state == MapState::Closed && minimap_active;
         let guiding_mmap =
             route_needs_mmap && cur_state != MapState::Closed && state.mmap_view.is_some();

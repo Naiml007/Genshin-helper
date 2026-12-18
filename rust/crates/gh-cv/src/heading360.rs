@@ -2,22 +2,24 @@
 //! (`src/heading360.py` + `src/tracker.py`).
 
 use crate::ops::color::{
-    bgr_px_to_gray, bgr_to_hsv, frame_view_to_array3, in_range, swap_rb,
+    bgr_px_to_gray, bgr_px_to_hsv, bgr_px_to_sv, bgr_to_hsv, frame_view_as_bgr_or_bgra,
+    frame_view_to_array3, in_range, swap_rb,
 };
 use crate::ops::contours::{
     connected_components_with_stats_8, contour_area, contour_moments, find_contours_external,
 };
-use crate::ops::morph::{
-    draw_filled_convex_poly_u8, get_structuring_element, morphology_ex_u8,
+use crate::ops::morph::{draw_filled_convex_poly_u8, get_structuring_element, morphology_ex_u8};
+use crate::ops::resize::resize_u8_hwc_2x_linear_bgr3_into;
+use crate::ops::warp::{
+    PolarAnnulusSpec, warp_polar_annulus_cone_bgr3_into, warp_polar_annulus_u8,
+    warp_polar_annulus_u8_into,
 };
-use crate::ops::resize::{copy_make_border_f32, copy_make_border_u8, resize_u8_hwc};
-use crate::ops::sobel::{scharr_dy_f32, scharr_dy_u8_f32};
-use crate::ops::warp::{warp_polar_annulus_u8, warp_polar_annulus_u8_hwc};
 use crate::ops::{
-    BorderMode, ContourMethod, CvError, CvResult, Interpolation, MorphOp, MorphShape, Point2i,
+    ContourMethod, CvError, CvResult, Interpolation, MorphOp, MorphShape, Point2i,
 };
 use gh_core::frame::{FrameView, PixelFormat};
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3, s};
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 pub const POLAR_BINS: usize = 512;
@@ -215,48 +217,89 @@ pub fn has_non_opaque_alpha(minimap_img: ArrayView3<'_, u8>) -> bool {
     }
 }
 
-/// Samples a compact `64 × 15` (`960` bytes) inner-cone luminance grid over Genshin's real
-/// active camera-cone band (`17%..55%` of minimap radius), excluding both the central player
-/// arrow (`< 16%`) and outer translucent rim / pulsing edge icons / snow bleed (`> 60%`).
-pub fn inner_cone_sector_profile(minimap_img: ArrayView3<'_, u8>) -> Option<InnerConeSectorGrid> {
-    let (h, w, c) = minimap_img.dim();
-    if (c != 3 && c != 4) || h.min(w) < 24 {
-        return None;
-    }
+fn cone_sector_sin_cos() -> &'static [(f64, f64); CONE_SECTOR_BINS] {
+    static TBL: OnceLock<[(f64, f64); CONE_SECTOR_BINS]> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let k_angle = (2.0 * std::f64::consts::PI) / CONE_SECTOR_BINS as f64;
+        std::array::from_fn(|sec| (sec as f64 * k_angle).sin_cos())
+    })
+}
+
+struct InnerSectorLut {
+    h: usize,
+    w: usize,
+    coords: [(u16, u16); CONE_SECTOR_BINS * CONE_SECTOR_RAD_SAMPLES],
+}
+
+thread_local! {
+    static INNER_SECTOR_LUT: RefCell<Option<InnerSectorLut>> = const { RefCell::new(None) };
+}
+
+fn build_inner_sector_lut(h: usize, w: usize) -> InnerSectorLut {
     let cx = w as f64 * 0.5;
     let cy = h as f64 * 0.5;
     let max_rad = (h.min(w) as f64) * 0.5;
     let w_max = (w - 1) as f64;
     let h_max = (h - 1) as f64;
-
     let mut rhos = [0.0f64; CONE_SECTOR_RAD_SAMPLES];
     for (k, dst) in rhos.iter_mut().enumerate() {
         // 15 evenly spaced radial bins spanning r_bin = 22..70 out of 128 (17.2%..54.7% R)
         let r_bin = 22.0 + (48.0 * k as f64) / (CONE_SECTOR_RAD_SAMPLES - 1) as f64;
         *dst = (r_bin / 128.0) * max_rad;
     }
-
-    let mut out = [[0u8; CONE_SECTOR_RAD_SAMPLES]; CONE_SECTOR_BINS];
-    let k_angle = (2.0 * std::f64::consts::PI) / CONE_SECTOR_BINS as f64;
-    let contig;
-    let s = if let Some(sl) = minimap_img.as_slice() {
-        sl
-    } else {
-        contig = minimap_img.as_standard_layout().into_owned();
-        contig.as_slice()?
-    };
-    let row_stride = w * c;
-
-    for (sec, dst_ray) in out.iter_mut().enumerate() {
-        let (sin_p, cos_p) = (sec as f64 * k_angle).sin_cos();
+    let sc = cone_sector_sin_cos();
+    let mut coords = [(0u16, 0u16); CONE_SECTOR_BINS * CONE_SECTOR_RAD_SAMPLES];
+    for (sec, &(sin_p, cos_p)) in sc.iter().enumerate() {
+        let base = sec * CONE_SECTOR_RAD_SAMPLES;
         for (k, &rho) in rhos.iter().enumerate() {
-            let ix = (cx + rho * cos_p).round().clamp(0.0, w_max) as usize;
-            let iy = (cy + rho * sin_p).round().clamp(0.0, h_max) as usize;
-            let off = iy * row_stride + ix * c;
-            dst_ray[k] = bgr_px_to_gray(s[off], s[off + 1], s[off + 2]);
+            let ix = (cx + rho * cos_p).round().clamp(0.0, w_max) as u16;
+            let iy = (cy + rho * sin_p).round().clamp(0.0, h_max) as u16;
+            coords[base + k] = (ix, iy);
         }
     }
-    Some(out)
+    InnerSectorLut { h, w, coords }
+}
+
+/// Samples a compact `64 × 15` (`960` bytes) inner-cone luminance grid over Genshin's real
+/// active camera-cone band (`17%..55%` of minimap radius), excluding both the central player
+/// arrow (`< 16%`) and outer translucent rim / pulsing edge icons / snow bleed (`> 60%`).
+pub fn inner_cone_sector_profile(minimap_img: ArrayView3<'_, u8>) -> Option<InnerConeSectorGrid> {
+    let (h, w, c) = minimap_img.dim();
+    if (c != 3 && c != 4) || h.min(w) < 24 || h > u16::MAX as usize || w > u16::MAX as usize {
+        return None;
+    }
+    INNER_SECTOR_LUT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if borrow.as_ref().is_none_or(|l| l.h != h || l.w != w) {
+            *borrow = Some(build_inner_sector_lut(h, w));
+        }
+        let coords = &borrow.as_ref().expect("inner sector lut").coords;
+        let mut out = [[0u8; CONE_SECTOR_RAD_SAMPLES]; CONE_SECTOR_BINS];
+        if let Some(s) = minimap_img.as_slice() {
+            let row_stride = w * c;
+            for (sec, dst_ray) in out.iter_mut().enumerate() {
+                let c_row = &coords[sec * CONE_SECTOR_RAD_SAMPLES..(sec + 1) * CONE_SECTOR_RAD_SAMPLES];
+                for (dst, &(ix, iy)) in dst_ray.iter_mut().zip(c_row.iter()) {
+                    let off = iy as usize * row_stride + ix as usize * c;
+                    *dst = bgr_px_to_gray(s[off], s[off + 1], s[off + 2]);
+                }
+            }
+        } else {
+            for (sec, dst_ray) in out.iter_mut().enumerate() {
+                let c_row = &coords[sec * CONE_SECTOR_RAD_SAMPLES..(sec + 1) * CONE_SECTOR_RAD_SAMPLES];
+                for (dst, &(ix, iy)) in dst_ray.iter_mut().zip(c_row.iter()) {
+                    let ux = ix as usize;
+                    let uy = iy as usize;
+                    *dst = bgr_px_to_gray(
+                        minimap_img[[uy, ux, 0]],
+                        minimap_img[[uy, ux, 1]],
+                        minimap_img[[uy, ux, 2]],
+                    );
+                }
+            }
+        }
+        Some(out)
+    })
 }
 
 /// Computes the mean of the 3 largest mean-subtracted per-ray median signed luminance diffs.
@@ -333,18 +376,59 @@ fn circular_bin_dist(a: usize, b: usize) -> usize {
     d1.min(d2)
 }
 
-fn wedge_brightness_ok(v_prof: &[f32; POLAR_BINS], center_bin: usize) -> bool {
+const CONE_ANN_W: usize = RAD_R1 - RAD_R0;
+
+struct ConeScratch {
+    ann_bgr: Box<[u8; POLAR_BINS * CONE_ANN_W * 3]>,
+    ann_gray: Box<[u8; POLAR_BINS * CONE_ANN_W]>,
+    alpha_ann: Box<[u8; POLAR_BINS * CONE_ANN_W]>,
+}
+
+impl Default for ConeScratch {
+    fn default() -> Self {
+        Self {
+            ann_bgr: vec![0u8; POLAR_BINS * CONE_ANN_W * 3]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact cone bgr len"),
+            ann_gray: vec![0u8; POLAR_BINS * CONE_ANN_W]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact cone gray len"),
+            alpha_ann: vec![0u8; POLAR_BINS * CONE_ANN_W]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact cone alpha len"),
+        }
+    }
+}
+
+thread_local! {
+    static CONE_SCRATCH: RefCell<Option<Box<ConeScratch>>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn row_v_from_ann(ann_s: &[u8], h_rad: usize, y: usize) -> f32 {
+    let row = &ann_s[y * h_rad * 3..(y + 1) * h_rad * 3];
+    let mut sum_v = 0u64;
+    for px in row.as_chunks::<3>().0 {
+        sum_v += px[0].max(px[1]).max(px[2]) as u64;
+    }
+    (sum_v as f64 / (255.0 * h_rad as f64)) as f32
+}
+
+fn wedge_brightness_ok_from_ann(ann_s: &[u8], h_rad: usize, center_bin: usize) -> bool {
     let mut in_sum = 0.0f64;
     let mut in_cnt = 0usize;
     let mut out_sum = 0.0f64;
     let mut out_cnt = 0usize;
-    for (idx, &v) in v_prof.iter().enumerate() {
+    for idx in 0..POLAR_BINS {
         let cd = circular_bin_dist(idx, center_bin);
         if cd <= 56 {
-            in_sum += v as f64;
+            in_sum += row_v_from_ann(ann_s, h_rad, idx) as f64;
             in_cnt += 1;
         } else if (72..=112).contains(&cd) {
-            out_sum += v as f64;
+            out_sum += row_v_from_ann(ann_s, h_rad, idx) as f64;
             out_cnt += 1;
         }
     }
@@ -356,12 +440,48 @@ fn wedge_brightness_ok(v_prof: &[f32; POLAR_BINS], center_bin: usize) -> bool {
     inside_v > outside_v + 0.01
 }
 
-fn extract_cone_bgra_alpha_polar(alpha_channel: ArrayView2<'_, u8>) -> Option<(f64, f64)> {
+#[inline]
+fn horiz_scharr_f32_row(src: &[f32], w: usize, dst: &mut [f32]) {
+    if w == 1 {
+        dst[0] = 16.0 * src[0];
+        return;
+    }
+    dst[0] = 10.0 * src[0] + 6.0 * src[1];
+    for x in 1..(w - 1) {
+        dst[x] = 3.0 * src[x - 1] + 10.0 * src[x] + 3.0 * src[x + 1];
+    }
+    dst[w - 1] = 6.0 * src[w - 2] + 10.0 * src[w - 1];
+}
+
+#[inline]
+fn horiz_scharr_u8_row(src: &[u8], w: usize, dst: &mut [f32]) {
+    if w == 1 {
+        dst[0] = 16.0 * src[0] as f32;
+        return;
+    }
+    dst[0] = 10.0 * src[0] as f32 + 6.0 * src[1] as f32;
+    for x in 1..(w - 1) {
+        dst[x] = 3.0 * src[x - 1] as f32 + 10.0 * src[x] as f32 + 3.0 * src[x + 1] as f32;
+    }
+    dst[w - 1] = 6.0 * src[w - 2] as f32 + 10.0 * src[w - 1] as f32;
+}
+
+fn extract_cone_bgra_alpha_polar(
+    alpha_channel: ArrayView2<'_, u8>,
+    alpha_ann_buf: &mut [u8; POLAR_BINS * CONE_ANN_W],
+) -> Option<(f64, f64)> {
     let mut a_min = 255u8;
     let mut a_max = 0u8;
-    for &v in alpha_channel.iter() {
-        a_min = a_min.min(v);
-        a_max = a_max.max(v);
+    if let Some(s) = alpha_channel.as_slice() {
+        for &v in s {
+            a_min = a_min.min(v);
+            a_max = a_max.max(v);
+        }
+    } else {
+        for &v in alpha_channel.iter() {
+            a_min = a_min.min(v);
+            a_max = a_max.max(v);
+        }
     }
     if a_min == 255 || a_max <= a_min {
         return None;
@@ -370,28 +490,54 @@ fn extract_cone_bgra_alpha_polar(alpha_channel: ArrayView2<'_, u8>) -> Option<(f
     let (h, w) = alpha_channel.dim();
     let center = (w as f64 * 0.5, h as f64 * 0.5);
     let max_rad = (h.min(w) as f64) * 0.5;
-    let ann_a = warp_polar_annulus_u8(
+    warp_polar_annulus_u8_into(
         alpha_channel,
-        RAD_BINS,
-        POLAR_BINS,
-        (RAD_R0, RAD_R1),
-        center,
-        max_rad,
-        Interpolation::Linear,
+        PolarAnnulusSpec {
+            dst_w: RAD_BINS,
+            dst_h: POLAR_BINS,
+            rad_range: (RAD_R0, RAD_R1),
+            center,
+            max_radius: max_rad,
+            interp: Interpolation::Linear,
+        },
+        alpha_ann_buf,
     )
     .ok()?;
-    let h_rad = ann_a.dim().1;
-    let padded = copy_make_border_u8(ann_a.view(), 2, 2, 0, 0, BorderMode::Wrap).ok()?;
-    let grad_y = scharr_dy_u8_f32(padded.view()).ok()?;
+    let h_rad = CONE_ANN_W;
+
+    // Rolling stack-only wrapped vertical Scharr dy [-1, 0, 1] x [3, 10, 3].
+    let mut t_row0 = [0.0f32; CONE_ANN_W];
+    let mut t_curr = [0.0f32; CONE_ANN_W];
+    let mut t_next = [0.0f32; CONE_ANN_W];
+    let mut t_last = [0.0f32; CONE_ANN_W];
+    horiz_scharr_u8_row(&alpha_ann_buf[(POLAR_BINS - 1) * h_rad..POLAR_BINS * h_rad], h_rad, &mut t_last);
+    horiz_scharr_u8_row(&alpha_ann_buf[0..h_rad], h_rad, &mut t_row0);
+    horiz_scharr_u8_row(&alpha_ann_buf[h_rad..2 * h_rad], h_rad, &mut t_curr);
 
     let mut row_sums = [0.0f32; POLAR_BINS];
-    for (y, dst) in row_sums.iter_mut().enumerate() {
+    let mut s0 = 0.0f32;
+    for x in 0..h_rad {
+        s0 += t_curr[x] - t_last[x];
+    }
+    row_sums[0] = s0;
+
+    let mut t_prev = t_row0;
+    for y in 1..(POLAR_BINS - 1) {
+        horiz_scharr_u8_row(&alpha_ann_buf[(y + 1) * h_rad..(y + 2) * h_rad], h_rad, &mut t_next);
         let mut s = 0.0f32;
         for x in 0..h_rad {
-            s += grad_y[[y + 2, x]];
+            s += t_next[x] - t_prev[x];
         }
-        *dst = s;
+        row_sums[y] = s;
+        t_prev = t_curr;
+        t_curr = t_next;
     }
+    let mut s_last = 0.0f32;
+    for x in 0..h_rad {
+        s_last += t_row0[x] - t_prev[x];
+    }
+    row_sums[POLAR_BINS - 1] = s_last;
+
     let col_sum = circular_boxcar_5(&row_sums);
 
     let mut min_idx = 0usize;
@@ -434,6 +580,26 @@ fn extract_cone_bgra_alpha_polar(alpha_channel: ArrayView2<'_, u8>) -> Option<(f
     Some((heading_cw, conf))
 }
 
+fn veil_rad_weights_76() -> &'static ([f32; CONE_ANN_W], f32) {
+    static WEIGHTS: OnceLock<([f32; CONE_ANN_W], f32)> = OnceLock::new();
+    WEIGHTS.get_or_init(|| {
+        let mut rad_weights = [0.0f32; CONE_ANN_W];
+        let mut w_sum = 0.0f32;
+        let denom = (CONE_ANN_W - 1) as f32;
+        for (x, dst) in rad_weights.iter_mut().enumerate() {
+            let t = x as f32 / denom;
+            let w = if t <= 0.65 {
+                1.60f32 - 1.05f32 * (t / 0.65)
+            } else {
+                0.55f32 - 0.43f32 * ((t - 0.65) / 0.35)
+            };
+            *dst = w;
+            w_sum += w;
+        }
+        (rad_weights, 1.0f32 / w_sum.max(1e-6))
+    })
+}
+
 /// Joint 90-degree-paired achromatic white-veil cone detector.
 ///
 /// Genshin's minimap camera cone is rendered as a radial-gradient white veil whose
@@ -445,38 +611,35 @@ fn extract_cone_bgra_alpha_polar(alpha_channel: ArrayView2<'_, u8>) -> Option<(f
 /// max(255 - C_out, 28)` across B/G/R, gates on achromatic consistency (`a_max - a_min <= 0.055`),
 /// and jointly maximizes the 90-degree-paired geometric mean `sqrt(enter[i - hf] * exit[i + hf])`.
 fn extract_cone_white_veil_joint(
-    ann: ArrayView3<'_, u8>,
-    _v_prof: &[f32; POLAR_BINS],
-    _s_prof: &[f32; POLAR_BINS],
+    ann_s: &[u8],
+    h_rad: usize,
     prior_heading: Option<f64>,
 ) -> Option<(f64, f64)> {
-    let h_rad = ann.dim().1;
-    if h_rad < 4 {
+    if !(4..=CONE_ANN_W).contains(&h_rad) {
         return None;
     }
-    let ann_cow = ann.as_standard_layout();
-    let ann_s = ann_cow.as_slice()?;
+    let &(ref rad_weights_76, inv_w_76) = veil_rad_weights_76();
+    let mut custom_w = [0.0f32; CONE_ANN_W];
+    let (rad_weights, inv_w_sum): (&[f32], f32) = if h_rad == CONE_ANN_W {
+        (rad_weights_76.as_slice(), inv_w_76)
+    } else {
+        let mut w_sum = 0.0f32;
+        let denom = (h_rad - 1).max(1) as f32;
+        for (x, dst) in custom_w[..h_rad].iter_mut().enumerate() {
+            let t = x as f32 / denom;
+            let w = if t <= 0.65 {
+                1.60f32 - 1.05f32 * (t / 0.65)
+            } else {
+                0.55f32 - 0.43f32 * ((t - 0.65) / 0.35)
+            };
+            *dst = w;
+            w_sum += w;
+        }
+        (&custom_w[..h_rad], 1.0f32 / w_sum.max(1e-6))
+    };
 
-    // Real Genshin minimap cones peak in r = 26..74 (20%..58% R) and fade toward 0 past ~60% R
-    // on snow maps, where outer rim snow bleed and pulsing edge quest diamonds live.
-    // Focus radial weights strongly on the active inner 65% of the annulus and taper smoothly.
-    let mut rad_weights = vec![0.0f32; h_rad];
-    let mut w_sum = 0.0f32;
-    let denom = (h_rad - 1).max(1) as f32;
-    for (x, dst) in rad_weights.iter_mut().enumerate() {
-        let t = x as f32 / denom;
-        let w = if t <= 0.65 {
-            1.60f32 - 1.05f32 * (t / 0.65)
-        } else {
-            0.55f32 - 0.43f32 * ((t - 0.65) / 0.35)
-        };
-        *dst = w;
-        w_sum += w;
-    }
-    let inv_w_sum = 1.0f32 / w_sum.max(1e-6);
-
-    let mut m_row = vec![0u8; h_rad];
-    let mut e_row = vec![0u8; h_rad];
+    let mut m_row = [0u8; CONE_ANN_W];
+    let mut e_row = [0u8; CONE_ANN_W];
     let mut profs = [[0.0f32; POLAR_BINS]; 2];
 
     for (pass_idx, shift) in [CONE_ROLL_SHIFT as isize, -(CONE_ROLL_SHIFT as isize)]
@@ -488,7 +651,7 @@ fn extract_cone_white_veil_joint(
             let sy = (y as isize + shift).rem_euclid(POLAR_BINS as isize) as usize;
             let row_off = y * h_rad;
             let srow_off = sy * h_rad;
-            for (x, m_dst) in m_row.iter_mut().enumerate().take(h_rad) {
+            for (x, m_dst) in m_row[..h_rad].iter_mut().enumerate() {
                 let p = (row_off + x) * 3;
                 let sp = (srow_off + x) * 3;
                 let ob = ann_s[p];
@@ -535,27 +698,30 @@ fn extract_cone_white_veil_joint(
     let enter = &profs[0];
     let exit = &profs[1];
     let mut best_pair = [0.0f32; POLAR_BINS];
-    for hf in [60usize, 63, 66, 69, 72] {
-        for i in 0..POLAR_BINS {
+    for (i, dst) in best_pair.iter_mut().enumerate() {
+        let mut max_prod = 0.0f32;
+        for hf in [60usize, 63, 66, 69, 72] {
             let e_in = enter[(i + POLAR_BINS - hf) % POLAR_BINS];
             let e_out = exit[(i + hf) % POLAR_BINS];
-            let sc = (e_in * e_out).sqrt();
-            if sc > best_pair[i] {
-                best_pair[i] = sc;
+            let prod = e_in * e_out;
+            if prod > max_prod {
+                max_prod = prod;
             }
         }
+        *dst = max_prod.sqrt();
     }
 
     // Without a fresh prior, inspect only the strongest global peak (preserving zero extra
     // false-positive risk on negative backgrounds). With a trusted prior during an active sweep,
     // inspect top-3 separated peaks so static bright terrain edges cannot hijack or stall.
     let max_cands = if prior_heading.is_some() { 3 } else { 1 };
-    let mut raw_peaks: Vec<(usize, f64)> = Vec::with_capacity(max_cands);
+    let mut raw_peaks = [(0usize, 0.0f64); 3];
+    let mut raw_len = 0usize;
     for _ in 0..max_cands {
         let mut b_idx = None;
         let mut b_val = f32::NEG_INFINITY;
         for (i, &v) in best_pair.iter().enumerate() {
-            if raw_peaks
+            if raw_peaks[..raw_len]
                 .iter()
                 .all(|&(chosen, _)| circular_bin_dist(i, chosen) > 28)
                 && v > b_val
@@ -567,12 +733,16 @@ fn extract_cone_white_veil_joint(
         if let Some(idx) = b_idx
             && (b_val as f64) >= 0.065
         {
-            raw_peaks.push((idx, b_val as f64));
+            raw_peaks[raw_len] = (idx, b_val as f64);
+            raw_len += 1;
         } else {
             break;
         }
     }
-    let &(top_idx, top_raw_pk) = raw_peaks.first()?;
+    if raw_len == 0 {
+        return None;
+    }
+    let (top_idx, top_raw_pk) = raw_peaks[0];
 
     let mut bg_g_sum = 0.0f64;
     let mut bg_g_cnt = 0usize;
@@ -587,34 +757,16 @@ fn extract_cone_white_veil_joint(
     }
     let bg_mean_global = bg_g_sum / bg_g_cnt as f64;
 
-    // Precompute per-row brightness & desaturation on the active inner cone band (r = 26..76)
-    // once so candidate evaluation and local edge checks reuse it cleanly.
+    // Lazy per-row brightness & desaturation on active inner cone band (r = 26..76), computed
+    // only for rows in cd <= 112 when candidates pass the SNR >= 3.2 gate.
     let inner_rad = ((h_rad * 2) / 3).max(4).min(h_rad);
     let inv_v = 1.0 / (255.0 * inner_rad as f64);
     let inv_r = 1.0 / inner_rad as f64;
     let mut row_v = [0.0f64; POLAR_BINS];
     let mut row_s = [0.0f64; POLAR_BINS];
-    for i in 0..POLAR_BINS {
-        let row_off = i * h_rad;
-        let mut rv = 0u64;
-        let mut rs = 0.0f64;
-        for x in 0..inner_rad {
-            let p = (row_off + x) * 3;
-            let b = ann_s[p];
-            let g = ann_s[p + 1];
-            let r = ann_s[p + 2];
-            let mx = b.max(g).max(r);
-            let mn = b.min(g).min(r);
-            rv += mx as u64;
-            if mx > 0 {
-                rs += (mx - mn) as f64 / mx as f64;
-            }
-        }
-        row_v[i] = rv as f64 * inv_v;
-        row_s[i] = rs * inv_r;
-    }
+    let mut row_computed = [false; POLAR_BINS];
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct VeilCand {
         idx: usize,
         pk: f64,
@@ -622,8 +774,9 @@ fn extract_cone_white_veil_joint(
         heading_cw: f64,
     }
 
-    let mut valid: Vec<VeilCand> = Vec::with_capacity(raw_peaks.len());
-    for &(cand_idx, pk_f) in &raw_peaks {
+    let mut valid = [VeilCand::default(); 3];
+    let mut valid_len = 0usize;
+    for &(cand_idx, pk_f) in &raw_peaks[..raw_len] {
         let mut bg_sum = 0.0f64;
         let mut bg_cnt = 0usize;
         for (i, &v) in best_pair.iter().enumerate() {
@@ -656,22 +809,47 @@ fn extract_cone_white_veil_joint(
 
         for i in 0..POLAR_BINS {
             let cd = circular_bin_dist(i, cand_idx);
+            if cd > 112 {
+                continue;
+            }
+            if !row_computed[i] {
+                let row_off = i * h_rad;
+                let mut rv = 0u64;
+                let mut rs = 0.0f64;
+                for x in 0..inner_rad {
+                    let p = (row_off + x) * 3;
+                    let b = ann_s[p];
+                    let g = ann_s[p + 1];
+                    let r = ann_s[p + 2];
+                    let mx = b.max(g).max(r);
+                    let mn = b.min(g).min(r);
+                    rv += mx as u64;
+                    if mx > 0 {
+                        rs += (mx - mn) as f64 / mx as f64;
+                    }
+                }
+                row_v[i] = rv as f64 * inv_v;
+                row_s[i] = rs * inv_r;
+                row_computed[i] = true;
+            }
+            let rv_i = row_v[i];
+            let rs_i = row_s[i];
             if cd <= 56 {
-                in_v_sum += row_v[i];
-                in_s_sum += row_s[i];
+                in_v_sum += rv_i;
+                in_s_sum += rs_i;
                 in_cnt += 1;
-            } else if (72..=112).contains(&cd) {
-                out_v_sum += row_v[i];
-                out_s_sum += row_s[i];
+            } else if cd >= 72 {
+                out_v_sum += rv_i;
+                out_s_sum += rs_i;
                 out_cnt += 1;
             }
             if (48..=62).contains(&cd) {
-                loc_in_v_sum += row_v[i];
-                loc_in_s_sum += row_s[i];
+                loc_in_v_sum += rv_i;
+                loc_in_s_sum += rs_i;
                 loc_in_cnt += 1;
             } else if (70..=84).contains(&cd) {
-                loc_out_v_sum += row_v[i];
-                loc_out_s_sum += row_s[i];
+                loc_out_v_sum += rv_i;
+                loc_out_s_sum += rs_i;
                 loc_out_cnt += 1;
             }
         }
@@ -688,9 +866,6 @@ fn extract_cone_white_veil_joint(
         let loc_out_v = loc_out_v_sum / loc_out_cnt as f64;
         let loc_out_s = loc_out_s_sum / loc_out_cnt as f64;
 
-        // Require either global brightness/desaturation contrast, local cone-edge brightening
-        // without saturation jump (dark terrain corridor flanked by brighter rock), or
-        // strong high-SNR 90-deg edge pairing. Still blocks dark desaturated structures.
         let wedge_ok = in_v > out_v + 0.005
             || (out_s > in_s + 0.015 && in_v >= out_v - 0.03)
             || (out_s > in_s + 0.08 && in_v >= out_v - 0.07)
@@ -705,37 +880,39 @@ fn extract_cone_white_veil_joint(
 
         let c_sub = circular_subpixel_peak(&best_pair, cand_idx, false);
         let heading_cw = wrap_angle_360((c_sub / POLAR_BINS as f64) * 360.0 + 90.0);
-        valid.push(VeilCand {
+        valid[valid_len] = VeilCand {
             idx: cand_idx,
             pk: pk_f,
             snr,
             heading_cw,
-        });
+        };
+        valid_len += 1;
     }
 
-    if valid.is_empty() {
+    if valid_len == 0 {
         return None;
     }
+    let valid_slice = &valid[..valid_len];
 
     let (chosen, prior_matched) = if let Some(prior) = prior_heading {
-        let d_top = shortest_angle_delta(prior, valid[0].heading_cw).abs();
-        if let Some(&p_cand) = valid
+        let d_top = shortest_angle_delta(prior, valid_slice[0].heading_cw).abs();
+        if let Some(&p_cand) = valid_slice
             .iter()
             .filter(|c| {
                 let d_prior = shortest_angle_delta(prior, c.heading_cw).abs();
                 d_prior <= 32.0
                     && c.pk >= 0.075
                     && c.pk >= 0.50 * top_raw_pk
-                    && (d_top > 60.0 || c.pk >= 0.75 * valid[0].pk)
+                    && (d_top > 60.0 || c.pk >= 0.75 * valid_slice[0].pk)
             })
             .max_by(|a, b| a.pk.total_cmp(&b.pk))
         {
             (p_cand, true)
         } else {
-            (valid[0], false)
+            (valid_slice[0], false)
         }
     } else {
-        (valid[0], false)
+        (valid_slice[0], false)
     };
 
     let mut other_pk = 0.0f64;
@@ -757,8 +934,6 @@ fn extract_cone_white_veil_joint(
     }
 
     if !prior_matched && chosen.pk < 0.22 && other_pk > 0.0 && chosen.pk < 1.25 * other_pk {
-        // Reject un-priored ambiguous peaks competing with a bright static terrain/snow edge
-        // (>20 deg away) so snow maps never flip-flop between two near-tied terrain edges.
         return None;
     }
 
@@ -774,178 +949,259 @@ fn extract_cone_white_veil_joint(
     Some((chosen.heading_cw, conf))
 }
 
-fn extract_cone_bgr_blend_simd(
-    ann: ArrayView3<'_, u8>,
-    v_prof: &[f32; POLAR_BINS],
-    s_prof: &[f32; POLAR_BINS],
-    prior_heading: Option<f64>,
-) -> Option<(f64, f64)> {
-    // 1. Razor-sharp SDR 25% white-veil LUT fast path (tight span <= 10 deg, fill >= 0.10,
-    //    SNR >= 6.0) so asymmetric snow/cliff edges never hijack `white_veil_joint` mid-spin.
-    //    If a fresh prior contradicts a distant LUT jump (> 60 deg), prefer a joint-veil match
-    //    within 32 deg of the prior first.
-    if let Some((deg, conf)) =
-        extract_cone_bgr_blend_with_lut(ann, v_prof, lut_pred_u8(), 8, 10.0, 0.10, 6.0)
-    {
-        if let Some(prior) = prior_heading
-            && shortest_angle_delta(prior, deg).abs() > 60.0
-            && let Some((w_deg, w_conf)) =
-                extract_cone_white_veil_joint(ann, v_prof, s_prof, Some(prior))
-            && shortest_angle_delta(prior, w_deg).abs() <= 32.0
-        {
-            return Some((w_deg, w_conf));
-        }
-        return Some((deg, conf));
-    }
-    // 2. Joint 90-deg-paired achromatic white-veil invariant: handles radial-gradient cones,
-    //    bright snow biomes, dark underground caves, and HDR-shifted alpha cones smoothly.
-    if let Some(res) = extract_cone_white_veil_joint(ann, v_prof, s_prof, prior_heading) {
-        return Some(res);
-    }
-    // 3. Relaxed SDR 25% LUT fallback (only when joint white-veil did not lock).
-    if let Some(res) =
-        extract_cone_bgr_blend_with_lut(ann, v_prof, lut_pred_u8(), 8, 20.0, 0.04, 2.2)
-    {
-        return Some(res);
-    }
-    // 4. Strict HDR linear-light fallback (WGC RGBA16F -> sRGB): catches pure 25% linear-light
-    //    cones on dark terrain whose sRGB implied alpha exceeds 0.42.
-    extract_cone_bgr_blend_with_lut(ann, v_prof, lut_pred_linear_u8(), 9, 14.0, 0.14, 3.8)
+#[derive(Clone, Copy)]
+struct LutPassPeak {
+    angle: f64,
+    pk_f: f64,
+    mn: f64,
+    pval: f64,
+    snr: f64,
 }
 
-fn extract_cone_bgr_blend_with_lut(
-    ann: ArrayView3<'_, u8>,
-    v_prof: &[f32; POLAR_BINS],
+impl LutPassPeak {
+    #[inline]
+    fn passes(&self, h_rad: usize, min_fill: f64, min_snr: f64) -> bool {
+        self.pk_f >= min_fill * (h_rad as f64) * 255.0 && self.pk_f >= min_snr * (self.mn + 1e-3)
+    }
+}
+
+fn fill_ann_gray(ann_s: &[u8], ann_gray: &mut [u8]) {
+    for (dst, px) in ann_gray.iter_mut().zip(ann_s.as_chunks::<3>().0) {
+        *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+    }
+}
+
+fn run_lut_edge_pass(
+    ann_s: &[u8],
+    ann_gray: &[u8],
+    h_rad: usize,
     lut: &[u8; 256],
     chan_tol: i16,
+    shift: isize,
+) -> LutPassPeak {
+    let mut m_row = [0u8; CONE_ANN_W];
+    let mut e_row = [0u8; CONE_ANN_W];
+    let mut row_sums = [0.0f32; POLAR_BINS];
+    for (y, sum_dst) in row_sums.iter_mut().enumerate() {
+        let sy = (y as isize + shift).rem_euclid(POLAR_BINS as isize) as usize;
+        let row_off = y * h_rad;
+        let srow_off = sy * h_rad;
+        for x in 0..h_rad {
+            let p = (row_off + x) * 3;
+            let sp = (srow_off + x) * 3;
+            let db = (lut[ann_s[p] as usize] as i16 - ann_s[sp] as i16).abs();
+            let dg = (lut[ann_s[p + 1] as usize] as i16 - ann_s[sp + 1] as i16).abs();
+            let dr = (lut[ann_s[p + 2] as usize] as i16 - ann_s[sp + 2] as i16).abs();
+            m_row[x] = if db <= chan_tol
+                && dg <= chan_tol
+                && dr <= chan_tol
+                && ann_gray[srow_off + x] > ann_gray[row_off + x].saturating_add(3)
+            {
+                255
+            } else {
+                0
+            };
+        }
+        // Bit-exact MorphOp::Open with Rect(2, 1) (anchor (1, 0): offsets (-1, 0), (0, 0))
+        e_row[0] = m_row[0];
+        for x in 1..h_rad {
+            e_row[x] = m_row[x - 1] & m_row[x];
+        }
+        let mut sum_u32 = e_row[0] as u32;
+        for x in 1..h_rad {
+            sum_u32 += (e_row[x - 1] | e_row[x]) as u32;
+        }
+        *sum_dst = sum_u32 as f32;
+    }
+    let cs = circular_boxcar_5(&row_sums);
+    let mut pk_i = 0usize;
+    let mut pk = f32::NEG_INFINITY;
+    let mut total = 0.0f64;
+    for (i, &v) in cs.iter().enumerate() {
+        total += v as f64;
+        if v > pk {
+            pk = v;
+            pk_i = i;
+        }
+    }
+    let pk_f = pk as f64;
+    let mn = total / POLAR_BINS as f64;
+    LutPassPeak {
+        angle: (circular_subpixel_peak(&cs, pk_i, false) / POLAR_BINS as f64) * 360.0,
+        pk_f,
+        mn,
+        pval: pk_f / (h_rad as f64 * 255.0),
+        snr: pk_f / (mn + 1e-3),
+    }
+}
+
+fn finish_lut_pair(
+    ann_s: &[u8],
+    h_rad: usize,
+    p0: LutPassPeak,
+    p1: LutPassPeak,
     span_tol_deg: f64,
     min_fill: f64,
     min_snr: f64,
 ) -> Option<(f64, f64)> {
-    let h_rad = ann.dim().1;
-    let ann_cow = ann.as_standard_layout();
-    let ann_s = ann_cow.as_slice()?;
-    let mut ann_gray = vec![0u8; POLAR_BINS * h_rad];
-    for (i, dst) in ann_gray.iter_mut().enumerate() {
-        let p = i * 3;
-        *dst = bgr_px_to_gray(ann_s[p], ann_s[p + 1], ann_s[p + 2]);
+    if !p0.passes(h_rad, min_fill, min_snr) || !p1.passes(h_rad, min_fill, min_snr) {
+        return None;
     }
-    let mut m_row = vec![0u8; h_rad];
-    let mut e_row = vec![0u8; h_rad];
-
-    let mut angles = [0.0f64; 2];
-    let mut pvals = [0.0f64; 2];
-    let mut snrs = [0.0f64; 2];
-
-    // Loop order matches Python `for off in (2 * _CONE_ROLL_SHIFT, 0)`:
-    // iter 0 -> row (y + 5) % 512 (roll(-5)); iter 1 -> row (y - 5) % 512 (roll(+5)).
-    for (pass_idx, shift) in [CONE_ROLL_SHIFT as isize, -(CONE_ROLL_SHIFT as isize)]
-        .into_iter()
-        .enumerate()
-    {
-        let mut row_sums = [0.0f32; POLAR_BINS];
-        for (y, sum_dst) in row_sums.iter_mut().enumerate() {
-            let sy = (y as isize + shift).rem_euclid(POLAR_BINS as isize) as usize;
-            let row_off = y * h_rad;
-            let srow_off = sy * h_rad;
-            for x in 0..h_rad {
-                let p = (row_off + x) * 3;
-                let sp = (srow_off + x) * 3;
-                let db = (lut[ann_s[p] as usize] as i16 - ann_s[sp] as i16).abs();
-                let dg = (lut[ann_s[p + 1] as usize] as i16 - ann_s[sp + 1] as i16).abs();
-                let dr = (lut[ann_s[p + 2] as usize] as i16 - ann_s[sp + 2] as i16).abs();
-                m_row[x] = if db <= chan_tol
-                    && dg <= chan_tol
-                    && dr <= chan_tol
-                    && ann_gray[srow_off + x] > ann_gray[row_off + x].saturating_add(3)
-                {
-                    255
-                } else {
-                    0
-                };
-            }
-            // Bit-exact MorphOp::Open with Rect(2, 1) (anchor (1, 0): offsets (-1, 0), (0, 0))
-            e_row[0] = m_row[0];
-            for x in 1..h_rad {
-                e_row[x] = m_row[x - 1] & m_row[x];
-            }
-            let mut sum_u32 = e_row[0] as u32;
-            for x in 1..h_rad {
-                sum_u32 += (e_row[x - 1] | e_row[x]) as u32;
-            }
-            *sum_dst = sum_u32 as f32;
-        }
-        let cs = circular_boxcar_5(&row_sums);
-        let mut pk_i = 0usize;
-        let mut pk = f32::NEG_INFINITY;
-        let mut total = 0.0f64;
-        for (i, &v) in cs.iter().enumerate() {
-            total += v as f64;
-            if v > pk {
-                pk = v;
-                pk_i = i;
-            }
-        }
-        let pk_f = pk as f64;
-        let mn = total / POLAR_BINS as f64;
-        if pk_f < min_fill * (h_rad as f64) * 255.0 || pk_f < min_snr * (mn + 1e-3) {
-            return None;
-        }
-        angles[pass_idx] = (circular_subpixel_peak(&cs, pk_i, false) / POLAR_BINS as f64) * 360.0;
-        pvals[pass_idx] = pk_f / (h_rad as f64 * 255.0);
-        snrs[pass_idx] = pk_f / (mn + 1e-3);
-    }
-
-    let span = (angles[1] - angles[0]).rem_euclid(360.0);
+    let span = (p1.angle - p0.angle).rem_euclid(360.0);
     if (span - 90.0).abs() > span_tol_deg {
         return None;
     }
-
-    let mid_polar = angles[0] + span * 0.5;
+    let mid_polar = p0.angle + span * 0.5;
     let mid_bin = ((mid_polar.rem_euclid(360.0) / 360.0 * POLAR_BINS as f64).round_ties_even()
         as usize)
         % POLAR_BINS;
-    if !wedge_brightness_ok(v_prof, mid_bin) {
+    if !wedge_brightness_ok_from_ann(ann_s, h_rad, mid_bin) {
         return None;
     }
-
     let heading_cw = wrap_angle_360(mid_polar + 90.0);
-    let fill_sc = (pvals[0].min(pvals[1]) / 0.35).min(1.0);
-    let snr_sc = ((snrs[0].min(snrs[1]) - 2.0) / 10.0).min(1.0);
+    let fill_sc = (p0.pval.min(p1.pval) / 0.35).min(1.0);
+    let snr_sc = ((p0.snr.min(p1.snr) - 2.0) / 10.0).min(1.0);
     let fov_sc = (1.0 - (span - 90.0).abs() / 25.0).max(0.0);
     let conf = (0.45 + 0.25 * fill_sc + 0.15 * snr_sc + 0.10 * fov_sc).clamp(0.45, 0.95);
     Some((heading_cw, conf))
 }
 
-fn extract_cone_hsv_adaptive_polar(
-    ann: ArrayView3<'_, u8>,
-    v_prof: &[f32; POLAR_BINS],
+fn extract_cone_bgr_blend_simd(
+    ann_s: &[u8],
+    ann_gray: &mut [u8],
+    h_rad: usize,
+    prior_heading: Option<f64>,
 ) -> Option<(f64, f64)> {
-    let hsv = bgr_to_hsv(ann).ok()?;
-    let h_rad = ann.dim().1;
-    let mut contrast = Array2::<f32>::zeros((POLAR_BINS, h_rad));
-    let sat_scale = 0.25f32 / 255.0f32;
-    let val_scale = 1.0f32 / 255.0f32;
-    for y in 0..POLAR_BINS {
-        for x in 0..h_rad {
-            let v = hsv[[y, x, 2]] as f32 * val_scale;
-            let s = hsv[[y, x, 1]] as f32 * sat_scale;
-            contrast[[y, x]] = v - s;
+    fill_ann_gray(ann_s, ann_gray);
+
+    // Compute SDR LUT pass 0 once and cache results across strict (Call 1) and relaxed (Call 3).
+    let sdr_lut = lut_pred_u8();
+    let p0 = run_lut_edge_pass(ann_s, ann_gray, h_rad, sdr_lut, 8, CONE_ROLL_SHIFT as isize);
+    let mut cached_p0: Option<LutPassPeak> = None;
+    let mut cached_p1: Option<LutPassPeak> = None;
+    let mut sdr_impossible = false;
+
+    if !p0.passes(h_rad, 0.04, 2.2) {
+        sdr_impossible = true;
+    } else if p0.passes(h_rad, 0.10, 6.0) {
+        let p1 = run_lut_edge_pass(ann_s, ann_gray, h_rad, sdr_lut, 8, -(CONE_ROLL_SHIFT as isize));
+        if let Some((deg, conf)) = finish_lut_pair(ann_s, h_rad, p0, p1, 10.0, 0.10, 6.0) {
+            if let Some(prior) = prior_heading
+                && shortest_angle_delta(prior, deg).abs() > 60.0
+                && let Some((w_deg, w_conf)) =
+                    extract_cone_white_veil_joint(ann_s, h_rad, Some(prior))
+                && shortest_angle_delta(prior, w_deg).abs() <= 32.0
+            {
+                return Some((w_deg, w_conf));
+            }
+            return Some((deg, conf));
+        }
+        if !p1.passes(h_rad, 0.04, 2.2) {
+            sdr_impossible = true;
+        } else {
+            cached_p0 = Some(p0);
+            cached_p1 = Some(p1);
+        }
+    } else {
+        cached_p0 = Some(p0);
+    }
+
+    // 2. Joint 90-deg-paired achromatic white-veil invariant.
+    if let Some(res) = extract_cone_white_veil_joint(ann_s, h_rad, prior_heading) {
+        return Some(res);
+    }
+
+    // 3. Relaxed SDR 25% LUT fallback reusing cached Call 1 pass results.
+    if !sdr_impossible
+        && let Some(c0) = cached_p0
+    {
+        let c1 = cached_p1.unwrap_or_else(|| {
+            run_lut_edge_pass(ann_s, ann_gray, h_rad, sdr_lut, 8, -(CONE_ROLL_SHIFT as isize))
+        });
+        if let Some(res) = finish_lut_pair(ann_s, h_rad, c0, c1, 20.0, 0.04, 2.2) {
+            return Some(res);
         }
     }
 
-    let padded = copy_make_border_f32(contrast.view(), 2, 2, 0, 0, BorderMode::Wrap).ok()?;
-    let gy_full = scharr_dy_f32(padded.view()).ok()?;
-    let mut row_means = [0.0f32; POLAR_BINS];
+    // 4. Strict HDR linear-light fallback (WGC RGBA16F -> sRGB), reusing ann_gray.
+    let lin_lut = lut_pred_linear_u8();
+    let lp0 = run_lut_edge_pass(ann_s, ann_gray, h_rad, lin_lut, 9, CONE_ROLL_SHIFT as isize);
+    if !lp0.passes(h_rad, 0.14, 3.8) {
+        return None;
+    }
+    let lp1 = run_lut_edge_pass(ann_s, ann_gray, h_rad, lin_lut, 9, -(CONE_ROLL_SHIFT as isize));
+    finish_lut_pair(ann_s, h_rad, lp0, lp1, 14.0, 0.14, 3.8)
+}
+
+#[inline]
+fn fill_contrast_row_from_bgr(ann_row: &[u8], dst: &mut [f32]) {
+    let sat_scale = 0.25f32 / 255.0f32;
+    let val_scale = 1.0f32 / 255.0f32;
+    for (d, px) in dst.iter_mut().zip(ann_row.as_chunks::<3>().0) {
+        let (s, v) = bgr_px_to_sv(px[0], px[1], px[2]);
+        *d = v as f32 * val_scale - s as f32 * sat_scale;
+    }
+}
+
+#[inline]
+fn partial_quantile_upper(slice: &mut [f64], target: usize) -> f64 {
+    let (_, val, _) = slice.select_nth_unstable_by(target, f64::total_cmp);
+    *val
+}
+
+fn extract_cone_hsv_adaptive_polar(ann_s: &[u8], h_rad: usize) -> Option<(f64, f64)> {
+    if !(2..=CONE_ANN_W).contains(&h_rad) {
+        return None;
+    }
+    let row_bytes = h_rad * 3;
+    let mut c_row = [0.0f32; CONE_ANN_W];
+    let mut t_row0 = [0.0f32; CONE_ANN_W];
+    let mut t_curr = [0.0f32; CONE_ANN_W];
+    let mut t_next = [0.0f32; CONE_ANN_W];
+    let mut t_last = [0.0f32; CONE_ANN_W];
+
+    fill_contrast_row_from_bgr(
+        &ann_s[(POLAR_BINS - 1) * row_bytes..POLAR_BINS * row_bytes],
+        &mut c_row[..h_rad],
+    );
+    horiz_scharr_f32_row(&c_row[..h_rad], h_rad, &mut t_last[..h_rad]);
+
+    fill_contrast_row_from_bgr(&ann_s[0..row_bytes], &mut c_row[..h_rad]);
+    horiz_scharr_f32_row(&c_row[..h_rad], h_rad, &mut t_row0[..h_rad]);
+
+    fill_contrast_row_from_bgr(&ann_s[row_bytes..2 * row_bytes], &mut c_row[..h_rad]);
+    horiz_scharr_f32_row(&c_row[..h_rad], h_rad, &mut t_curr[..h_rad]);
+
     let inv_16 = 1.0f32 / 16.0f32;
     let inv_rad = 1.0f32 / h_rad as f32;
-    for (y, dst) in row_means.iter_mut().enumerate() {
+    let mut row_means = [0.0f32; POLAR_BINS];
+    let mut s0 = 0.0f32;
+    for x in 0..h_rad {
+        s0 += ((t_curr[x] - t_last[x]) * inv_16).clamp(-0.35, 0.35);
+    }
+    row_means[0] = s0 * inv_rad;
+
+    let mut t_prev = t_row0;
+    for y in 1..(POLAR_BINS - 1) {
+        fill_contrast_row_from_bgr(
+            &ann_s[(y + 1) * row_bytes..(y + 2) * row_bytes],
+            &mut c_row[..h_rad],
+        );
+        horiz_scharr_f32_row(&c_row[..h_rad], h_rad, &mut t_next[..h_rad]);
         let mut s = 0.0f32;
         for x in 0..h_rad {
-            s += (gy_full[[y + 2, x]] * inv_16).clamp(-0.35, 0.35);
+            s += ((t_next[x] - t_prev[x]) * inv_16).clamp(-0.35, 0.35);
         }
-        *dst = s * inv_rad;
+        row_means[y] = s * inv_rad;
+        t_prev = t_curr;
+        t_curr = t_next;
     }
+    let mut s_last = 0.0f32;
+    for x in 0..h_rad {
+        s_last += ((t_row0[x] - t_prev[x]) * inv_16).clamp(-0.35, 0.35);
+    }
+    row_means[POLAR_BINS - 1] = s_last * inv_rad;
+
     let g = circular_boxcar_5(&row_means);
 
     let mut best_score = [0.0f32; POLAR_BINS];
@@ -973,36 +1229,56 @@ fn extract_cone_hsv_adaptive_polar(
         return None;
     }
 
-    let mut bg: Vec<f64> = Vec::with_capacity(POLAR_BINS);
+    let mut bg = [0.0f64; POLAR_BINS];
+    let mut n = 0usize;
     for (i, &v) in best_score.iter().enumerate() {
         if circular_bin_dist(i, best_idx) > 24 {
-            bg.push(v as f64);
+            bg[n] = v as f64;
+            n += 1;
         }
     }
-    if bg.is_empty() {
+    if n == 0 {
         return None;
     }
-    let n = bg.len();
-    let mean = bg.iter().sum::<f64>() / n as f64;
-    let var = bg.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / n as f64;
+    let bg_s = &mut bg[..n];
+    let mean = bg_s.iter().sum::<f64>() / n as f64;
+    let var = bg_s.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / n as f64;
     let bg_std = var.sqrt();
 
-    bg.sort_by(|a, b| a.total_cmp(b));
+    let mid = n / 2;
+    let (_, med_ref, _) = bg_s.select_nth_unstable_by(mid, f64::total_cmp);
+    let med_hi = *med_ref;
     let bg_med = if n.is_multiple_of(2) {
-        0.5 * (bg[n / 2 - 1] + bg[n / 2])
+        let med_lo = bg_s[..mid]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        0.5 * (med_lo + med_hi)
     } else {
-        bg[n / 2]
+        med_hi
     };
     let pos_98 = 0.98 * (n - 1) as f64;
     let lo = pos_98.floor() as usize;
     let hi = pos_98.ceil() as usize;
     let frac = pos_98 - lo as f64;
-    let bg_p98 = bg[lo] * (1.0 - frac) + bg[hi] * frac;
+    let lo_v = if lo == mid {
+        med_hi
+    } else {
+        partial_quantile_upper(&mut bg_s[mid + 1..], lo - (mid + 1))
+    };
+    let hi_v = if hi == lo {
+        lo_v
+    } else if hi == mid {
+        med_hi
+    } else {
+        partial_quantile_upper(&mut bg_s[lo + 1..], hi - (lo + 1))
+    };
+    let bg_p98 = lo_v * (1.0 - frac) + hi_v * frac;
 
     if peak_f <= bg_med + 3.5 * bg_std.max(1e-4) || peak_f <= 1.2 * bg_p98 {
         return None;
     }
-    if !wedge_brightness_ok(v_prof, best_idx) {
+    if !wedge_brightness_ok_from_ann(ann_s, h_rad, best_idx) {
         return None;
     }
 
@@ -1021,85 +1297,68 @@ pub fn extract_camera_view_cone_with_prior(
     minimap_img: ArrayView3<'_, u8>,
     prior_heading: Option<f64>,
 ) -> ConeDetection {
+    let has_live_alpha = has_non_opaque_alpha(minimap_img);
+    extract_camera_view_cone_with_prior_with_alpha(minimap_img, prior_heading, has_live_alpha)
+}
+
+pub(crate) fn extract_camera_view_cone_with_prior_with_alpha(
+    minimap_img: ArrayView3<'_, u8>,
+    prior_heading: Option<f64>,
+    has_live_alpha: bool,
+) -> ConeDetection {
     let (h, w, c) = minimap_img.dim();
     if (c != 3 && c != 4) || h.min(w) < 24 {
         return ConeDetection::default();
     }
 
-    // Tier 1: BGRA alpha-channel fast path
-    if has_non_opaque_alpha(minimap_img) {
-        let alpha = minimap_img.slice(s![.., .., 3]);
-        if let Some((deg, conf)) = extract_cone_bgra_alpha_polar(alpha) {
+    CONE_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let sc = guard.get_or_insert_with(|| Box::new(ConeScratch::default()));
+
+        // Tier 1: BGRA alpha-channel fast path
+        if has_live_alpha && c == 4 {
+            let alpha = minimap_img.slice(s![.., .., 3]);
+            if let Some((deg, conf)) = extract_cone_bgra_alpha_polar(alpha, &mut sc.alpha_ann) {
+                return ConeDetection {
+                    heading_deg: Some(deg),
+                    confidence: conf,
+                    method: ConeMethod::BgraAlpha,
+                };
+            }
+        }
+
+        if !warp_polar_annulus_cone_bgr3_into(minimap_img, &mut sc.ann_bgr) {
+            return ConeDetection::default();
+        }
+        let ConeScratch {
+            ann_bgr, ann_gray, ..
+        } = &mut **sc;
+
+        if let Some((deg, conf)) = extract_cone_bgr_blend_simd(
+            ann_bgr.as_slice(),
+            ann_gray.as_mut_slice(),
+            CONE_ANN_W,
+            prior_heading,
+        ) {
             return ConeDetection {
                 heading_deg: Some(deg),
                 confidence: conf,
-                method: ConeMethod::BgraAlpha,
+                method: ConeMethod::BgrBlend,
             };
         }
-    }
 
-    let bgr = if c == 4 {
-        minimap_img.slice(s![.., .., 0..3])
-    } else {
-        minimap_img
-    };
-    let center = (w as f64 * 0.5, h as f64 * 0.5);
-    let max_rad = (h.min(w) as f64) * 0.5;
-    let Ok(ann) = warp_polar_annulus_u8_hwc(
-        bgr,
-        RAD_BINS,
-        POLAR_BINS,
-        (RAD_R0, RAD_R1),
-        center,
-        max_rad,
-        Interpolation::Linear,
-    ) else {
-        return ConeDetection::default();
-    };
-
-    // Exact V (= max(B, G, R) / 255) and S (= (max - min) / max) row profiles in one pass.
-    let h_rad = ann.dim().1;
-    let mut v_prof = [0.0f32; POLAR_BINS];
-    let mut s_prof = [0.0f32; POLAR_BINS];
-    let inv_v = 1.0 / (255.0 * h_rad as f64);
-    let inv_h = 1.0 / h_rad as f64;
-    for y in 0..POLAR_BINS {
-        let mut sum_v = 0u64;
-        let mut sum_s = 0.0f64;
-        for x in 0..h_rad {
-            let b = ann[[y, x, 0]];
-            let g = ann[[y, x, 1]];
-            let r = ann[[y, x, 2]];
-            let mx = b.max(g).max(r);
-            let mn = b.min(g).min(r);
-            sum_v += mx as u64;
-            if mx > 0 {
-                sum_s += (mx - mn) as f64 / mx as f64;
-            }
+        if let Some((deg, conf)) =
+            extract_cone_hsv_adaptive_polar(ann_bgr.as_slice(), CONE_ANN_W)
+        {
+            return ConeDetection {
+                heading_deg: Some(deg),
+                confidence: conf,
+                method: ConeMethod::HsvAdaptive,
+            };
         }
-        v_prof[y] = (sum_v as f64 * inv_v) as f32;
-        s_prof[y] = (sum_s * inv_h) as f32;
-    }
 
-    if let Some((deg, conf)) =
-        extract_cone_bgr_blend_simd(ann.view(), &v_prof, &s_prof, prior_heading)
-    {
-        return ConeDetection {
-            heading_deg: Some(deg),
-            confidence: conf,
-            method: ConeMethod::BgrBlend,
-        };
-    }
-
-    if let Some((deg, conf)) = extract_cone_hsv_adaptive_polar(ann.view(), &v_prof) {
-        return ConeDetection {
-            heading_deg: Some(deg),
-            confidence: conf,
-            method: ConeMethod::HsvAdaptive,
-        };
-    }
-
-    ConeDetection::default()
+        ConeDetection::default()
+    })
 }
 
 fn frame_view_to_bgr_or_bgra(frame: FrameView<'_>) -> Option<Array3<u8>> {
@@ -1121,6 +1380,9 @@ pub fn extract_camera_view_cone_frame_with_prior(
     frame: FrameView<'_>,
     prior_heading: Option<f64>,
 ) -> ConeDetection {
+    if let Some(view) = frame_view_as_bgr_or_bgra(frame) {
+        return extract_camera_view_cone_with_prior(view, prior_heading);
+    }
     let Some(arr) = frame_view_to_bgr_or_bgra(frame) else {
         return ConeDetection::default();
     };
@@ -1132,8 +1394,9 @@ const ARROW_RAD_FULL: usize = 24;
 const ARROW_RAD_IN: usize = 9;
 const ARROW_RAD_OUT: usize = 24;
 const ARROW_RAD_LEN: usize = ARROW_RAD_OUT - ARROW_RAD_IN;
+const ARROW_RAD_PAD: usize = 16;
 
-type ArrowPolarTemplate = [[f32; ARROW_RAD_LEN]; ARROW_POLAR_BINS];
+type ArrowPolarTemplate = [[f32; ARROW_RAD_PAD]; ARROW_POLAR_BINS];
 
 struct ArrowPolarTemplates {
     genshin_centroid: ArrowPolarTemplate,
@@ -1142,14 +1405,18 @@ struct ArrowPolarTemplates {
     dart_pivot: ArrowPolarTemplate,
 }
 
-fn normalize_arrow_polar(pol: ArrayView2<'_, u8>, roll_rows: usize) -> Option<ArrowPolarTemplate> {
-    let mut out = [[0.0f32; ARROW_RAD_LEN]; ARROW_POLAR_BINS];
+fn normalize_arrow_polar(pol: &[u8], roll_rows: usize) -> Option<ArrowPolarTemplate> {
+    if pol.len() < ARROW_POLAR_BINS * ARROW_RAD_LEN {
+        return None;
+    }
+    let mut out = [[0.0f32; ARROW_RAD_PAD]; ARROW_POLAR_BINS];
     let mut sum = 0.0f64;
     let total = (ARROW_POLAR_BINS * ARROW_RAD_LEN) as f64;
     for (dst_y, dst_row) in out.iter_mut().enumerate() {
         let src_y = (dst_y + roll_rows) % ARROW_POLAR_BINS;
-        for (x, slot) in dst_row.iter_mut().enumerate() {
-            let v = pol[[src_y, x]] as f32 * (1.0f32 / 255.0f32);
+        let src_row = &pol[src_y * ARROW_RAD_LEN..(src_y + 1) * ARROW_RAD_LEN];
+        for (slot, &px) in dst_row[..ARROW_RAD_LEN].iter_mut().zip(src_row.iter()) {
+            let v = px as f32 * (1.0f32 / 255.0f32);
             *slot = v;
             sum += v as f64;
         }
@@ -1157,7 +1424,7 @@ fn normalize_arrow_polar(pol: ArrayView2<'_, u8>, roll_rows: usize) -> Option<Ar
     let mean = (sum / total) as f32;
     let mut norm_sq = 0.0f64;
     for row in &mut out {
-        for v in row.iter_mut() {
+        for v in row[..ARROW_RAD_LEN].iter_mut() {
             *v -= mean;
             norm_sq += (*v as f64) * (*v as f64);
         }
@@ -1168,7 +1435,7 @@ fn normalize_arrow_polar(pol: ArrayView2<'_, u8>, roll_rows: usize) -> Option<Ar
     }
     let inv_norm = (1.0 / norm) as f32;
     for row in &mut out {
-        for v in row.iter_mut() {
+        for v in row[..ARROW_RAD_LEN].iter_mut() {
             *v *= inv_norm;
         }
     }
@@ -1226,7 +1493,8 @@ fn build_arrow_polar_template(
     )
     .expect("arrow polar template warp");
     // Template polygon nose points North (-Y, polar 270 deg = bin 96); roll so nose sits at bin 0.
-    normalize_arrow_polar(pol.view(), (3 * ARROW_POLAR_BINS) / 4).expect("non-empty arrow template")
+    normalize_arrow_polar(pol.as_slice().expect("contiguous arrow pol"), (3 * ARROW_POLAR_BINS) / 4)
+        .expect("non-empty arrow template")
 }
 
 fn arrow_polar_templates() -> &'static ArrowPolarTemplates {
@@ -1253,55 +1521,80 @@ fn arrow_polar_templates() -> &'static ArrowPolarTemplates {
     })
 }
 
-fn nonzero_bbox_padded(arr: ArrayView2<'_, u8>, pad: usize) -> Option<(usize, usize, usize, usize)> {
-    let (h, w) = arr.dim();
-    let arr_contig;
-    let s = if let Some(sl) = arr.as_slice() {
-        sl
-    } else {
-        arr_contig = arr.to_owned();
-        arr_contig.as_slice().unwrap()
-    };
-    let mut min_x = w;
-    let mut max_x = 0usize;
-    let mut min_y = h;
-    let mut max_y = 0usize;
-    for y in 0..h {
-        let row = &s[y * w..(y + 1) * w];
-        for (x, &v) in row.iter().enumerate() {
-            if v != 0 {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
+#[derive(Default)]
+struct ArrowScratch {
+    up2: Vec<u8>,
+    mask: Vec<u8>,
+    cleaned: Vec<u8>,
+}
+
+thread_local! {
+    static ARROW_SCRATCH: RefCell<ArrowScratch> = RefCell::new(ArrowScratch::default());
+}
+
+/// Drops mutable thread-local scratch buffers used by cone & arrow extraction.
+pub(crate) fn release_thread_scratch() {
+    let _ = INNER_SECTOR_LUT.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = None;
         }
-    }
-    if min_x > max_x || min_y > max_y {
-        return None;
-    }
-    Some((
-        min_x.saturating_sub(pad),
-        min_y.saturating_sub(pad),
-        w.min(max_x + 1 + pad),
-        h.min(max_y + 1 + pad),
-    ))
+    });
+    let _ = CONE_SCRATCH.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = None;
+        }
+    });
+    let _ = ARROW_SCRATCH.try_with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            *sc = ArrowScratch::default();
+        }
+    });
+}
+
+fn arrow_bin_sin_cos() -> &'static [(f64, f64); ARROW_POLAR_BINS] {
+    static TBL: OnceLock<[(f64, f64); ARROW_POLAR_BINS]> = OnceLock::new();
+    TBL.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let bin_deg = (i as f64 / ARROW_POLAR_BINS as f64) * 360.0 + 90.0;
+            bin_deg.to_radians().sin_cos()
+        })
+    })
+}
+
+struct IsolatedArrow {
+    bbox: (usize, usize, usize, usize),
+    mcx: f64,
+    mcy: f64,
+    r_obs: f64,
 }
 
 /// Isolates the central player-arrow component(s) while excluding nearby cyan/blue map pins
 /// (waypoints, snowflakes, co-op/quest icons) near the outer edges of the `0.4..0.6` crop.
-fn isolate_arrow_mask(mask2: ArrayView2<'_, u8>) -> Option<(Array2<u8>, f64, f64, f64)> {
-    let (nx0, ny0, nx1, ny1) = nonzero_bbox_padded(mask2, 0)?;
-    let roi = mask2.slice(s![ny0..ny1, nx0..nx1]);
+fn isolate_arrow_mask(
+    mask_s: &[u8],
+    mh: usize,
+    mw: usize,
+    bbox: (usize, usize, usize, usize),
+    cleaned_buf: &mut Vec<u8>,
+) -> Option<IsolatedArrow> {
+    let (nx0, ny0, nx1, ny1) = bbox;
+    if nx0 >= nx1 || ny0 >= ny1 {
+        return None;
+    }
+    let roi = ndarray::ArrayView2::from_shape(
+        ndarray::ShapeBuilder::strides((ny1 - ny0, nx1 - nx0), (mw, 1)),
+        &mask_s[ny0 * mw + nx0..],
+    )
+    .ok()?;
     let cc = connected_components_with_stats_8(roi).ok()?;
     if cc.num_labels <= 1 {
         return None;
     }
-    let (mh, mw) = mask2.dim();
     let cx0 = mw as f64 * 0.5;
     let cy0 = mh as f64 * 0.5;
     let min_dim = mh.min(mw) as f64;
     let max_center_dist = 0.28 * min_dim;
+    let max_center_dist_sq = max_center_dist * max_center_dist;
 
     let ox = nx0 as f64;
     let oy = ny0 as f64;
@@ -1309,8 +1602,9 @@ fn isolate_arrow_mask(mask2: ArrayView2<'_, u8>) -> Option<(Array2<u8>, f64, f64
     let mut best_area = 0i32;
     for lbl in 1..cc.num_labels {
         let area = cc.stats[lbl].area;
-        let dist = ((cc.centroids[lbl][0] + ox) - cx0).hypot((cc.centroids[lbl][1] + oy) - cy0);
-        if dist <= max_center_dist && area > best_area {
+        let dx = (cc.centroids[lbl][0] + ox) - cx0;
+        let dy = (cc.centroids[lbl][1] + oy) - cy0;
+        if dx * dx + dy * dy <= max_center_dist_sq && area > best_area {
             best_area = area;
             best_label = Some(lbl);
         }
@@ -1323,58 +1617,90 @@ fn isolate_arrow_mask(mask2: ArrayView2<'_, u8>) -> Option<(Array2<u8>, f64, f64
     let bcx = cc.centroids[best_lbl][0] + ox;
     let bcy = cc.centroids[best_lbl][1] + oy;
     let min_keep_area = 8.max((0.10 * best_area as f64) as i32);
-    let mut keep = vec![false; cc.num_labels];
+    let r_center_sq = (0.34 * min_dim) * (0.34 * min_dim);
+    let r_best_sq = (0.30 * min_dim) * (0.30 * min_dim);
+    let mut keep_stack = [false; 128];
+    let mut keep_vec;
+    let keep: &mut [bool] = if cc.num_labels <= 128 {
+        &mut keep_stack[..cc.num_labels]
+    } else {
+        keep_vec = vec![false; cc.num_labels];
+        &mut keep_vec
+    };
     for (lbl, slot) in keep.iter_mut().enumerate().skip(1) {
         let area = cc.stats[lbl].area;
         let lx = cc.centroids[lbl][0] + ox;
         let ly = cc.centroids[lbl][1] + oy;
-        let d_center = (lx - cx0).hypot(ly - cy0);
-        let d_best = (lx - bcx).hypot(ly - bcy);
+        let dc_x = lx - cx0;
+        let dc_y = ly - cy0;
+        let db_x = lx - bcx;
+        let db_y = ly - bcy;
         if lbl == best_lbl
-            || (d_center <= 0.34 * min_dim && d_best <= 0.30 * min_dim && area >= min_keep_area)
+            || (dc_x * dc_x + dc_y * dc_y <= r_center_sq
+                && db_x * db_x + db_y * db_y <= r_best_sq
+                && area >= min_keep_area)
         {
             *slot = true;
         }
     }
 
-    let mut cleaned = Array2::<u8>::zeros((mh, mw));
+    let total_px = mh * mw;
+    cleaned_buf.clear();
+    cleaned_buf.resize(total_px, 0);
     let rw = nx1 - nx0;
     let lbls = cc.labels.as_slice().expect("contiguous labels");
-    let cleaned_s = cleaned.as_slice_mut().expect("contiguous cleaned");
     let mut sx = 0.0f64;
     let mut sy = 0.0f64;
     let mut cnt = 0usize;
+    let mut c_min_x = mw;
+    let mut c_max_x = 0usize;
+    let mut c_min_y = mh;
+    let mut c_max_y = 0usize;
     for ry in 0..(ny1 - ny0) {
         let gy = ny0 + ry;
-        let dst_row = &mut cleaned_s[gy * mw + nx0..gy * mw + nx1];
+        let dst_row = &mut cleaned_buf[gy * mw + nx0..gy * mw + nx1];
         let src_row = &lbls[ry * rw..(ry + 1) * rw];
         for (rx, (dst, &lbl)) in dst_row.iter_mut().zip(src_row.iter()).enumerate() {
             if lbl > 0 && keep[lbl as usize] {
                 *dst = 255;
-                sx += (nx0 + rx) as f64;
+                let gx = nx0 + rx;
+                sx += gx as f64;
                 sy += gy as f64;
                 cnt += 1;
+                c_min_x = c_min_x.min(gx);
+                c_max_x = c_max_x.max(gx);
+                c_min_y = c_min_y.min(gy);
+                c_max_y = c_max_y.max(gy);
             }
         }
     }
     if cnt < 16 {
         return None;
     }
+    let clean_bbox = (c_min_x, c_min_y, c_max_x + 1, c_max_y + 1);
     let mcx = sx / cnt as f64;
     let mcy = sy / cnt as f64;
-    let mut r_obs = 0.0f64;
-    for gy in ny0..ny1 {
-        let row = &cleaned_s[gy * mw + nx0..gy * mw + nx1];
+    let mut r_obs_sq = 0.0f64;
+    for gy in c_min_y..=c_max_y {
+        let row = &cleaned_buf[gy * mw + c_min_x..=gy * mw + c_max_x];
+        let dy = gy as f64 - mcy;
+        let dy_sq = dy * dy;
         for (rx, &v) in row.iter().enumerate() {
             if v != 0 {
-                let d = ((nx0 + rx) as f64 - mcx).hypot(gy as f64 - mcy);
-                if d > r_obs {
-                    r_obs = d;
+                let dx = (c_min_x + rx) as f64 - mcx;
+                let d2 = dx * dx + dy_sq;
+                if d2 > r_obs_sq {
+                    r_obs_sq = d2;
                 }
             }
         }
     }
-    Some((cleaned, mcx, mcy, r_obs))
+    Some(IsolatedArrow {
+        bbox: clean_bbox,
+        mcx,
+        mcy,
+        r_obs: r_obs_sq.sqrt(),
+    })
 }
 
 #[inline]
@@ -1400,19 +1726,23 @@ fn hist_quantile_u8(hist: &[u32; 256], n: usize, q: f64) -> u8 {
 /// tail jewel sitting at `180°` opposite the nose on real captured arrows. Cleanly returns `None`
 /// on flat or symmetric synthetic arrows (`G_p95 - G_p50 < 12` or `jdist < 0.18 * r_use`).
 fn extract_tail_jewel_prior(
-    up2: ArrayView3<'_, u8>,
-    clean2: ArrayView2<'_, u8>,
+    up2_s: &[u8],
+    clean_s: &[u8],
+    uw: usize,
+    clean_bbox: (usize, usize, usize, usize),
     mcx: f64,
     mcy: f64,
     r_use: f64,
 ) -> Option<(f64, f64)> {
-    let (uh, uw) = clean2.dim();
+    let (bx0, by0, bx1, by1) = clean_bbox;
     let mut hist = [0u32; 256];
     let mut n = 0usize;
-    for y in 0..uh {
-        for x in 0..uw {
-            if clean2[[y, x]] != 0 {
-                hist[up2[[y, x, 1]] as usize] += 1;
+    for y in by0..by1 {
+        let c_row = &clean_s[y * uw + bx0..y * uw + bx1];
+        let u_row = &up2_s[(y * uw + bx0) * 3..(y * uw + bx1) * 3];
+        for (&cv, px) in c_row.iter().zip(u_row.as_chunks::<3>().0) {
+            if cv != 0 {
+                hist[px[1] as usize] += 1;
                 n += 1;
             }
         }
@@ -1430,18 +1760,23 @@ fn extract_tail_jewel_prior(
 
     let g_thresh = g_p50.saturating_add(12).max(g_p90);
     let r_min = 0.14 * r_use;
+    let r_min_sq = r_min * r_min;
     let mut sum_dx = 0.0f64;
     let mut sum_dy = 0.0f64;
     let mut sum_ux = 0.0f64;
     let mut sum_uy = 0.0f64;
     let mut jcnt = 0usize;
-    for y in 0..uh {
-        for x in 0..uw {
-            if clean2[[y, x]] != 0 && up2[[y, x, 1]] >= g_thresh {
-                let dx = x as f64 - mcx;
-                let dy = y as f64 - mcy;
-                let dist = dx.hypot(dy);
-                if dist >= r_min {
+    for y in by0..by1 {
+        let dy = y as f64 - mcy;
+        let dy_sq = dy * dy;
+        let c_row = &clean_s[y * uw + bx0..y * uw + bx1];
+        let u_row = &up2_s[(y * uw + bx0) * 3..(y * uw + bx1) * 3];
+        for (rx, (&cv, px)) in c_row.iter().zip(u_row.as_chunks::<3>().0).enumerate() {
+            if cv != 0 && px[1] >= g_thresh {
+                let dx = (bx0 + rx) as f64 - mcx;
+                let d2 = dx * dx + dy_sq;
+                if d2 >= r_min_sq {
+                    let dist = d2.sqrt();
                     sum_dx += dx;
                     sum_dy += dy;
                     sum_ux += dx / dist;
@@ -1479,14 +1814,19 @@ fn score_arrow_polar_template(
     obs: &ArrowPolarTemplate,
     tmpl: &ArrowPolarTemplate,
     conf_scale: f64,
-    jewel_prior: Option<(f64, f64)>,
+    jewel_bonus: Option<&[f64; ARROW_POLAR_BINS]>,
 ) -> Option<(f64, f64, f64)> {
     let mut corr = [0.0f32; ARROW_POLAR_BINS];
     for (shift, slot) in corr.iter_mut().enumerate() {
         let mut acc = 0.0f32;
-        for (t, t_row) in tmpl.iter().enumerate() {
-            let o_row = &obs[(t + shift) & (ARROW_POLAR_BINS - 1)];
-            for r in 0..ARROW_RAD_LEN {
+        let split = ARROW_POLAR_BINS - shift;
+        for (t_row, o_row) in tmpl[..split].iter().zip(obs[shift..].iter()) {
+            for r in 0..ARROW_RAD_PAD {
+                acc += o_row[r] * t_row[r];
+            }
+        }
+        for (t_row, o_row) in tmpl[split..].iter().zip(obs[..shift].iter()) {
+            for r in 0..ARROW_RAD_PAD {
                 acc += o_row[r] * t_row[r];
             }
         }
@@ -1494,14 +1834,15 @@ fn score_arrow_polar_template(
     }
 
     let mut scored = [0.0f64; ARROW_POLAR_BINS];
-    for (i, (&c, slot)) in corr.iter().zip(scored.iter_mut()).enumerate() {
-        let bonus = if let Some((j_deg, j_str)) = jewel_prior {
-            let bin_deg = (i as f64 / ARROW_POLAR_BINS as f64) * 360.0 + 90.0;
-            0.30 * j_str * shortest_angle_delta(j_deg, bin_deg).to_radians().cos()
-        } else {
-            0.0
-        };
-        *slot = c as f64 + bonus;
+    if let Some(jb) = jewel_bonus {
+        for (i, ((&c, &b), slot)) in corr.iter().zip(jb.iter()).zip(scored.iter_mut()).enumerate() {
+            let _ = i;
+            *slot = c as f64 + b;
+        }
+    } else {
+        for (&c, slot) in corr.iter().zip(scored.iter_mut()) {
+            *slot = c as f64;
+        }
     }
 
     let mut best_scored_idx = 0usize;
@@ -1526,7 +1867,7 @@ fn score_arrow_polar_template(
     }
 
     let pk_f = corr[best_idx] as f64;
-    let min_raw_corr = if jewel_prior.is_some() { 0.42 } else { 0.45 };
+    let min_raw_corr = if jewel_bonus.is_some() { 0.42 } else { 0.45 };
     if pk_f < min_raw_corr {
         return None;
     }
@@ -1562,21 +1903,37 @@ fn score_arrow_polar_template(
     Some((quality, deg, conf))
 }
 
+struct ArrowMaskInput<'a> {
+    up2_s: &'a [u8],
+    mask_s: &'a [u8],
+    mh: usize,
+    mw: usize,
+    nz_raw: usize,
+    bbox: (usize, usize, usize, usize),
+}
+
 fn solve_arrow_from_mask(
-    up2: ArrayView3<'_, u8>,
-    mask2: ArrayView2<'_, u8>,
+    input: ArrowMaskInput<'_>,
     conf_scale: f64,
+    cleaned_buf: &mut Vec<u8>,
 ) -> Option<(f64, f64)> {
-    let nz_raw = if let Some(s) = mask2.as_slice() {
-        s.iter().filter(|&&v| v != 0).count()
-    } else {
-        mask2.iter().filter(|&&v| v != 0).count()
-    };
+    let ArrowMaskInput {
+        up2_s,
+        mask_s,
+        mh,
+        mw,
+        nz_raw,
+        bbox,
+    } = input;
     if nz_raw < 16 {
         return None;
     }
-    let (clean2, mcx, mcy, r_obs) = isolate_arrow_mask(mask2)?;
-    let (mh, mw) = clean2.dim();
+    let IsolatedArrow {
+        bbox: clean_bbox,
+        mcx,
+        mcy,
+        r_obs,
+    } = isolate_arrow_mask(mask_s, mh, mw, bbox, cleaned_buf)?;
     let min_dim = mh.min(mw) as f64;
     let r_exp = 0.305 * min_dim;
     let r_use = r_obs.clamp(0.85 * r_exp, 1.15 * r_exp);
@@ -1585,23 +1942,41 @@ fn solve_arrow_from_mask(
         return None;
     }
 
-    let jewel_prior = extract_tail_jewel_prior(up2, clean2.view(), mcx, mcy, r_use);
+    let jewel_prior = extract_tail_jewel_prior(up2_s, cleaned_buf, mw, clean_bbox, mcx, mcy, r_use);
+    let jewel_bonus: Option<[f64; ARROW_POLAR_BINS]> = jewel_prior.map(|(j_deg, j_str)| {
+        let (sin_j, cos_j) = j_deg.to_radians().sin_cos();
+        let scale = 0.30 * j_str;
+        let tbl = arrow_bin_sin_cos();
+        std::array::from_fn(|i| {
+            let (sin_b, cos_b) = tbl[i];
+            scale * (cos_j * cos_b + sin_j * sin_b)
+        })
+    });
+    let jb_ref = jewel_bonus.as_ref();
+
+    let clean_view = ArrayView2::from_shape((mh, mw), cleaned_buf.as_slice()).ok()?;
     let tmpls = arrow_polar_templates();
     let mut best: Option<(f64, f64, f64)> = None;
+    let mut pol_buf = [0u8; ARROW_POLAR_BINS * ARROW_RAD_LEN];
 
     // 1. Centroid-centered outer-ring polar correlation (translation invariant).
-    if let Ok(pol_c) = warp_polar_annulus_u8(
-        clean2.view(),
-        ARROW_RAD_FULL,
-        ARROW_POLAR_BINS,
-        (ARROW_RAD_IN, ARROW_RAD_OUT),
-        (mcx, mcy),
-        max_rad,
-        Interpolation::Linear,
-    ) && let Some(obs_c) = normalize_arrow_polar(pol_c.view(), 0)
+    if warp_polar_annulus_u8_into(
+        clean_view,
+        PolarAnnulusSpec {
+            dst_w: ARROW_RAD_FULL,
+            dst_h: ARROW_POLAR_BINS,
+            rad_range: (ARROW_RAD_IN, ARROW_RAD_OUT),
+            center: (mcx, mcy),
+            max_radius: max_rad,
+            interp: Interpolation::Linear,
+        },
+        &mut pol_buf,
+    )
+    .is_ok()
+        && let Some(obs_c) = normalize_arrow_polar(&pol_buf, 0)
     {
         for tmpl in [&tmpls.genshin_centroid, &tmpls.dart_centroid] {
-            if let Some(cand) = score_arrow_polar_template(&obs_c, tmpl, conf_scale, jewel_prior)
+            if let Some(cand) = score_arrow_polar_template(&obs_c, tmpl, conf_scale, jb_ref)
                 && best.is_none_or(|b| cand.0 > b.0)
             {
                 best = Some(cand);
@@ -1609,21 +1984,25 @@ fn solve_arrow_from_mask(
         }
     }
 
-    // 2. Pivot-centered outer-ring polar correlation (recovers exact angle even if a map pin
-    //    heavily occludes the nose and shifts the visible mask's centroid backwards).
+    // 2. Pivot-centered outer-ring polar correlation.
     let (cx0, cy0) = (mw as f64 * 0.5, mh as f64 * 0.5);
-    if let Ok(pol_p) = warp_polar_annulus_u8(
-        clean2.view(),
-        ARROW_RAD_FULL,
-        ARROW_POLAR_BINS,
-        (ARROW_RAD_IN, ARROW_RAD_OUT),
-        (cx0, cy0),
-        max_rad,
-        Interpolation::Linear,
-    ) && let Some(obs_p) = normalize_arrow_polar(pol_p.view(), 0)
+    if warp_polar_annulus_u8_into(
+        clean_view,
+        PolarAnnulusSpec {
+            dst_w: ARROW_RAD_FULL,
+            dst_h: ARROW_POLAR_BINS,
+            rad_range: (ARROW_RAD_IN, ARROW_RAD_OUT),
+            center: (cx0, cy0),
+            max_radius: max_rad,
+            interp: Interpolation::Linear,
+        },
+        &mut pol_buf,
+    )
+    .is_ok()
+        && let Some(obs_p) = normalize_arrow_polar(&pol_buf, 0)
     {
         for tmpl in [&tmpls.genshin_pivot, &tmpls.dart_pivot] {
-            if let Some(cand) = score_arrow_polar_template(&obs_p, tmpl, conf_scale, jewel_prior)
+            if let Some(cand) = score_arrow_polar_template(&obs_p, tmpl, conf_scale, jb_ref)
                 && best.is_none_or(|b| cand.0 > b.0)
             {
                 best = Some(cand);
@@ -1654,112 +2033,220 @@ pub fn extract_player_arrow_360(minimap_bgr: ArrayView3<'_, u8>) -> ArrowDetecti
     if y1 <= y0 || x1 <= x0 || y1 > h || x1 > w {
         return ArrowDetection::default();
     }
-    let crop = minimap_bgr.slice(s![y0..y1, x0..x1, 0..3]);
+    let crop = minimap_bgr.slice(s![y0..y1, x0..x1, ..]);
     let (ch, cw, _) = crop.dim();
     if ch.min(cw) < 4 {
         return ArrowDetection::default();
     }
-    let Ok(up2) = resize_u8_hwc(crop, cw * 2, ch * 2, Interpolation::Linear) else {
-        return ArrowDetection::default();
-    };
-    let (uh, uw, _) = up2.dim();
-    let up2_s = up2.as_slice().expect("contiguous up2");
-    let total_px = uh * uw;
 
-    // Tier 1: clean electric-cyan player-arrow mask (B >= 205, G >= 175, R <= 45).
-    // Excludes teleport waypoints (G ~ 134..170) and water/bloom halos so adjacent map icons
-    // cannot bridge into the arrow silhouette while preserving FSR2-dimmed [222, 198, 30] arrows.
-    let mut mask_clean = Array2::<u8>::zeros((uh, uw));
-    let clean_s = mask_clean.as_slice_mut().expect("contiguous mask_clean");
-    let mut clean_nz = 0usize;
-    for (dst, px) in clean_s.iter_mut().zip(up2_s.as_chunks::<3>().0) {
-        let b = px[0] as i16;
-        let g = px[1] as i16;
-        let r = px[2] as i16;
-        if b >= 205 && g >= 175 && r <= 45 && (b - r) >= 165 && (g - r) >= 135 {
-            *dst = 255;
-            clean_nz += 1;
-        }
-    }
+    ARROW_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let ArrowScratch { up2, mask, cleaned } = &mut *sc;
+        let Some((uh, uw)) = resize_u8_hwc_2x_linear_bgr3_into(crop, up2) else {
+            return ArrowDetection::default();
+        };
+        let total_px = uh * uw;
+        mask.resize(total_px, 0);
 
-    // If clean cyan floods >35% of the crop (e.g. cyan-on-cyan background where only R <= 25
-    // isolates the arrow), fall back to the strict rim threshold.
-    let mut clean_flooded = false;
-    let mut primary_res = if clean_nz * 100 > total_px * 35 {
-        clean_flooded = true;
-        let mut mask_strict = Array2::<u8>::zeros((uh, uw));
-        let strict_s = mask_strict.as_slice_mut().expect("contiguous mask_strict");
-        for (dst, px) in strict_s.iter_mut().zip(up2_s.as_chunks::<3>().0) {
-            if px[0] > 240 && px[1] > 212 && px[2] <= 25 {
-                *dst = 255;
+        // Tier 1: clean electric-cyan player-arrow mask (B >= 205, G >= 175, R <= 45).
+        let mut clean_nz = 0usize;
+        let mut c_min_x = uw;
+        let mut c_max_x = 0usize;
+        let mut c_min_y = uh;
+        let mut c_max_y = 0usize;
+        for y in 0..uh {
+            let m_row = &mut mask[y * uw..(y + 1) * uw];
+            let u_row = &up2[y * uw * 3..(y + 1) * uw * 3];
+            for (x, (dst, px)) in m_row.iter_mut().zip(u_row.as_chunks::<3>().0).enumerate() {
+                let b = px[0] as i16;
+                let g = px[1] as i16;
+                let r = px[2] as i16;
+                if b >= 205 && g >= 175 && r <= 45 && (b - r) >= 165 && (g - r) >= 135 {
+                    *dst = 255;
+                    clean_nz += 1;
+                    c_min_x = c_min_x.min(x);
+                    c_max_x = c_max_x.max(x);
+                    c_min_y = c_min_y.min(y);
+                    c_max_y = c_max_y.max(y);
+                } else {
+                    *dst = 0;
+                }
             }
         }
-        solve_arrow_from_mask(up2.view(), mask_strict.view(), 1.0)
-    } else if clean_nz >= 48 {
-        solve_arrow_from_mask(up2.view(), mask_clean.view(), 1.0)
-    } else {
-        None
-    };
 
-    // Tier 2: broad electric-cyan fallback (only when Tier 1 did not succeed or flood).
-    if primary_res.is_none() && !clean_flooded {
-        let mut mask_broad = Array2::<u8>::zeros((uh, uw));
-        let broad_s = mask_broad.as_slice_mut().expect("contiguous mask_broad");
-        let mut broad_nz = 0usize;
-        for (dst, px) in broad_s.iter_mut().zip(up2_s.as_chunks::<3>().0) {
-            let b = px[0] as i16;
-            let g = px[1] as i16;
-            let r = px[2] as i16;
-            if b >= 175 && g >= 125 && r <= 65 && (b - r) >= 130 && (g - r) >= 80 {
-                *dst = 255;
-                broad_nz += 1;
+        let mut clean_flooded = false;
+        let mut primary_res = if clean_nz * 100 > total_px * 35 {
+            clean_flooded = true;
+            let mut strict_nz = 0usize;
+            let mut s_min_x = uw;
+            let mut s_max_x = 0usize;
+            let mut s_min_y = uh;
+            let mut s_max_y = 0usize;
+            for y in 0..uh {
+                let m_row = &mut mask[y * uw..(y + 1) * uw];
+                let u_row = &up2[y * uw * 3..(y + 1) * uw * 3];
+                for (x, (dst, px)) in m_row.iter_mut().zip(u_row.as_chunks::<3>().0).enumerate() {
+                    if px[0] > 240 && px[1] > 212 && px[2] <= 25 {
+                        *dst = 255;
+                        strict_nz += 1;
+                        s_min_x = s_min_x.min(x);
+                        s_max_x = s_max_x.max(x);
+                        s_min_y = s_min_y.min(y);
+                        s_max_y = s_max_y.max(y);
+                    } else {
+                        *dst = 0;
+                    }
+                }
+            }
+            if strict_nz >= 16 {
+                solve_arrow_from_mask(
+                    ArrowMaskInput {
+                        up2_s: up2,
+                        mask_s: mask,
+                        mh: uh,
+                        mw: uw,
+                        nz_raw: strict_nz,
+                        bbox: (s_min_x, s_min_y, s_max_x + 1, s_max_y + 1),
+                    },
+                    1.0,
+                    cleaned,
+                )
+            } else {
+                None
+            }
+        } else if clean_nz >= 48 {
+            solve_arrow_from_mask(
+                ArrowMaskInput {
+                    up2_s: up2,
+                    mask_s: mask,
+                    mh: uh,
+                    mw: uw,
+                    nz_raw: clean_nz,
+                    bbox: (c_min_x, c_min_y, c_max_x + 1, c_max_y + 1),
+                },
+                1.0,
+                cleaned,
+            )
+        } else {
+            None
+        };
+
+        // Tier 2: broad electric-cyan fallback (only when Tier 1 did not succeed or flood).
+        if primary_res.is_none() && !clean_flooded {
+            let mut broad_nz = 0usize;
+            let mut b_min_x = uw;
+            let mut b_max_x = 0usize;
+            let mut b_min_y = uh;
+            let mut b_max_y = 0usize;
+            for y in 0..uh {
+                let m_row = &mut mask[y * uw..(y + 1) * uw];
+                let u_row = &up2[y * uw * 3..(y + 1) * uw * 3];
+                for (x, (dst, px)) in m_row.iter_mut().zip(u_row.as_chunks::<3>().0).enumerate() {
+                    let b = px[0] as i16;
+                    let g = px[1] as i16;
+                    let r = px[2] as i16;
+                    if b >= 175 && g >= 125 && r <= 65 && (b - r) >= 130 && (g - r) >= 80 {
+                        *dst = 255;
+                        broad_nz += 1;
+                        b_min_x = b_min_x.min(x);
+                        b_max_x = b_max_x.max(x);
+                        b_min_y = b_min_y.min(y);
+                        b_max_y = b_max_y.max(y);
+                    } else {
+                        *dst = 0;
+                    }
+                }
+            }
+            if broad_nz >= 24 && broad_nz * 100 <= total_px * 35 {
+                primary_res = solve_arrow_from_mask(
+                    ArrowMaskInput {
+                        up2_s: up2,
+                        mask_s: mask,
+                        mh: uh,
+                        mw: uw,
+                        nz_raw: broad_nz,
+                        bbox: (b_min_x, b_min_y, b_max_x + 1, b_max_y + 1),
+                    },
+                    0.96,
+                    cleaned,
+                );
             }
         }
-        if broad_nz >= 24 && broad_nz * 100 <= total_px * 35 {
-            primary_res = solve_arrow_from_mask(up2.view(), mask_broad.view(), 0.96);
+
+        if let Some((deg, conf)) = primary_res
+            && conf >= 0.60
+        {
+            return ArrowDetection {
+                heading_deg: Some(deg),
+                confidence: conf,
+            };
         }
-    }
 
-    if let Some((deg, conf)) = primary_res
-        && conf >= 0.60
-    {
-        return ArrowDetection {
-            heading_deg: Some(deg),
-            confidence: conf,
+        // Tier 3: Fused exact cyan HSV filter directly from up2 BGR into mask (zero HSV alloc).
+        let mut hsv_nz = 0usize;
+        let mut h_min_x = uw;
+        let mut h_max_x = 0usize;
+        let mut h_min_y = uh;
+        let mut h_max_y = 0usize;
+        for y in 0..uh {
+            let m_row = &mut mask[y * uw..(y + 1) * uw];
+            let u_row = &up2[y * uw * 3..(y + 1) * uw * 3];
+            for (x, (dst, px)) in m_row.iter_mut().zip(u_row.as_chunks::<3>().0).enumerate() {
+                let hsv = bgr_px_to_hsv(px[0], px[1], px[2]);
+                if hsv[0] >= CYAN_HSV_LOWER[0]
+                    && hsv[0] <= CYAN_HSV_UPPER[0]
+                    && hsv[1] >= CYAN_HSV_LOWER[1]
+                    && hsv[2] >= CYAN_HSV_LOWER[2]
+                {
+                    *dst = 255;
+                    hsv_nz += 1;
+                    h_min_x = h_min_x.min(x);
+                    h_max_x = h_max_x.max(x);
+                    h_min_y = h_min_y.min(y);
+                    h_max_y = h_max_y.max(y);
+                } else {
+                    *dst = 0;
+                }
+            }
+        }
+        let res_hsv = if hsv_nz >= 16 {
+            solve_arrow_from_mask(
+                ArrowMaskInput {
+                    up2_s: up2,
+                    mask_s: mask,
+                    mh: uh,
+                    mw: uw,
+                    nz_raw: hsv_nz,
+                    bbox: (h_min_x, h_min_y, h_max_x + 1, h_max_y + 1),
+                },
+                0.94,
+                cleaned,
+            )
+        } else {
+            None
         };
-    }
-
-    let Ok(hsv) = bgr_to_hsv(up2.view()) else {
-        return primary_res.map_or_else(ArrowDetection::default, |(d, c)| ArrowDetection {
-            heading_deg: Some(d),
-            confidence: c,
-        });
-    };
-    let Ok(mask_hsv) = in_range(hsv.view(), CYAN_HSV_LOWER, CYAN_HSV_UPPER) else {
-        return primary_res.map_or_else(ArrowDetection::default, |(d, c)| ArrowDetection {
-            heading_deg: Some(d),
-            confidence: c,
-        });
-    };
-    let res_hsv = solve_arrow_from_mask(up2.view(), mask_hsv.view(), 0.94);
-    if let Some((hd, hc)) = res_hsv
-        && primary_res.is_none_or(|(_, bc)| hc > bc)
-    {
-        return ArrowDetection {
-            heading_deg: Some(hd),
-            confidence: hc,
-        };
-    }
-    if let Some((bd, bc)) = primary_res {
-        return ArrowDetection {
-            heading_deg: Some(bd),
-            confidence: bc,
-        };
-    }
-    ArrowDetection::default()
+        if let Some((hd, hc)) = res_hsv
+            && primary_res.is_none_or(|(_, bc)| hc > bc)
+        {
+            return ArrowDetection {
+                heading_deg: Some(hd),
+                confidence: hc,
+            };
+        }
+        if let Some((bd, bc)) = primary_res {
+            return ArrowDetection {
+                heading_deg: Some(bd),
+                confidence: bc,
+            };
+        }
+        ArrowDetection::default()
+    })
 }
 
 pub fn extract_player_arrow_360_frame(frame: FrameView<'_>) -> ArrowDetection {
+    if let Some(view) = frame_view_as_bgr_or_bgra(frame) {
+        return extract_player_arrow_360(view);
+    }
     let Some(arr) = frame_view_to_bgr_or_bgra(frame) else {
         return ArrowDetection::default();
     };

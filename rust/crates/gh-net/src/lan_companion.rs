@@ -7,7 +7,7 @@ use crate::pin_guide::{HoYoLABLabelCatalog, MarkerUiAsset, PinGuideFetcher, PinI
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN,
     REFERRER_POLICY, UPGRADE, X_CONTENT_TYPE_OPTIONS,
@@ -35,7 +35,7 @@ use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -941,7 +941,7 @@ pub struct LanMapAssets {
 type ClientMsgCallback = Arc<dyn Fn(Value) + Send + Sync>;
 
 struct WsClientHandle {
-    tx: mpsc::Sender<Arc<String>>,
+    tx: mpsc::Sender<Utf8Bytes>,
     queued_bytes: Arc<AtomicUsize>,
     close_notify: Arc<Notify>,
     closed: Arc<AtomicBool>,
@@ -960,6 +960,7 @@ struct AuthCreds {
 }
 
 struct ServerLifecycle {
+    host_runtime: Option<tokio::runtime::Handle>,
     runtime_handle: Option<tokio::runtime::Handle>,
     shutdown_tx: Option<watch::Sender<bool>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
@@ -979,6 +980,7 @@ struct LanInner {
     cred_epoch: AtomicU64,
     pin_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
     clients: Mutex<HashMap<u64, WsClientHandle>>,
+    connected_clients: AtomicUsize,
     next_client_id: AtomicU64,
     coalescer: Mutex<CoalescerState>,
     on_client_message: RwLock<Option<ClientMsgCallback>>,
@@ -989,13 +991,38 @@ struct LanInner {
     tile_base_override: RwLock<Option<String>>,
     #[cfg(test)]
     header_timeout_override: RwLock<Option<Duration>>,
-    http_client: reqwest::Client,
+    http_client: OnceLock<reqwest::Client>,
     icon_fetch_sem: Arc<Semaphore>,
     ws_cb_sem: Arc<Semaphore>,
-    pins_snapshot: RwLock<Option<Arc<String>>>,
+    pins_snapshot: RwLock<Option<Utf8Bytes>>,
     pins_rev: AtomicU64,
     pins_rev_tx: watch::Sender<u64>,
-    route_snapshot: RwLock<Option<Arc<String>>>,
+    route_snapshot: RwLock<Option<Utf8Bytes>>,
+}
+
+impl LanInner {
+    fn http_client(&self) -> &reqwest::Client {
+        self.http_client.get_or_init(|| {
+            let allow_loopback = cfg!(test);
+            let tile_redirect = redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 3 {
+                    return attempt.error("too many redirects");
+                }
+                if is_trusted_hoyolab_url(attempt.url().as_str(), allow_loopback) {
+                    attempt.follow()
+                } else {
+                    attempt.error("redirect target blocked by trusted HoYoLAB URL policy")
+                }
+            });
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(8))
+                .user_agent(DEFAULT_USER_AGENT)
+                .redirect(tile_redirect)
+                .build()
+                .expect("lan companion http client build failed")
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1021,24 +1048,6 @@ impl LanCompanionServer {
             .checked_sub(Duration::from_secs(10))
             .unwrap_or_else(Instant::now);
         let (pins_rev_tx, _pins_rx) = watch::channel(0u64);
-        let allow_loopback = cfg!(test);
-        let tile_redirect = redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.error("too many redirects");
-            }
-            if is_trusted_hoyolab_url(attempt.url().as_str(), allow_loopback) {
-                attempt.follow()
-            } else {
-                attempt.error("redirect target blocked by trusted HoYoLAB URL policy")
-            }
-        });
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(8))
-            .user_agent(DEFAULT_USER_AGENT)
-            .redirect(tile_redirect)
-            .build()
-            .expect("lan companion http client build failed");
 
         Self {
             inner: Arc::new(LanInner {
@@ -1055,6 +1064,7 @@ impl LanCompanionServer {
                 cred_epoch: AtomicU64::new(0),
                 pin_failures: Mutex::new(HashMap::new()),
                 clients: Mutex::new(HashMap::new()),
+                connected_clients: AtomicUsize::new(0),
                 next_client_id: AtomicU64::new(1),
                 coalescer: Mutex::new(CoalescerState {
                     latest_state: None,
@@ -1064,6 +1074,7 @@ impl LanCompanionServer {
                 }),
                 on_client_message: RwLock::new(None),
                 lifecycle: Mutex::new(ServerLifecycle {
+                    host_runtime: None,
                     runtime_handle: None,
                     shutdown_tx: None,
                     server_task: None,
@@ -1075,7 +1086,7 @@ impl LanCompanionServer {
                 tile_base_override: RwLock::new(None),
                 #[cfg(test)]
                 header_timeout_override: RwLock::new(None),
-                http_client,
+                http_client: OnceLock::new(),
                 icon_fetch_sem: Arc::new(Semaphore::new(8)),
                 ws_cb_sem: Arc::new(Semaphore::new(8)),
                 pins_snapshot: RwLock::new(None),
@@ -1121,12 +1132,12 @@ impl LanCompanionServer {
         obj.insert("type".to_owned(), Value::String("PINS_SNAPSHOT".to_owned()));
         obj.insert("rev".to_owned(), json!(rev));
         if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
-            let arc_str = Arc::new(encoded);
+            let utf8 = Utf8Bytes::from(encoded);
             *self
                 .inner
                 .pins_snapshot
                 .write()
-                .expect("pins_snapshot lock poisoned") = Some(arc_str);
+                .expect("pins_snapshot lock poisoned") = Some(utf8);
             // Notify subscribers via watch channel instead of pushing large snapshots through
             // the 256 KiB per-client mpsc queue (which would evict healthy clients).
             let _ = self.inner.pins_rev_tx.send(rev);
@@ -1135,7 +1146,7 @@ impl LanCompanionServer {
     }
 
     /// Returns the most recently cached `/lan_pins` JSON snapshot string (if any) without copying.
-    pub fn latest_pins_snapshot_json(&self) -> Option<Arc<String>> {
+    pub fn latest_pins_snapshot_json(&self) -> Option<Utf8Bytes> {
         self.inner
             .pins_snapshot
             .read()
@@ -1150,14 +1161,14 @@ impl LanCompanionServer {
         };
         obj.insert("type".to_owned(), Value::String("ROUTE_UPDATED".to_owned()));
         if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
-            let arc_str = Arc::new(encoded);
+            let utf8 = Utf8Bytes::from(encoded);
             *self
                 .inner
                 .route_snapshot
                 .write()
-                .expect("route_snapshot lock poisoned") = Some(Arc::clone(&arc_str));
+                .expect("route_snapshot lock poisoned") = Some(utf8.clone());
             if self.is_running() {
-                flush_encoded_to_clients(&self.inner, arc_str);
+                flush_encoded_to_clients(&self.inner, utf8);
             }
         }
     }
@@ -1204,12 +1215,24 @@ impl LanCompanionServer {
             .clone()
     }
 
+    pub fn connected_client_count(&self) -> usize {
+        self.inner.connected_clients.load(Ordering::Acquire)
+    }
+
     pub fn client_count(&self) -> usize {
         self.inner
             .clients
             .lock()
             .expect("clients lock poisoned")
             .len()
+    }
+
+    pub fn set_host_runtime(&self, handle: tokio::runtime::Handle) {
+        self.inner
+            .lifecycle
+            .lock()
+            .expect("lifecycle lock poisoned")
+            .host_runtime = Some(handle);
     }
 
     pub fn set_on_client_message(&self, cb: Option<ClientMsgCallback>) {
@@ -1224,7 +1247,9 @@ impl LanCompanionServer {
         self.inner.cred_epoch.fetch_add(1, Ordering::AcqRel);
         let handles: Vec<WsClientHandle> = {
             let mut clients = self.inner.clients.lock().expect("clients lock poisoned");
-            clients.drain().map(|(_, h)| h).collect()
+            let drained: Vec<WsClientHandle> = clients.drain().map(|(_, h)| h).collect();
+            self.inner.connected_clients.store(0, Ordering::Release);
+            drained
         };
         for h in handles {
             h.closed.store(true, Ordering::Release);
@@ -1406,10 +1431,37 @@ impl LanCompanionServer {
         }
     }
 
-    /// Synchronous opt-in starter that runs an isolated Tokio runtime on a background thread.
+    /// Synchronous opt-in starter that reuses `host_runtime` when configured, or falls back to
+    /// an isolated Tokio runtime on a background thread for standalone callers/tests.
     pub fn start_in_background(&self) -> CoreResult<LanConnectionInfo> {
         if self.is_running() {
             return Ok(self.get_connection_info());
+        }
+
+        let host_rt = {
+            self.inner
+                .lifecycle
+                .lock()
+                .expect("lifecycle lock poisoned")
+                .host_runtime
+                .clone()
+        };
+        if let Some(handle) = host_rt {
+            let (init_tx, init_rx) =
+                std::sync::mpsc::sync_channel::<CoreResult<LanConnectionInfo>>(1);
+            let server_clone = self.clone();
+            handle.spawn(async move {
+                let _ = init_tx.send(server_clone.start().await);
+            });
+            return match init_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(res) => res,
+                Err(_) => {
+                    self.stop_background();
+                    Err(CoreError::Sync(
+                        "Timed out starting LanCompanionServer".to_owned(),
+                    ))
+                }
+            };
         }
 
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<CoreResult<LanConnectionInfo>>(1);
@@ -1486,11 +1538,31 @@ impl LanCompanionServer {
                 let _ = thread.join();
             }
         } else if self.is_running() {
+            let host_rt = {
+                self.inner
+                    .lifecycle
+                    .lock()
+                    .expect("lifecycle lock poisoned")
+                    .host_runtime
+                    .clone()
+            };
+            if let Some(handle) = host_rt {
+                let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                let server_clone = self.clone();
+                handle.spawn(async move {
+                    server_clone.stop().await;
+                    let _ = done_tx.send(());
+                });
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
+                return;
+            }
             // If started via async `start()` without a bg thread, trigger shutdown synchronously
             self.inner.is_running.store(false, Ordering::Release);
             let handles: Vec<WsClientHandle> = {
                 let mut clients = self.inner.clients.lock().expect("clients lock poisoned");
-                clients.drain().map(|(_, h)| h).collect()
+                let drained: Vec<WsClientHandle> = clients.drain().map(|(_, h)| h).collect();
+                self.inner.connected_clients.store(0, Ordering::Release);
+                drained
             };
             for h in handles {
                 h.closed.store(true, Ordering::Release);
@@ -1602,19 +1674,19 @@ impl LanCompanionServer {
 }
 
 fn enqueue_single_client(
-    tx: &mpsc::Sender<Arc<String>>,
+    tx: &mpsc::Sender<Utf8Bytes>,
     queued_bytes: &AtomicUsize,
-    msg_arc: Arc<String>,
+    msg: Utf8Bytes,
 ) {
-    let msg_len = msg_arc.len();
+    let msg_len = msg.len();
     let queued = queued_bytes.load(Ordering::Acquire);
-    if queued + msg_len <= SLOW_CLIENT_BUFFER_LIMIT_BYTES && tx.try_send(msg_arc).is_ok() {
+    if queued + msg_len <= SLOW_CLIENT_BUFFER_LIMIT_BYTES && tx.try_send(msg).is_ok() {
         queued_bytes.fetch_add(msg_len, Ordering::AcqRel);
     }
 }
 
-fn flush_encoded_to_clients(inner: &Arc<LanInner>, msg_arc: Arc<String>) {
-    let msg_len = msg_arc.len();
+fn flush_encoded_to_clients(inner: &Arc<LanInner>, msg: Utf8Bytes) {
+    let msg_len = msg.len();
 
     let mut evicted: Vec<WsClientHandle> = Vec::new();
     {
@@ -1629,7 +1701,7 @@ fn flush_encoded_to_clients(inner: &Arc<LanInner>, msg_arc: Arc<String>) {
                 if queued + msg_len > SLOW_CLIENT_BUFFER_LIMIT_BYTES {
                     true
                 } else {
-                    match handle.tx.try_send(Arc::clone(&msg_arc)) {
+                    match handle.tx.try_send(msg.clone()) {
                         Ok(()) => {
                             handle.queued_bytes.fetch_add(msg_len, Ordering::AcqRel);
                             false
@@ -1644,6 +1716,9 @@ fn flush_encoded_to_clients(inner: &Arc<LanInner>, msg_arc: Arc<String>) {
                 evicted.push(removed);
             }
         }
+        inner
+            .connected_clients
+            .store(clients.len(), Ordering::Release);
     }
 
     for h in evicted {
@@ -1653,10 +1728,16 @@ fn flush_encoded_to_clients(inner: &Arc<LanInner>, msg_arc: Arc<String>) {
 }
 
 fn flush_to_clients(inner: &Arc<LanInner>, payload: &Value) {
+    {
+        let clients = inner.clients.lock().expect("clients lock poisoned");
+        if clients.is_empty() {
+            return;
+        }
+    }
     let Ok(encoded) = serde_json::to_string(payload) else {
         return;
     };
-    flush_encoded_to_clients(inner, Arc::new(encoded));
+    flush_encoded_to_clients(inner, Utf8Bytes::from(encoded));
 }
 
 // ---------------------------------------------------------------------------
@@ -2381,7 +2462,7 @@ async fn handle_api_tile(
 
     let tile_base = resolve_tile_base(&inner);
     let url = d2.tile_url(&tile_base, map_id, z, tx, ty);
-    let Ok(resp) = inner.http_client.get(&url).send().await else {
+    let Ok(resp) = inner.http_client().get(&url).send().await else {
         return text_response(StatusCode::BAD_GATEWAY, "Upstream tile fetch failed");
     };
     let status = resp.status();
@@ -2719,7 +2800,9 @@ async fn handle_api_pin_guide_img(
                     .guide_fetcher
                     .fetch_sync(&pid_owned, map_id, lang_opt.as_deref())
             });
-        g.image_bytes.filter(|b| !b.is_empty())
+        g.image_bytes
+            .filter(|b| !b.is_empty())
+            .map(|b| b.to_vec())
     })
     .await
     .ok()
@@ -2830,7 +2913,7 @@ async fn handle_ws_connection(
         return;
     }
     let client_id = inner.next_client_id.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = mpsc::channel::<Arc<String>>(64);
+    let (tx, mut rx) = mpsc::channel::<Utf8Bytes>(64);
     let tx_self = tx.clone();
     let queued_bytes = Arc::new(AtomicUsize::new(0));
     let close_notify = Arc::new(Notify::new());
@@ -2850,6 +2933,9 @@ async fn handle_ws_connection(
                     closed: Arc::clone(&closed),
                 },
             );
+            inner
+                .connected_clients
+                .store(clients.len(), Ordering::Release);
             false
         }
     };
@@ -2872,11 +2958,11 @@ async fn handle_ws_connection(
     {
         let init_ok = ws_send_with_timeout(&mut socket, &close_notify, Message::text(text)).await;
         if !init_ok {
+            let mut clients = inner.clients.lock().expect("clients lock poisoned");
+            clients.remove(&client_id);
             inner
-                .clients
-                .lock()
-                .expect("clients lock poisoned")
-                .remove(&client_id);
+                .connected_clients
+                .store(clients.len(), Ordering::Release);
             return;
         }
     }
@@ -2915,14 +3001,14 @@ async fn handle_ws_connection(
                 break;
             }
             outbound = rx.recv() => {
-                let Some(msg_arc) = outbound else {
+                let Some(msg) = outbound else {
                     break;
                 };
-                queued_bytes.fetch_sub(msg_arc.len(), Ordering::AcqRel);
+                queued_bytes.fetch_sub(msg.len(), Ordering::AcqRel);
                 if closed.load(Ordering::Acquire) {
                     break;
                 }
-                if !ws_send_with_timeout(&mut socket, &close_notify, Message::text((*msg_arc).clone())).await {
+                if !ws_send_with_timeout(&mut socket, &close_notify, Message::Text(msg)).await {
                     break;
                 }
             }
@@ -2933,8 +3019,8 @@ async fn handle_ws_connection(
                         .read()
                         .expect("pins_snapshot lock poisoned")
                         .clone();
-                    if let Some(s_arc) = snap
-                        && !ws_send_with_timeout(&mut socket, &close_notify, Message::text((*s_arc).clone())).await
+                    if let Some(s_utf8) = snap
+                        && !ws_send_with_timeout(&mut socket, &close_notify, Message::Text(s_utf8)).await
                     {
                         break;
                     }
@@ -2980,8 +3066,8 @@ async fn handle_ws_connection(
                                     .read()
                                     .expect("route_snapshot lock poisoned")
                                     .clone();
-                                if let Some(r_arc) = r_snap
-                                    && !ws_send_with_timeout(&mut socket, &close_notify, Message::text((*r_arc).clone())).await
+                                if let Some(r_utf8) = r_snap
+                                    && !ws_send_with_timeout(&mut socket, &close_notify, Message::Text(r_utf8)).await
                                 {
                                     break;
                                 }
@@ -2991,8 +3077,8 @@ async fn handle_ws_connection(
                                     .expect("pins_snapshot lock poisoned")
                                     .clone();
                                 let _ = pins_rx.borrow_and_update();
-                                if let Some(s_arc) = snap
-                                    && !ws_send_with_timeout(&mut socket, &close_notify, Message::text((*s_arc).clone())).await
+                                if let Some(s_utf8) = snap
+                                    && !ws_send_with_timeout(&mut socket, &close_notify, Message::Text(s_utf8)).await
                                 {
                                     break;
                                 }
@@ -3000,7 +3086,7 @@ async fn handle_ws_connection(
                                 enqueue_single_client(
                                     &tx_self,
                                     &queued_bytes,
-                                    Arc::new(r#"{"type":"PONG"}"#.to_owned()),
+                                    Utf8Bytes::from_static(r#"{"type":"PONG"}"#),
                                 );
                             }
 
@@ -3021,11 +3107,13 @@ async fn handle_ws_connection(
 
     drop(cb_tx);
 
-    inner
-        .clients
-        .lock()
-        .expect("clients lock poisoned")
-        .remove(&client_id);
+    {
+        let mut clients = inner.clients.lock().expect("clients lock poisoned");
+        clients.remove(&client_id);
+        inner
+            .connected_clients
+            .store(clients.len(), Ordering::Release);
+    }
     if !closed.load(Ordering::Acquire) {
         let _ = tokio::time::timeout(
             Duration::from_millis(50),
@@ -3483,8 +3571,8 @@ mod tests {
         let info = srv.start().await.expect("start");
 
         // Unit check: stalled handle with >256 KiB pending is evicted immediately on flush_to_clients
-        let (tx_slow, _rx_slow) = mpsc::channel::<Arc<String>>(64);
-        let (tx_fast, mut rx_fast) = mpsc::channel::<Arc<String>>(64);
+        let (tx_slow, _rx_slow) = mpsc::channel::<Utf8Bytes>(64);
+        let (tx_fast, mut rx_fast) = mpsc::channel::<Utf8Bytes>(64);
         let slow_notify = Arc::new(Notify::new());
         let fast_notify = Arc::new(Notify::new());
         let slow_closed = Arc::new(AtomicBool::new(false));
@@ -3517,7 +3605,11 @@ mod tests {
         assert_eq!(srv.client_count(), 1, "slow >256 KiB handle must be evicted");
         let delivered = rx_fast.try_recv().expect("healthy handle receives frame");
         assert!(delivered.contains("evict_test"));
-        srv.inner.clients.lock().expect("clients").clear();
+        {
+            let mut clients = srv.inner.clients.lock().expect("clients");
+            clients.clear();
+            srv.inner.connected_clients.store(0, Ordering::Release);
+        }
 
         // Live WS check: unreading slow WS client never blocks fast WS client
         let _slow = raw_ws_connect(info.port, &format!("/ws/{}", info.token), &[])

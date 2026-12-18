@@ -390,7 +390,7 @@ pub fn draw_filled_circle_f32(
 }
 
 #[inline]
-fn angle_in_arc(ang_deg: f64, start_deg: f64, end_deg: f64) -> bool {
+pub(crate) fn angle_in_arc(ang_deg: f64, start_deg: f64, end_deg: f64) -> bool {
     let span = end_deg - start_deg;
     if span.abs() >= 360.0 {
         return true;

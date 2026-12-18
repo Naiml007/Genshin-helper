@@ -1033,8 +1033,8 @@ impl GamepadManager {
             })
     }
 
-    /// Start the background XInput + RawInput HID worker thread and non-blocking action dispatcher
-    /// (skipped in `GH_DESKTOP_SANDBOX`).
+    /// Start the background XInput + RawInput HID worker thread (action dispatcher spawns lazily on first event;
+    /// skipped in `GH_DESKTOP_SANDBOX`).
     pub fn start(self: &Arc<Self>) {
         if crate::runtime::is_desktop_sandbox_env() {
             return;
@@ -1043,11 +1043,51 @@ impl GamepadManager {
             return;
         }
 
+        let me = Arc::clone(self);
+        match std::thread::Builder::new()
+            .name("gh-gamepad".into())
+            .spawn(move || me.worker_loop())
+        {
+            Ok(handle) => {
+                if let Ok(mut guard) = self.worker.lock() {
+                    *guard = Some(handle);
+                }
+            }
+            Err(_) => {
+                self.running.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn ensure_dispatcher_tx(
+        self: &Arc<Self>,
+    ) -> Option<std::sync::mpsc::Sender<GamepadDispatchEvent>> {
+        if !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Ok(guard) = self.dispatcher_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            return Some(tx.clone());
+        }
+        let mut dt_guard = self.dispatcher_thread.lock().ok()?;
+        if !self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Ok(guard) = self.dispatcher_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            return Some(tx.clone());
+        }
+        if dt_guard.is_some() {
+            return None;
+        }
+
         let (tx, rx) = std::sync::mpsc::channel::<GamepadDispatchEvent>();
         let running_disp = Arc::clone(&self.running);
         let on_action_disp = Arc::clone(&self.on_action);
         let me_disp = Arc::downgrade(self);
-        match std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("gh-gamepad-dispatch".into())
             .spawn(move || {
                 while let Ok(evt) = rx.recv() {
@@ -1069,39 +1109,14 @@ impl GamepadManager {
                         }
                     }
                 }
-            }) {
-            Ok(h) => {
-                if let Ok(mut guard) = self.dispatcher_tx.lock() {
-                    *guard = Some(tx);
-                }
-                if let Ok(mut guard) = self.dispatcher_thread.lock() {
-                    *guard = Some(h);
-                }
-            }
-            Err(_) => {
-                self.running.store(false, Ordering::SeqCst);
-                return;
-            }
-        }
+            })
+            .ok()?;
 
-        let me = Arc::clone(self);
-        match std::thread::Builder::new()
-            .name("gh-gamepad".into())
-            .spawn(move || me.worker_loop())
-        {
-            Ok(handle) => {
-                if let Ok(mut guard) = self.worker.lock() {
-                    *guard = Some(handle);
-                }
-            }
-            Err(_) => {
-                self.running.store(false, Ordering::SeqCst);
-                let _ = self.dispatcher_tx.lock().ok().and_then(|mut g| g.take());
-                if let Some(h) = self.dispatcher_thread.lock().ok().and_then(|mut g| g.take()) {
-                    let _ = h.join();
-                }
-            }
+        *dt_guard = Some(handle);
+        if let Ok(mut guard) = self.dispatcher_tx.lock() {
+            *guard = Some(tx.clone());
         }
+        Some(tx)
     }
 
     /// Stop background threads cleanly (never holds a mutex across join).
@@ -1113,6 +1128,7 @@ impl GamepadManager {
         if let Some(h) = worker {
             let _ = h.join();
         }
+        let _ = self.dispatcher_tx.lock().ok().and_then(|mut g| g.take());
         let disp = self.dispatcher_thread.lock().ok().and_then(|mut g| g.take());
         if let Some(h) = disp {
             let _ = h.join();
@@ -1131,30 +1147,27 @@ impl GamepadManager {
         }
     }
 
-    fn dispatch_actions(&self, actions: Vec<String>) {
+    fn dispatch_actions(self: &Arc<Self>, actions: Vec<String>) {
         if actions.is_empty() {
             return;
         }
-        if let Ok(guard) = self.dispatcher_tx.lock()
-            && let Some(ref tx) = *guard
-        {
+        if let Some(tx) = self.ensure_dispatcher_tx() {
             for act in actions {
                 let _ = tx.send(GamepadDispatchEvent::Action(act));
             }
         }
     }
 
-    fn notify_connected_transition(&self, prev_count: usize, new_count: usize) {
+    fn notify_connected_transition(self: &Arc<Self>, prev_count: usize, new_count: usize) {
         if prev_count == 0
             && new_count > 0
-            && let Ok(guard) = self.dispatcher_tx.lock()
-            && let Some(ref tx) = *guard
+            && let Some(tx) = self.ensure_dispatcher_tx()
         {
             let _ = tx.send(GamepadDispatchEvent::ControllerConnected);
         }
     }
 
-    fn register_raw_hid_entry(&self, handle_key: usize, entry: &RawHidDeviceEntry, now_ms: u64) {
+    fn register_raw_hid_entry(self: &Arc<Self>, handle_key: usize, entry: &RawHidDeviceEntry, now_ms: u64) {
         let mut prev_count = 0usize;
         let mut new_count = 0usize;
         if let Ok(mut core) = self.core.lock() {
@@ -1174,25 +1187,31 @@ impl GamepadManager {
     }
 
     fn try_register_vacant_raw_hid(
-        &self,
+        self: &Arc<Self>,
         raw_devices: &mut HashMap<usize, RawHidDeviceEntry>,
+        rejected_raw_handles: &mut HashSet<usize>,
         handle_key: usize,
         raw_handle: *mut std::ffi::c_void,
         db: &GamepadDb,
         now_ms: u64,
     ) {
+        if rejected_raw_handles.contains(&handle_key) {
+            return;
+        }
         if let std::collections::hash_map::Entry::Vacant(slot) = raw_devices.entry(handle_key) {
             let kb_ids = collect_keyboard_vid_pids();
             if let Some(entry) = inspect_raw_hid_device(raw_handle, db, &kb_ids) {
                 self.register_raw_hid_entry(handle_key, &entry, now_ms);
                 slot.insert(entry);
+            } else {
+                rejected_raw_handles.insert(handle_key);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn process_raw_hid_report(
-        &self,
+        self: &Arc<Self>,
         handle_key: usize,
         vid: u16,
         pid: u16,
@@ -1256,7 +1275,7 @@ impl GamepadManager {
             XINPUT_STATE, XInputGetState,
         };
         use windows::Win32::UI::Input::{
-            HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+            HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_HEADER, RID_INPUT,
             RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIM_TYPEHID, RegisterRawInputDevices,
             GetRawInputData,
         };
@@ -1283,7 +1302,10 @@ impl GamepadManager {
 
         let db = GamepadDb::load_default();
         let mut raw_devices: HashMap<usize, RawHidDeviceEntry> = HashMap::new();
+        let mut rejected_raw_handles: HashSet<usize> = HashSet::new();
         let mut xinput_connected = [false; 4];
+        let mut xinput_prev_packet: [Option<u32>; 4] = [None; 4];
+        let mut xinput_prev_fg = [false; 4];
         let mut raw_buf_u64: Vec<u64> = Vec::with_capacity(64);
         let mut scratch_report: Vec<u8> = Vec::with_capacity(128);
         let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(16);
@@ -1291,6 +1313,7 @@ impl GamepadManager {
         let mut cached_fg_active = false;
         let mut next_fg_refresh = Instant::now();
         let mut next_xinput_poll = Instant::now();
+        let mut next_disconnected_xinput_scan = Instant::now();
 
         let class_name = windows::core::w!("GenshinHelperGamepadMsg");
         let hinstance = unsafe { GetModuleHandleW(None).ok().map(Into::into) };
@@ -1353,15 +1376,23 @@ impl GamepadManager {
             let now_inst = Instant::now();
             let now_ms = self.now_ms();
             let mut wake_requested = false;
-            let mut should_stream = self
+            let (mut should_stream, mut is_recording) = self
                 .core
                 .lock()
-                .map(|c| c.config().enabled || c.is_recording())
-                .unwrap_or(false);
+                .map(|c| (c.config().enabled || c.is_recording(), c.is_recording()))
+                .unwrap_or((false, false));
 
-            if now_inst >= next_fg_refresh {
-                cached_fg_active = self.is_foreground_active();
-                next_fg_refresh = now_inst + FG_REFRESH_INTERVAL;
+            let has_any_controller =
+                !raw_devices.is_empty() || xinput_connected.iter().any(|&c| c);
+            let mut fg_refreshed_this_tick = false;
+            if should_stream && has_any_controller {
+                if now_inst >= next_fg_refresh {
+                    cached_fg_active = self.is_foreground_active();
+                    next_fg_refresh = now_inst + FG_REFRESH_INTERVAL;
+                    fg_refreshed_this_tick = true;
+                }
+            } else {
+                cached_fg_active = false;
             }
             let mut fg_active = cached_fg_active;
 
@@ -1378,8 +1409,11 @@ impl GamepadManager {
                             let handle_key = msg.lParam.0 as usize;
                             match msg.wParam.0 {
                                 GIDC_ARRIVAL => {
+                                    rejected_raw_handles.remove(&handle_key);
+                                    next_disconnected_xinput_scan = now_inst;
                                     self.try_register_vacant_raw_hid(
                                         &mut raw_devices,
+                                        &mut rejected_raw_handles,
                                         handle_key,
                                         msg.lParam.0 as *mut c_void,
                                         &db,
@@ -1387,6 +1421,7 @@ impl GamepadManager {
                                     );
                                 }
                                 GIDC_REMOVAL => {
+                                    rejected_raw_handles.remove(&handle_key);
                                     raw_devices.remove(&handle_key);
                                     if let Ok(mut core) = self.core.lock() {
                                         core.remove_device(DeviceKey::RawHid(handle_key), now_ms);
@@ -1397,71 +1432,105 @@ impl GamepadManager {
                         }
                         WM_INPUT => {
                             let hraw = HRAWINPUT(msg.lParam.0 as *mut c_void);
-                            let mut cb_size = 0u32;
                             let hdr_size = size_of::<RAWINPUTHEADER>() as u32;
-                            let res0 = unsafe {
-                                GetRawInputData(hraw, RID_INPUT, None, &mut cb_size, hdr_size)
+                            let mut header = RAWINPUTHEADER::default();
+                            let mut hdr_cb = hdr_size;
+                            let res_hdr = unsafe {
+                                GetRawInputData(
+                                    hraw,
+                                    RID_HEADER,
+                                    Some((&mut header as *mut RAWINPUTHEADER).cast::<c_void>()),
+                                    &mut hdr_cb,
+                                    hdr_size,
+                                )
                             };
-                            if res0 == 0 && cb_size > 0 && cb_size <= 16384 {
-                                let needed_u64 = (cb_size as usize).div_ceil(8);
-                                if raw_buf_u64.len() < needed_u64 {
-                                    raw_buf_u64.resize(needed_u64, 0);
-                                }
-                                let copied = unsafe {
-                                    GetRawInputData(
-                                        hraw,
-                                        RID_INPUT,
-                                        Some(raw_buf_u64.as_mut_ptr() as *mut c_void),
-                                        &mut cb_size,
-                                        hdr_size,
-                                    )
-                                };
-                                if copied != u32::MAX && (copied as usize) >= size_of::<RAWINPUTHEADER>() {
-                                    let raw_ptr = raw_buf_u64.as_ptr() as *const RAWINPUT;
-                                    let header = unsafe { (*raw_ptr).header };
-                                    if header.dwType == RIM_TYPEHID.0 && !header.hDevice.is_invalid() {
-                                        let handle_key = header.hDevice.0 as usize;
+                            if res_hdr != u32::MAX
+                                && header.dwType == RIM_TYPEHID.0
+                                && !header.hDevice.is_invalid()
+                            {
+                                let handle_key = header.hDevice.0 as usize;
+                                if !rejected_raw_handles.contains(&handle_key) {
+                                    if !raw_devices.contains_key(&handle_key) {
                                         self.try_register_vacant_raw_hid(
                                             &mut raw_devices,
+                                            &mut rejected_raw_handles,
                                             handle_key,
                                             header.hDevice.0,
                                             &db,
                                             now_ms,
                                         );
-                                        if should_stream
-                                            && let Some(dev) = raw_devices.get(&handle_key)
-                                            && dev.reader.is_none()
-                                        {
-                                            let base_offset = std::mem::offset_of!(RAWINPUT, data.hid.bRawData);
-                                            if (copied as usize) >= base_offset {
-                                                let hid_header = unsafe { &(*raw_ptr).data.hid };
-                                                let report_len = hid_header.dwSizeHid as usize;
-                                                let report_count = hid_header.dwCount as usize;
-                                                let total_needed = base_offset.saturating_add(report_len.saturating_mul(report_count));
-                                                let raw_bytes = unsafe {
-                                                    std::slice::from_raw_parts(
-                                                        raw_buf_u64.as_ptr() as *const u8,
-                                                        copied as usize,
-                                                    )
-                                                };
-                                                if report_len > 0 && total_needed <= raw_bytes.len() {
-                                                    for idx in 0..report_count {
-                                                        let start = base_offset + idx * report_len;
-                                                        let report = &raw_bytes[start..start + report_len];
-                                                        self.process_raw_hid_report(
-                                                            handle_key,
-                                                            dev.vid,
-                                                            dev.pid,
-                                                            &dev.vid_pid,
-                                                            dev.glyph,
-                                                            dev.is_bluetooth,
-                                                            dev.generic_desc.as_ref(),
-                                                            &db,
-                                                            report,
-                                                            now_ms,
-                                                            fg_active,
-                                                            &mut scratch_report,
-                                                        );
+                                    }
+                                    if should_stream
+                                        && raw_devices
+                                            .get(&handle_key)
+                                            .is_some_and(|dev| dev.reader.is_none())
+                                    {
+                                        let mut cb_size = 0u32;
+                                        let res0 = unsafe {
+                                            GetRawInputData(
+                                                hraw,
+                                                RID_INPUT,
+                                                None,
+                                                &mut cb_size,
+                                                hdr_size,
+                                            )
+                                        };
+                                        if res0 == 0 && cb_size > 0 && cb_size <= 16384 {
+                                            let needed_u64 = (cb_size as usize).div_ceil(8);
+                                            if raw_buf_u64.len() < needed_u64 {
+                                                raw_buf_u64.resize(needed_u64, 0);
+                                            }
+                                            let copied = unsafe {
+                                                GetRawInputData(
+                                                    hraw,
+                                                    RID_INPUT,
+                                                    Some(raw_buf_u64.as_mut_ptr() as *mut c_void),
+                                                    &mut cb_size,
+                                                    hdr_size,
+                                                )
+                                            };
+                                            if copied != u32::MAX
+                                                && (copied as usize) >= size_of::<RAWINPUTHEADER>()
+                                                && let Some(dev) = raw_devices.get(&handle_key)
+                                            {
+                                                let raw_ptr = raw_buf_u64.as_ptr() as *const RAWINPUT;
+                                                let base_offset =
+                                                    std::mem::offset_of!(RAWINPUT, data.hid.bRawData);
+                                                if (copied as usize) >= base_offset {
+                                                    let hid_header = unsafe { &(*raw_ptr).data.hid };
+                                                    let report_len = hid_header.dwSizeHid as usize;
+                                                    let report_count = hid_header.dwCount as usize;
+                                                    let total_needed = base_offset.saturating_add(
+                                                        report_len.saturating_mul(report_count),
+                                                    );
+                                                    let raw_bytes = unsafe {
+                                                        std::slice::from_raw_parts(
+                                                            raw_buf_u64.as_ptr() as *const u8,
+                                                            copied as usize,
+                                                        )
+                                                    };
+                                                    if report_len > 0 && total_needed <= raw_bytes.len()
+                                                    {
+                                                        for idx in 0..report_count {
+                                                            let start =
+                                                                base_offset + idx * report_len;
+                                                            let report =
+                                                                &raw_bytes[start..start + report_len];
+                                                            self.process_raw_hid_report(
+                                                                handle_key,
+                                                                dev.vid,
+                                                                dev.pid,
+                                                                &dev.vid_pid,
+                                                                dev.glyph,
+                                                                dev.is_bluetooth,
+                                                                dev.generic_desc.as_ref(),
+                                                                &db,
+                                                                report,
+                                                                now_ms,
+                                                                fg_active,
+                                                                &mut scratch_report,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1482,14 +1551,23 @@ impl GamepadManager {
             }
 
             if wake_requested {
-                cached_fg_active = self.is_foreground_active();
-                next_fg_refresh = Instant::now() + FG_REFRESH_INTERVAL;
-                fg_active = cached_fg_active;
-                should_stream = self
+                (should_stream, is_recording) = self
                     .core
                     .lock()
-                    .map(|c| c.config().enabled || c.is_recording())
-                    .unwrap_or(false);
+                    .map(|c| (c.config().enabled || c.is_recording(), c.is_recording()))
+                    .unwrap_or((false, false));
+                let has_any_now =
+                    !raw_devices.is_empty() || xinput_connected.iter().any(|&c| c);
+                if should_stream && has_any_now {
+                    cached_fg_active = self.is_foreground_active();
+                    next_fg_refresh = Instant::now() + FG_REFRESH_INTERVAL;
+                    fg_refreshed_this_tick = true;
+                } else {
+                    cached_fg_active = false;
+                }
+                fg_active = cached_fg_active;
+                xinput_prev_packet = [None; 4];
+                next_disconnected_xinput_scan = Instant::now();
             }
 
             // Lazily open OverlappedHidReader handles only while active or recording, and close
@@ -1500,24 +1578,34 @@ impl GamepadManager {
             if should_stream {
                 disconnected_raw.clear();
                 for (&handle_key, dev) in &mut raw_devices {
-                    let vid = dev.vid;
-                    let pid = dev.pid;
-                    let vid_pid = dev.vid_pid.clone();
-                    let glyph = dev.glyph;
-                    let is_bluetooth = dev.is_bluetooth;
-                    let generic_desc = dev.generic_desc.clone();
-                    let Some(reader) = dev.reader.as_mut() else {
+                    let RawHidDeviceEntry {
+                        vid,
+                        pid,
+                        vid_pid,
+                        glyph,
+                        is_bluetooth,
+                        generic_desc,
+                        reader,
+                        ..
+                    } = dev;
+                    let Some(reader) = reader.as_mut() else {
                         continue;
                     };
+                    let vid = *vid;
+                    let pid = *pid;
+                    let glyph = *glyph;
+                    let is_bluetooth = *is_bluetooth;
+                    let vid_pid_ref = vid_pid.as_str();
+                    let generic_desc_ref = generic_desc.as_ref();
                     let ok = reader.drain_ready(16, |report| {
                         self.process_raw_hid_report(
                             handle_key,
                             vid,
                             pid,
-                            &vid_pid,
+                            vid_pid_ref,
                             glyph,
                             is_bluetooth,
-                            generic_desc.as_ref(),
+                            generic_desc_ref,
                             &db,
                             report,
                             now_ms,
@@ -1537,14 +1625,42 @@ impl GamepadManager {
                 }
             }
 
-            // 2. Poll all 4 XInput slots (0..4) only when due (prevents 1000Hz storm when HID streams).
-            let poll_due = wake_requested || Instant::now() >= next_xinput_poll;
-            if poll_due {
+            // 2. Poll connected XInput slots when due; rescan disconnected slots every 4s (or wake/arrival).
+            let poll_now = Instant::now();
+            let poll_due = wake_requested || poll_now >= next_xinput_poll;
+            let disconnected_scan_due =
+                wake_requested || poll_now >= next_disconnected_xinput_scan;
+            if disconnected_scan_due {
+                next_disconnected_xinput_scan = poll_now + Duration::from_secs(4);
+            }
+            if poll_due || disconnected_scan_due {
                 for (slot_idx, was_connected) in xinput_connected.iter_mut().enumerate() {
+                    if !*was_connected && !disconnected_scan_due {
+                        continue;
+                    }
+                    if *was_connected && !poll_due {
+                        continue;
+                    }
                     let mut xstate = XINPUT_STATE::default();
                     let rc = unsafe { XInputGetState(slot_idx as u32, &mut xstate) };
                     if rc == 0 {
+                        let newly_connected = !*was_connected;
                         *was_connected = true;
+                        if newly_connected && should_stream && !fg_refreshed_this_tick {
+                            cached_fg_active = self.is_foreground_active();
+                            next_fg_refresh = Instant::now() + FG_REFRESH_INTERVAL;
+                            fg_active = cached_fg_active;
+                            fg_refreshed_this_tick = true;
+                        }
+                        if !newly_connected
+                            && !is_recording
+                            && fg_active == xinput_prev_fg[slot_idx]
+                            && xinput_prev_packet[slot_idx] == Some(xstate.dwPacketNumber)
+                        {
+                            continue;
+                        }
+                        xinput_prev_packet[slot_idx] = Some(xstate.dwPacketNumber);
+                        xinput_prev_fg[slot_idx] = fg_active;
                         let mask = xinput_buttons_to_mask(xstate.Gamepad.wButtons.0);
                         let lt = f32::from(xstate.Gamepad.bLeftTrigger) / 255.0;
                         let rt = f32::from(xstate.Gamepad.bRightTrigger) / 255.0;
@@ -1576,6 +1692,8 @@ impl GamepadManager {
                         self.dispatch_actions(actions);
                     } else if *was_connected {
                         *was_connected = false;
+                        xinput_prev_packet[slot_idx] = None;
+                        xinput_prev_fg[slot_idx] = false;
                         if let Ok(mut core) = self.core.lock() {
                             core.remove_device(DeviceKey::XInput(slot_idx as u8), now_ms);
                         }

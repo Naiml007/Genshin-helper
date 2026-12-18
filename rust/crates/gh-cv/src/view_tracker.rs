@@ -139,6 +139,7 @@ struct FftPlans {
 /// Zoom-aware, cursor-masked phase-correlation motion estimator between consecutive frames.
 pub struct ShiftEstimator {
     pool: Option<Arc<rayon::ThreadPool>>,
+    use_dedicated_pool: bool,
     plans: FftPlans,
     window: Vec<f32>,
     canvas: Vec<f32>,
@@ -167,25 +168,15 @@ impl Default for ShiftEstimator {
 
 impl ShiftEstimator {
     pub fn new() -> Self {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(TRACKER_THREADS)
-            .thread_name(|i| format!("gh-view-track-{i}"))
-            .build()
-            .unwrap_or_else(|_| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
-                    .build()
-                    .expect("single-thread rayon pool")
-            });
-        Self::new_with_pool(Some(Arc::new(pool)))
+        Self::new_with_pool(true)
     }
 
     /// Creates a `ShiftEstimator` that runs parallel bands inside the caller's current Rayon pool.
     pub fn new_in_current_pool() -> Self {
-        Self::new_with_pool(None)
+        Self::new_with_pool(false)
     }
 
-    fn new_with_pool(pool: Option<Arc<rayon::ThreadPool>>) -> Self {
+    fn new_with_pool(use_dedicated_pool: bool) -> Self {
         let mut planner = FftPlanner::<f32>::new();
         let plans = FftPlans {
             fwd_row: planner.plan_fft_forward(PATCH_W),
@@ -208,26 +199,83 @@ impl ShiftEstimator {
                 window[y * PATCH_W + x] = wx * wy;
             }
         }
-        let zero = Complex::new(0f32, 0f32);
         Self {
-            pool,
+            pool: None,
+            use_dedicated_pool,
             plans,
             window,
-            canvas: vec![0f32; CANVAS_W * CANVAS_H],
-            prev_canvas: vec![0f32; CANVAS_W * CANVAS_H],
+            canvas: Vec::new(),
+            prev_canvas: Vec::new(),
             x_bins: [(0, 1); CANVAS_W],
-            prev_fft: vec![zero; PATCH_N],
-            ref_fft: vec![zero; PATCH_N],
-            cur_fft: vec![zero; PATCH_N],
-            work: vec![zero; PATCH_N],
-            tbuf: vec![zero; PATCH_N],
-            fft_scratch: vec![zero; TRACKER_THREADS * fft_scratch_stride],
+            prev_fft: Vec::new(),
+            ref_fft: Vec::new(),
+            cur_fft: Vec::new(),
+            work: Vec::new(),
+            tbuf: Vec::new(),
+            fft_scratch: Vec::new(),
             fft_scratch_stride,
             has_prev: false,
             frame_dims: (0, 0),
             zoom_debt: 1.0,
             zoom_debt_age: 0,
         }
+    }
+
+    fn ensure_pool(&mut self) {
+        if self.use_dedicated_pool && self.pool.is_none() {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(TRACKER_THREADS)
+                .thread_name(|i| format!("gh-view-track-{i}"))
+                .build()
+                .unwrap_or_else(|_| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(1)
+                        .build()
+                        .expect("single-thread rayon pool")
+                });
+            self.pool = Some(Arc::new(pool));
+        }
+    }
+
+    fn ensure_buffers(&mut self) {
+        let zero = Complex::new(0f32, 0f32);
+        let canvas_len = CANVAS_W * CANVAS_H;
+        if self.canvas.len() != canvas_len {
+            self.canvas.resize(canvas_len, 0f32);
+        }
+        if self.prev_canvas.len() != canvas_len {
+            self.prev_canvas.resize(canvas_len, 0f32);
+        }
+        if self.prev_fft.len() != PATCH_N {
+            self.prev_fft.resize(PATCH_N, zero);
+        }
+        if self.cur_fft.len() != PATCH_N {
+            self.cur_fft.resize(PATCH_N, zero);
+        }
+        if self.work.len() != PATCH_N {
+            self.work.resize(PATCH_N, zero);
+        }
+        if self.tbuf.len() != PATCH_N {
+            self.tbuf.resize(PATCH_N, zero);
+        }
+        let scratch_len = TRACKER_THREADS * self.fft_scratch_stride;
+        if self.fft_scratch.len() != scratch_len {
+            self.fft_scratch.resize(scratch_len, zero);
+        }
+    }
+
+    /// Drops the dedicated worker pool and FFT/canvas buffers (~7.3 MiB) when M-Map is idle/closed.
+    pub fn release_idle_resources(&mut self) {
+        self.reset();
+        self.pool = None;
+        self.canvas = Vec::new();
+        self.prev_canvas = Vec::new();
+        self.prev_fft = Vec::new();
+        self.ref_fft = Vec::new();
+        self.cur_fft = Vec::new();
+        self.work = Vec::new();
+        self.tbuf = Vec::new();
+        self.fft_scratch = Vec::new();
     }
 
     /// Forgets the previous frame (next call returns `None`).
@@ -247,6 +295,12 @@ impl ShiftEstimator {
         zoom_r: Option<f64>,
         cursor: Option<(f64, f64)>,
     ) -> Option<ViewMotion> {
+        let (h, w, c) = frame_bgr.dim();
+        if h < CANVAS_H || w < CANVAS_W || c < 3 {
+            self.reset();
+            return None;
+        }
+        self.ensure_pool();
         if let Some(pool) = self.pool.as_ref().map(Arc::clone) {
             pool.install(|| self.push_frame_inner(frame_bgr, zoom_r, cursor))
         } else {
@@ -265,6 +319,7 @@ impl ShiftEstimator {
             self.reset();
             return None;
         }
+        self.ensure_buffers();
         if self.frame_dims != (w, h) {
             self.reset();
             self.frame_dims = (w, h);
@@ -277,10 +332,10 @@ impl ShiftEstimator {
         if let Some(c) = cursor {
             mask_cursor(&mut self.canvas, w, h, c);
         }
-        fill_patch(&self.canvas, &self.window, &mut self.cur_fft, None);
-        fft2(
-            &mut self.cur_fft,
+        fill_patch(&self.canvas, &self.window, &mut self.tbuf, None);
+        fft2_to_transposed(
             &mut self.tbuf,
+            &mut self.cur_fft,
             &mut self.fft_scratch,
             self.fft_scratch_stride,
             &self.plans.fwd_row,
@@ -330,10 +385,13 @@ impl ShiftEstimator {
     /// Phase correlation of the current patch against the previous one magnified by `r`.
     fn correlate(&mut self, r: f64, w: usize, h: usize) -> ViewMotion {
         if r != 1.0 {
-            fill_patch(&self.prev_canvas, &self.window, &mut self.ref_fft, Some(r));
-            fft2(
-                &mut self.ref_fft,
+            if self.ref_fft.len() != PATCH_N {
+                self.ref_fft.resize(PATCH_N, Complex::new(0f32, 0f32));
+            }
+            fill_patch(&self.prev_canvas, &self.window, &mut self.tbuf, Some(r));
+            fft2_to_transposed(
                 &mut self.tbuf,
+                &mut self.ref_fft,
                 &mut self.fft_scratch,
                 self.fft_scratch_stride,
                 &self.plans.fwd_row,
@@ -359,15 +417,15 @@ impl ShiftEstimator {
                     };
                 }
             });
-        fft2(
+        ifft2_from_transposed(
             &mut self.work,
             &mut self.tbuf,
             &mut self.fft_scratch,
             self.fft_scratch_stride,
-            &self.plans.inv_row,
             &self.plans.inv_col,
+            &self.plans.inv_row,
         );
-        let (dx, dy, peak) = find_peak(&self.work);
+        let (dx, dy, peak) = find_peak(&self.tbuf);
         let (fx, fy) = (w as f64 / CANVAS_W as f64, h as f64 / CANVAS_H as f64);
         let (cx, cy) = (
             PATCH_X0 as f64 + (PATCH_W as f64 - 1.0) / 2.0,
@@ -386,7 +444,14 @@ impl ShiftEstimator {
 
 /// Box-averages a BGR/BGRA frame into the `CANVAS_W × CANVAS_H` luma canvas (parallel bands).
 fn build_canvas(frame: ArrayView3<'_, u8>, xb: &[(usize, usize); CANVAS_W], out: &mut [f32]) {
-    let (h, _w, c) = frame.dim();
+    let (h, w, c) = frame.dim();
+    let frame_all = frame.as_slice();
+    let row_stride = w * c;
+    let exact_step = if w.is_multiple_of(CANVAS_W) {
+        Some(w / CANVAS_W)
+    } else {
+        None
+    };
     const BAND_ROWS: usize = 30; // 360 / 30 = 12 balanced tasks across TRACKER_THREADS
     out.par_chunks_mut(CANVAS_W * BAND_ROWS)
         .enumerate()
@@ -399,10 +464,39 @@ fn build_canvas(frame: ArrayView3<'_, u8>, xb: &[(usize, usize); CANVAS_W], out:
                 let y1 = ((oy + 1) * h / CANVAS_H).max(y0 + 1);
                 acc.fill(0);
                 for y in y0..y1 {
-                    let row = frame.slice(ndarray::s![y, .., ..]);
-                    if let Some(px) = row.as_slice() {
-                        match c {
-                            3 => {
+                    let row_slice = frame_all.map(|all| &all[y * row_stride..(y + 1) * row_stride]);
+                    let row = if row_slice.is_none() {
+                        Some(frame.index_axis(ndarray::Axis(0), y))
+                    } else {
+                        None
+                    };
+                    if let Some(px) = row_slice.or_else(|| row.as_ref().and_then(|r| r.as_slice())) {
+                        match (c, exact_step) {
+                            (3, Some(step)) => {
+                                let chunks = px.as_chunks::<3>().0;
+                                for (ox, bin) in chunks.chunks_exact(step).enumerate() {
+                                    let mut s = 0u32;
+                                    for p in bin {
+                                        s += 29 * u32::from(p[0])
+                                            + 150 * u32::from(p[1])
+                                            + 77 * u32::from(p[2]);
+                                    }
+                                    acc[ox] += s;
+                                }
+                            }
+                            (4, Some(step)) => {
+                                let chunks = px.as_chunks::<4>().0;
+                                for (ox, bin) in chunks.chunks_exact(step).enumerate() {
+                                    let mut s = 0u32;
+                                    for p in bin {
+                                        s += 29 * u32::from(p[0])
+                                            + 150 * u32::from(p[1])
+                                            + 77 * u32::from(p[2]);
+                                    }
+                                    acc[ox] += s;
+                                }
+                            }
+                            (3, None) => {
                                 for (ox, &(x0, x1)) in xb.iter().enumerate() {
                                     let mut s = 0u32;
                                     for p in px[x0 * 3..x1 * 3].as_chunks::<3>().0 {
@@ -413,7 +507,7 @@ fn build_canvas(frame: ArrayView3<'_, u8>, xb: &[(usize, usize); CANVAS_W], out:
                                     acc[ox] += s;
                                 }
                             }
-                            4 => {
+                            (4, None) => {
                                 for (ox, &(x0, x1)) in xb.iter().enumerate() {
                                     let mut s = 0u32;
                                     for p in px[x0 * 4..x1 * 4].as_chunks::<4>().0 {
@@ -436,7 +530,7 @@ fn build_canvas(frame: ArrayView3<'_, u8>, xb: &[(usize, usize); CANVAS_W], out:
                                 }
                             }
                         }
-                    } else {
+                    } else if let Some(row) = row {
                         for (ox, &(x0, x1)) in xb.iter().enumerate() {
                             let mut s = 0u32;
                             for x in x0..x1 {
@@ -520,8 +614,15 @@ fn fill_patch(canvas: &[f32], window: &[f32], out: &mut [Complex<f32>], magnify:
             let inv_r = 1.0 / r;
             let max_x = (CANVAS_W - 1) as f64;
             let max_y = (CANVAS_H - 1) as f64;
-            let row_sums: Vec<f64> = out
-                .par_chunks_mut(PATCH_W)
+            let mut x_lut = [(0usize, 0usize, 0.0f32); PATCH_W];
+            for (px, slot) in x_lut.iter_mut().enumerate() {
+                let sx = (cx + ((PATCH_X0 + px) as f64 - cx) * inv_r).clamp(0.0, max_x);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(CANVAS_W - 1);
+                let ax = (sx - x0 as f64) as f32;
+                *slot = (x0, x1, ax);
+            }
+            out.par_chunks_mut(PATCH_W)
                 .enumerate()
                 .map(|(py, dst)| {
                     let sy = (cy + ((PATCH_Y0 + py) as f64 - cy) * inv_r).clamp(0.0, max_y);
@@ -532,11 +633,7 @@ fn fill_patch(canvas: &[f32], window: &[f32], out: &mut [Complex<f32>], magnify:
                     let row0 = &canvas[y0 * CANVAS_W..(y0 + 1) * CANVAS_W];
                     let row1 = &canvas[y1 * CANVAS_W..(y1 + 1) * CANVAS_W];
                     let mut row_sum = 0f64;
-                    for (px, o) in dst.iter_mut().enumerate() {
-                        let sx = (cx + ((PATCH_X0 + px) as f64 - cx) * inv_r).clamp(0.0, max_x);
-                        let x0 = sx.floor() as usize;
-                        let x1 = (x0 + 1).min(CANVAS_W - 1);
-                        let ax = (sx - x0 as f64) as f32;
+                    for (o, &(x0, x1, ax)) in dst.iter_mut().zip(x_lut.iter()) {
                         let top = row0[x0] + (row0[x1] - row0[x0]) * ax;
                         let bot = row1[x0] + (row1[x1] - row1[x0]) * ax;
                         let v = top * one_m_ay + bot * ay;
@@ -545,8 +642,7 @@ fn fill_patch(canvas: &[f32], window: &[f32], out: &mut [Complex<f32>], magnify:
                     }
                     row_sum
                 })
-                .collect();
-            row_sums.into_iter().sum()
+                .sum()
         }
     };
     let mean = (sum / PATCH_N as f64) as f32;
@@ -571,19 +667,20 @@ fn fft_rows(
         .for_each(|(block, sc)| fft.process_with_scratch(block, sc));
 }
 
-/// 2-D FFT of a `PATCH_H × PATCH_W` buffer: rows, tiled transpose, rows (= columns), transpose back.
-fn fft2(
-    data: &mut [Complex<f32>],
-    tbuf: &mut [Complex<f32>],
+/// Forward 2-D FFT ending in transposed `(PATCH_W × PATCH_H)` layout (1 transpose vs 2).
+fn fft2_to_transposed(
+    src_row_major: &mut [Complex<f32>],
+    dst_col_major: &mut [Complex<f32>],
     scratch: &mut [Complex<f32>],
     scratch_stride: usize,
     row: &Arc<dyn Fft<f32>>,
     col: &Arc<dyn Fft<f32>>,
 ) {
-    fft_rows(data, scratch, scratch_stride, row);
+    fft_rows(src_row_major, scratch, scratch_stride, row);
     {
-        let src: &[Complex<f32>] = data;
-        tbuf.par_chunks_mut(TRANSPOSE_TILE * PATCH_H)
+        let src: &[Complex<f32>] = src_row_major;
+        dst_col_major
+            .par_chunks_mut(TRANSPOSE_TILE * PATCH_H)
             .enumerate()
             .for_each(|(tc, dst_band)| {
                 let c0 = tc * TRANSPOSE_TILE;
@@ -605,27 +702,43 @@ fn fft2(
                 }
             });
     }
-    fft_rows(tbuf, scratch, scratch_stride, col);
-    let src: &[Complex<f32>] = tbuf;
-    data.par_chunks_mut(TRANSPOSE_TILE * PATCH_W)
-        .enumerate()
-        .for_each(|(tr, dst_band)| {
-            let r0 = tr * TRANSPOSE_TILE;
-            let mut blk = [Complex::new(0f32, 0f32); TRANSPOSE_TILE * TRANSPOSE_TILE];
-            for c0 in (0..PATCH_W).step_by(TRANSPOSE_TILE) {
-                for dc in 0..TRANSPOSE_TILE {
-                    let src_row = &src[(c0 + dc) * PATCH_H + r0
-                        ..(c0 + dc) * PATCH_H + r0 + TRANSPOSE_TILE];
-                    for (dr, &val) in src_row.iter().enumerate() {
-                        blk[dr * TRANSPOSE_TILE + dc] = val;
+    fft_rows(dst_col_major, scratch, scratch_stride, col);
+}
+
+/// Inverse 2-D FFT from transposed `(PATCH_W × PATCH_H)` back to row-major `(PATCH_H × PATCH_W)`.
+fn ifft2_from_transposed(
+    src_col_major: &mut [Complex<f32>],
+    dst_row_major: &mut [Complex<f32>],
+    scratch: &mut [Complex<f32>],
+    scratch_stride: usize,
+    col: &Arc<dyn Fft<f32>>,
+    row: &Arc<dyn Fft<f32>>,
+) {
+    fft_rows(src_col_major, scratch, scratch_stride, col);
+    {
+        let src: &[Complex<f32>] = src_col_major;
+        dst_row_major
+            .par_chunks_mut(TRANSPOSE_TILE * PATCH_W)
+            .enumerate()
+            .for_each(|(tr, dst_band)| {
+                let r0 = tr * TRANSPOSE_TILE;
+                let mut blk = [Complex::new(0f32, 0f32); TRANSPOSE_TILE * TRANSPOSE_TILE];
+                for c0 in (0..PATCH_W).step_by(TRANSPOSE_TILE) {
+                    for dc in 0..TRANSPOSE_TILE {
+                        let src_row = &src[(c0 + dc) * PATCH_H + r0
+                            ..(c0 + dc) * PATCH_H + r0 + TRANSPOSE_TILE];
+                        for (dr, &val) in src_row.iter().enumerate() {
+                            blk[dr * TRANSPOSE_TILE + dc] = val;
+                        }
+                    }
+                    for dr in 0..TRANSPOSE_TILE {
+                        dst_band[dr * PATCH_W + c0..dr * PATCH_W + c0 + TRANSPOSE_TILE]
+                            .copy_from_slice(&blk[dr * TRANSPOSE_TILE..(dr + 1) * TRANSPOSE_TILE]);
                     }
                 }
-                for dr in 0..TRANSPOSE_TILE {
-                    dst_band[dr * PATCH_W + c0..dr * PATCH_W + c0 + TRANSPOSE_TILE]
-                        .copy_from_slice(&blk[dr * TRANSPOSE_TILE..(dr + 1) * TRANSPOSE_TILE]);
-                }
-            }
-        });
+            });
+    }
+    fft_rows(dst_row_major, scratch, scratch_stride, row);
 }
 
 /// Peak of the correlation surface → sub-pixel content displacement (canvas px) and strength.
@@ -866,6 +979,12 @@ impl ViewTracker {
         self.seeded_external = false;
         self.frames_since_anchor = 0;
         self.weak_streak = 0;
+    }
+
+    /// Releases idle tracking state along with `ShiftEstimator`'s pool and FFT buffers.
+    pub fn release_idle_resources(&mut self) {
+        self.reset();
+        self.est.release_idle_resources();
     }
 
     /// Feeds one captured frame. `slider` = this frame's zoom-slider reading (see
@@ -1205,11 +1324,21 @@ pub fn is_map_drawer_open(frame_bgr: ArrayView3<'_, u8>) -> bool {
     let (mut btn_hit, mut btn_n) = (0u32, 0u32);
     for y in (by0..by1).step_by(step) {
         let row = frame_bgr.slice(ndarray::s![y, .., ..]);
-        for x in (bx0..bx1).step_by(step) {
-            btn_n += 1;
-            let (b, g, r) = (row[[x, 0]], row[[x, 1]], row[[x, 2]]);
-            if b >= 170 && g >= 195 && r >= 210 {
-                btn_hit += 1;
+        if let Some(px) = row.as_slice() {
+            for x in (bx0..bx1).step_by(step) {
+                btn_n += 1;
+                let off = x * c;
+                if px[off] >= 170 && px[off + 1] >= 195 && px[off + 2] >= 210 {
+                    btn_hit += 1;
+                }
+            }
+        } else {
+            for x in (bx0..bx1).step_by(step) {
+                btn_n += 1;
+                let (b, g, r) = (row[[x, 0]], row[[x, 1]], row[[x, 2]]);
+                if b >= 170 && g >= 195 && r >= 210 {
+                    btn_hit += 1;
+                }
             }
         }
     }
@@ -1685,5 +1814,36 @@ mod tests {
         };
         assert_eq!(tr.on_registration(s0, &r_agree), RegistrationVerdict::Agrees);
         assert!(!tr.seed_external_transform(ext1, true));
+    }
+
+    #[test]
+    fn shift_estimator_lazy_pool_and_release_idle_roundtrip() {
+        let mut est = ShiftEstimator::new();
+        assert!(est.pool.is_none());
+        assert_eq!(est.canvas.capacity(), 0);
+        assert_eq!(est.prev_fft.capacity(), 0);
+
+        let a = render(W, H, 0.0, 0.0, 1.0);
+        let b = render(W, H, 20.0, -10.0, 1.0);
+        assert!(est.push_frame(a.view(), None, None).is_none());
+        assert!(est.pool.is_some());
+        assert_eq!(est.canvas.len(), CANVAS_W * CANVAS_H);
+        assert_eq!(est.ref_fft.capacity(), 0);
+        let m1 = est.push_frame(b.view(), None, None).expect("motion before release");
+        assert!((m1.ex - 20.0).abs() < 0.75 && (m1.ey - (-10.0)).abs() < 0.75, "{m1:?}");
+
+        est.release_idle_resources();
+        assert!(est.pool.is_none());
+        assert_eq!(est.canvas.capacity(), 0);
+        assert_eq!(est.prev_canvas.capacity(), 0);
+        assert_eq!(est.prev_fft.capacity(), 0);
+        assert_eq!(est.cur_fft.capacity(), 0);
+        assert_eq!(est.work.capacity(), 0);
+        assert_eq!(est.tbuf.capacity(), 0);
+        assert_eq!(est.fft_scratch.capacity(), 0);
+
+        assert!(est.push_frame(a.view(), None, None).is_none());
+        let m2 = est.push_frame(b.view(), None, None).expect("motion after release");
+        assert!((m2.ex - m1.ex).abs() < 1e-6 && (m2.ey - m1.ey).abs() < 1e-6);
     }
 }
