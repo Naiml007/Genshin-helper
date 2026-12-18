@@ -364,6 +364,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let currentLastSync = null;
   let currentUpdateState = null;
   let updatePollTimer = null;
+  let updateOfflineProbeTick = 0;
+  let updateOfflineProbeInFlight = false;
   let updateActionBusy = false;
   let cachedTabCount = 0;
   let powerBusy = false;
@@ -3355,6 +3357,7 @@ document.addEventListener('DOMContentLoaded', () => {
       clearInterval(updatePollTimer);
       updatePollTimer = null;
     }
+    updateOfflineProbeTick = 0;
   }
 
   function ensureUpdatePollingIfActive() {
@@ -3374,11 +3377,31 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     if (!updatePollTimer) {
-      updatePollTimer = setInterval(() => {
+      updatePollTimer = setInterval(async () => {
         if (currentConnected) {
+          updateOfflineProbeTick = 0;
           fetchAppUpdateStatus(true);
         } else {
-          refreshFromBg();
+          updateOfflineProbeTick += 1;
+          await refreshFromBg();
+          if (
+            !updateOfflineProbeInFlight &&
+            currentUpdateState &&
+            currentUpdateState.phase === 'installing' &&
+            updateOfflineProbeTick % 3 === 0
+          ) {
+            updateOfflineProbeInFlight = true;
+            try {
+              const probe = await apiRequest('/status', 'GET');
+              if (probe && probe.ok) {
+                await refreshFromBg();
+                await fetchAppUpdateStatus(true);
+              }
+            } finally {
+              updateOfflineProbeInFlight = false;
+            }
+          }
+          ensureUpdatePollingIfActive();
         }
       }, 650);
     }
@@ -3386,11 +3409,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function fetchAppUpdateStatus(quiet = false) {
     if (!currentConnected) {
-      if (currentUpdateState && currentUpdateState.phase === 'installing') {
-        renderUpdateDrawerUI();
-        return null;
-      }
       renderUpdateDrawerUI();
+      ensureUpdatePollingIfActive();
       return null;
     }
     const res = await apiRequest('/app_update', 'POST', { action: 'status' });
@@ -3460,6 +3480,9 @@ document.addEventListener('DOMContentLoaded', () => {
       if (phase === 'installing') {
         updateStatusText.classList.add('is-success');
         updateStatusText.textContent = t('popup.update.status_installing', { latest: latestVer || curVer });
+      } else if (phase === 'install_timeout') {
+        updateStatusText.classList.add('is-error');
+        updateStatusText.textContent = t('popup.update.status_install_timeout', { latest: latestVer || curVer });
       } else if (!currentConnected) {
         updateStatusText.textContent = t('popup.update.status_offline');
       } else if (phase === 'checking') {
@@ -3530,7 +3553,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (btnUpdatePrimary) {
-      btnUpdatePrimary.disabled = !currentConnected || updateActionBusy || phase === 'checking' || phase === 'verifying' || phase === 'installing';
+      const allowOfflineRecovery = phase === 'install_timeout' && !currentConnected;
+      btnUpdatePrimary.disabled = (!currentConnected && !allowOfflineRecovery) || updateActionBusy || phase === 'checking' || phase === 'verifying' || phase === 'installing';
       btnUpdatePrimary.classList.toggle('btn-update-ready', phase === 'ready_to_install' && hasUpdate);
       if (phase === 'checking') {
         btnUpdatePrimary.dataset.state = 'busy';
@@ -3542,6 +3566,9 @@ document.addEventListener('DOMContentLoaded', () => {
       } else if (phase === 'installing') {
         btnUpdatePrimary.dataset.state = 'busy';
         setBtnLabel(btnUpdatePrimary, t('popup.update.installing_btn'));
+      } else if (allowOfflineRecovery) {
+        btnUpdatePrimary.dataset.state = 'idle';
+        setBtnLabel(btnUpdatePrimary, t('popup.update.start_app_btn'));
       } else if (phase === 'ready_to_install' && hasUpdate) {
         btnUpdatePrimary.dataset.state = 'ready';
         setBtnLabel(btnUpdatePrimary, t('popup.update.restart_update_btn', { latest: latestVer }));
@@ -3816,16 +3843,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnUpdatePrimary) {
     btnUpdatePrimary.addEventListener('click', async () => {
-      if (!currentConnected || updateActionBusy) return;
+      if (updateActionBusy) return;
       const st = currentUpdateState || {};
       const phase = String(st.phase || 'idle');
+      if (!currentConnected && phase !== 'install_timeout') return;
       const hasUpdate = Boolean(st.has_update);
       const canOneClick = Boolean(st.can_one_click);
 
       updateActionBusy = true;
       renderUpdateDrawerUI();
       try {
-        if (phase === 'downloading') {
+        if (phase === 'install_timeout' && !currentConnected) {
+          const wakeRes = await sendBg({ kind: 'SET_ENGINE_POWER', active: true });
+          await refreshFromBg();
+          if (wakeRes && wakeRes.ok) {
+            await fetchAppUpdateStatus(true);
+          } else {
+            const errMsg = (wakeRes && wakeRes.error) || t('popup.update.status_offline');
+            showFeedback(t('popup.update.status_error', { error: errMsg }), 'error', 4200);
+          }
+        } else if (phase === 'downloading') {
           const res = await apiRequest('/app_update', 'POST', { action: 'cancel' });
           if (res && res.ok && res.data) currentUpdateState = res.data;
         } else if (phase === 'ready_to_install' && hasUpdate) {

@@ -244,6 +244,23 @@ def verify_extension_i18n_and_manifest() -> None:
     assert "if (!hasMatchingProvider) return;" in bg_txt, (
         "background.js focusBestMapTab must not steal window focus in a browser lacking target_provider"
     )
+    assert "markPostUpdateInstallTimedOut" in bg_txt and "reconcileUpdateStateFromStatus" in bg_txt, (
+        "background.js must bound installing state with timeout and status reconciliation"
+    )
+    assert "install_timeout" in popup_js and "popup.update.start_app_btn" in popup_js, (
+        "popup.js must expose install_timeout recovery UI"
+    )
+    iss_txt = _read_text("installer/GenshinHelper.iss")
+    assert "/sd 01/01/2000" not in iss_txt, "installer/GenshinHelper.iss must not use locale-dependent /sd 01/01/2000"
+    for required_iss in (
+        "Schedule.Service",
+        "DisallowStartIfOnBatteries := False",
+        "StopIfGoingOnBatteries := False",
+        "ExecutionTimeLimit := 'PT0S'",
+        "MultipleInstances := 0",
+        "RelaunchAppAfterSilentUpdate",
+    ):
+        assert required_iss in iss_txt, f"Missing '{required_iss}' in installer/GenshinHelper.iss"
 
     # Verify Tier 1 multi-provider permissions & content scripts in manifest.json
     host_perms = set(manifest.get("host_permissions", []))
@@ -953,6 +970,71 @@ const routeHarness = new Function(
   assert(handleStart >= 0, 'Missing handleNavMarkPin in page_main.js');
   const handleSlice = pageSrc.slice(handleStart, handleStart + 9000);
   assert(handleSlice.includes('stalePopupBlocked') && handleSlice.includes('_handleDirectHoyolabApiMark'), 'handleNavMarkPin must guard stale popups and fall back to _handleDirectHoyolabApiMark');
+
+  // 7. Post-update reconnect timeout & /status reconciliation in background.js
+  const bgSrc = fs.readFileSync(path.join(root, 'extension', 'background.js'), 'utf8');
+  const extractTopFn = (src, name) => {
+    const re = new RegExp(`function ${name}\\([\\s\\S]*?\\n\\}`);
+    const hit = src.match(re);
+    assert(hit, `Missing top-level function ${name} in background.js`);
+    return hit[0];
+  };
+  const updHarnessSrc = [
+    'const POST_UPDATE_RECONNECT_TIMEOUT_MS = 65000;',
+    'let connected = false;',
+    'let lastStatus = null;',
+    'let lastUpdateState = null;',
+    'let postUpdateReconnectTimer = null;',
+    'let postUpdateReconnectUntil = 0;',
+    extractTopFn(bgSrc, 'stopPostUpdateReconnectWatch'),
+    extractTopFn(bgSrc, 'markPostUpdateInstallTimedOut'),
+    extractTopFn(bgSrc, 'reconcileUpdateStateFromStatus'),
+    extractTopFn(bgSrc, 'startPostUpdateReconnectWatch'),
+    extractTopFn(bgSrc, 'applyAppUpdateSnapshot'),
+    'return { applyAppUpdateSnapshot, reconcileUpdateStateFromStatus, getState: () => ({ lastUpdateState, lastStatus, hasTimer: Boolean(postUpdateReconnectTimer) }) };'
+  ].join('\n');
+
+  let mockNow = 1000;
+  let intervalCb = null;
+  let nextIntervalId = 1;
+  let refreshCalls = 0;
+  const updHarness = new Function(
+    'Date', 'setInterval', 'clearInterval', 'refreshStatusQuietly', 'maybeAutoReloadForAppUpgrade',
+    updHarnessSrc
+  )(
+    { now: () => mockNow },
+    (fn) => { intervalCb = fn; return nextIntervalId++; },
+    () => { intervalCb = null; },
+    async () => { refreshCalls += 1; return { ok: false }; },
+    () => {}
+  );
+
+  // 7a. Timeout transitions installing -> install_timeout when offline
+  updHarness.applyAppUpdateSnapshot({ phase: 'installing', latest_version: '1.2.0' });
+  assert.strictEqual(updHarness.getState().lastUpdateState.phase, 'installing');
+  assert.strictEqual(updHarness.getState().hasTimer, true);
+  assert(typeof intervalCb === 'function', 'Reconnect interval must be registered');
+  await intervalCb();
+  assert.strictEqual(refreshCalls, 1);
+  assert.strictEqual(updHarness.getState().lastUpdateState.phase, 'installing', 'Before deadline must remain installing');
+  mockNow += 66000;
+  await intervalCb();
+  assert.strictEqual(updHarness.getState().lastUpdateState.phase, 'install_timeout', 'After deadline offline must transition to install_timeout');
+  assert.strictEqual(updHarness.getState().hasTimer, false, 'Reconnect timer must stop on install_timeout');
+
+  // 7b. Coming back online via /status reconciles install_timeout & installing cleanly
+  updHarness.reconcileUpdateStateFromStatus({
+    version: '1.2.0',
+    app_update: { phase: 'idle', just_updated_from: '1.0.0', has_update: false }
+  });
+  assert.strictEqual(updHarness.getState().lastUpdateState.phase, 'idle');
+  assert.strictEqual(updHarness.getState().lastUpdateState.just_updated_from, '1.0.0');
+
+  updHarness.applyAppUpdateSnapshot({ phase: 'installing', latest_version: '1.2.0' });
+  assert.strictEqual(updHarness.getState().lastUpdateState.phase, 'installing');
+  updHarness.reconcileUpdateStateFromStatus({ version: '1.0.0', app_update: { phase: 'ready_to_install', has_update: true, latest_version: '1.2.0' } });
+  assert.strictEqual(updHarness.getState().lastUpdateState.phase, 'ready_to_install');
+  assert.strictEqual(updHarness.getState().hasTimer, false);
 
   console.log('NODE_RUNTIME_OK');
 })().catch((err) => {

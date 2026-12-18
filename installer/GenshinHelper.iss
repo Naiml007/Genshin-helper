@@ -112,15 +112,11 @@ Root: HKLM; Subkey: "Software\Mozilla\NativeMessagingHosts\{#NativeHostName}"; V
 Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.firefox.json"; Flags: uninsdeletekey
 
 [Run]
-; Elevated Scheduled Task allows Extension Native Host to wake/start GenshinHelper silently with zero UAC prompt
-Filename: "{sys}\schtasks.exe"; Parameters: "/create /f /rl HIGHEST /sc ONLOGON /tn ""{#ElevatedTaskName}"" /tr ""\""{app}\{#MyAppExeName}\"" --minimized"""; Tasks: autostart; Flags: runhidden waituntilterminated; Check: IsInstallDirAdminProtected
-Filename: "{sys}\schtasks.exe"; Parameters: "/create /f /rl HIGHEST /sc ONCE /sd 01/01/2000 /st 00:00 /tn ""{#ElevatedTaskName}"" /tr ""\""{app}\{#MyAppExeName}\"" --minimized"""; Tasks: not autostart; Flags: runhidden waituntilterminated; Check: IsInstallDirAdminProtected
-
 ; Post-install actions on Finish page (interactive installs)
-Filename: "{sys}\schtasks.exe"; Parameters: "/run /tn ""{#ElevatedTaskName}"""; Description: "{cm:RunLaunchTray}"; Flags: runhidden nowait postinstall skipifsilent; Check: IsInstallDirAdminProtected
+Filename: "{sys}\schtasks.exe"; Parameters: "/run /tn ""{#ElevatedTaskName}"""; Description: "{cm:RunLaunchTray}"; Flags: runhidden nowait postinstall skipifsilent; Check: IsElevatedTaskAvailable
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized"; Description: "{cm:RunLaunchTray}"; Flags: nowait postinstall skipifsilent; Check: ShouldFallbackLaunchInteractiveElevated
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized --no-elevate"; Description: "{cm:RunLaunchTray}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: ShouldFallbackLaunchInteractiveUser
 Filename: "{app}\install_extension.html"; Description: "{cm:RunOpenGuide}"; Flags: shellexec postinstall skipifsilent runasoriginaluser
-; Auto-relaunch elevated app after 1-click silent in-app update (skipped when /AUTOUPDATE=exit applies on user Quit)
-Filename: "{sys}\schtasks.exe"; Parameters: "/run /tn ""{#ElevatedTaskName}"""; Flags: runhidden nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillMainApp"
@@ -188,6 +184,7 @@ var
   GPurgeUserData: Boolean;
   GExtUninstallSignaled: Boolean;
   GInstallDirLocked: Boolean;
+  GTaskRegistered: Boolean;
 
 function GetUILang(): string;
 var
@@ -335,10 +332,24 @@ begin
     Result := False;
 end;
 
+function IsElevatedTaskAvailable(): Boolean;
+begin
+  Result := GInstallDirLocked and GTaskRegistered;
+end;
+
+function ShouldFallbackLaunchInteractiveElevated(): Boolean;
+begin
+  Result := GInstallDirLocked and (not GTaskRegistered);
+end;
+
+function ShouldFallbackLaunchInteractiveUser(): Boolean;
+begin
+  Result := not GInstallDirLocked;
+end;
+
 function ShouldRelaunchAfterSilentUpdate(): Boolean;
 begin
   Result :=
-    IsInstallDirAdminProtected() and
     WizardSilent() and
     (Lowercase(ExpandConstant('{param:AUTOUPDATE|1}')) <> 'exit');
 end;
@@ -590,7 +601,7 @@ begin
   end;
 end;
 
-function IsAnyAppProcessRunning(): Boolean;
+function IsMainAppRunning(): Boolean;
 begin
   if (FindWindowByWindowName('GenshinHelperTray') <> 0) or
      CheckForMutexes('Local\GenshinHelper_SingleInstance_v4') then
@@ -598,7 +609,12 @@ begin
     Result := True;
     Exit;
   end;
-  Result := IsExeRunningWmi('{#MyAppExeName}') or IsExeRunningWmi('{#MyHostExeName}');
+  Result := IsExeRunningWmi('{#MyAppExeName}');
+end;
+
+function IsAnyAppProcessRunning(): Boolean;
+begin
+  Result := IsMainAppRunning() or IsExeRunningWmi('{#MyHostExeName}');
 end;
 
 function HasUninstallSwitch(const SwitchName: string): Boolean;
@@ -664,13 +680,11 @@ begin
     Sleep(200);
   end;
 
-  if IsExeRunningWmi('{#MyAppExeName}') or
-     (FindWindowByWindowName('GenshinHelperTray') <> 0) or
-     CheckForMutexes('Local\GenshinHelper_SingleInstance_v4') then
+  if IsMainAppRunning() then
   begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
-  if IsExeRunningWmi('{#MyHostExeName}') then
+  if IsAnyAppProcessRunning() then
   begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im {#MyHostExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
@@ -685,6 +699,21 @@ begin
     Sleep(200);
   end;
 
+  if IsAnyAppProcessRunning() then
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im {#MyHostExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    for I := 1 to 5 do
+    begin
+      if not IsAnyAppProcessRunning() then
+      begin
+        Result := True;
+        Exit;
+      end;
+      Sleep(200);
+    end;
+  end;
+
   Result := not IsAnyAppProcessRunning();
 end;
 
@@ -694,6 +723,7 @@ var
 begin
   Result := '';
   GInstallDirLocked := False;
+  GTaskRegistered := False;
   AppDir := RemoveBackslashUnlessRoot(Trim(ExpandConstant('{app}')));
   if (not IsSafeLocalInstallDir(AppDir)) or HasReparseInPath(AppDir) then
   begin
@@ -1036,6 +1066,104 @@ begin
   end;
 end;
 
+function RegisterElevatedScheduledTask(): Boolean;
+var
+  AppDir, AppExe, CreateParams: string;
+  TaskService, RootFolder, TaskDef, TaskTrigger, TaskAction: Variant;
+  ResultCode: Integer;
+begin
+  Result := False;
+  if not IsInstallDirAdminProtected() then
+    Exit;
+  AppDir := RemoveBackslashUnlessRoot(Trim(ExpandConstant('{app}')));
+  if (not IsSafeLocalInstallDir(AppDir)) or HasReparseInPath(AppDir) then
+    Exit;
+  AppExe := AppDir + '\{#MyAppExeName}';
+
+  try
+    TaskService := CreateOleObject('Schedule.Service');
+    TaskService.Connect();
+    RootFolder := TaskService.GetFolder('\');
+    TaskDef := TaskService.NewTask(0);
+    TaskDef.RegistrationInfo.Author := '{#MyAppPublisher}';
+    TaskDef.RegistrationInfo.Description := 'Launch {#MyAppName} elevated in System Tray';
+    TaskDef.Principal.Id := 'Author';
+    TaskDef.Principal.LogonType := 3; // TASK_LOGON_INTERACTIVE_TOKEN
+    TaskDef.Principal.RunLevel := 1; // TASK_RUNLEVEL_HIGHEST
+    TaskDef.Settings.Enabled := True;
+    TaskDef.Settings.AllowDemandStart := True;
+    TaskDef.Settings.DisallowStartIfOnBatteries := False;
+    TaskDef.Settings.StopIfGoingOnBatteries := False;
+    TaskDef.Settings.ExecutionTimeLimit := 'PT0S';
+    TaskDef.Settings.MultipleInstances := 0; // TASK_INSTANCES_PARALLEL
+
+    if WizardIsTaskSelected('autostart') then
+    begin
+      TaskTrigger := TaskDef.Triggers.Create(9); // TASK_TRIGGER_LOGON
+      TaskTrigger.Enabled := True;
+    end;
+
+    TaskAction := TaskDef.Actions.Create(0); // TASK_ACTION_EXEC
+    TaskAction.Path := '"' + AppExe + '"';
+    TaskAction.Arguments := '--minimized';
+    TaskAction.WorkingDirectory := AppDir;
+
+    // 6 = TASK_CREATE_OR_UPDATE, 3 = TASK_LOGON_INTERACTIVE_TOKEN
+    RootFolder.RegisterTaskDefinition('{#ElevatedTaskName}', TaskDef, 6, '', '', 3, '');
+    Result := True;
+    Exit;
+  except
+    Log('Schedule.Service RegisterTaskDefinition failed: ' + GetExceptionMessage());
+  end;
+
+  if WizardIsTaskSelected('autostart') then
+  begin
+    CreateParams :=
+      '/create /f /rl HIGHEST /sc ONLOGON /tn "{#ElevatedTaskName}" /tr "\"' +
+      AppExe + '\" --minimized"';
+    if Exec(ExpandConstant('{sys}\schtasks.exe'), CreateParams, ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Result := (ResultCode = 0);
+  end;
+end;
+
+procedure RelaunchAppAfterSilentUpdate();
+var
+  AppDir, AppExe: string;
+  I, ResultCode, ErrorCode: Integer;
+begin
+  AppDir := RemoveBackslashUnlessRoot(Trim(ExpandConstant('{app}')));
+  if (not IsSafeLocalInstallDir(AppDir)) or HasReparseInPath(AppDir) then
+    Exit;
+  AppExe := AppDir + '\{#MyAppExeName}';
+  if not FileExists(AppExe) then
+    Exit;
+
+  if GInstallDirLocked and GTaskRegistered then
+  begin
+    if Exec(
+      ExpandConstant('{sys}\schtasks.exe'),
+      '/run /tn "{#ElevatedTaskName}"',
+      ExpandConstant('{sys}'),
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    ) and (ResultCode = 0) then
+    begin
+      for I := 1 to 10 do
+      begin
+        if IsMainAppRunning() then
+          Exit;
+        Sleep(250);
+      end;
+    end;
+  end;
+
+  if GInstallDirLocked then
+    Exec(AppExe, '--minimized', AppDir, SW_SHOWNORMAL, ewNoWait, ResultCode)
+  else
+    ShellExecAsOriginalUser('', AppExe, '--minimized --no-elevate', AppDir, SW_SHOWNORMAL, ewNoWait, ErrorCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppDir, HostExe, ExtDir, ManifestPath, FirefoxManifestPath, PathJsPath, JsonText, FirefoxJsonText, JsText, InstallMode, InstallLang: string;
@@ -1086,5 +1214,12 @@ begin
       'window.__GH_INSTALL_LANG = "' + InstallLang + '";' + #13#10 +
       'window.__GH_PREV_VERSION = "' + EscapeJsonPath(GPrevVersion) + '";' + #13#10;
     SaveStringToFile(PathJsPath, Utf8Encode(JsText), False);
+
+    GTaskRegistered := RegisterElevatedScheduledTask();
+  end
+  else if CurStep = ssDone then
+  begin
+    if ShouldRelaunchAfterSilentUpdate() then
+      RelaunchAppAfterSilentUpdate();
   end;
 end;

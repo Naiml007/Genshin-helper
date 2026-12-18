@@ -121,6 +121,18 @@ function Assert-InstalledState {
     if ($taskXml -notmatch '<RunLevel>HighestAvailable</RunLevel>') {
         throw "Scheduled task '$ElevatedTaskName' missing HighestAvailable run level."
     }
+    if ($taskXml -notmatch '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>') {
+        throw "Scheduled task '$ElevatedTaskName' must allow starting on batteries."
+    }
+    if ($taskXml -notmatch '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>') {
+        throw "Scheduled task '$ElevatedTaskName' must not stop when switching to batteries."
+    }
+    if ($taskXml -notmatch '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>') {
+        throw "Scheduled task '$ElevatedTaskName' must disable ExecutionTimeLimit (PT0S)."
+    }
+    if ($taskXml -notmatch '<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>') {
+        throw "Scheduled task '$ElevatedTaskName' must allow parallel relaunch instances."
+    }
     $cmdMatch = [regex]::Match($taskXml, '<Command>(.*?)</Command>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
     if (-not $cmdMatch.Success) {
         throw "Scheduled task '$ElevatedTaskName' XML missing <Command> element."
@@ -190,6 +202,24 @@ try {
 
     Write-Host "[2/5] Verifying installed layout, Scheduled Task, and Native Messaging registry..." -ForegroundColor Cyan
     Assert-InstalledState -Dir $InstallDir
+
+    Write-Host "[4b/5] Verifying silent upgrade with !autostart (zero locale-dependent /sd task trigger)..." -ForegroundColor Cyan
+    $upgNoAutoProc = Start-Process -FilePath $InstallerPath -ArgumentList @(
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/AUTOUPDATE=exit",
+        "/TASKS=!autostart"
+    ) -Wait -PassThru
+    if ($upgNoAutoProc.ExitCode -ne 0) {
+        throw "In-place silent upgrade (!autostart) failed with exit code $($upgNoAutoProc.ExitCode)"
+    }
+    Assert-InstalledState -Dir $InstallDir
+    $taskXmlNoAuto = (& schtasks.exe /query /tn $ElevatedTaskName /xml 2>&1 | Out-String)
+    if ($taskXmlNoAuto -match '<LogonTrigger>') {
+        throw "Scheduled task '$ElevatedTaskName' must not contain LogonTrigger when !autostart is selected."
+    }
 
     Write-Host "[3/5] Running first-launch sandboxed /status and /shutdown smoke test..." -ForegroundColor Cyan
     $env:GH_DESKTOP_SANDBOX = "1"
@@ -262,6 +292,24 @@ try {
         throw "In-place silent upgrade failed with exit code $($upgProc.ExitCode)"
     }
     Assert-InstalledState -Dir $InstallDir
+
+    Write-Host "[4b/5] Verifying silent upgrade with !autostart (zero locale-dependent /sd task trigger)..." -ForegroundColor Cyan
+    $upgNoAutoProc = Start-Process -FilePath $InstallerPath -ArgumentList @(
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/AUTOUPDATE=exit",
+        "/TASKS=!autostart"
+    ) -Wait -PassThru
+    if ($upgNoAutoProc.ExitCode -ne 0) {
+        throw "In-place silent upgrade (!autostart) failed with exit code $($upgNoAutoProc.ExitCode)"
+    }
+    Assert-InstalledState -Dir $InstallDir
+    $taskXmlNoAuto = (& schtasks.exe /query /tn $ElevatedTaskName /xml 2>&1 | Out-String)
+    if ($taskXmlNoAuto -match '<LogonTrigger>') {
+        throw "Scheduled task '$ElevatedTaskName' must not contain LogonTrigger when !autostart is selected."
+    }
 
     Write-Host "[5/5] Running silent uninstall (/PURGEDATA) and verifying cleanup..." -ForegroundColor Cyan
     $uninstExe = Join-Path $InstallDir "unins000.exe"

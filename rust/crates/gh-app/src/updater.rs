@@ -39,8 +39,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -793,9 +794,14 @@ fn spawn_verified_installer_exe(
     let cwd = system32_dir();
     let args_list = build_inno_update_arg_list(lang, trigger);
     if gh_win32::game_settings::is_process_elevated() {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         let mut child = Command::new(&verified.path)
             .args(args_list)
             .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map_err(|e| format!("failed to launch elevated installer: {e}"))?;
         let _ = std::thread::Builder::new()
