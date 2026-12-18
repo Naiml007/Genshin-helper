@@ -238,6 +238,9 @@ impl RouteDocument {
             for stop in &mut sec.stops {
                 enrich_stop_floor(stop, self.map_id, db);
             }
+            if self.source.provider.eq_ignore_ascii_case("bettergi") {
+                dedup_bettergi_section_collectibles(sec);
+            }
             if sec.anchor_teleport.is_none() {
                 sec.anchor_teleport = resolve_section_anchor(&sec.stops, self.map_id, db);
             }
@@ -1778,6 +1781,115 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+const BGI_COLLECTIBLE_DEDUP_RADIUS_M: f64 = 2.5;
+
+fn is_bettergi_movement_only_script(params: &str) -> bool {
+    for raw_tok in params.split([',', ';', '\n', '\r']) {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        let is_movement_cmd = matches!(low.as_str(), "click" | "middle_click" | "j")
+            || low.starts_with("wait(")
+            || low.starts_with("keypress(")
+            || low.starts_with("keydown(")
+            || low.starts_with("keyup(")
+            || low.starts_with("click(")
+            || low.starts_with("moveby(")
+            || low.starts_with("mousedown(")
+            || low.starts_with("mouseup(")
+            || low.starts_with("mouse(");
+        if !is_movement_cmd {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_bettergi_collectible_action(action_low: &str, action_params: &str) -> bool {
+    match action_low {
+        "" | "stop_flying" | "force_tp" | "up_down_grab_leaf" | "exit_and_relogin"
+        | "log_output" | "set_time" | "change_team" => false,
+        "fight" | "mining" | "investigate" | "pick_around" | "pick_up_collect" => true,
+        "combat_script" => {
+            !action_params.trim().is_empty() && !is_bettergi_movement_only_script(action_params)
+        }
+        other => other.ends_with("_collect"),
+    }
+}
+
+/// Collapses duplicate/stacked BetterGI (`bgi:`) collectible spots within 2.5 m inside a section,
+/// keeping the earliest stop ID so persisted progress stays valid and remapping section edges.
+fn dedup_bettergi_section_collectibles(sec: &mut RouteSection) -> bool {
+    let mut new_stops: Vec<RouteStop> = Vec::with_capacity(sec.stops.len());
+    let mut kept_collectibles: Vec<usize> = Vec::new();
+    let mut old_to_new: Vec<usize> = Vec::with_capacity(sec.stops.len());
+    let mut dropped = false;
+
+    for stop in &sec.stops {
+        let mut merged_into: Option<usize> = None;
+        if stop.kind == RouteStopKind::Collectible && stop.id.starts_with("bgi:") {
+            for &k in &kept_collectibles {
+                let prev = &new_stops[k];
+                if prev.is_underground == stop.is_underground
+                    && prev.floor_id == stop.floor_id
+                    && (prev.lat - stop.lat).hypot(prev.lng - stop.lng)
+                        < BGI_COLLECTIBLE_DEDUP_RADIUS_M
+                {
+                    merged_into = Some(k);
+                    break;
+                }
+            }
+        }
+        if let Some(k) = merged_into {
+            let kept = &mut new_stops[k];
+            if kept.guide_pin_id.is_none() && stop.guide_pin_id.is_some() {
+                kept.guide_pin_id = stop.guide_pin_id.clone();
+            }
+            if kept.img_url.trim().is_empty() && !stop.img_url.trim().is_empty() {
+                kept.img_url = stop.img_url.clone();
+            }
+            if kept.video_url.trim().is_empty() && !stop.video_url.trim().is_empty() {
+                kept.video_url = stop.video_url.clone();
+            }
+            if kept.icon_url.trim().is_empty() && !stop.icon_url.trim().is_empty() {
+                kept.icon_url = stop.icon_url.clone();
+            }
+            old_to_new.push(k);
+            dropped = true;
+        } else {
+            let new_idx = new_stops.len();
+            if stop.kind == RouteStopKind::Collectible && stop.id.starts_with("bgi:") {
+                kept_collectibles.push(new_idx);
+            }
+            new_stops.push(stop.clone());
+            old_to_new.push(new_idx);
+        }
+    }
+
+    if !dropped {
+        return false;
+    }
+
+    sec.stops = new_stops;
+    let mut new_edges: Vec<(usize, usize)> = Vec::with_capacity(sec.edges.len());
+    let mut seen_edges: HashSet<(usize, usize)> = HashSet::with_capacity(sec.edges.len());
+    for &(a, b) in &sec.edges {
+        if a >= old_to_new.len() || b >= old_to_new.len() {
+            continue;
+        }
+        let na = old_to_new[a];
+        let nb = old_to_new[b];
+        if na == nb || new_edges.last() == Some(&(nb, na)) || !seen_edges.insert((na, nb)) {
+            continue;
+        }
+        new_edges.push((na, nb));
+    }
+    sec.edges = new_edges;
+    true
+}
+
 pub struct BetterGiRouteAdapter;
 
 impl RouteAdapter for BetterGiRouteAdapter {
@@ -1898,7 +2010,11 @@ impl RouteAdapter for BetterGiRouteAdapter {
                 last_path_xy = None;
             }
 
-            let is_collectible_action = !action_low.is_empty() && action_low != "stop_flying";
+            let is_collectible_action =
+                is_bettergi_collectible_action(&action_low, &action_params);
+            if pos_type == "orientation" && !is_collectible_action {
+                continue;
+            }
             let kind = if pos_type == "teleport" {
                 RouteStopKind::Teleport
             } else if pos_type == "target" || is_collectible_action {
@@ -2007,11 +2123,15 @@ impl RouteAdapter for BetterGiRouteAdapter {
             if !move_mode.is_empty() {
                 note_parts.push(move_mode);
             }
-            if !action.is_empty() {
-                note_parts.push(action);
-            }
-            if !action_params.is_empty() {
-                note_parts.push(action_params);
+            let skip_movement_combat_note = action_low == "combat_script"
+                && is_bettergi_movement_only_script(&action_params);
+            if !skip_movement_combat_note {
+                if !action.is_empty() {
+                    note_parts.push(action);
+                }
+                if !action_params.is_empty() {
+                    note_parts.push(action_params);
+                }
             }
             let note = truncate_utf8_bytes(&note_parts.join(" · "), MAX_ROUTE_NOTE_BYTES);
             cumulative_text_bytes = cumulative_text_bytes
@@ -3505,5 +3625,151 @@ mod tests {
         let roundtrip = GhRouteJsonAdapter.parse(&serialized, None).unwrap();
         assert_eq!(roundtrip.sections[0].area_id, Some(2));
         assert_eq!(roundtrip.sections[1].area_name.as_deref(), Some("Natlan"));
+    }
+
+    #[test]
+    fn bettergi_deduplicates_stacked_targets_and_skips_orientation_and_movement_scripts() {
+        let bgi = json!({
+            "info": { "name": "Artifact Line Test", "map_name": "Teyvat" },
+            "positions": [
+                { "x": -848.24, "y": 2128.02, "type": "teleport" },
+                // Camera orientation helper right before a path at the exact same coords: must not suppress the path.
+                { "x": -855.00, "y": 2120.00, "type": "orientation" },
+                { "x": -855.00, "y": 2120.00, "type": "path", "move_mode": "walk" },
+                // Movement-only scripts & traversal helpers on path must stay Waypoints.
+                { "x": -880.00, "y": 2100.00, "type": "path", "move_mode": "dash", "action": "combat_script", "action_params": "keypress(VK_SPACE),wait(0.5),click" },
+                { "x": -900.00, "y": 2080.00, "type": "path", "action": "up_down_grab_leaf" },
+                { "x": -920.00, "y": 2060.00, "type": "path", "action": "exit_and_relogin" },
+                { "x": -940.00, "y": 2040.00, "type": "path", "action": "stop_flying" },
+                // Stacked artifact targets: 0.0m, 0.2m, 1.8m collapse into 1; 2.9m stays distinct.
+                { "x": -960.00, "y": 2020.00, "type": "target", "move_mode": "walk", "action": "combat_script", "action_params": "wait(0.2),keypress(x)" },
+                { "x": -960.15, "y": 2020.13, "type": "target", "move_mode": "walk" },
+                { "x": -961.80, "y": 2020.00, "type": "target", "move_mode": "walk" },
+                { "x": -962.90, "y": 2020.00, "type": "target", "move_mode": "walk" },
+                // Real collectible actions on path (skill combat_script, fight, mining, investigate, pick_around, *_collect).
+                { "x": -980.00, "y": 2000.00, "type": "path", "action": "combat_script", "action_params": "zhongli e(hold)" },
+                { "x": -1000.00, "y": 1980.00, "type": "path", "action": "fight" },
+                { "x": -1020.00, "y": 1960.00, "type": "path", "action": "mining" },
+                { "x": -1040.00, "y": 1940.00, "type": "path", "action": "investigate" },
+                { "x": -1060.00, "y": 1920.00, "type": "path", "action": "pick_around" },
+                { "x": -1080.00, "y": 1900.00, "type": "path", "action": "nahida_collect" }
+            ]
+        });
+
+        let doc = parse_route_auto(&bgi, None).expect("parse bettergi");
+        assert_eq!(doc.sections.len(), 1);
+        let sec = &doc.sections[0];
+
+        // 2 distinct target spots (-960 & -962.9) + 6 genuine collectible action paths = 8 collectibles.
+        assert_eq!(sec.collectible_count(), 8);
+
+        // Path at (-855, 2120) survived orientation skip as a Waypoint.
+        let (exp_lat, exp_lng) = bettergi_to_hoyolab(2, -855.0, 2120.0).unwrap();
+        assert!(sec.stops.iter().any(|s| {
+            s.kind == RouteStopKind::Waypoint
+                && (s.lat - exp_lat).abs() < 1e-4
+                && (s.lng - exp_lng).abs() < 1e-4
+        }));
+
+        // Movement-only path helpers became Waypoints, not Collectibles.
+        for wp_bx in [-880.0, -900.0, -920.0, -940.0] {
+            let (wlat, wlng) = bettergi_to_hoyolab(2, wp_bx, 2980.0 + wp_bx).unwrap();
+            assert!(
+                sec.stops.iter().any(|s| {
+                    s.kind == RouteStopKind::Waypoint
+                        && (s.lat - wlat).abs() < 1e-4
+                        && (s.lng - wlng).abs() < 1e-4
+                }),
+                "expected Waypoint for bx={wp_bx}"
+            );
+        }
+
+        // Peaceful movement-only combat_script on target did not emit "combat_script" in stop.note.
+        let first_col = sec
+            .stops
+            .iter()
+            .find(|s| s.kind == RouteStopKind::Collectible)
+            .unwrap();
+        assert!(!first_col.note.contains("combat_script"));
+        assert!(!first_col.note.contains("wait("));
+        assert_eq!(first_col.note, "walk");
+
+        // Edges stay valid, acyclic per step, and free of self-loops.
+        assert!(!sec.edges.is_empty());
+        for w in sec.edges.windows(2) {
+            assert_ne!(w[0], (w[1].1, w[1].0));
+        }
+        for &(a, b) in &sec.edges {
+            assert_ne!(a, b);
+            assert!(a < sec.stops.len() && b < sec.stops.len());
+        }
+    }
+
+    #[test]
+    fn bettergi_dedup_respects_floor_and_legacy_ghroute_json_while_preserving_hoyolab() {
+        // Legacy saved .ghroute.json from BetterGI gets deduplicated on load, keeping the first
+        // stop ID, migrating guide metadata from the collapsed duplicate, and respecting floors.
+        let raw_bgi_saved = json!({
+            "format": ROUTE_FORMAT,
+            "version": ROUTE_SCHEMA_VERSION,
+            "title": "Artifact Investigation Line A",
+            "map_id": 2,
+            "source": { "provider": "bettergi" },
+            "sections": [{
+                "index": 0,
+                "name": "S1",
+                "stops": [
+                    { "id": "1748", "kind": "teleport", "lat": 1263.0, "lng": -1473.0 },
+                    { "id": "bgi:251ad0ad9bcda2e0:11", "kind": "collectible", "lat": 1386.27, "lng": -1390.24 },
+                    {
+                        "id": "bgi:251ad0ad9bcda2e0:12",
+                        "kind": "collectible",
+                        "lat": 1386.11,
+                        "lng": -1390.12,
+                        "guide_pin_id": "5641",
+                        "img_url": "https://example.com/guide.jpg"
+                    },
+                    {
+                        "id": "bgi:251ad0ad9bcda2e0:13",
+                        "kind": "collectible",
+                        "lat": 1386.27,
+                        "lng": -1390.24,
+                        "is_underground": true,
+                        "floor_id": "999"
+                    }
+                ],
+                "edges": [[0, 1], [1, 2], [2, 3]]
+            }]
+        });
+        let doc_bgi = GhRouteJsonAdapter.parse(&raw_bgi_saved, None).unwrap();
+        let s = &doc_bgi.sections[0];
+        assert_eq!(s.stops.len(), 3);
+        assert_eq!(s.collectible_count(), 2);
+        assert_eq!(s.stops[1].id, "bgi:251ad0ad9bcda2e0:11");
+        assert_eq!(s.stops[1].guide_pin_id.as_deref(), Some("5641"));
+        assert_eq!(s.stops[1].img_url, "https://example.com/guide.jpg");
+        assert_eq!(s.stops[2].id, "bgi:251ad0ad9bcda2e0:13");
+        assert_eq!(s.edges, vec![(0, 1), (1, 2)]);
+
+        // Non-BetterGI (HoYoLAB) routes keep close collectibles untouched.
+        let raw_hoyolab = json!({
+            "format": ROUTE_FORMAT,
+            "version": ROUTE_SCHEMA_VERSION,
+            "title": "HoYoLAB Close Chests",
+            "map_id": 2,
+            "source": { "provider": "hoyolab" },
+            "sections": [{
+                "index": 0,
+                "name": "S1",
+                "stops": [
+                    { "id": "1001", "kind": "collectible", "lat": 1386.27, "lng": -1390.24 },
+                    { "id": "1002", "kind": "collectible", "lat": 1386.11, "lng": -1390.12 }
+                ],
+                "edges": [[0, 1]]
+            }]
+        });
+        let doc_hoyo = GhRouteJsonAdapter.parse(&raw_hoyolab, None).unwrap();
+        assert_eq!(doc_hoyo.sections[0].collectible_count(), 2);
+        assert_eq!(doc_hoyo.sections[0].edges, vec![(0, 1)]);
     }
 }

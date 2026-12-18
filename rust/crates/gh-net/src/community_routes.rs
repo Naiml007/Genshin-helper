@@ -653,7 +653,7 @@ fn download_cache_filename(
         let joined = sorted.join("|");
         sel_sig = format!(":sel_{:016x}", fnv1a64(joined.as_bytes()));
     }
-    let key = format!("v3:{source}:{pack_id}:{map_id}:{lang}{sel_sig}");
+    let key = format!("v4:{source}:{pack_id}:{map_id}:{lang}{sel_sig}");
     format!("dl_{:016x}.ghroute.json", fnv1a64(key.as_bytes()))
 }
 
@@ -5488,5 +5488,78 @@ mod tests {
         assert_eq!(doc.sections[1].stops[0].guide_pin_id.as_deref(), Some("5270"));
         assert_eq!(doc.sections[1].stops[1].guide_pin_id.as_deref(), Some("5270"));
         assert_eq!(doc.sections[1].stops[2].guide_pin_id.as_deref(), Some("5270"));
+    }
+
+    #[test]
+    fn bettergi_pack_download_deduplicates_stacked_targets_and_cleans_movement_notes() {
+        let tmp = TempTestDir::new("bgi_dedup_dl");
+        let (base, _hits, handle) = spawn_mock_http(|target, _| {
+            if target.contains("/git/trees/main") {
+                return (
+                    200,
+                    json!({
+                        "truncated": false,
+                        "tree": [
+                            { "type": "blob", "path": "repo/js/AutoArtifacts_A_B_Extra/assets/狗粮A线@Yang-z/seg1.json" }
+                        ]
+                    }),
+                );
+            }
+            if target.ends_with("/seg1.json") {
+                return (
+                    200,
+                    json!({
+                        "info": { "name": "Seg1", "author": "Yang-z", "map_name": "Teyvat" },
+                        "positions": [
+                            { "x": -100.0, "y": 200.0, "type": "teleport" },
+                            { "x": -120.0, "y": 220.0, "type": "path", "move_mode": "dash", "action": "combat_script", "action_params": "keypress(VK_SPACE),wait(0.5),click" },
+                            { "x": -140.0, "y": 240.0, "type": "target", "move_mode": "walk", "action": "combat_script", "action_params": "wait(0.2),keypress(x)" },
+                            { "x": -140.15, "y": 240.10, "type": "target", "move_mode": "walk" },
+                            { "x": -160.0, "y": 260.0, "type": "target", "move_mode": "walk" }
+                        ]
+                    }),
+                );
+            }
+            (404, json!({"error": "not found"}))
+        });
+
+        let endpoints = CommunityEndpoints {
+            hoyolab_api_base: format!("{base}/hl"),
+            hoyolab_static_base: format!("{base}/hl"),
+            github_api_base: format!("{base}/gh"),
+            github_raw_base: format!("{base}/raw"),
+            github_web_base: format!("{base}/web"),
+            allow_loopback: true,
+        };
+
+        let out = download_community_route_with_endpoints(
+            tmp.path(),
+            &CommunityDownloadRequest {
+                source: "bettergi".to_owned(),
+                pack_id: "bgi_artifacts_a".to_owned(),
+                map_id: Some(2),
+                lang: "en".to_owned(),
+                ..Default::default()
+            },
+            None,
+            &endpoints,
+            None,
+        )
+        .expect("bgi download");
+
+        assert_eq!(out.doc.sections.len(), 1);
+        let sec = &out.doc.sections[0];
+        assert_eq!(sec.collectible_count(), 2);
+        let cols: Vec<_> = sec
+            .stops
+            .iter()
+            .filter(|s| s.kind == RouteStopKind::Collectible)
+            .collect();
+        assert_eq!(cols[0].name, "Artifact Spot #1");
+        assert_eq!(cols[1].name, "Artifact Spot #2");
+        assert_eq!(cols[0].note, "Walk");
+        assert!(!cols[0].note.contains("Combat"));
+
+        stop_mock(&base, handle);
     }
 }

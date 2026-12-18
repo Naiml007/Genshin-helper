@@ -1669,6 +1669,7 @@ impl AppState {
         }
 
         if let Some((_, _, mut doc)) = restored {
+            doc.normalize_and_enrich(Some(&self.maps_db));
             if route_doc_needs_guide_enrichment(&doc) {
                 let _ = enrich_route_doc_guide_pins_cached_only(
                     &self.paths.cache_dir,
