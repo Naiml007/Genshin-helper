@@ -50,7 +50,7 @@
 | **Mini-HUD, Guide Cards & Live Radar** | [▶ `Alt+H` Guide Cards, <code>Alt+`</code> Radar (+2.8× zoom) & Borderless tip](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hud-radar) |
 | **Farming Routes & `M`-Map Overlay** | [▶ 4-Tab Route Center, `#gh-route-drawer`, Filter-OFF `Alt+F` & Detour `Alt+V`](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-routes) · [Create & Export `.ghroute.json`](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-route-export) |
 | **6-Way Cross-Map & 1-Tap Paimon.moe** | [▶ Migrate pins (`HoYoLAB ↔ AppSample ↔ Kongying`) + 1-Tap Wish Import](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-crossmap) |
-| **15 Hotkeys, Gamepad & Bug Report** | [▶ Rebind keys / Safe Gamepad Preset + UID-safe `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hotkeys) |
+| **16 Hotkeys, Gamepad & Bug Report** | [▶ Rebind keys / Safe Gamepad Preset + UID-safe `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hotkeys) |
 
 ---
 
@@ -156,16 +156,16 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 | **Detour Nearby Pin / Stop Route** | `Alt + V` / `Alt + F7` | Temporarily locks/cycles nearby off-route chests or oculi without losing route progress / clears active route immediately. |
 | **Live Radar / Mini-HUD** | ``Alt + ` `` / `Alt + X` | Toggles 60 fps Floating Live Radar (default OFF) / shows or hides Mini-HUD. |
 | **Edit Layout / Switch Window** | `Alt + F3` / `Alt + Q` | Drag/resize Mini-HUD & Radar layout (works even before first sync) / switches focus Game ↔ Map tab. |
-| **Bug Report (`.zip`)** | `Alt + F12` | Creates a UID-blurred diagnostic `.zip` bundle for Discord `#report-a-bug`. (Map `M` auto-syncs position & cave floor.) |
+| **Cycle Cave Floor / Bug Report (`.zip`)** | `Alt + B` / `Alt + F12` | Cycles overlapping cave floors → Surface (`G`) → Auto unlock without Alt-Tab / creates a UID-blurred diagnostic `.zip` bundle for Discord `#report-a-bug`. (Map `M` auto-syncs position & cave floor.) |
 
-- **All 15 hotkeys + Gamepad safe presets & live conflict advisor:** see **[Encyclopedia §9](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hotkeys)** (`M` syncs position only — `Alt + F` marks collectible pins).
+- **All 16 hotkeys + Gamepad safe presets & live conflict advisor:** see **[Encyclopedia §9](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hotkeys)** (`M` syncs position only — `Alt + F` marks collectible pins).
 
 <details>
 <summary><strong>⚙️ Game-Key Protection, Manual Floor Lock &amp; OBS / NVIDIA Capture Tips</strong></summary>
 <br/>
 
 - **Game keys stay safe:** `Alt + F2` / `Alt + F3` / `Alt + F5` / `Alt + F6` share F2 (Co-op), F3 (Wish), F5 (Events), and F6 (Miliastra Wonderland) with Genshin, but while the game is in front the app swallows the key, so no menu opens, even while you hold `Shift` to sprint. If another program (NVIDIA / AMD overlay, Discord, Steam, or any app with a global shortcut) uses one of your hotkeys, the Hotkeys tab warns you and suggests a free one. Updating keeps the hotkeys you set yourself.
-- **Manual Position & Floor Lock:** **`Shift + Right-Click`** anywhere on the web map (or use the **Set location** toolbar button) to manually snap your character position and optionally lock an underground floor.
+- **Manual Position & Floor Lock:** Press **`Alt + B`** in-game to cycle overlapping underground cave floors → Surface (`G`) → Auto unlock without Alt-Tab, or **`Shift + Right-Click`** anywhere on the web map (or use the **Set location** toolbar button) to manually snap your character position and lock a floor.
 - **Recording Tip:** Enable **Show HUD in screenshots & video** in Popup Control tab for OBS / `Win+Shift+S` / Share Screen. For NVIDIA `Alt + F9`, also enable **Desktop Capture** in NVIDIA Overlay (`Alt + Z`) → Settings → Privacy Control.
 
 </details>

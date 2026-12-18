@@ -742,6 +742,10 @@ pub struct SavedRouteMeta {
     pub is_active: bool,
     #[serde(default)]
     pub repeatable: bool,
+    #[serde(default)]
+    pub last_completed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub section_completed_at_ms: BTreeMap<usize, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -753,6 +757,8 @@ pub struct PersistedRouteEntry {
     pub updated_at_ms: u64,
     pub last_reset_ms: u64,
     pub total_collectibles: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub section_completed_at_ms: BTreeMap<usize, u64>,
 }
 
 pub const PERSISTED_ROUTE_STATE_VERSION: u32 = 1;
@@ -961,6 +967,8 @@ pub fn list_saved_routes(dir: &Path) -> CoreResult<Vec<SavedRouteMeta>> {
             last_used_ms: 0,
             is_active: false,
             repeatable: is_repeatable_farm_doc(&doc),
+            last_completed_at_ms: 0,
+            section_completed_at_ms: BTreeMap::new(),
         });
     }
     out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.filename.cmp(&b.filename)));
@@ -3377,6 +3385,7 @@ mod tests {
                     updated_at_ms: i as u64,
                     last_reset_ms: 0,
                     total_collectibles: 10,
+                    ..Default::default()
                 },
             );
         }

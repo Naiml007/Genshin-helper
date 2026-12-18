@@ -442,6 +442,28 @@
       badges.appendChild(el('span', 'badge', t('routes.badge.sections', { count: Number(r.section_count || 0) })));
       badges.appendChild(el('span', 'badge badge--teal', t('routes.badge.stops', { count: Number(r.collectible_count || 0) })));
       if (r.repeatable) badges.appendChild(el('span', 'badge badge--brass', t('routes.lib.repeatable_badge')));
+      const lastCompletedAt = Number(r.last_completed_at_ms || 0);
+      if (lastCompletedAt > 0 && Number.isFinite(lastCompletedAt)) {
+        const ageMs = Math.max(0, Date.now() - lastCompletedAt);
+        const ageLabel = ageMs < 3600000
+          ? t('page.route.age_min', { n: Math.max(1, Math.floor(ageMs / 60000)) })
+          : (ageMs < 72 * 3600000
+            ? t('page.route.age_hour', { n: Math.max(1, Math.floor(ageMs / 3600000)) })
+            : t('page.route.age_day', { n: Math.max(1, Math.floor(ageMs / 86400000)) }));
+        const doneBadge = el(
+          'span',
+          (r.repeatable && ageMs >= 48 * 3600000) ? 'badge badge--teal' : 'badge',
+          `✓ ${ageLabel}`
+        );
+        try {
+          doneBadge.title = t('routes.lib.last_done_title', {
+            time: new Date(lastCompletedAt).toLocaleString(),
+          });
+        } catch (_) {
+          doneBadge.title = ageLabel;
+        }
+        badges.appendChild(doneBadge);
+      }
       if (r.provider) badges.appendChild(el('span', 'badge', r.provider));
       head.appendChild(badges);
 

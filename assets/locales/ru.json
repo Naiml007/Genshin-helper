@@ -81,6 +81,8 @@
   "hud.flash.route_section_switched_short": "Участок {sec} ({progress})",
   "hud.flash.manual_location_set": "Позиция задана вручную ({floor})",
   "hud.flash.manual_floor_unlocked": "Авто-определение этажа возобновлено",
+  "hud.flash.floor_no_pos": "Позиция не определена — откройте карту (M)",
+  "hud.flash.floor_no_cave": "Здесь нет многоуровневых пещер",
   "hud.route.wrong_map_title": "Маршрут на другой карте: {map}",
   "hud.route.wrong_map_hint": "Нажмите M → смените карту справа внизу",
   "hud.route.ready_title": "Маршрут активен ({sec})",

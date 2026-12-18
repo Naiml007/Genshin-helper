@@ -68,7 +68,7 @@ pub const TAB_VISIBLE_TTL_SECS: f64 = 20.0;
 /// Upper bound on tracked tab ids (oldest entries are pruned first).
 pub const TAB_VISIBILITY_MAXLEN: usize = 16;
 
-pub const HOTKEY_ACTIONS: [&str; 15] = [
+pub const HOTKEY_ACTIONS: [&str; 16] = [
     "debug",
     "switch",
     "nav_mark",
@@ -84,6 +84,7 @@ pub const HOTKEY_ACTIONS: [&str; 15] = [
     "route_next",
     "route_stop",
     "nav_detour",
+    "nav_floor",
 ];
 
 const HEADER_ALLOW_PRIVATE_NETWORK: HeaderName =
@@ -1748,6 +1749,7 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES)),
         )
         .route("/open_diagnostics", any(handle_open_diagnostics))
+        .route("/minimap_preview", any(handle_minimap_preview))
         .route("/trigger_sync", any(handle_trigger_sync))
         .route("/set_language", any(handle_set_language))
         .route("/set_minimap_tracking", any(handle_set_minimap_tracking))
@@ -2035,6 +2037,7 @@ fn is_privileged_no_origin_route(path: &str, method: &Method) -> bool {
             | "/attach_diagnostic_browser"
             | "/open_diagnostics"
             | "/save_diagnostic_note"
+            | "/minimap_preview"
             | "/set_hotkey"
             | "/set_hotkeys"
             | "/set_gamepad"
@@ -2236,6 +2239,7 @@ fn is_read_only_route(path: &str) -> bool {
         "/status"
             | "/poll"
             | "/browser_state"
+            | "/minimap_preview"
             | "/gamepad/record/status"
             | "/internal/firefox_token"
     )
@@ -3225,6 +3229,7 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
         "route_next" => cfg.hotkey_route_next = norm.clone(),
         "route_stop" => cfg.hotkey_route_stop = norm.clone(),
         "nav_detour" => cfg.hotkey_nav_detour = norm.clone(),
+        "nav_floor" => cfg.hotkey_nav_floor = norm.clone(),
         _ => return (false, String::new()),
     }
     (true, format_hotkey_display_name(&norm))
@@ -3916,6 +3921,44 @@ async fn handle_attach_diagnostic_browser(
         Ok(Err(CoreError::InvalidArgument(msg))) => {
             json_response(StatusCode::BAD_REQUEST, &json!({"ok": false, "error": msg}))
         }
+        Ok(Err(e)) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"ok": false, "error": e.to_string()}),
+        ),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"ok": false, "error": e.to_string()}),
+        ),
+    }
+}
+
+async fn handle_minimap_preview(
+    State(inner): State<Arc<SyncInner>>,
+    ConnectInfo(PeerAddr(addr)): ConnectInfo<PeerAddr>,
+    headers: HeaderMap,
+    method: Method,
+) -> Response {
+    if method != Method::GET || !addr.ip().is_loopback() || is_map_tab_caller(&headers) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"ok": false, "error": "Forbidden"}),
+        );
+    }
+
+    let svc_opt = inner
+        .diagnostic_service
+        .read()
+        .expect("diagnostic lock poisoned")
+        .clone();
+    let Some(svc) = svc_opt else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"ok": false, "error": "DiagnosticService not configured"}),
+        );
+    };
+
+    match tokio::task::spawn_blocking(move || svc.minimap_preview()).await {
+        Ok(Ok(val)) => json_response(StatusCode::OK, &val),
         Ok(Err(e)) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({"ok": false, "error": e.to_string()}),
@@ -8088,6 +8131,19 @@ mod tests {
                 "target": folder_name
             }))
         }
+
+        fn minimap_preview(&self) -> CoreResult<Value> {
+            Ok(json!({
+                "ok": true,
+                "available": true,
+                "width": 128,
+                "height": 128,
+                "png_base64": "iVBORw0KGgo=",
+                "hud_mode": "desktop",
+                "game_res": "1920x1080",
+                "state": "TRACKING"
+            }))
+        }
     }
 
     struct MockBorderlessCallbacks;
@@ -10284,6 +10340,76 @@ mod tests {
             res_keep["audio_cues"],
             json!({"map_sync": false, "pin_mark": true, "nav": true, "alerts": true})
         );
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn minimap_preview_route_enforces_get_origin_and_caller_tier() {
+        assert!(is_read_only_route("/minimap_preview"));
+        assert!(is_privileged_no_origin_route("/minimap_preview", &Method::GET));
+        assert!(!is_map_tab_route_allowed("/minimap_preview", &Method::GET, false, None));
+
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            diagnostic_service: Some(Arc::new(MockDiagnosticService)),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+        let ext_origin = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
+
+        // POST is forbidden (read-only GET route).
+        assert_eq!(
+            cli.post(format!("{base}/minimap_preview"))
+                .header("Origin", &ext_origin)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // map-tab caller tier is forbidden on /minimap_preview.
+        assert_eq!(
+            cli.get(format!("{base}/minimap_preview"))
+                .header("Origin", &ext_origin)
+                .header("X-GH-Caller-Tier", "map-tab")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Untrusted web Origin is forbidden.
+        assert_eq!(
+            cli.get(format!("{base}/minimap_preview"))
+                .header("Origin", "https://evil.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Trusted extension Origin GET succeeds with preview payload.
+        let ok_resp = cli
+            .get(format!("{base}/minimap_preview"))
+            .header("Origin", &ext_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body: Value = ok_resp.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["available"], true);
+        assert_eq!(body["width"], 128);
+        assert_eq!(body["height"], 128);
+        assert_eq!(body["png_base64"], "iVBORw0KGgo=");
 
         srv.stop().await;
     }

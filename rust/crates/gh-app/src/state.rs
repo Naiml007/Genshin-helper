@@ -90,6 +90,7 @@ pub const REPLAY_DISPATCHABLE_HOTKEYS: &[&str] = &[
     "nav_next",
     "nav_unlock",
     "nav_detour",
+    "nav_floor",
     "nav_guide",
     "nav_layout",
     "nav_toggle",
@@ -161,6 +162,7 @@ pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
         "nav_toggle" => state.handle_nav_toggle_hotkey(),
         "nav_unlock" => state.handle_nav_unlock_hotkey(),
         "nav_detour" => state.handle_nav_detour_hotkey(),
+        "nav_floor" => state.handle_nav_floor_hotkey(),
         "radar_toggle" => state.handle_radar_toggle_hotkey(),
         "route_prev" => state.handle_route_prev_hotkey(),
         "route_next" => state.handle_route_next_hotkey(),
@@ -199,6 +201,14 @@ fn current_epoch_ms() -> u64 {
 pub struct NavMarkConfirm {
     pub pin_id: Option<String>,
     pub until: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FloorCycleState {
+    map_id: i32,
+    origin_x: f64,
+    origin_y: f64,
+    remaining: VecDeque<Option<i32>>,
 }
 
 /// Read-only snapshot of user-visible HUD/Radar toggle and edit-mode flags captured post-tick
@@ -497,6 +507,7 @@ pub fn get_hotkey_field(cfg: &AppConfig, action: &str) -> String {
         "nav_toggle" => cfg.hotkey_nav_toggle.clone(),
         "nav_unlock" => cfg.hotkey_nav_unlock.clone(),
         "nav_detour" => cfg.hotkey_nav_detour.clone(),
+        "nav_floor" => cfg.hotkey_nav_floor.clone(),
         "radar_toggle" => cfg.hotkey_radar_toggle.clone(),
         "route_prev" => cfg.hotkey_route_prev.clone(),
         "route_next" => cfg.hotkey_route_next.clone(),
@@ -522,6 +533,7 @@ pub fn set_hotkey_field(cfg: &mut AppConfig, action: &str, new_hk: &str) -> bool
         "nav_toggle" => cfg.hotkey_nav_toggle = norm,
         "nav_unlock" => cfg.hotkey_nav_unlock = norm,
         "nav_detour" => cfg.hotkey_nav_detour = norm,
+        "nav_floor" => cfg.hotkey_nav_floor = norm,
         "radar_toggle" => cfg.hotkey_radar_toggle = norm,
         "route_prev" => cfg.hotkey_route_prev = norm,
         "route_next" => cfg.hotkey_route_next = norm,
@@ -700,6 +712,7 @@ pub struct AppState {
     pub nav_controller: Mutex<NavigationController>,
     pub route_state: Mutex<RouteState>,
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,
+    pub floor_cycle: Mutex<Option<FloorCycleState>>,
     pub last_bcast_active_target_sig: Mutex<String>,
     pub community_download_active: std::sync::atomic::AtomicUsize,
     pub tracker: Mutex<Option<(HybridMinimapTracker, f64)>>,
@@ -1250,8 +1263,17 @@ impl AppState {
                         .unwrap_or_else(|e| e.into_inner())
                         .mark_local_only_collected(&resolved_pin.id);
                 }
-                let section_pushed = action == "mark" && self.maybe_notify_route_section_completion();
-                if !section_pushed && !self.sync_active_route_progress_update() {
+                if action == "mark" || action == "unmark" {
+                    let section_pushed =
+                        action == "mark" && self.maybe_notify_route_section_completion();
+                    if !section_pushed {
+                        self.persist_active_route_state();
+                        if !self.sync_active_route_progress_update() {
+                            self.push_lan_snapshot(false);
+                            self.broadcast_active_target_state(false);
+                        }
+                    }
+                } else if !self.sync_active_route_progress_update() {
                     self.push_lan_snapshot(false);
                     self.broadcast_active_target_state(false);
                 }
@@ -1693,6 +1715,7 @@ impl AppState {
                         &entry.collected_ids,
                         &entry.passed_waypoints,
                     );
+                    nav.restore_section_completed_at(&entry.section_completed_at_ms);
                 }
                 nav.route_status_json()
             };
@@ -1704,11 +1727,12 @@ impl AppState {
 
     pub fn persist_active_route_state(&self) {
         let now_ms = current_epoch_ms();
-        let (doc_opt, prog_opt) = {
+        let (doc_opt, prog_opt, section_completed_at_ms) = {
             let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             (
                 nav.active_route_doc().map(|(d, _)| d.clone()),
                 nav.export_route_progress(),
+                nav.export_section_completed_at(),
             )
         };
         let persisted_snapshot = {
@@ -1737,6 +1761,7 @@ impl AppState {
                 entry.passed_waypoints = passed_waypoints;
                 entry.updated_at_ms = now_ms;
                 entry.total_collectibles = total_collectibles;
+                entry.section_completed_at_ms = section_completed_at_ms;
             } else {
                 rs.active_library_filename = None;
                 rs.active_route_key = None;
@@ -1944,13 +1969,18 @@ impl AppState {
                 }
 
                 let next_key = doc.suggested_filename();
-                {
+                let saved_section_ts = {
                     let mut rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
                     rs.legs.clear();
                     rs.last_route = Some(payload.clone());
                     rs.active_library_filename = None;
-                    rs.active_route_key = Some(next_key);
-                }
+                    rs.active_route_key = Some(next_key.clone());
+                    rs.persisted_state
+                        .progress_by_key
+                        .get(&next_key)
+                        .map(|e| e.section_completed_at_ms.clone())
+                        .unwrap_or_default()
+                };
                 if route_doc_needs_guide_enrichment(&doc) {
                     let _ = enrich_route_doc_guide_pins_cached_only(
                         &self.paths.cache_dir,
@@ -1962,17 +1992,27 @@ impl AppState {
                 }
                 let st = {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
-                    if sec_idx.is_none()
-                        && preserve_section
-                        && let Some((cur_doc, cur_sec)) = nav.active_route_doc()
+                    let mut same_route_ts = BTreeMap::new();
+                    if let Some((cur_doc, cur_sec)) = nav.active_route_doc()
                         && cur_doc.source.provider == doc.source.provider
                         && cur_doc.source.path_id == doc.source.path_id
                         && !doc.sections.is_empty()
                     {
-                        sec_idx = Some(cur_sec.min(doc.sections.len().saturating_sub(1)));
+                        same_route_ts = nav.export_section_completed_at();
+                        if sec_idx.is_none() && preserve_section {
+                            sec_idx = Some(cur_sec.min(doc.sections.len().saturating_sub(1)));
+                        }
                     }
                     marked.extend(nav.collected_ids.iter().cloned());
                     nav.load_route_document(doc, sec_idx, &marked);
+                    let to_restore = if !same_route_ts.is_empty() {
+                        &same_route_ts
+                    } else {
+                        &saved_section_ts
+                    };
+                    if !to_restore.is_empty() {
+                        nav.restore_section_completed_at(to_restore);
+                    }
                     nav.route_status_json()
                 };
                 self.persist_active_route_state();
@@ -2253,6 +2293,13 @@ impl AppState {
                         r.done_count = entry.collected_ids.len().min(r.collectible_count);
                         r.active_section_idx = entry.active_section_idx;
                         r.last_used_ms = entry.updated_at_ms;
+                        r.section_completed_at_ms = entry.section_completed_at_ms.clone();
+                        r.last_completed_at_ms = entry
+                            .section_completed_at_ms
+                            .values()
+                            .copied()
+                            .max()
+                            .unwrap_or(0);
                     }
                 }
                 Ok(json!({ "routes": routes }))
@@ -2316,6 +2363,7 @@ impl AppState {
                             &entry.collected_ids,
                             &entry.passed_waypoints,
                         );
+                        nav.restore_section_completed_at(&entry.section_completed_at_ms);
                     }
                     nav.route_status_json()
                 };
@@ -3294,14 +3342,25 @@ impl AppState {
         }))
     }
 
+    pub fn clear_floor_cycle(&self) -> bool {
+        self.floor_cycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some()
+    }
+
     /// Clears any active manual floor lock on the minimap tracker.
     pub fn clear_manual_floor_lock(&self) -> bool {
-        let cleared = {
+        let cycle_cleared = self.clear_floor_cycle();
+        let (has_tracker, tracker_cleared) = {
             let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_mut()
-                .is_some_and(|(tr, _)| tr.clear_manual_floor_lock())
+            match guard.as_mut() {
+                Some((tr, _)) => (true, tr.clear_manual_floor_lock()),
+                None => (false, false),
+            }
         };
+        let cleared = tracker_cleared || (!has_tracker && cycle_cleared);
         if cleared {
             self.server.broadcast(
                 json!({
@@ -5197,6 +5256,134 @@ impl AppState {
         }
     }
 
+    pub fn handle_nav_floor_hotkey(&self) {
+        if !self.engine_active.load(Ordering::Acquire) {
+            return;
+        }
+        let pos_opt = {
+            let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            gs.last_pos.as_ref().and_then(|lp| {
+                let wx = lp
+                    .get("world_x")
+                    .or_else(|| lp.get("lng"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())?;
+                let wy = lp
+                    .get("world_y")
+                    .or_else(|| lp.get("lat"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())?;
+                let map_id = lp
+                    .get("map_id")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32)
+                    .filter(|&m| m > 0)
+                    .unwrap_or(2);
+                let cur_is_ug = lp
+                    .get("is_underground")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cur_fid = lp
+                    .get("floor_id")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32)
+                    .filter(|&f| f > 0);
+                Some((map_id, wx, wy, cur_is_ug, cur_fid))
+            })
+        };
+        let Some((map_id, wx, wy, cur_is_ug, cur_fid)) = pos_opt else {
+            let _ = self.audio.play_cue(AudioCue::Alerts, "warning", false);
+            self.nav_flash("hud.flash.floor_no_pos", HudPalette::Warning, 2.4, &[]);
+            return;
+        };
+
+        let (has_tracker, tracker_locked) = {
+            let guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some((tr, _)) => (true, tr.manual_floor_locked()),
+                None => (false, false),
+            }
+        };
+        let was_locked = tracker_locked
+            || (!has_tracker
+                && self
+                    .floor_cycle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some());
+
+        let mut floors = self.maps_db.find_overlapping_floors(map_id, wx, wy, 80.0);
+        floors.sort_by_key(|r| (r.group_id, r.floor_id));
+        floors.dedup_by_key(|r| r.floor_id);
+        if floors.is_empty() {
+            if was_locked {
+                self.clear_manual_floor_lock();
+                let _ = self.audio.play_cue(AudioCue::Nav, "info", false);
+            } else {
+                self.clear_floor_cycle();
+                let _ = self.audio.play_cue(AudioCue::Nav, "info", false);
+                self.nav_flash("hud.flash.floor_no_cave", HudPalette::Info, 2.2, &[]);
+            }
+            return;
+        }
+
+        let next_target: Option<Option<i32>> = if was_locked {
+            let mut guard = self.floor_cycle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut st) = *guard
+                && st.map_id == map_id
+                && (wx - st.origin_x).hypot(wy - st.origin_y) <= 120.0
+            {
+                st.remaining.pop_front()
+            } else {
+                None
+            }
+        } else {
+            let mut all: Vec<Option<i32>> = floors.iter().map(|r| Some(r.floor_id)).collect();
+            all.push(None);
+            let cur: Option<i32> = if cur_is_ug { cur_fid } else { None };
+            if let Some(pos) = all.iter().position(|&cand| cand == cur) {
+                let rot = (pos + 1) % all.len();
+                all.rotate_left(rot);
+            }
+            let mut remaining: VecDeque<Option<i32>> = all.into_iter().collect();
+            if let Some(first_t) = remaining.pop_front() {
+                *self.floor_cycle.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(FloorCycleState {
+                        map_id,
+                        origin_x: wx,
+                        origin_y: wy,
+                        remaining,
+                    });
+                Some(first_t)
+            } else {
+                None
+            }
+        };
+
+        let Some(target_floor) = next_target else {
+            self.clear_manual_floor_lock();
+            let _ = self.audio.play_cue(AudioCue::Nav, "info", false);
+            return;
+        };
+        let (next_is_ug, next_fid, next_gid) = match target_floor {
+            Some(fid) => {
+                let gid = floors.iter().find(|r| r.floor_id == fid).map(|r| r.group_id);
+                (true, Some(fid), gid)
+            }
+            None => (false, None, None),
+        };
+        let _ = self.apply_manual_anchor(
+            map_id,
+            wx,
+            wy,
+            next_is_ug,
+            next_gid,
+            next_fid,
+            None,
+            true,
+        );
+    }
+
     pub fn handle_route_prev_hotkey(self: &Arc<Self>) {
         self.handle_route_section_step_hotkey(-1);
     }
@@ -5804,9 +5991,12 @@ impl AppState {
             *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((map_id, Arc::new(pins)));
         }
-        if any_unmarked && !self.sync_active_route_progress_update() {
-            self.push_lan_snapshot(true);
-            self.broadcast_active_target_state(false);
+        if any_unmarked {
+            self.persist_active_route_state();
+            if !self.sync_active_route_progress_update() {
+                self.push_lan_snapshot(true);
+                self.broadcast_active_target_state(false);
+            }
         }
     }
 
@@ -6207,6 +6397,7 @@ fn make_test_state_full(
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
         route_state: Mutex::new(RouteState::default()),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
+        floor_cycle: Mutex::new(None),
         last_bcast_active_target_sig: Mutex::new(String::new()),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(None),
@@ -9608,6 +9799,149 @@ mod tests {
             assert!(p_wp1.description.starts_with(&expected_lead2));
             assert!(p_wp1.description.contains("Near tent"));
         }
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nav_floor_hotkey_cycles_overlapping_floors_surface_and_auto() {
+        use gh_core::multimap::{FloorEntry, FloorOverlayMeta, MapMeta, PointGroupEntry};
+
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("gh_app_state_nav_floor_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let overlay = FloorOverlayMeta {
+            url: "https://example.com/floor.png".to_owned(),
+            l_x: -100.0,
+            r_x: 100.0,
+            l_y: -100.0,
+            r_y: 100.0,
+            ..Default::default()
+        };
+        let mut maps = BTreeMap::new();
+        maps.insert(
+            2,
+            MapMeta {
+                id: 2,
+                name: "Teyvat".to_owned(),
+                point_groups: vec![PointGroupEntry {
+                    id: 300,
+                    map_id: 2,
+                    floors: vec![
+                        FloorEntry {
+                            id: 101,
+                            floor_name: "Upper Cave".to_owned(),
+                            floor_name_short: "B1".to_owned(),
+                            overlay: Some(overlay.clone()),
+                            index: 0,
+                            ..Default::default()
+                        },
+                        FloorEntry {
+                            id: 102,
+                            floor_name: "Lower Cave".to_owned(),
+                            floor_name_short: "B2".to_owned(),
+                            overlay: Some(overlay),
+                            index: 1,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let db = Arc::new(MultimapDb {
+            maps,
+            ..Default::default()
+        });
+        let state = make_test_state_full(
+            &root,
+            None,
+            None,
+            Some(db),
+            Some(Arc::new(NoPixelsCapturer)),
+            None,
+        );
+
+        // 1. No position -> warning flash hud.flash.floor_no_pos.
+        state.handle_nav_floor_hotkey();
+        assert_eq!(state.nav_hud.flash_text(), Some(t("hud.flash.floor_no_pos", &[])));
+
+        // 2. Position outside any cave overlay -> info flash hud.flash.floor_no_cave.
+        {
+            let mut gs = state.game_state.lock().unwrap();
+            gs.last_pos = Some(json!({
+                "map_id": 2,
+                "world_x": 5000.0,
+                "world_y": 5000.0,
+                "is_underground": false,
+                "floor_id": null,
+            }));
+        }
+        state.handle_nav_floor_hotkey();
+        assert_eq!(state.nav_hud.flash_text(), Some(t("hud.flash.floor_no_cave", &[])));
+
+        // 3. Position inside overlapping B1/B2 cave starting from Surface:
+        //    B1 (101) -> B2 (102) -> Surface (None) -> Auto unlocked.
+        {
+            let mut gs = state.game_state.lock().unwrap();
+            gs.last_pos = Some(json!({
+                "map_id": 2,
+                "world_x": 0.0,
+                "world_y": 0.0,
+                "is_underground": false,
+                "floor_id": null,
+            }));
+        }
+
+        // Press 1 -> locks B1 (101)
+        state.handle_nav_floor_hotkey();
+        {
+            let gs = state.game_state.lock().unwrap();
+            let lp = gs.last_pos.as_ref().unwrap();
+            assert_eq!(lp["is_underground"], json!(true));
+            assert_eq!(lp["floor_id"], json!(101));
+        }
+        assert!(state.floor_cycle.lock().unwrap().is_some());
+
+        // Press 2 -> locks B2 (102)
+        state.handle_nav_floor_hotkey();
+        {
+            let gs = state.game_state.lock().unwrap();
+            let lp = gs.last_pos.as_ref().unwrap();
+            assert_eq!(lp["is_underground"], json!(true));
+            assert_eq!(lp["floor_id"], json!(102));
+        }
+
+        // Press 3 -> Surface locked (is_underground = false, floor_id = null)
+        state.handle_nav_floor_hotkey();
+        {
+            let gs = state.game_state.lock().unwrap();
+            let lp = gs.last_pos.as_ref().unwrap();
+            assert_eq!(lp["is_underground"], json!(false));
+            assert_eq!(lp["floor_id"], Value::Null);
+        }
+
+        // Press 4 -> unlocks back to Auto
+        state.handle_nav_floor_hotkey();
+        assert!(state.floor_cycle.lock().unwrap().is_none());
+        assert_eq!(
+            state.nav_hud.flash_text(),
+            Some(t("hud.flash.manual_floor_unlocked", &[]))
+        );
+
+        // Press again while unlocked -> starts cycle anew (locks B1), and external clear resets it.
+        state.handle_nav_floor_hotkey();
+        assert!(state.floor_cycle.lock().unwrap().is_some());
+        assert!(state.clear_floor_cycle());
+        assert!(state.floor_cycle.lock().unwrap().is_none());
 
         state.nav_hud.close();
         state.hud_toast.close();

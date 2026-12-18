@@ -12,11 +12,15 @@ use gh_core::atomic_io::{
 use gh_core::config::AppConfig;
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
 use gh_core::i18n::{get_language, t_lang};
+use gh_core::map_bridge::base64_encode;
 use gh_core::paths::{AppPaths, RuntimeMode};
 use gh_core::traits::DiagnosticService;
-use gh_core::ui_layout::{compute_ui_layout, detect_hdr_clipping};
+use gh_core::ui_layout::{
+    compute_tracker_hud_crop, compute_tracker_hud_crop_union, compute_ui_layout,
+    detect_hdr_clipping,
+};
 use gh_core::{APP_VERSION, CoreError, CoreResult};
-use gh_cv::image_io::write_image_frame;
+use gh_cv::image_io::{encode_frame_png, write_image_frame};
 use gh_cv::locator::MapLocator;
 use gh_hud::diag_annotate::render_annotated_frame;
 use gh_hud::fonts::HudFonts;
@@ -233,7 +237,7 @@ pub struct PreLostMinimapFrame {
 /// Thread-safe ring buffer holding the last ~15–20 minimap frames before a tracking loss or bug report.
 #[derive(Clone)]
 pub struct MinimapPreLostRingBuffer {
-    inner: Arc<Mutex<VecDeque<PreLostMinimapFrame>>>,
+    inner: Arc<Mutex<VecDeque<(PreLostMinimapFrame, Instant)>>>,
     capacity: usize,
 }
 
@@ -257,7 +261,7 @@ impl MinimapPreLostRingBuffer {
         while guard.len() >= self.capacity {
             guard.pop_front();
         }
-        guard.push_back(PreLostMinimapFrame { ts_sec, frame, meta });
+        guard.push_back((PreLostMinimapFrame { ts_sec, frame, meta }, Instant::now()));
     }
 
     pub fn snapshot(&self) -> Vec<PreLostMinimapFrame> {
@@ -265,8 +269,16 @@ impl MinimapPreLostRingBuffer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .cloned()
+            .map(|(f, _)| f.clone())
             .collect()
+    }
+
+    pub fn latest_with_age(&self) -> Option<(PreLostMinimapFrame, u64)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .back()
+            .map(|(f, pushed_at)| (f.clone(), pushed_at.elapsed().as_millis() as u64))
     }
 
     pub fn len(&self) -> usize {
@@ -276,6 +288,152 @@ impl MinimapPreLostRingBuffer {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn sample_frame_rgba(frame: &FrameBuf, x: usize, y: usize) -> [u8; 4] {
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    if fw == 0 || fh == 0 {
+        return [0, 0, 0, 255];
+    }
+    let cx = x.min(fw - 1);
+    let cy = y.min(fh - 1);
+    let stride = frame.stride;
+    let bpp = frame.format.channels();
+    let idx = cy.saturating_mul(stride).saturating_add(cx.saturating_mul(bpp));
+    match frame.format {
+        PixelFormat::Gray8 => {
+            let g = frame.data.get(idx).copied().unwrap_or(0);
+            [g, g, g, 255]
+        }
+        PixelFormat::Bgr8 | PixelFormat::Bgra8 => {
+            let b = frame.data.get(idx).copied().unwrap_or(0);
+            let g = frame.data.get(idx + 1).copied().unwrap_or(0);
+            let r = frame.data.get(idx + 2).copied().unwrap_or(0);
+            [r, g, b, 255]
+        }
+        PixelFormat::Rgba8 => {
+            let r = frame.data.get(idx).copied().unwrap_or(0);
+            let g = frame.data.get(idx + 1).copied().unwrap_or(0);
+            let b = frame.data.get(idx + 2).copied().unwrap_or(0);
+            [r, g, b, 255]
+        }
+    }
+}
+
+/// Renders a UID-free `128x128` PNG minimap crop preview overlaid with the expected
+/// minimap circle and center reticle so alignment or clipping issues are immediately visible.
+pub fn build_minimap_crop_preview(
+    frame: &FrameBuf,
+    meta: &Value,
+    game_rect: Option<RectI32>,
+    is_gamepad: bool,
+    cal_offset: (i32, i32),
+    is_hdr: bool,
+    age_ms: u64,
+) -> CoreResult<Value> {
+    if frame.width == 0 || frame.height == 0 {
+        return Ok(json!({
+            "ok": true,
+            "available": false,
+            "reason": "no_game",
+        }));
+    }
+
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let layout_opt = game_rect
+        .filter(|r| r.width > 0 && r.height > 0)
+        .and_then(|r| compute_ui_layout(r.width as u32, r.height as u32, is_gamepad).ok());
+
+    let (sx0, sy0, side, circle_cx, circle_cy, circle_r) = if let Some(lay) = layout_opt {
+        let mx = lay.minimap_rect.x + cal_offset.0;
+        let my = lay.minimap_rect.y + cal_offset.1;
+        let mw = lay.minimap_rect.width.max(1);
+        let mh = lay.minimap_rect.height.max(1);
+        let cx = mx + mw / 2;
+        let cy = my + mh / 2;
+        if cx >= 0 && cy >= 0 && cx < fw && cy < fh && fw >= mw && fh >= mh {
+            let pad = ((mw.max(mh) as f64) * 0.12).round() as i32;
+            let side = (mw.max(mh) + pad * 2).min(fw).min(fh).max(1);
+            let sx0 = (cx - side / 2).clamp(0, (fw - side).max(0));
+            let sy0 = (cy - side / 2).clamp(0, (fh - side).max(0));
+            (
+                sx0,
+                sy0,
+                side,
+                (cx - sx0) as f64,
+                (cy - sy0) as f64,
+                (mw.min(mh) as f64) * 0.5,
+            )
+        } else {
+            let side = fw.min(fh).max(1);
+            (0, 0, side, side as f64 * 0.5, side as f64 * 0.5, side as f64 * 0.42)
+        }
+    } else {
+        let side = fw.min(fh).max(1);
+        (0, 0, side, side as f64 * 0.5, side as f64 * 0.5, side as f64 * 0.42)
+    };
+
+    const OUT_SZ: usize = 128;
+    let mut out = FrameBuf::new_zeroed(OUT_SZ as u32, OUT_SZ as u32, PixelFormat::Rgba8);
+    let ocx = (circle_cx / side as f64) * OUT_SZ as f64;
+    let ocy = (circle_cy / side as f64) * OUT_SZ as f64;
+    let orad = (circle_r / side as f64) * OUT_SZ as f64;
+
+    for oy in 0..OUT_SZ {
+        let fy = (sy0 as f64 + ((oy as f64 + 0.5) / OUT_SZ as f64) * side as f64)
+            .floor()
+            .clamp(0.0, (fh - 1) as f64) as usize;
+        for ox in 0..OUT_SZ {
+            let fx = (sx0 as f64 + ((ox as f64 + 0.5) / OUT_SZ as f64) * side as f64)
+                .floor()
+                .clamp(0.0, (fw - 1) as f64) as usize;
+            let mut px = sample_frame_rgba(frame, fx, fy);
+            let dx = (ox as f64 + 0.5) - ocx;
+            let dy = (oy as f64 + 0.5) - ocy;
+            let dist = dx.hypot(dy);
+            let on_ring = (dist - orad).abs() <= 0.8;
+            let on_cross = (dx.abs() <= 0.7 && dy.abs() <= 3.5) || (dy.abs() <= 0.7 && dx.abs() <= 3.5);
+            if on_ring || on_cross {
+                px = [228, 207, 159, 255];
+            }
+            let off = (oy * OUT_SZ + ox) * 4;
+            out.data[off..off + 4].copy_from_slice(&px);
+        }
+    }
+
+    let png_bytes = encode_frame_png(out.as_view()).map_err(|e| CoreError::InvalidData(e.to_string()))?;
+    let state_str = meta
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("IDLE");
+    let method_str = meta
+        .get("match_method")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let confidence = meta.get("confidence").and_then(Value::as_f64);
+    let game_res = game_rect
+        .filter(|r| r.width > 0 && r.height > 0)
+        .map(|r| format!("{}x{}", r.width, r.height))
+        .unwrap_or_else(|| format!("{fw}x{fh}"));
+    let aspect_label = layout_opt.map(|l| l.aspect_label.as_str()).unwrap_or("");
+
+    Ok(json!({
+        "ok": true,
+        "available": true,
+        "png_base64": base64_encode(&png_bytes),
+        "width": OUT_SZ,
+        "height": OUT_SZ,
+        "hud_mode": if is_gamepad { "gamepad" } else { "desktop" },
+        "game_res": game_res,
+        "aspect_label": aspect_label,
+        "hdr": is_hdr,
+        "state": state_str,
+        "match_method": method_str,
+        "confidence": confidence,
+        "age_ms": age_ms,
+    }))
 }
 
 pub fn local_timestamp_compact_and_iso() -> (String, String) {
@@ -1954,6 +2112,7 @@ impl DiagnosticManager {
             "hotkey_route_next": cfg_snap.hotkey_route_next,
             "hotkey_route_stop": cfg_snap.hotkey_route_stop,
             "hotkey_nav_detour": cfg_snap.hotkey_nav_detour,
+            "hotkey_nav_floor": cfg_snap.hotkey_nav_floor,
             "route_auto_detour_nearby": cfg_snap.route_auto_detour_nearby,
             "hotkey_suppress_conflicts": cfg_snap.hotkey_suppress_conflicts,
             "auto_sync_m": cfg_snap.auto_sync_m,
@@ -2386,6 +2545,115 @@ impl DiagnosticService for DiagnosticManager {
     ) -> CoreResult<Value> {
         self.open_diagnostics_folder_ex(folder_name, ensure_zip)
     }
+
+    fn minimap_preview(&self) -> CoreResult<Value> {
+        let env_health = self.read_env_health.as_ref().map(|f| f());
+        if env_health
+            .as_ref()
+            .and_then(|v| v.get("engine_active"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return Ok(json!({
+                "ok": true,
+                "available": false,
+                "reason": "standby",
+            }));
+        }
+
+        let tracker_meta = env_health.as_ref().and_then(|v| v.get("minimap_tracker"));
+        let is_gamepad = tracker_meta
+            .and_then(|m| m.get("hud_layout"))
+            .and_then(Value::as_str)
+            == Some("gamepad");
+        let cal_offset = tracker_meta
+            .and_then(|m| m.get("calibrated_offset_px"))
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 2)
+            .map(|a| {
+                (
+                    a[0].as_i64().unwrap_or(0) as i32,
+                    a[1].as_i64().unwrap_or(0) as i32,
+                )
+            })
+            .unwrap_or((0, 0));
+
+        let game_rect = (self.read_game_rect)().filter(|r| r.width > 0 && r.height > 0);
+        let is_hdr = game_rect
+            .is_some_and(|r| self.capturer.is_region_hdr(r.x, r.y, r.width, r.height));
+        let latest = self
+            .minimap_ring
+            .as_ref()
+            .and_then(MinimapPreLostRingBuffer::latest_with_age);
+
+        if let Some((item, age_ms)) = &latest
+            && *age_ms <= 2_000
+        {
+            return build_minimap_crop_preview(
+                &item.frame,
+                &item.meta,
+                game_rect,
+                is_gamepad,
+                cal_offset,
+                is_hdr,
+                *age_ms,
+            );
+        }
+
+        if let Some(rect) = game_rect
+            && let Ok((mut hud_w, mut hud_h)) =
+                compute_tracker_hud_crop_union(rect.width as u32, rect.height as u32)
+        {
+            if let Some((bw, bh)) = self.capturer.top_left_hud_bounds()
+                && let Ok(base_lay) =
+                    compute_ui_layout(rect.width as u32, rect.height as u32, is_gamepad)
+            {
+                let (base_w, base_h) = compute_tracker_hud_crop(&base_lay);
+                if bw >= base_w && bh >= base_h {
+                    hud_w = hud_w.min(bw);
+                    hud_h = hud_h.min(bh);
+                }
+            }
+            if hud_w > 0
+                && hud_h > 0
+                && let Some(live_frame) =
+                    self.capturer
+                        .capture_region_bgra(rect.x, rect.y, hud_w, hud_h)
+            {
+                let live_meta = json!({
+                    "state": tracker_meta.and_then(|m| m.get("state")).and_then(Value::as_str).unwrap_or("IDLE"),
+                    "match_method": "",
+                });
+                return build_minimap_crop_preview(
+                    &live_frame,
+                    &live_meta,
+                    Some(rect),
+                    is_gamepad,
+                    cal_offset,
+                    is_hdr,
+                    0,
+                );
+            }
+        }
+
+        if let Some((item, age_ms)) = latest {
+            return build_minimap_crop_preview(
+                &item.frame,
+                &item.meta,
+                game_rect,
+                is_gamepad,
+                cal_offset,
+                is_hdr,
+                age_ms,
+            );
+        }
+
+        Ok(json!({
+            "ok": true,
+            "available": false,
+            "reason": "no_game",
+        }))
+    }
 }
 
 pub fn ensure_writable_parent(path: &Path) -> CoreResult<PathBuf> {
@@ -2741,6 +3009,7 @@ mod tests {
             "hotkey_route_next",
             "hotkey_route_stop",
             "hotkey_nav_detour",
+            "hotkey_nav_floor",
         ] {
             assert!(
                 cfg_rep.get(key).is_some(),
@@ -2980,6 +3249,125 @@ mod tests {
         assert!(archive.by_name("diag_20261207_000001/07_pre_lost_frames/frame_00.png").is_ok());
         assert!(archive.by_name("diag_20261207_000001/secret.txt").is_err());
         assert!(archive.by_name("diag_20261207_000001/07_pre_lost_frames/rogue.dat").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn minimap_crop_preview_standby_no_game_and_ring_frame() {
+        struct MockNoCapture;
+        impl FrameCapturer for MockNoCapture {
+            fn capture_region(&self, _: i32, _: i32, _: i32, _: i32) -> Option<FrameBuf> {
+                None
+            }
+            fn capture_region_bgra(&self, _: i32, _: i32, _: i32, _: i32) -> Option<FrameBuf> {
+                None
+            }
+            fn capture_window_client_outcome(
+                &self,
+                _: isize,
+                _: i32,
+                _: i32,
+                _: i32,
+                _: i32,
+            ) -> gh_win32::wgc_hdr::WgcWindowCaptureOutcome {
+                gh_win32::wgc_hdr::WgcWindowCaptureOutcome::Failed
+            }
+            fn window_capture_status(&self) -> String {
+                "mock".to_owned()
+            }
+            fn release_window_capture(&self) {}
+            fn close(&self) {}
+        }
+
+        let (root, paths) = temp_diag_paths("mm_preview");
+        let capturer: Arc<dyn FrameCapturer> = Arc::new(MockNoCapture);
+
+        // 1. Standby when engine_active == false.
+        let mgr_standby = DiagnosticManager::new(
+            paths.clone(),
+            Arc::clone(&capturer),
+            None,
+            Arc::new(RwLock::new(AppConfig::default())),
+            Arc::new(Map::new),
+            Arc::new(|| None),
+            Arc::new(|| Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 })),
+        )
+        .with_env_health_reader(Arc::new(|| json!({ "engine_active": false })));
+        let res_standby = mgr_standby.minimap_preview().unwrap();
+        assert_eq!(res_standby["ok"], json!(true));
+        assert_eq!(res_standby["available"], json!(false));
+        assert_eq!(res_standby["reason"], json!("standby"));
+
+        // 2. Empty ring + no game rect -> reason "no_game".
+        let ring = MinimapPreLostRingBuffer::new(4);
+        let mgr_no_game = DiagnosticManager::new(
+            paths.clone(),
+            Arc::clone(&capturer),
+            None,
+            Arc::new(RwLock::new(AppConfig::default())),
+            Arc::new(Map::new),
+            Arc::new(|| None),
+            Arc::new(|| None),
+        )
+        .with_minimap_ring(ring.clone())
+        .with_env_health_reader(Arc::new(|| json!({ "engine_active": true })));
+        let res_no_game = mgr_no_game.minimap_preview().unwrap();
+        assert_eq!(res_no_game["ok"], json!(true));
+        assert_eq!(res_no_game["available"], json!(false));
+        assert_eq!(res_no_game["reason"], json!("no_game"));
+
+        // 3. Fresh ring frame renders 128x128 PNG with gold target circle/crosshair + metadata.
+        let mut hud_frame = FrameBuf::new_zeroed(360, 360, PixelFormat::Bgra8);
+        for chunk in hud_frame.data.as_chunks_mut::<4>().0 {
+            chunk[0] = 30;
+            chunk[1] = 45;
+            chunk[2] = 60;
+            chunk[3] = 255;
+        }
+        ring.push(
+            12.3,
+            hud_frame,
+            json!({ "state": "TRACKING", "match_method": "paimon", "confidence": 0.91 }),
+        );
+        let mgr_live = DiagnosticManager::new(
+            paths,
+            capturer,
+            None,
+            Arc::new(RwLock::new(AppConfig::default())),
+            Arc::new(Map::new),
+            Arc::new(|| None),
+            Arc::new(|| Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 })),
+        )
+        .with_minimap_ring(ring)
+        .with_env_health_reader(Arc::new(|| {
+            json!({
+                "engine_active": true,
+                "minimap_tracker": {
+                    "hud_layout": "desktop",
+                    "calibrated_offset_px": [0, 0],
+                    "state": "TRACKING",
+                }
+            })
+        }));
+
+        let res_live = mgr_live.minimap_preview().unwrap();
+        assert_eq!(res_live["ok"], json!(true));
+        assert_eq!(res_live["available"], json!(true));
+        assert_eq!(res_live["width"], json!(128));
+        assert_eq!(res_live["height"], json!(128));
+        assert_eq!(res_live["hud_mode"], json!("desktop"));
+        assert_eq!(res_live["game_res"], json!("1920x1080"));
+        assert_eq!(res_live["state"], json!("TRACKING"));
+
+        let b64 = res_live["png_base64"].as_str().expect("png_base64");
+        let png_bytes = gh_core::map_bridge::base64_decode_strict(b64).expect("valid base64");
+        let img = image::load_from_memory(&png_bytes).expect("valid 128x128 png").to_rgba8();
+        assert_eq!(img.dimensions(), (128, 128));
+        let has_gold_overlay = img
+            .pixels()
+            .any(|p| p.0[0] == 228 && p.0[1] == 207 && p.0[2] == 159 && p.0[3] == 255);
+        assert!(has_gold_overlay, "expected gold target circle/crosshair overlay");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

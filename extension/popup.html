@@ -952,6 +952,15 @@
               </div>
             </div>
           </div>
+          <div class="recorder-group recorder-group--compact" data-group="nav_floor">
+            <div class="hk-nav-line">
+              <span class="recorder-title" data-i18n="popup.hotkeys.nav_floor_title">Đổi tầng hang</span>
+              <div id="rec-box-nav_floor" class="recorder-box is-brass" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                <span id="rec-display-nav_floor" class="recorder-value">Alt + B</span>
+                <span id="rec-badge-nav_floor" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+              </div>
+            </div>
+          </div>
         </section>
 
         <div id="hotkey-backups-bar" class="backups-bar" hidden></div>
@@ -1172,6 +1181,18 @@
                 </div>
               </div>
             </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_floor">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_floor_title">Đổi tầng hang</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_floor" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="nav_floor">
+                    <span id="gp-display-nav_floor" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_floor" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_floor" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
             <div class="recorder-group recorder-group--compact" data-gp-group="switch">
               <div class="hk-nav-line">
                 <span class="recorder-title" data-i18n="popup.hotkeys.switch_title">Chuyển nhanh Game ↔ Map</span>
@@ -1343,6 +1364,21 @@
           <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
         </svg>
         <span data-i18n="popup.diag.privacy_promise">Tự che kín góc UID, ẩn tài khoản HoYoLAB, xóa tên user/đường dẫn/cookie. Không bao giờ chụp Desktop hay tab khác.</span>
+      </div>
+
+      <div id="diag-mm-preview" class="diag-mm-preview">
+        <div class="diag-mm-thumb-wrap">
+          <img id="diag-mm-img" class="diag-mm-img" width="54" height="54" alt="" hidden>
+          <span id="diag-mm-empty" class="diag-mm-empty" aria-hidden="true">—</span>
+        </div>
+        <div class="diag-mm-info">
+          <div class="diag-mm-title-row">
+            <span class="diag-mm-title" data-i18n="popup.diag.mm_preview_title">Vùng cắt Minimap</span>
+            <span id="diag-mm-meta" class="diag-mm-meta" data-i18n="popup.diag.mm_preview_loading">Đang kiểm tra...</span>
+          </div>
+          <span class="diag-mm-hint" data-i18n="popup.diag.mm_preview_hint">Vòng vàng phải khớp khít viền tròn minimap.</span>
+        </div>
+        <button id="btn-diag-mm-refresh" type="button" class="preset-btn diag-mm-refresh-btn" data-i18n-title="popup.diag.mm_preview_refresh" data-i18n-aria-label="popup.diag.mm_preview_refresh" title="Chụp lại vùng cắt Minimap" aria-label="Chụp lại vùng cắt Minimap">↻</button>
       </div>
 
       <div class="diag-cat-row" role="group" data-i18n-aria-label="popup.diag.category_aria" aria-label="Nhóm lỗi">

@@ -116,6 +116,14 @@ pub trait DiagnosticService: Send + Sync {
         let _ = ensure_zip;
         self.open_diagnostics_folder(folder_name)
     }
+
+    fn minimap_preview(&self) -> CoreResult<Value> {
+        Ok(serde_json::json!({
+            "ok": true,
+            "available": false,
+            "reason": "unconfigured"
+        }))
+    }
 }
 
 /// OS locale probe implemented by `gh-win32::locale` and consumed by `gh-core::i18n`.

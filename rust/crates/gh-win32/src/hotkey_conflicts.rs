@@ -2768,10 +2768,11 @@ mod tests {
             "route_prev": "alt+f5",
             "route_next": "alt+f6",
             "route_stop": "alt+f7",
-            "nav_detour": "alt+v"
+            "nav_detour": "alt+v",
+            "nav_floor": "alt+b"
         });
         let actions: Vec<String> = defaults.as_object().unwrap().keys().cloned().collect();
-        let menu_keys = ["nav_layout", "nav_unlock", "route_prev", "route_next", "nav_detour"];
+        let menu_keys = ["nav_layout", "nav_unlock", "route_prev", "route_next", "nav_detour", "nav_floor"];
 
         let on = advisor
             .check_conflicts(&json!({"bindings": defaults, "lang": "vi", "suppress_enabled": true}))

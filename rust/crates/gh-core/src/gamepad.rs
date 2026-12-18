@@ -7,8 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Canonical 15 app actions supported by controller bindings.
-pub const GAMEPAD_ACTION_NAMES: [&str; 15] = [
+/// Canonical 16 app actions supported by controller bindings.
+pub const GAMEPAD_ACTION_NAMES: [&str; 16] = [
     "debug",
     "switch",
     "nav_mark",
@@ -24,6 +24,7 @@ pub const GAMEPAD_ACTION_NAMES: [&str; 15] = [
     "route_next",
     "route_stop",
     "nav_detour",
+    "nav_floor",
 ];
 
 pub const VALID_GAMEPAD_GLYPHS: [&str; 4] = ["auto", "xbox", "playstation", "nintendo"];
@@ -326,6 +327,7 @@ pub fn safe_default_gamepad_bindings() -> BTreeMap<String, String> {
         ("nav_toggle", "l3+lb"),
         ("nav_layout", ""),
         ("nav_detour", ""),
+        ("nav_floor", ""),
         ("debug", ""),
     ];
     let mut out = BTreeMap::new();

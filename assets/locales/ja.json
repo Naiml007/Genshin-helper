@@ -81,6 +81,8 @@
   "hud.flash.route_section_switched_short": "ルート {sec} ({progress})",
   "hud.flash.manual_location_set": "現在地を手動設定 ({floor})",
   "hud.flash.manual_floor_unlocked": "自動階層認識を再開しました",
+  "hud.flash.floor_no_pos": "現在地が未取得です — 先にマップ(M)を開いてください",
+  "hud.flash.floor_no_cave": "この付近に複数階層の地下エリアはありません",
   "hud.route.wrong_map_title": "ルートは別マップにあります: {map}",
   "hud.route.wrong_map_hint": "Mキー → 右下からマップを切り替え",
   "hud.route.ready_title": "ルート案内中 ({sec})",

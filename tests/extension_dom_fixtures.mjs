@@ -504,6 +504,21 @@ async function main() {
                     return reply({ ok: true, status: 200, data: { downloaded: true, document: { format_version: 1, title: msg.body.title || 'Mora Custom', map_id: 2, source: { provider: 'bettergi' }, sections: [{ id: 's1', name: 'S1', stops: [] }] }, route: { active: true }, saved_filename: 'mora.ghroute.json' } });
                   }
                 }
+                if (msg.path === '/minimap_preview') {
+                  return reply({
+                    ok: true,
+                    status: 200,
+                    data: {
+                      ok: true,
+                      available: true,
+                      png_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+                      hud_mode: 'desktop',
+                      game_res: '1920x1080',
+                      hdr: false,
+                      state: 'TRACKING'
+                    }
+                  });
+                }
                 return reply({ ok: true, status: 200, data: { ok: true } });
               }
               if (msg && msg.kind === 'PAIMON_CACHE_STATUS') {
@@ -699,6 +714,8 @@ async function main() {
           const kbRect = kbBox ? kbBox.getBoundingClientRect() : null;
           const kbStopBox = document.getElementById('rec-box-route_stop');
           const kbStopRect = kbStopBox ? kbStopBox.getBoundingClientRect() : null;
+          const kbFloorBox = document.getElementById('rec-box-nav_floor');
+          const kbFloorRect = kbFloorBox ? kbFloorBox.getBoundingClientRect() : null;
           const kbScrollH = document.documentElement.scrollHeight;
 
           document.getElementById('hk-mode-gp').click();
@@ -707,15 +724,44 @@ async function main() {
           const gpRect = gpBox ? gpBox.getBoundingClientRect() : null;
           const gpStopBox = document.getElementById('gp-box-route_stop');
           const gpStopRect = gpStopBox ? gpStopBox.getBoundingClientRect() : null;
+          const gpFloorBox = document.getElementById('gp-box-nav_floor');
+          const gpFloorRect = gpFloorBox ? gpFloorBox.getBoundingClientRect() : null;
           const gpScrollH = document.documentElement.scrollHeight;
+
+          const diagToggle = document.getElementById('btn-diag-toggle');
+          const diagClose = document.getElementById('btn-diag-close');
+          const diagDrawer = document.getElementById('diag-drawer');
+          const diagPreview = document.getElementById('diag-mm-preview');
+          if (diagToggle) diagToggle.click();
+          await new Promise((r) => setTimeout(r, 60));
+          const drawerRect = diagDrawer && !diagDrawer.hidden ? diagDrawer.getBoundingClientRect() : null;
+          const previewRect = diagPreview ? diagPreview.getBoundingClientRect() : null;
+          const diagScrollH = document.documentElement.scrollHeight;
+          const diagScrollW = document.documentElement.scrollWidth;
+          if (diagClose) diagClose.click();
+          await new Promise((r) => setTimeout(r, 20));
 
           perLang[lang] = {
             hasKbDetour: Boolean(kbBox && kbRect && kbRect.width > 0 && kbRect.height > 0),
             hasKbRouteStop: Boolean(kbStopBox && kbStopRect && kbStopRect.width > 0 && kbStopRect.height > 0),
+            hasKbNavFloor: Boolean(kbFloorBox && kbFloorRect && kbFloorRect.width > 0 && kbFloorRect.height > 0),
             kbScrollH,
             hasGpDetour: Boolean(gpBox && gpRect && gpRect.width > 0 && gpRect.height > 0),
             hasGpRouteStop: Boolean(gpStopBox && gpStopRect && gpStopRect.width > 0 && gpStopRect.height > 0),
+            hasGpNavFloor: Boolean(gpFloorBox && gpFloorRect && gpFloorRect.width > 0 && gpFloorRect.height > 0),
             gpScrollH,
+            hasDiagPreview: Boolean(previewRect && previewRect.width > 0 && previewRect.height > 0),
+            diagFitsViewport: Boolean(
+              drawerRect
+              && drawerRect.width > 0
+              && drawerRect.height > 0
+              && drawerRect.top >= 0
+              && drawerRect.bottom <= 580
+              && drawerRect.left >= 0
+              && drawerRect.right <= 520
+            ),
+            diagScrollH,
+            diagScrollW,
           };
         }
         return { perLang, errors: window.__ghMockErrors };
@@ -723,11 +769,14 @@ async function main() {
       if (res.errors.length > 0) throw new Error('Uncaught popup hotkeys errors: ' + res.errors.join('; '));
       for (const lang of ['vi', 'en', 'ja', 'ru']) {
         const cur = res.perLang[lang];
-        if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop) {
-          throw new Error(`Missing nav_detour or route_stop control in popup [${lang}]: ` + JSON.stringify(cur));
+        if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop || !cur.hasKbNavFloor || !cur.hasGpNavFloor) {
+          throw new Error(`Missing nav_detour, route_stop, or nav_floor control in popup [${lang}]: ` + JSON.stringify(cur));
         }
         if (cur.kbScrollH > 580 || cur.gpScrollH > 580) {
           throw new Error(`Popup Tab 3 overflowed 580px in [${lang}]: kb=${cur.kbScrollH} gp=${cur.gpScrollH}`);
+        }
+        if (!cur.hasDiagPreview || !cur.diagFitsViewport || cur.diagScrollH > 580 || cur.diagScrollW > 520) {
+          throw new Error(`Diagnostics drawer or #diag-mm-preview failed 520x580 fit in [${lang}]: ` + JSON.stringify(cur));
         }
       }
     });

@@ -9,7 +9,14 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub const ARRIVED_DISTANCE_M: f64 = 12.0;
 pub const SPOT_CARD_DISTANCE_M: f64 = 20.0;
@@ -1431,6 +1438,9 @@ pub struct NavigationController {
     collected_at: HashMap<String, f64>,
     web_confirmed_collected: HashSet<String>,
     local_only_collected_ids: HashSet<String>,
+    section_completed_at_ms: BTreeMap<usize, u64>,
+    prev_section_completed_at_ms: HashMap<usize, Option<u64>>,
+    completed_sections_this_run: HashSet<usize>,
 }
 
 /// Serializable snapshot of `NavigationController` state captured at session recording start
@@ -1517,6 +1527,9 @@ impl NavigationController {
             collected_at: HashMap::new(),
             web_confirmed_collected: HashSet::new(),
             local_only_collected_ids: HashSet::new(),
+            section_completed_at_ms: BTreeMap::new(),
+            prev_section_completed_at_ms: HashMap::new(),
+            completed_sections_this_run: HashSet::new(),
         }
     }
 
@@ -2266,6 +2279,8 @@ impl NavigationController {
                 self.skipped_ids.remove(id);
             }
             self.passed_waypoint_ids.clear();
+            self.completed_sections_this_run.clear();
+            self.prev_section_completed_at_ms.clear();
             self.clear_target_lock();
             self.auto_detour_pin_id = None;
             self.auto_detour_dismissed.clear();
@@ -2330,6 +2345,8 @@ impl NavigationController {
         }
         self.passed_waypoint_ids
             .retain(|(s_idx, _)| *s_idx != target_idx);
+        self.completed_sections_this_run.remove(&target_idx);
+        self.prev_section_completed_at_ms.remove(&target_idx);
 
         if target_idx == self.active_section_idx {
             self.clear_target_lock();
@@ -2457,7 +2474,96 @@ impl NavigationController {
         self.auto_detour_dismissed.clear();
         self.detour_cycle_order = None;
         self.passed_waypoint_ids.clear();
+        self.section_completed_at_ms.clear();
+        self.prev_section_completed_at_ms.clear();
+        self.completed_sections_this_run.clear();
         self.clear_route_queue();
+    }
+
+    fn refresh_completed_sections_without_stamping(&mut self) {
+        self.completed_sections_this_run.clear();
+        let Some(ref doc) = self.active_route else {
+            return;
+        };
+        let excluded = self.excluded_ids();
+        for (i, sec) in doc.sections.iter().enumerate() {
+            let sec_total = sec.collectible_count();
+            if sec_total == 0 {
+                continue;
+            }
+            let sec_done = sec
+                .stops
+                .iter()
+                .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+                .count();
+            if sec_done >= sec_total {
+                self.completed_sections_this_run.insert(i);
+            }
+        }
+    }
+
+    /// Updates per-section completion timestamps when any section transitions between
+    /// incomplete and complete, preserving prior timestamps across resets and restoring
+    /// them on immediate undo/unmark.
+    pub fn sync_section_completion_timestamps(&mut self, now_ms: u64) {
+        let Some(ref doc) = self.active_route else {
+            return;
+        };
+        let excluded = self.excluded_ids();
+        for (i, sec) in doc.sections.iter().enumerate() {
+            let sec_total = sec.collectible_count();
+            if sec_total == 0 {
+                continue;
+            }
+            let sec_done = sec
+                .stops
+                .iter()
+                .filter(|s| s.kind == RouteStopKind::Collectible && excluded.contains(&s.id))
+                .count();
+            if sec_done >= sec_total {
+                if self.completed_sections_this_run.insert(i) {
+                    self.prev_section_completed_at_ms
+                        .entry(i)
+                        .or_insert_with(|| self.section_completed_at_ms.get(&i).copied());
+                    self.section_completed_at_ms.insert(i, now_ms);
+                }
+            } else if self.completed_sections_this_run.remove(&i)
+                && let Some(prev) = self.prev_section_completed_at_ms.remove(&i)
+            {
+                match prev {
+                    Some(ts) => {
+                        self.section_completed_at_ms.insert(i, ts);
+                    }
+                    None => {
+                        self.section_completed_at_ms.remove(&i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_section_completion_timestamps_now(&mut self) {
+        if self.active_route.is_some() {
+            self.sync_section_completion_timestamps(now_epoch_ms());
+        }
+    }
+
+    pub fn restore_section_completed_at(&mut self, map: &BTreeMap<usize, u64>) {
+        self.section_completed_at_ms.clear();
+        self.prev_section_completed_at_ms.clear();
+        if let Some(ref doc) = self.active_route {
+            let sec_len = doc.sections.len();
+            for (&idx, &ts) in map {
+                if idx < sec_len && ts > 0 {
+                    self.section_completed_at_ms.insert(idx, ts);
+                }
+            }
+        }
+        self.refresh_completed_sections_without_stamping();
+    }
+
+    pub fn export_section_completed_at(&self) -> BTreeMap<usize, u64> {
+        self.section_completed_at_ms.clone()
     }
 
     /// Synchronizes collected state for collectible stops of the active `RouteDocument` without
@@ -2508,6 +2614,7 @@ impl NavigationController {
                 self.route_index = 0;
             }
             let _ = self.sync_route_index_forward();
+            self.sync_section_completion_timestamps_now();
         }
         changed
     }
@@ -2524,6 +2631,9 @@ impl NavigationController {
         self.detour_cycle_order = None;
         self.manual_section_anchor = None;
         self.manual_section_pending_anchor = false;
+        self.section_completed_at_ms.clear();
+        self.prev_section_completed_at_ms.clear();
+        self.completed_sections_this_run.clear();
         for raw_id in initially_marked_ids {
             let trimmed = raw_id.trim();
             if !trimmed.is_empty() && self.insert_collected_id_bounded(trimmed) {
@@ -2558,6 +2668,7 @@ impl NavigationController {
         };
         self.active_route = Some(doc);
         self.install_active_route_section(chosen_idx);
+        self.refresh_completed_sections_without_stamping();
         Some(chosen_idx)
     }
 
@@ -3087,6 +3198,9 @@ impl NavigationController {
         if snapped_from.is_none() && passed_stop_id.is_none() {
             return None;
         }
+        if passed_kind == Some(RouteStopKind::Collectible) {
+            self.sync_section_completion_timestamps_now();
+        }
         let next_name = self
             .current_target()
             .map(NavPin::display_name)
@@ -3237,6 +3351,7 @@ impl NavigationController {
                     "area_name": sec.area_name,
                     "anchor_teleport": sec.anchor_teleport,
                     "points": Self::section_overview_points(sec),
+                    "last_completed_at_ms": self.section_completed_at_ms.get(&i).copied(),
                 })
             })
             .collect();
@@ -4437,6 +4552,7 @@ impl NavigationController {
             target,
         );
         let next_id = self.advance_after_removal(&skip_id, &space_key, false);
+        self.sync_section_completion_timestamps_now();
         next_id.and_then(|id| self.pins_by_id.get(&id))
     }
 
@@ -4469,6 +4585,7 @@ impl NavigationController {
             target,
         );
         let next_id = self.advance_after_removal(&bl_id, &space_key, false);
+        self.sync_section_completion_timestamps_now();
         next_id.and_then(|id| self.pins_by_id.get(&id))
     }
 
@@ -4556,6 +4673,7 @@ impl NavigationController {
                 target,
             );
             let cur_owned = cur_id.clone();
+            self.sync_section_completion_timestamps_now();
             return self.pins_by_id.get(&cur_owned);
         }
         let tid = target.id.clone();
@@ -4574,6 +4692,7 @@ impl NavigationController {
             target,
         );
         let next_id = self.advance_after_removal(&tid, &space_key, true);
+        self.sync_section_completion_timestamps_now();
         next_id.and_then(|id| self.pins_by_id.get(&id))
     }
 
@@ -4640,6 +4759,7 @@ impl NavigationController {
             self.route_index = 0;
             let _ = self.sync_route_index_forward();
         }
+        self.sync_section_completion_timestamps_now();
         true
     }
 
@@ -4722,6 +4842,7 @@ impl NavigationController {
         {
             self.route_index = prev_idx.min(rq.len() - 1);
         }
+        self.sync_section_completion_timestamps_now();
         self.current_target()
     }
 
@@ -4782,6 +4903,7 @@ impl NavigationController {
                 self.route_index = prev_idx.min(rq.len() - 1);
             }
         }
+        self.sync_section_completion_timestamps_now();
         self.pins_by_id.get(pin_id)
     }
 
@@ -8417,5 +8539,139 @@ mod tests {
                 .id,
             "72783"
         );
+    }
+
+    #[test]
+    fn section_completion_timestamps_stamp_preserve_across_reset_revert_on_undo_and_roundtrip() {
+        use crate::route_doc::{PersistedRouteEntry, RouteSection, RouteStop};
+
+        let doc = RouteDocument {
+            title: "Respawn Route".to_owned(),
+            map_id: 2,
+            sections: vec![
+                RouteSection {
+                    index: 0,
+                    name: "Sec 0".to_owned(),
+                    stops: vec![
+                        RouteStop {
+                            id: "s0_c1".to_owned(),
+                            kind: RouteStopKind::Collectible,
+                            lat: 10.0,
+                            lng: 10.0,
+                            name: "C1".to_owned(),
+                            ..Default::default()
+                        },
+                        RouteStop {
+                            id: "s0_c2".to_owned(),
+                            kind: RouteStopKind::Collectible,
+                            lat: 20.0,
+                            lng: 20.0,
+                            name: "C2".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    edges: vec![(0, 1)],
+                    ..Default::default()
+                },
+                RouteSection {
+                    index: 1,
+                    name: "Sec 1".to_owned(),
+                    stops: vec![RouteStop {
+                        id: "s1_c1".to_owned(),
+                        kind: RouteStopKind::Collectible,
+                        lat: 30.0,
+                        lng: 30.0,
+                        name: "C3".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut nav = NavigationController::new();
+        assert_eq!(nav.load_route_document(doc, Some(0), &[]), Some(0));
+
+        // Before completion: last_completed_at_ms is null.
+        assert_eq!(
+            nav.route_status_json()["sections_summary"][0]["last_completed_at_ms"],
+            Value::Null
+        );
+
+        // Partial progress leaves section timestamp unset.
+        nav.mark_collected(Some("s0_c1"));
+        assert!(nav.export_section_completed_at().is_empty());
+
+        // Completing the final collectible in Section 0 stamps last_completed_at_ms.
+        nav.mark_collected(Some("s0_c2"));
+        let ts_initial = nav.route_status_json()["sections_summary"][0]["last_completed_at_ms"]
+            .as_u64()
+            .expect("section 0 should be stamped on completion");
+        assert!(ts_initial > 0);
+        assert_eq!(nav.export_section_completed_at().get(&0), Some(&ts_initial));
+        assert_eq!(
+            nav.route_status_json()["sections_summary"][1]["last_completed_at_ms"],
+            Value::Null
+        );
+
+        // Immediate undo reverts a brand-new stamp back to null.
+        nav.undo();
+        assert!(!nav.collected_ids().contains("s0_c2"));
+        assert_eq!(
+            nav.route_status_json()["sections_summary"][0]["last_completed_at_ms"],
+            Value::Null
+        );
+
+        // Re-completing stamps again; resetting section and full route preserves the timestamp.
+        nav.mark_collected(Some("s0_c2"));
+        assert_eq!(nav.reset_route_section_progress(Some(0)), Some(0));
+        assert!(!nav.collected_ids().contains("s0_c1"));
+        assert!(!nav.collected_ids().contains("s0_c2"));
+        assert!(nav.export_section_completed_at().contains_key(&0));
+        assert!(nav.reset_route_progress());
+        assert!(nav.export_section_completed_at().contains_key(&0));
+
+        // Restore an older historical timestamp, re-complete Section 0, and undo -> reverts to old ts.
+        let old_ts = 1_700_000_000_000u64;
+        nav.restore_section_completed_at(&BTreeMap::from([(0usize, old_ts)]));
+        assert_eq!(
+            nav.route_status_json()["sections_summary"][0]["last_completed_at_ms"],
+            json!(old_ts)
+        );
+
+        nav.mark_collected(Some("s0_c1"));
+        nav.mark_collected(Some("s0_c2"));
+        let new_ts = nav.route_status_json()["sections_summary"][0]["last_completed_at_ms"]
+            .as_u64()
+            .expect("re-completing updates timestamp");
+        assert!(new_ts > old_ts, "expected new_ts={new_ts} > old_ts={old_ts}");
+
+        nav.undo();
+        assert_eq!(
+            nav.route_status_json()["sections_summary"][0]["last_completed_at_ms"],
+            json!(old_ts),
+            "undoing re-completion must restore prior preserved timestamp"
+        );
+
+        // PersistedRouteEntry roundtrip and legacy JSON fallback.
+        let entry = PersistedRouteEntry {
+            active_section_idx: 0,
+            collected_ids: vec!["s0_c1".to_owned()],
+            passed_waypoints: Vec::new(),
+            updated_at_ms: 1_700_000_000_500,
+            last_reset_ms: 1_700_000_000_100,
+            total_collectibles: 3,
+            section_completed_at_ms: BTreeMap::from([(0, old_ts), (1, old_ts + 5_000)]),
+        };
+        let encoded = serde_json::to_string(&entry).unwrap();
+        let decoded: PersistedRouteEntry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, entry);
+
+        let legacy: PersistedRouteEntry = serde_json::from_str(
+            r#"{"active_section_idx":0,"collected_ids":[],"passed_waypoints":[],"updated_at_ms":1,"last_reset_ms":0,"total_collectibles":3}"#,
+        )
+        .unwrap();
+        assert!(legacy.section_completed_at_ms.is_empty());
     }
 }

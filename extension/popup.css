@@ -2551,6 +2551,88 @@ a:focus-visible,
   margin-top: 1px;
 }
 
+.diag-mm-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--obs-surface-inset);
+  border: 1px solid var(--obs-border);
+}
+
+.diag-mm-thumb-wrap {
+  width: 54px;
+  height: 54px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  border: 1px solid var(--obs-border-strong);
+  background: var(--obs-ground);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.diag-mm-img {
+  width: 54px;
+  height: 54px;
+  display: block;
+  object-fit: cover;
+}
+
+.diag-mm-empty {
+  font-size: 13px;
+  color: var(--obs-ink-muted);
+}
+
+.diag-mm-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.diag-mm-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.diag-mm-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--obs-brass-soft);
+  flex-shrink: 0;
+}
+
+.diag-mm-meta {
+  font-size: 10px;
+  color: var(--obs-ink-secondary);
+  font-family: Consolas, 'JetBrains Mono', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diag-mm-hint {
+  font-size: 10.5px;
+  color: var(--obs-ink-muted);
+  line-height: 1.25;
+}
+
+.diag-mm-refresh-btn {
+  flex-shrink: 0;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 13px;
+  line-height: 1;
+}
+
 .diag-cat-row {
   display: flex;
   flex-wrap: wrap;

@@ -369,6 +369,7 @@ mod tests {
             "route_next",
             "route_stop",
             "nav_detour",
+            "nav_floor",
         ] {
             assert!(
                 gh_app::is_replay_dispatchable_hotkey(allowed),

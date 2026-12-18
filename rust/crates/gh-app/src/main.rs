@@ -541,6 +541,7 @@ async fn main() {
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
         route_state: Mutex::new(RouteState::default()),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
+        floor_cycle: Mutex::new(None),
         last_bcast_active_target_sig: Mutex::new(String::new()),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(Some((minimap_tracker, 0.0))),

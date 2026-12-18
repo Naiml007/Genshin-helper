@@ -1370,6 +1370,20 @@
                 font-size: 11px;
                 color: #B0A89A;
             }
+            #gh-route-drawer .gh-drawer-age {
+                flex-shrink: 0;
+                font-size: 10px;
+                padding: 1px 5px;
+                border-radius: 4px;
+                background: rgba(255, 255, 255, 0.06);
+                color: #9E9689;
+                font-family: 'JetBrains Mono', Consolas, monospace !important;
+            }
+            #gh-route-drawer .gh-drawer-age.is-respawned {
+                background: rgba(82, 196, 160, 0.16);
+                color: #52C4A0;
+                border: 1px solid rgba(82, 196, 160, 0.35);
+            }
             #gh-route-drawer .gh-drawer-reset {
                 width: 22px;
                 height: 22px;
@@ -8559,7 +8573,31 @@
                 ? tr('page.route.drawer_disabled_tag')
                 : (isDone ? `${sDone}/${sTotal} ✓` : `${sDone}/${sTotal}`);
 
-            row.append(chk, dot, badge, nameEl, progEl);
+            const completedAt = Number((sec && sec.last_completed_at_ms) || 0);
+            let ageEl = null;
+            if (completedAt > 0 && Number.isFinite(completedAt)) {
+                const ageMs = Math.max(0, Date.now() - completedAt);
+                const label = ageMs < 3600000
+                    ? tr('page.route.age_min', { n: Math.max(1, Math.floor(ageMs / 60000)) })
+                    : (ageMs < 72 * 3600000
+                        ? tr('page.route.age_hour', { n: Math.max(1, Math.floor(ageMs / 3600000)) })
+                        : tr('page.route.age_day', { n: Math.max(1, Math.floor(ageMs / 86400000)) }));
+                ageEl = document.createElement('span');
+                ageEl.className = 'gh-drawer-age'
+                    + (routeStatus.is_repeatable_farm && ageMs >= 48 * 3600000 ? ' is-respawned' : '');
+                ageEl.textContent = label;
+                try {
+                    ageEl.title = tr('page.route.last_completed_title', {
+                        time: new Date(completedAt).toLocaleString(),
+                    });
+                } catch (_) {
+                    ageEl.title = label;
+                }
+            }
+
+            row.append(chk, dot, badge, nameEl);
+            if (ageEl) row.append(ageEl);
+            row.append(progEl);
             if (sDone > 0) {
                 const secResetBtn = document.createElement('button');
                 secResetBtn.type = 'button';

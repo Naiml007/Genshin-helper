@@ -262,7 +262,8 @@ document.addEventListener('DOMContentLoaded', () => {
     route_next: ['alt+f6', 'Alt + F6'],
     route_stop: ['alt+f7', 'Alt + F7'],
     nav_unlock: ['alt+f2', 'Alt + F2'],
-    nav_detour: ['alt+v', 'Alt + V']
+    nav_detour: ['alt+v', 'Alt + V'],
+    nav_floor: ['alt+b', 'Alt + B']
   };
   for (const [navKey, [navVal, navDisp]] of Object.entries(NAV_HOTKEY_DEFAULTS)) {
     const box = document.getElementById(`rec-box-${navKey}`);
@@ -312,6 +313,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const diagDrawer = document.getElementById('diag-drawer');
   const btnDiagToggle = document.getElementById('btn-diag-toggle');
   const btnDiagClose = document.getElementById('btn-diag-close');
+  const diagMmImg = document.getElementById('diag-mm-img');
+  const diagMmEmpty = document.getElementById('diag-mm-empty');
+  const diagMmMeta = document.getElementById('diag-mm-meta');
+  const btnDiagMmRefresh = document.getElementById('btn-diag-mm-refresh');
   const diagCatChips = Array.from(document.querySelectorAll('.diag-cat-chip[data-diag-cat]'));
   const diagNoteInput = document.getElementById('diag-note-input');
   const toggleDiagBrowser = document.getElementById('toggle-diag-browser');
@@ -3673,18 +3678,73 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   };
 
+  async function refreshDiagMinimapPreview() {
+    if (!diagMmMeta) return;
+    if (!currentConnected) {
+      if (diagMmImg) {
+        diagMmImg.hidden = true;
+        diagMmImg.removeAttribute('src');
+      }
+      if (diagMmEmpty) diagMmEmpty.hidden = false;
+      diagMmMeta.textContent = t('popup.diag.mm_preview_offline');
+      return;
+    }
+    diagMmMeta.textContent = t('popup.diag.mm_preview_loading');
+    if (btnDiagMmRefresh) btnDiagMmRefresh.disabled = true;
+    const res = await apiRequest('/minimap_preview', 'GET');
+    if (btnDiagMmRefresh) btnDiagMmRefresh.disabled = false;
+    if (!diagDrawer || diagDrawer.hidden) return;
+    const d = res && res.ok ? res.data : null;
+    if (d && d.available && typeof d.png_base64 === 'string' && d.png_base64) {
+      if (diagMmImg) {
+        diagMmImg.src = 'data:image/png;base64,' + d.png_base64;
+        diagMmImg.hidden = false;
+      }
+      if (diagMmEmpty) diagMmEmpty.hidden = true;
+      const modeLabel = d.hud_mode === 'gamepad' ? 'Gamepad' : 'Desktop';
+      const parts = [modeLabel];
+      if (d.game_res) parts.push(String(d.game_res));
+      if (d.hdr) parts.push('HDR');
+      if (d.state) parts.push(String(d.state));
+      diagMmMeta.textContent = parts.join(' · ');
+    } else {
+      if (diagMmImg) {
+        diagMmImg.hidden = true;
+        diagMmImg.removeAttribute('src');
+      }
+      if (diagMmEmpty) diagMmEmpty.hidden = false;
+      const reason = d && d.reason ? String(d.reason) : '';
+      if (reason === 'standby') diagMmMeta.textContent = t('popup.diag.mm_preview_standby');
+      else if (reason === 'no_game') diagMmMeta.textContent = t('popup.diag.mm_preview_no_game');
+      else diagMmMeta.textContent = t('popup.diag.mm_preview_offline');
+    }
+  }
+
   const setDiagOpen = (open) => {
     if (!diagDrawer) return;
     if (open) {
       setDonateOpen(false);
       setUpdateOpen(false);
+    } else if (diagMmImg) {
+      diagMmImg.hidden = true;
+      diagMmImg.removeAttribute('src');
+      if (diagMmEmpty) diagMmEmpty.hidden = false;
     }
     diagDrawer.hidden = !open;
     if (btnDiagToggle) {
       btnDiagToggle.classList.toggle('is-open', open);
       btnDiagToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     }
+    if (open) {
+      refreshDiagMinimapPreview();
+    }
   };
+
+  if (btnDiagMmRefresh) {
+    btnDiagMmRefresh.addEventListener('click', () => {
+      refreshDiagMinimapPreview();
+    });
+  }
 
   for (const chip of diagCatChips) {
     chip.addEventListener('click', () => {

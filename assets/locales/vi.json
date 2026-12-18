@@ -81,6 +81,8 @@
   "hud.flash.route_section_switched_short": "Đoạn tuyến {sec} ({progress})",
   "hud.flash.manual_location_set": "Đã đặt vị trí thủ công ({floor})",
   "hud.flash.manual_floor_unlocked": "Đã mở khóa tự động chuyển tầng",
+  "hud.flash.floor_no_pos": "Chưa có vị trí — Mở Map (M) một lần trước",
+  "hud.flash.floor_no_cave": "Khu vực này không có hang ngầm nhiều tầng",
   "hud.route.wrong_map_title": "Tuyến ở bản đồ khác: {map}",
   "hud.route.wrong_map_hint": "Nhấn M → chuyển bản đồ góc dưới phải",
   "hud.route.ready_title": "Tuyến đang chạy ({sec})",

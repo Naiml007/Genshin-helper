@@ -223,17 +223,15 @@ fn write_dynamic_atomic(path: &Path, dyn_img: &DynamicImage, fmt: ImageFormat) -
     Ok(())
 }
 
-/// Atomically writes a BGR `(H, W, 3)`, BGRA `(H, W, 4)`, or 1-channel `(H, W, 1)` image.
-pub fn write_image_bgr(path: &Path, img: ArrayView3<'_, u8>, ext: Option<&str>) -> CvResult<()> {
+fn bgr_array_to_dynamic(img: ArrayView3<'_, u8>, fmt: ImageFormat) -> CvResult<DynamicImage> {
     let (h, w, c) = img.dim();
     if h == 0 || w == 0 || c == 0 {
-        return Err(CvError::EmptyInput("write_image_bgr empty image".to_owned()));
+        return Err(CvError::EmptyInput("image encode empty buffer".to_owned()));
     }
-    let fmt = resolve_image_format(path, ext)?;
-    let dyn_img = match c {
+    match c {
         1 => {
             let view2 = img.index_axis(ndarray::Axis(2), 0);
-            DynamicImage::ImageLuma8(array2_to_gray_image(view2)?)
+            Ok(DynamicImage::ImageLuma8(array2_to_gray_image(view2)?))
         }
         3 => {
             let rgb = swap_rb(img)?;
@@ -244,7 +242,7 @@ pub fn write_image_bgr(path: &Path, img: ArrayView3<'_, u8>, ext: Option<&str>) 
             };
             let rgb_img = RgbImage::from_raw(w as u32, h as u32, raw)
                 .ok_or_else(|| CvError::ShapeMismatch("RgbImage buffer mismatch".to_owned()))?;
-            DynamicImage::ImageRgb8(rgb_img)
+            Ok(DynamicImage::ImageRgb8(rgb_img))
         }
         4 => {
             if matches!(fmt, ImageFormat::Jpeg) {
@@ -252,7 +250,7 @@ pub fn write_image_bgr(path: &Path, img: ArrayView3<'_, u8>, ext: Option<&str>) 
                 let raw: Vec<u8> = rgb.iter().copied().collect();
                 let rgb_img = RgbImage::from_raw(w as u32, h as u32, raw)
                     .ok_or_else(|| CvError::ShapeMismatch("RgbImage buffer mismatch".to_owned()))?;
-                DynamicImage::ImageRgb8(rgb_img)
+                Ok(DynamicImage::ImageRgb8(rgb_img))
             } else {
                 let rgba = swap_rb(img)?;
                 let raw: Vec<u8> = if let Some(s) = rgba.as_slice() {
@@ -263,15 +261,37 @@ pub fn write_image_bgr(path: &Path, img: ArrayView3<'_, u8>, ext: Option<&str>) 
                 let rgba_img = RgbaImage::from_raw(w as u32, h as u32, raw).ok_or_else(|| {
                     CvError::ShapeMismatch("RgbaImage buffer mismatch".to_owned())
                 })?;
-                DynamicImage::ImageRgba8(rgba_img)
+                Ok(DynamicImage::ImageRgba8(rgba_img))
             }
         }
-        other => {
-            return Err(CvError::UnsupportedFormat(format!(
-                "write_image_bgr expects 1, 3, or 4 channels, got {other}"
-            )));
+        other => Err(CvError::UnsupportedFormat(format!(
+            "write_image_bgr expects 1, 3, or 4 channels, got {other}"
+        ))),
+    }
+}
+
+fn frame_view_to_dynamic(frame: FrameView<'_>, fmt: ImageFormat) -> CvResult<DynamicImage> {
+    match frame.format {
+        PixelFormat::Gray8 => {
+            let gray = frame_view_to_gray_array(frame)?;
+            Ok(DynamicImage::ImageLuma8(array2_to_gray_image(gray.view())?))
         }
-    };
+        PixelFormat::Bgr8 | PixelFormat::Bgra8 => {
+            let arr = frame_view_to_array3(frame)?;
+            bgr_array_to_dynamic(arr.view(), fmt)
+        }
+        PixelFormat::Rgba8 => {
+            let arr = frame_view_to_array3(frame)?;
+            let bgra = swap_rb(arr.view())?;
+            bgr_array_to_dynamic(bgra.view(), fmt)
+        }
+    }
+}
+
+/// Atomically writes a BGR `(H, W, 3)`, BGRA `(H, W, 4)`, or 1-channel `(H, W, 1)` image.
+pub fn write_image_bgr(path: &Path, img: ArrayView3<'_, u8>, ext: Option<&str>) -> CvResult<()> {
+    let fmt = resolve_image_format(path, ext)?;
+    let dyn_img = bgr_array_to_dynamic(img, fmt)?;
     write_dynamic_atomic(path, &dyn_img, fmt)
 }
 
@@ -289,21 +309,19 @@ pub fn write_image_gray(path: &Path, img: ArrayView2<'_, u8>, ext: Option<&str>)
 
 /// Atomically writes a `gh_core::frame::FrameView` (`Gray8`, `Bgr8`, `Bgra8`, `Rgba8`).
 pub fn write_image_frame(path: &Path, frame: FrameView<'_>, ext: Option<&str>) -> CvResult<()> {
-    match frame.format {
-        PixelFormat::Gray8 => {
-            let gray = frame_view_to_gray_array(frame)?;
-            write_image_gray(path, gray.view(), ext)
-        }
-        PixelFormat::Bgr8 | PixelFormat::Bgra8 => {
-            let arr = frame_view_to_array3(frame)?;
-            write_image_bgr(path, arr.view(), ext)
-        }
-        PixelFormat::Rgba8 => {
-            let arr = frame_view_to_array3(frame)?;
-            let bgra = swap_rb(arr.view())?;
-            write_image_bgr(path, bgra.view(), ext)
-        }
-    }
+    let fmt = resolve_image_format(path, ext)?;
+    let dyn_img = frame_view_to_dynamic(frame, fmt)?;
+    write_dynamic_atomic(path, &dyn_img, fmt)
+}
+
+/// Encodes a `gh_core::frame::FrameView` directly to in-memory PNG bytes without touching disk.
+pub fn encode_frame_png(frame: FrameView<'_>) -> CvResult<Vec<u8>> {
+    let dyn_img = frame_view_to_dynamic(frame, ImageFormat::Png)?;
+    let mut encoded = Cursor::new(Vec::new());
+    dyn_img
+        .write_to(&mut encoded, ImageFormat::Png)
+        .map_err(|e| CvError::UnsupportedFormat(format!("png encode failed: {e}")))?;
+    Ok(encoded.into_inner())
 }
 
 #[cfg(test)]
@@ -415,5 +433,57 @@ mod tests {
         assert!(matches!(err, CvError::UnsupportedFormat(_)));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn encode_frame_png_roundtrips_bgra_rgba_and_gray8() {
+        const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+
+        // 1. Bgra8 with asymmetric R!=B to catch channel-swap regressions.
+        let mut bgra = FrameBuf::new_zeroed(8, 6, PixelFormat::Bgra8);
+        for y in 0..6usize {
+            for x in 0..8usize {
+                let off = y * bgra.stride + x * 4;
+                bgra.data[off] = (15 + x * 10) as u8; // B
+                bgra.data[off + 1] = (40 + y * 20) as u8; // G
+                bgra.data[off + 2] = 210; // R
+                bgra.data[off + 3] = 255; // A
+            }
+        }
+        let bgra_png = encode_frame_png(bgra.as_view()).expect("encode bgra png");
+        assert!(bgra_png.starts_with(&PNG_SIG));
+        let dec_bgra = image::load_from_memory(&bgra_png).expect("decode bgra png").to_rgba8();
+        assert_eq!(dec_bgra.dimensions(), (8, 6));
+        assert_eq!(dec_bgra.get_pixel(3, 2).0, [210, 80, 45, 255]);
+
+        // 2. Rgba8 with asymmetric R!=B.
+        let mut rgba = FrameBuf::new_zeroed(8, 6, PixelFormat::Rgba8);
+        for y in 0..6usize {
+            for x in 0..8usize {
+                let off = y * rgba.stride + x * 4;
+                rgba.data[off] = 25; // R
+                rgba.data[off + 1] = (90 + y * 15) as u8; // G
+                rgba.data[off + 2] = (180 + x * 5) as u8; // B
+                rgba.data[off + 3] = 255; // A
+            }
+        }
+        let rgba_png = encode_frame_png(rgba.as_view()).expect("encode rgba png");
+        assert!(rgba_png.starts_with(&PNG_SIG));
+        let dec_rgba = image::load_from_memory(&rgba_png).expect("decode rgba png").to_rgba8();
+        assert_eq!(dec_rgba.dimensions(), (8, 6));
+        assert_eq!(dec_rgba.get_pixel(2, 1).0, [25, 105, 190, 255]);
+
+        // 3. Gray8.
+        let mut gray = FrameBuf::new_zeroed(8, 6, PixelFormat::Gray8);
+        for y in 0..6usize {
+            for x in 0..8usize {
+                gray.data[y * gray.stride + x] = (x * 20 + y * 10) as u8;
+            }
+        }
+        let gray_png = encode_frame_png(gray.as_view()).expect("encode gray png");
+        assert!(gray_png.starts_with(&PNG_SIG));
+        let dec_gray = image::load_from_memory(&gray_png).expect("decode gray png").to_luma8();
+        assert_eq!(dec_gray.dimensions(), (8, 6));
+        assert_eq!(dec_gray.get_pixel(4, 3).0[0], 110);
     }
 }

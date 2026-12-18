@@ -486,6 +486,14 @@ impl ServerCallbacks for AppServerCallbacks {
                 "display_name_nav_detour".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_detour")),
             );
+            m.insert(
+                "hotkey_nav_floor".into(),
+                Value::String(cfg.hotkey_nav_floor.clone()),
+            );
+            m.insert(
+                "display_name_nav_floor".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("nav_floor")),
+            );
             m.insert("gamepad".into(), self.state.gamepad_status_json());
             m.insert(
                 "route_auto_pass_farm".into(),
@@ -626,7 +634,10 @@ impl ServerCallbacks for AppServerCallbacks {
                         nav.rollback_collected(&pin_id).is_some()
                     };
                     if restored {
-                        self.state.push_lan_snapshot(true);
+                        self.state.persist_active_route_state();
+                        if !self.state.sync_active_route_progress_update() {
+                            self.state.push_lan_snapshot(true);
+                        }
                     }
                 }
                 let msg = if !detail_raw.is_empty() {
@@ -893,6 +904,7 @@ impl ServerCallbacks for AppServerCallbacks {
             (nav.collected_ids.len() < before, cur_fb)
         };
         if any_unmarked {
+            self.state.persist_active_route_state();
             if !self.state.sync_active_route_progress_update() {
                 self.state.push_lan_snapshot(true);
             }
@@ -1055,6 +1067,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 .map(|v| v as i32);
             let floor_name = req.get("floor_name").and_then(Value::as_str);
             let lock_floor = json_truthy(req.get("lock_floor"), false);
+            self.state.clear_floor_cycle();
             return self.state.apply_manual_anchor(
                 map_id,
                 lng,
@@ -1206,6 +1219,13 @@ impl ServerCallbacks for AppServerCallbacks {
                     let sum = serde_json::to_value(nav.summary()).unwrap_or(Value::Null);
                     (tgt, sum)
                 };
+                if matches!(
+                    action,
+                    NavAction::Mark | NavAction::Undo | NavAction::Skip | NavAction::Blacklist | NavAction::ClearRoute
+                ) {
+                    self.state.persist_active_route_state();
+                    let _ = self.state.sync_active_route_progress_update();
+                }
                 self.state.push_lan_snapshot(true);
                 self.state.broadcast_active_target_state(false);
                 Ok(json!({
