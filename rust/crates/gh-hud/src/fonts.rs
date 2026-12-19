@@ -1100,6 +1100,20 @@ mod tests {
     #[test]
     fn weight_roles_differentiate_regular_semibold_and_bold() {
         let mut fonts = HudFonts::new();
+        // Semibold needs a 500 or 600 face; without one (e.g. DejaVu Sans on a bare Linux CI
+        // image: ExtraLight, Book, Bold) it must share a face with Regular or Bold.
+        let family = fonts.sans_serif_family.clone();
+        let weights: HashSet<u16> = fonts
+            .font_system
+            .db()
+            .faces()
+            .filter(|f| f.families.iter().any(|(n, _)| *n == family))
+            .map(|f| f.weight.0)
+            .collect();
+        if !weights.iter().any(|w| (500..=600).contains(w)) {
+            eprintln!("skipped: {family} only has weights {weights:?}");
+            return;
+        }
         let word = "Genshin";
 
         let mut render_weight = |weight: FontWeightRole| -> Vec<u8> {
