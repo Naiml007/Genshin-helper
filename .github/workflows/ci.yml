@@ -87,8 +87,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check extension/route_hook.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check extension/importer.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check extension/travel_guide_reader.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -c "b=open('extension/page_main.js','rb').read(); assert b.count(b'\r\n') == b.count(b'\n'); assert b'setIcon(' not in b"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Travel Guide import unit tests
+        run: node tests/travel_guide_import.test.mjs
 
       - name: Verify bilingual i18n & Extension v5
         run: |
