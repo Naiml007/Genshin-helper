@@ -448,6 +448,7 @@ def verify_js_with_node() -> None:
         "extension/provider_runtime.js",
         "extension/popup.js",
         "extension/importer.js",
+        "extension/travel_guide_reader.js",
         "extension/routes.js",
         "extension/page_main.js",
         "extension/content_bridge.js",

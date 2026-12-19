@@ -10,6 +10,7 @@ import vm from 'node:vm';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const IMPORTER_JS = readFileSync(join(ROOT, 'extension/importer.js'), 'utf8');
+const TRAVEL_GUIDE_READER_JS = readFileSync(join(ROOT, 'extension/travel_guide_reader.js'), 'utf8');
 const BACKGROUND_JS = readFileSync(join(ROOT, 'extension/background.js'), 'utf8');
 
 class FakeClassList {
@@ -82,6 +83,8 @@ function createImporterHarness({ bgHandler, permHandler, target = 'hoyolab' } = 
   };
   const dropzoneLabel = new FakeElement('dropzone-appsample');
   getEl('input-appsample-file').closestTarget = dropzoneLabel;
+  const tgDropzoneLabel = new FakeElement('dropzone-travel-guide');
+  getEl('input-travel-guide-files').closestTarget = tgDropzoneLabel;
   const kyDropzoneLabel = new FakeElement('dropzone-kongying');
   getEl('input-kongying-file').closestTarget = kyDropzoneLabel;
 
@@ -160,6 +163,8 @@ function createImporterHarness({ bgHandler, permHandler, target = 'hoyolab' } = 
     chrome,
     browser,
     GHI18n,
+    TextEncoder,
+    TextDecoder,
     console,
     setTimeout,
     clearTimeout,
@@ -168,6 +173,8 @@ function createImporterHarness({ bgHandler, permHandler, target = 'hoyolab' } = 
   };
   context.window.document = document;
   vm.createContext(context);
+  vm.runInContext(TRAVEL_GUIDE_READER_JS, context, { filename: 'extension/travel_guide_reader.js' });
+  context.window.GHTravelGuideReader = context.GHTravelGuideReader;
   vm.runInContext(IMPORTER_JS, context, { filename: 'extension/importer.js' });
 
   return {
@@ -196,8 +203,103 @@ function createImporterHarness({ bgHandler, permHandler, target = 'hoyolab' } = 
       };
       await getEl('input-appsample-file').dispatchChangeWithFile(file);
       await flushMicrotasks(16);
+    },
+    async uploadTravelGuideFiles(files) {
+      const input = getEl('input-travel-guide-files');
+      input.files = files;
+      const fns = input.listeners.get('change') || [];
+      for (const fn of fns) await fn({ target: input });
+      await flushMicrotasks(16);
     }
   };
+}
+
+function buildLevelDbFixtures() {
+  const encVarint = (v) => {
+    const out = [];
+    let n = v;
+    do {
+      let b = n & 0x7f;
+      n = Math.floor(n / 128);
+      if (n > 0) b |= 0x80;
+      out.push(b);
+    } while (n > 0);
+    return out;
+  };
+  const tgKey = (name) => Buffer.concat([
+    Buffer.from('_overwolf-extension://odlnhhbjjgfmdpcnighjmhgeekgmcdneppoaohim\x00', 'utf8'),
+    Buffer.from([1]),
+    Buffer.from(name, 'latin1')
+  ]);
+  const lsLatin1 = (s) => Buffer.concat([Buffer.from([1]), Buffer.from(s, 'latin1')]);
+  const lsUtf16 = (s) => Buffer.concat([Buffer.from([0]), Buffer.from(s, 'utf16le')]);
+  const u64le = (v) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(BigInt(v));
+    return b;
+  };
+  const u32le = (v) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(v >>> 0);
+    return b;
+  };
+  const u16le = (v) => {
+    const b = Buffer.alloc(2);
+    b.writeUInt16LE(v & 0xffff);
+    return b;
+  };
+  const makeLdb = (entries) => {
+    const dParts = [];
+    for (const [ukey, seq, vtype, val] of entries) {
+      const ikey = Buffer.concat([ukey, u64le((seq << 8n) | BigInt(vtype))]);
+      dParts.push(Buffer.from(encVarint(0)));
+      dParts.push(Buffer.from(encVarint(ikey.length)));
+      dParts.push(Buffer.from(encVarint(val.length)));
+      dParts.push(ikey, val);
+    }
+    dParts.push(u32le(0));
+    const dblock = Buffer.concat(dParts);
+    const sParts = [Buffer.from(encVarint(dblock.length))];
+    for (let p = 0; p < dblock.length; p += 60) {
+      const slice = dblock.subarray(p, Math.min(p + 60, dblock.length));
+      sParts.push(Buffer.from([(slice.length - 1) << 2]), slice);
+    }
+    const sPayload = Buffer.concat(sParts);
+    const handle = Buffer.concat([Buffer.from(encVarint(0)), Buffer.from(encVarint(sPayload.length))]);
+    const idxBlock = Buffer.concat([
+      Buffer.from(encVarint(0)),
+      Buffer.from(encVarint(1)),
+      Buffer.from(encVarint(handle.length)),
+      Buffer.from('z'),
+      handle,
+      u32le(0)
+    ]);
+    const idxOff = sPayload.length + 5;
+    const footer = Buffer.alloc(48);
+    Buffer.concat([
+      Buffer.from(encVarint(0)),
+      Buffer.from(encVarint(0)),
+      Buffer.from(encVarint(idxOff)),
+      Buffer.from(encVarint(idxBlock.length))
+    ]).copy(footer, 0);
+    footer.writeUInt32LE(0x8b80fb57 >>> 0, 40);
+    footer.writeUInt32LE(0xdb477524 >>> 0, 44);
+    return Buffer.concat([sPayload, Buffer.from([1]), u32le(0), idxBlock, Buffer.from([0]), u32le(0), footer]);
+  };
+  const makeBatch = (seq, ops) => {
+    const parts = [u64le(seq), u32le(ops.length)];
+    for (const [vtype, key, val] of ops) {
+      parts.push(Buffer.from([vtype]), Buffer.from(encVarint(key.length)), key);
+      if (vtype === 1) parts.push(Buffer.from(encVarint(val.length)), val);
+    }
+    return Buffer.concat(parts);
+  };
+  const makeLogRecord = (rtype, payload) =>
+    Buffer.concat([u32le(0), u16le(payload.length), Buffer.from([rtype]), payload]);
+  const makeLog = (seq, vtype, key, val) =>
+    makeLogRecord(1, makeBatch(seq, [[vtype, key, val]]));
+
+  return { encVarint, tgKey, lsLatin1, lsUtf16, u64le, u32le, u16le, makeLdb, makeBatch, makeLogRecord, makeLog };
 }
 
 async function runImporterTests() {
@@ -425,6 +527,145 @@ async function runImporterTests() {
     assert.strictEqual(h.getEl('source-banner').className, 'banner is-error');
     assert.strictEqual(h.getEl('source-banner').textContent, 'importer.appsample.invalid_file');
   }
+
+  // 10. Travel Guide dropzone with .json calls permissions.request() only ONCE synchronously (Firefox MV3 gesture)
+  {
+    const h = createImporterHarness({
+      bgHandler(msg) {
+        if (msg.kind === 'READ_APPSAMPLE_TAB' && !msg.checkOnly) {
+          return {
+            ok: true,
+            catalogReady: true,
+            tabId: 22,
+            foundIds: [],
+            markers: [{ id: 101207, type: 'o52', mid: 2, level: 5, lng: -0.126, lat: 0.804, meta: '' }]
+          };
+        }
+        if (msg.kind === 'API_REQUEST' && msg.path === '/cross_map_import_preview') {
+          return {
+            ok: true,
+            data: {
+              ok: true,
+              source: 'appsample',
+              target: 'hoyolab',
+              maps: [{ map_id: 2, map_name: 'Teyvat', source_count: 1, exact_ids: [1], high_ids: [], medium_ids: [], ambiguous_ids: [], already_marked_count: 0, unmatched_count: 0, rmse_px: 0.04 }],
+              totals: { source_pins: 1, already_marked: 0, exact: 1, high: 0, medium: 0, ambiguous: 0, unmatched: 0, category_counts: {} }
+            }
+          };
+        }
+        return undefined;
+      }
+    });
+    await h.init();
+    const tgJsonText = JSON.stringify({ version: 'tg-test', collected: { '101207': 1766000000000 } });
+    await h.uploadTravelGuideFiles([{
+      name: 'travel-guide-backup.json',
+      size: tgJsonText.length,
+      text: async () => {
+        h.events.push('file:text');
+        return tgJsonText;
+      }
+    }]);
+    assert.strictEqual(h.events[0], 'perm:request');
+    assert.strictEqual(h.permCalls.length, 1, 'Must not call permissions.request() a second time after await');
+    assert.strictEqual(h.getEl('source-banner').className, 'banner is-success');
+    assert.strictEqual(h.getEl('source-banner').textContent, 'importer.appsample.travel_guide_loaded{"count":1}');
+  }
+
+  // 11. Travel Guide dropzone with .ldb + .log extracts IDs and previews cleanly
+  {
+    const fx = buildLevelDbFixtures();
+    const ldbBuf = fx.makeLdb([
+      [fx.tgKey('genshin-collected'), 10n, 1, fx.lsLatin1('{"101":1700000000000}')]
+    ]);
+    const logBuf = fx.makeLog(20n, 1, fx.tgKey('genshin-collected'), fx.lsUtf16('{"101":1700000000001,"202":1700000000002}'));
+    const h = createImporterHarness({
+      bgHandler(msg) {
+        if (msg.kind === 'READ_APPSAMPLE_TAB' && !msg.checkOnly) {
+          return {
+            ok: true,
+            catalogReady: true,
+            tabId: 22,
+            foundIds: [],
+            markers: [
+              { id: 101, type: 'o52', mid: 2, level: 5, lng: -0.1, lat: 0.8, meta: '' },
+              { id: 202, type: 'o52', mid: 2, level: 5, lng: -0.2, lat: 0.7, meta: '' }
+            ]
+          };
+        }
+        if (msg.kind === 'API_REQUEST' && msg.path === '/cross_map_import_preview') {
+          return {
+            ok: true,
+            data: {
+              ok: true,
+              source: 'appsample',
+              target: 'hoyolab',
+              maps: [{ map_id: 2, map_name: 'Teyvat', source_count: 2, exact_ids: [1, 2], high_ids: [], medium_ids: [], ambiguous_ids: [], already_marked_count: 0, unmatched_count: 0, rmse_px: 0.02 }],
+              totals: { source_pins: 2, already_marked: 0, exact: 2, high: 0, medium: 0, ambiguous: 0, unmatched: 0, category_counts: {} }
+            }
+          };
+        }
+        return undefined;
+      }
+    });
+    await h.init();
+    const toAb = (buf) => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    await h.uploadTravelGuideFiles([
+      { name: '000005.ldb', size: ldbBuf.length, arrayBuffer: async () => toAb(ldbBuf) },
+      { name: '000006.log', size: logBuf.length, arrayBuffer: async () => toAb(logBuf) }
+    ]);
+    const readCall = h.bgCalls.find((c) => c.kind === 'READ_APPSAMPLE_TAB' && !c.checkOnly);
+    assert.ok(readCall, 'Expected READ_APPSAMPLE_TAB after LevelDB extraction');
+    assert.deepStrictEqual(Array.from(readCall.filterIds), [101, 202]);
+    assert.strictEqual(h.getEl('source-banner').className, 'banner is-success');
+    assert.strictEqual(h.getEl('source-banner').textContent, 'importer.appsample.travel_guide_loaded{"count":2}');
+  }
+
+  // 12. Oversized .ldb is skipped BEFORE calling arrayBuffer()
+  {
+    let abCalled = false;
+    const h = createImporterHarness();
+    await h.init();
+    await h.uploadTravelGuideFiles([{
+      name: 'huge.ldb',
+      size: 65 * 1024 * 1024,
+      arrayBuffer: async () => {
+        abCalled = true;
+        throw new Error('must not be called');
+      }
+    }]);
+    assert.strictEqual(abCalled, false, 'Oversized .ldb must not invoke arrayBuffer()');
+    assert.strictEqual(h.getEl('source-banner').className, 'banner is-warn');
+    assert.strictEqual(h.getEl('source-banner').textContent, 'importer.travel_guide.no_data_in_files');
+  }
+
+  // 13. Wrong file type shows wrong_files warning
+  {
+    const h = createImporterHarness();
+    await h.init();
+    await h.uploadTravelGuideFiles([{
+      name: 'notes.txt',
+      size: 5,
+      text: async () => 'hello'
+    }]);
+    assert.strictEqual(h.getEl('source-banner').className, 'banner is-warn');
+    assert.strictEqual(h.getEl('source-banner').textContent, 'importer.travel_guide.wrong_files');
+  }
+
+  // 14. File read rejection shows read_failed (not invalid_json)
+  {
+    const h = createImporterHarness();
+    await h.init();
+    await h.uploadTravelGuideFiles([{
+      name: '000005.ldb',
+      size: 16,
+      arrayBuffer: async () => {
+        throw new Error('disk_io_error');
+      }
+    }]);
+    assert.strictEqual(h.getEl('source-banner').className, 'banner is-error');
+    assert.strictEqual(h.getEl('source-banner').textContent, 'importer.err.read_failed{"error":"disk_io_error"}');
+  }
 }
 
 async function runBackgroundFilterIdsTests() {
@@ -522,97 +763,23 @@ async function runBackgroundFilterIdsTests() {
 function runTravelGuideReaderTests() {
   const require = createRequire(import.meta.url);
   const reader = require(join(ROOT, 'extension', 'travel_guide_reader.js'));
+  const fx = buildLevelDbFixtures();
 
-  // 1. Snappy literal + copy-1 offset
+  // 1. Snappy literal + copy-1 offset + truncated block rejected strictly
   const snappyOk = reader.snappyDecompress(new Uint8Array([8, (3 << 2), 97, 98, 99, 100, 0x01, 4]));
   assert.strictEqual(Buffer.from(snappyOk).toString('utf8'), 'abcdabcd');
   assert.strictEqual(reader.snappyDecompress(new Uint8Array([8, 0x01, 0])), null);
+  assert.strictEqual(reader.snappyDecompress(new Uint8Array([8, (3 << 2), 97, 98, 99, 100])), null);
 
-  const encVarint = (v) => {
-    const out = [];
-    let n = v;
-    do {
-      let b = n & 0x7f;
-      n = Math.floor(n / 128);
-      if (n > 0) b |= 0x80;
-      out.push(b);
-    } while (n > 0);
-    return out;
-  };
-  const tgKey = (name) => Buffer.concat([
-    Buffer.from('_overwolf-extension://odlnhhbjjgfmdpcnighjmhgeekgmcdneppoaohim\x00', 'utf8'),
-    Buffer.from([1]),
-    Buffer.from(name, 'latin1')
+  // 2. Build Snappy-compressed .ldb
+  const ldbBytes = fx.makeLdb([
+    [Buffer.from('_https://evil.example\x00\x01genshin-collected', 'utf8'), 999n, 1, fx.lsLatin1('{"999999":1}')],
+    [fx.tgKey('other-key'), 500n, 1, fx.lsLatin1('{"888888":1}')],
+    [fx.tgKey('genshin-collected'), 10n, 1, fx.lsLatin1('{"101":1700000000000}')]
   ]);
-  const lsLatin1 = (s) => Buffer.concat([Buffer.from([1]), Buffer.from(s, 'latin1')]);
-  const lsUtf16 = (s) => Buffer.concat([Buffer.from([0]), Buffer.from(s, 'utf16le')]);
-  const u64le = (v) => {
-    const b = Buffer.alloc(8);
-    b.writeBigUInt64LE(BigInt(v));
-    return b;
-  };
-  const u32le = (v) => {
-    const b = Buffer.alloc(4);
-    b.writeUInt32LE(v >>> 0);
-    return b;
-  };
-  const u16le = (v) => {
-    const b = Buffer.alloc(2);
-    b.writeUInt16LE(v & 0xffff);
-    return b;
-  };
 
-  // Build Snappy-compressed .ldb
-  const entries = [
-    [Buffer.from('_https://evil.example\x00\x01genshin-collected', 'utf8'), 999n, 1, lsLatin1('{"999999":1}')],
-    [tgKey('other-key'), 500n, 1, lsLatin1('{"888888":1}')],
-    [tgKey('genshin-collected'), 10n, 1, lsLatin1('{"101":1700000000000}')]
-  ];
-  const dParts = [];
-  for (const [ukey, seq, vtype, val] of entries) {
-    const ikey = Buffer.concat([ukey, u64le((seq << 8n) | BigInt(vtype))]);
-    dParts.push(Buffer.from(encVarint(0)));
-    dParts.push(Buffer.from(encVarint(ikey.length)));
-    dParts.push(Buffer.from(encVarint(val.length)));
-    dParts.push(ikey, val);
-  }
-  dParts.push(u32le(0));
-  const dblock = Buffer.concat(dParts);
-  const sParts = [Buffer.from(encVarint(dblock.length))];
-  for (let p = 0; p < dblock.length; p += 60) {
-    const slice = dblock.subarray(p, Math.min(p + 60, dblock.length));
-    sParts.push(Buffer.from([(slice.length - 1) << 2]), slice);
-  }
-  const sPayload = Buffer.concat(sParts);
-  const handle = Buffer.concat([Buffer.from(encVarint(0)), Buffer.from(encVarint(sPayload.length))]);
-  const idxBlock = Buffer.concat([
-    Buffer.from(encVarint(0)),
-    Buffer.from(encVarint(1)),
-    Buffer.from(encVarint(handle.length)),
-    Buffer.from('z'),
-    handle,
-    u32le(0)
-  ]);
-  const idxOff = sPayload.length + 5;
-  const footer = Buffer.alloc(48);
-  Buffer.concat([
-    Buffer.from(encVarint(0)),
-    Buffer.from(encVarint(0)),
-    Buffer.from(encVarint(idxOff)),
-    Buffer.from(encVarint(idxBlock.length))
-  ]).copy(footer, 0);
-  footer.writeUInt32LE(0x8b80fb57 >>> 0, 40);
-  footer.writeUInt32LE(0xdb477524 >>> 0, 44);
-  const ldbBytes = Buffer.concat([sPayload, Buffer.from([1]), u32le(0), idxBlock, Buffer.from([0]), u32le(0), footer]);
-
-  // 2. Build newer WAL .log with UTF-16LE JSON
-  const makeLog = (seq, vtype, key, val) => {
-    const parts = [u64le(seq), u32le(1), Buffer.from([vtype]), Buffer.from(encVarint(key.length)), key];
-    if (vtype === 1) parts.push(Buffer.from(encVarint(val.length)), val);
-    const batch = Buffer.concat(parts);
-    return Buffer.concat([u32le(0), u16le(batch.length), Buffer.from([1]), batch]);
-  };
-  const logBytes = makeLog(20n, 1, tgKey('genshin-collected'), lsUtf16('{"101":1700000000001,"202":1700000000002,"bad":1,"0":1}'));
+  // 3. Newer WAL .log with UTF-16LE JSON
+  const logBytes = fx.makeLog(20n, 1, fx.tgKey('genshin-collected'), fx.lsUtf16('{"101":1700000000001,"202":1700000000002,"bad":1,"0":1}'));
 
   const res = reader.extractFromLevelDbBuffers([
     { name: '000005.ldb', bytes: new Uint8Array(ldbBytes) },
@@ -621,8 +788,8 @@ function runTravelGuideReaderTests() {
   assert.strictEqual(res.ok, true);
   assert.deepStrictEqual(res.ids, [101, 202]);
 
-  // 3. Tombstone at higher sequence deletes entry
-  const delBytes = makeLog(30n, 0, tgKey('genshin-collected'), Buffer.alloc(0));
+  // 4. Tombstone at higher sequence deletes entry
+  const delBytes = fx.makeLog(30n, 0, fx.tgKey('genshin-collected'), Buffer.alloc(0));
   const delRes = reader.extractFromLevelDbBuffers([
     { name: '000005.ldb', bytes: new Uint8Array(ldbBytes) },
     { name: '000006.log', bytes: new Uint8Array(logBytes) },
@@ -630,15 +797,72 @@ function runTravelGuideReaderTests() {
   ]);
   assert.strictEqual(delRes.ok, false);
   assert.strictEqual(delRes.errorCode, 'no_travel_guide_data');
+
+  // 5. Corrupt WAL vtype=99 stops batch parsing cleanly without overwriting prior valid entry
+  const corruptBatch = Buffer.concat([
+    fx.u64le(50n),
+    fx.u32le(2),
+    Buffer.from([99]),
+    Buffer.from(fx.encVarint(3)),
+    Buffer.from('abc'),
+    Buffer.from([1]),
+    Buffer.from(fx.encVarint(fx.tgKey('genshin-collected').length)),
+    fx.tgKey('genshin-collected'),
+    Buffer.from(fx.encVarint(fx.lsLatin1('{"777":1}').length)),
+    fx.lsLatin1('{"777":1}')
+  ]);
+  const corruptLog = fx.makeLogRecord(1, corruptBatch);
+  const corruptRes = reader.extractFromLevelDbBuffers([
+    { name: '000005.ldb', bytes: new Uint8Array(ldbBytes) },
+    { name: '000008.log', bytes: new Uint8Array(corruptLog) }
+  ]);
+  assert.strictEqual(corruptRes.ok, true);
+  assert.deepStrictEqual(corruptRes.ids, [101]);
+
+  // 6. Orphan kLastType (rtype=4) ignored & record length > rem - 7 terminates safely
+  const orphanLast = fx.makeLogRecord(4, fx.makeBatch(40n, [[1, fx.tgKey('genshin-collected'), fx.lsLatin1('{"888":1}')]]));
+  const badLenHeader = Buffer.concat([fx.u32le(0), fx.u16le(40000), Buffer.from([1]), Buffer.alloc(16)]);
+  const boundaryRes = reader.extractFromLevelDbBuffers([
+    { name: '000005.ldb', bytes: new Uint8Array(ldbBytes) },
+    { name: '000009.log', bytes: new Uint8Array(Buffer.concat([orphanLast, badLenHeader])) }
+  ]);
+  assert.strictEqual(boundaryRes.ok, true);
+  assert.deepStrictEqual(boundaryRes.ids, [101]);
+
+  // 7. Multi-fragment WAL record (kFirstType + kMiddleType + kLastType)
+  const fullBatch = fx.makeBatch(60n, [[1, fx.tgKey('genshin-collected'), fx.lsLatin1('{"303":1700000000003,"404":1700000000004}')]]);
+  const c1 = Math.floor(fullBatch.length / 3);
+  const c2 = Math.floor((fullBatch.length * 2) / 3);
+  const fragLog = Buffer.concat([
+    fx.makeLogRecord(2, fullBatch.subarray(0, c1)),
+    fx.makeLogRecord(3, fullBatch.subarray(c1, c2)),
+    fx.makeLogRecord(4, fullBatch.subarray(c2))
+  ]);
+  const fragRes = reader.extractFromLevelDbBuffers([
+    { name: '000005.ldb', bytes: new Uint8Array(ldbBytes) },
+    { name: '000010.log', bytes: new Uint8Array(fragLog) }
+  ]);
+  assert.strictEqual(fragRes.ok, true);
+  assert.deepStrictEqual(fragRes.ids, [303, 404]);
+
+  // 8. Numeric filename tie-break (999999.ldb vs 1000000.ldb with equal seq) picks 1000000.ldb
+  const ldb999k = fx.makeLdb([[fx.tgKey('genshin-collected'), 100n, 1, fx.lsLatin1('{"555":1}')]]);
+  const ldb1m = fx.makeLdb([[fx.tgKey('genshin-collected'), 100n, 1, fx.lsLatin1('{"666":1}')]]);
+  const tieRes = reader.extractFromLevelDbBuffers([
+    { name: '1000000.ldb', bytes: new Uint8Array(ldb1m) },
+    { name: '999999.ldb', bytes: new Uint8Array(ldb999k) }
+  ]);
+  assert.strictEqual(tieRes.ok, true);
+  assert.deepStrictEqual(tieRes.ids, [666]);
 }
 
 async function main() {
   await runImporterTests();
-  console.log('  [OK] extension/importer.js Travel Guide backup parsing & UX states passed (9/9)');
+  console.log('  [OK] extension/importer.js Travel Guide backup parsing & UX states passed (14/14)');
   await runBackgroundFilterIdsTests();
   console.log('  [OK] extension/background.js READ_APPSAMPLE_TAB filterIds preservation & parity passed (4/4)');
   runTravelGuideReaderTests();
-  console.log('  [OK] extension/travel_guide_reader.js LevelDB .ldb/.log/Snappy/origin/tombstone passed (3/3)');
+  console.log('  [OK] extension/travel_guide_reader.js LevelDB .ldb/.log/Snappy/origin/tombstone/hardening passed (8/8)');
   console.log('ALL TRAVEL GUIDE IMPORT UNIT TESTS PASSED!');
 }
 

@@ -117,7 +117,7 @@
         }
       }
     }
-    return outPos === uncompLen ? out : out.subarray(0, outPos);
+    return outPos === uncompLen ? out : null;
   }
 
   function decodeLsString(bytes) {
@@ -262,6 +262,7 @@
     for (let idx = 0; idx < count; idx++) {
       if (state.pos >= payload.length) break;
       const vtype = payload[state.pos++];
+      if (vtype !== 0 && vtype !== 1) break;
       const klen = readVarint(payload, state);
       if (klen === null || state.pos + klen > payload.length) break;
       const ukey = payload.subarray(state.pos, state.pos + klen);
@@ -282,6 +283,7 @@
     let pos = 0;
     let fragChunks = [];
     let fragLen = 0;
+    let inFragment = false;
 
     while (pos < data.length) {
       const rem = LOG_BLOCK_SIZE - (pos % LOG_BLOCK_SIZE);
@@ -292,6 +294,7 @@
       if (pos + LOG_HEADER_SIZE > data.length) break;
       const length = readU16LE(data, pos + 4);
       const rtype = data[pos + 6];
+      if (length > rem - LOG_HEADER_SIZE) break;
       pos += LOG_HEADER_SIZE;
       if (pos + length > data.length) break;
       const chunk = data.subarray(pos, pos + length);
@@ -301,25 +304,44 @@
       if (rtype === 1) {
         fragChunks = [];
         fragLen = 0;
+        inFragment = false;
         payload = chunk;
       } else if (rtype === 2) {
-        if (chunk.length > MAX_DECOMPRESSED_BLOCK_BYTES) break;
+        if (chunk.length > MAX_DECOMPRESSED_BLOCK_BYTES) {
+          fragChunks = [];
+          fragLen = 0;
+          inFragment = false;
+          break;
+        }
         fragChunks = [chunk];
         fragLen = chunk.length;
+        inFragment = true;
         continue;
       } else if (rtype === 3) {
+        if (!inFragment) {
+          fragChunks = [];
+          fragLen = 0;
+          continue;
+        }
         if (fragLen + chunk.length > MAX_DECOMPRESSED_BLOCK_BYTES) {
           fragChunks = [];
           fragLen = 0;
+          inFragment = false;
           break;
         }
         fragChunks.push(chunk);
         fragLen += chunk.length;
         continue;
       } else if (rtype === 4) {
+        if (!inFragment) {
+          fragChunks = [];
+          fragLen = 0;
+          continue;
+        }
         if (fragLen + chunk.length > MAX_DECOMPRESSED_BLOCK_BYTES) {
           fragChunks = [];
           fragLen = 0;
+          inFragment = false;
           break;
         }
         fragChunks.push(chunk);
@@ -327,9 +349,11 @@
         payload = concatChunks(fragChunks, fragLen);
         fragChunks = [];
         fragLen = 0;
+        inFragment = false;
       } else {
         fragChunks = [];
         fragLen = 0;
+        inFragment = false;
         continue;
       }
 
@@ -369,7 +393,20 @@
         const lower = String(f.name).toLowerCase();
         return (lower.endsWith('.ldb') || lower.endsWith('.log')) && f.bytes.length <= MAX_FILE_BYTES;
       })
-      .sort((a, b) => String(a.name).toLowerCase().localeCompare(String(b.name).toLowerCase()));
+      .sort((a, b) => {
+        const na = String(a.name).toLowerCase();
+        const nb = String(b.name).toLowerCase();
+        const ma = /^(\d+)\.(ldb|log)$/.exec(na);
+        const mb = /^(\d+)\.(ldb|log)$/.exec(nb);
+        if (ma && mb) {
+          const fa = BigInt(ma[1]);
+          const fb = BigInt(mb[1]);
+          if (fa !== fb) return fa < fb ? -1 : 1;
+          if (ma[2] !== mb[2]) return ma[2] === 'ldb' ? -1 : 1;
+          return 0;
+        }
+        return na.localeCompare(nb);
+      });
 
     const latestRef = { entry: null };
     for (const file of sorted) {

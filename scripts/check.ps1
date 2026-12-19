@@ -339,6 +339,7 @@ function Select-CheckPlan {
         $paths | Where-Object {
             $_ -like 'extension/*' -or
             $_ -eq 'tests/multimap_unit.mjs' -or
+            $_ -eq 'tests/travel_guide_import.test.mjs' -or
             $_ -like 'tests/fixtures/multimap/*' -or
             $_ -eq 'rust/crates/gh-core/src/map_bridge.rs'
         }
@@ -2528,7 +2529,11 @@ function Build-RealExecutors {
                 $outcome.ExitCode = 1
                 return
             }
-            $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\multimap_unit.mjs'))
+            $rc = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\multimap_unit.mjs'))
+            if ($rc -eq 0) {
+                $rc = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\travel_guide_import.test.mjs'))
+            }
+            $outcome.ExitCode = $rc
         }.GetNewClosure()
 
         'clippy' = {

@@ -740,6 +740,10 @@
     );
   }
 
+  const MAX_TRAVEL_GUIDE_FILE_BYTES = 64 * 1024 * 1024;
+  const MAX_TRAVEL_GUIDE_TOTAL_BYTES = 128 * 1024 * 1024;
+  let copyTgPathTimer = null;
+
   // Travel Guide exports `{ version, exportedAt, collected: { "<markerId>": <timestampMs> } }`
   // using the same marker IDs as Appsample v5, with no coordinates embedded.
   function parseTravelGuideCollected(parsed) {
@@ -832,9 +836,20 @@
         }
         setBanner(sourceBanner, t('importer.travel_guide.reading_files', { count: ldbLogFiles.length }), 'info');
         const buffers = [];
+        let totalBytes = 0;
         for (const f of ldbLogFiles) {
+          const fileSize = typeof f.size === 'number' && Number.isFinite(f.size) && f.size >= 0 ? f.size : null;
+          if (fileSize !== null && fileSize > MAX_TRAVEL_GUIDE_FILE_BYTES) continue;
+          if (fileSize !== null && totalBytes + fileSize > MAX_TRAVEL_GUIDE_TOTAL_BYTES) break;
           const ab = await f.arrayBuffer();
+          if (ab.byteLength > MAX_TRAVEL_GUIDE_FILE_BYTES) continue;
+          if (totalBytes + ab.byteLength > MAX_TRAVEL_GUIDE_TOTAL_BYTES) break;
+          totalBytes += ab.byteLength;
           buffers.push({ name: f.name, bytes: new Uint8Array(ab) });
+        }
+        if (buffers.length === 0) {
+          setBanner(sourceBanner, t('importer.travel_guide.no_data_in_files'), 'warn');
+          return;
         }
         const extracted = window.GHTravelGuideReader.extractFromLevelDbBuffers(buffers);
         if (!extracted || !extracted.ok) {
@@ -852,13 +867,13 @@
       }
 
       if (jsonFile) {
-        await handleAppsampleFile(jsonFile);
+        await handleAppsampleFile(jsonFile, { skipPermissionCheck: true });
         return;
       }
 
       setBanner(sourceBanner, t('importer.travel_guide.wrong_files'), 'warn');
     } catch (err) {
-      setBanner(sourceBanner, t('importer.err.invalid_json', { error: err.message }), 'error');
+      setBanner(sourceBanner, t('importer.err.read_failed', { error: (err && err.message) || 'Unknown error' }), 'error');
     }
   }
 
@@ -869,8 +884,10 @@
       await navigator.clipboard.writeText(pathText);
       const labelEl = btnCopyTgPath && btnCopyTgPath.querySelector('.btn-label');
       if (labelEl) {
+        if (copyTgPathTimer) clearTimeout(copyTgPathTimer);
         labelEl.textContent = t('importer.travel_guide.copied');
-        setTimeout(() => {
+        copyTgPathTimer = setTimeout(() => {
+          copyTgPathTimer = null;
           labelEl.textContent = t('importer.travel_guide.copy_path');
         }, 1600);
       }
@@ -879,12 +896,14 @@
     }
   }
 
-  async function handleAppsampleFile(file) {
+  async function handleAppsampleFile(file, opts = {}) {
     if (!file) return;
-    const permPromise = requestOptionalOrigins([
-      ...originsForProvider('appsample'),
-      ...originsForProvider(activeTarget)
-    ]);
+    const permPromise = (opts && opts.skipPermissionCheck)
+      ? Promise.resolve(true)
+      : requestOptionalOrigins([
+          ...originsForProvider('appsample'),
+          ...originsForProvider(activeTarget)
+        ]);
     try {
       const text = await file.text();
       if (!(await permPromise)) {
