@@ -30,18 +30,18 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 
 - Surface: Keep the toolbar popup (`extension/popup.html`, `extension/popup.css`, `extension/popup.js`) at ~520 px wide with a 2-column command-deck layout across the 4 existing tabs (`Control` / `Tools` / `Wishes` / `Hotkeys`), zero vertical scroll on Tab 1 and Tab 2 (`height <= 580 px`), and a sticky bottom footer keeping connection status and the voluntary Donate trigger visible at all times.
 - Offline & CSP constraints: Vanilla HTML/CSS/JS MV3 extension; must function 100% offline inside the extension bundle with zero external CDN requests, zero `eval()`, and no new permissions in `extension/manifest.json` (preserving the pinned RSA key / Extension ID `nfkijdoblmphmdljfogooajhbldkeojh`).
-- Existing contract & test invariants: Preserve all existing interactive element IDs required by `tests/verify_i18n_and_ext_v5.py` and `extension/popup.js`, keep strict `extension/locales/{vi,en,ja,ru}.json` key and placeholder parity, and preserve all 4 tabs and desktop API endpoints (`/status`, `/set_engine_state`, `/set_auto_sync`, `/set_minimap_tracking`, `/set_nav_hud`, `/set_audio`, `/set_single_monitor`, `/set_language`, `/set_hotkeys`, `/check_hotkey_conflicts`, `/remap_external_hotkey`, `/restore_external_hotkey`, `/lan_companion`, `/launch_borderless`, `/trigger_diagnostic`, `/quick_switch`, `/shutdown`).
+- Existing contract & test invariants: Preserve all existing interactive element IDs required by `tests/verify_i18n_and_ext_v5.py` and `extension/popup.js`, keep strict `extension/locales/{vi,en,ja,ru}.json` key and placeholder parity, and preserve all 4 tabs and desktop API endpoints (`/status`, `/set_engine_state`, `/set_auto_sync`, `/set_minimap_tracking`, `/set_nav_hud`, `/set_audio`, `/set_single_monitor`, `/set_language`, `/set_hotkeys`, `/check_hotkey_conflicts`, `/remap_external_hotkey`, `/restore_external_hotkey`, `/lan_companion`, `/launch_borderless`, `/trigger_diagnostic`, `/minimap_preview`, `/quick_switch`, `/shutdown`).
 
 ## Brand Commitments
 
-- Name: **Genshin Helper** (`v5.11.0`), 100% free and open-source (MIT) with zero ads; support (`Ko-fi` and `MoMo / VietQR`) is strictly voluntary and framed respectfully.
+- Name: **Genshin Helper** (`v5.12.0`), 100% free and open-source (MIT) with zero ads; support (`Ko-fi` and `MoMo / VietQR`) is strictly voluntary and framed respectfully.
 - Existing official assets to preserve: original compass icon (`extension/icons/icon48.png`) and MoMo VietQR image (`extension/icons/momo_qr.jpg`).
 - Dark-surface operating context confirmed for gaming use alongside Genshin Impact and HoYoLAB Interactive Map.
 
 ## Evidence on Hand
 
 - Extension source: `extension/popup.html`, `extension/popup.css`, `extension/popup.js`, `extension/routes.{html,css,js}`, `extension/importer.{html,css,js}`, `extension/paimon_bridge.js`, `extension/background.js`, `extension/i18n.js`, `extension/i18n_bridge.js`, `extension/locales/{vi,en,ja,ru}.json`.
-- Pure-Rust backend (`rust/crates/gh-{core,win32,net,cv,hud,host,app}`): measured release footprint with `0` external DLLs (`~9.0 MB` Inno Setup installer), `< 0.4 ms` pre-baked Mini-HUD rendering, `< 3 ms/frame` `heading360` tracking, and 60 Hz heading / 20 Hz full minimap loop (`0%` CPU in Standby).
+- Pure-Rust backend (`rust/crates/gh-{core,win32,net,cv,hud,host,app}`): measured release footprint with `0` external DLLs (`~9.2 MB` Inno Setup installer), `< 0.4 ms` pre-baked Mini-HUD rendering, `< 3 ms/frame` `heading360` tracking, and 60 Hz heading / 20 Hz full minimap loop (`0%` CPU in Standby).
 - Official icons and assets: `extension/icons/icon16.png`, `icon32.png`, `icon48.png`, `icon128.png`, `extension/icons/momo_qr.jpg`.
 - Verification suites: `cargo nextest run --manifest-path rust/Cargo.toml --workspace`, `tests/test_blackbox_contracts.py --backend rust`, `tests/verify_i18n_and_ext_v5.py`, `scripts/audit_release.py --strict-ip`.
 - No fabricated metrics, testimonials, or unverified claims permitted.

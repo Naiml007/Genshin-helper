@@ -6,21 +6,21 @@
     <a href="README.md">English</a> | <a href="README.vi.md">Tiếng Việt</a> | <strong>日本語</strong> | <a href="README.ru.md">Русский</a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.11.0-38bdf8?style=flat-square" alt="リリース v5.11.0"></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.12.0-38bdf8?style=flat-square" alt="リリース v5.12.0"></a>
     <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="セットアップ v5.11.0 (~8.9 MB)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="セットアップ v5.12.0 (~9.2 MB)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=ja"><img src="https://img.shields.io/badge/%E5%9B%B3%E8%A7%A3%E3%82%AC%E3%82%A4%E3%83%89%E3%83%96%E3%83%83%E3%82%AF-%E5%8B%95%E7%94%BB13%E6%9C%AC-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="図解ガイドブック — 動画13本" /></a>
     &nbsp;
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-%E3%82%B3%E3%83%9F%E3%83%A5%E3%83%8B%E3%83%86%E3%82%A3-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord コミュニティ" /></a>
   </p>
   <p>
-    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.11.0 デモ: 60Hz Webマップ同期、Mマップルート重ね合わせ、ライブレーダー＆ガイドカード、スマホLANコンパニオン、100%受動CVの実証" width="800" />
+    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.12.0 デモ: 60Hz Webマップ同期、Mマップルート重ね合わせ、ライブレーダー＆ガイドカード、スマホLANコンパニオン、100%受動CVの実証" width="800" />
     <br/>
     <sub><em>60 Hz Webマップ同期 · Mマップ ルート重畳表示 · ライブレーダー＆ガイドカード · スマホ LANコンパニオン · CPU約2% 100%受動CV</em></sub>
   </p>
@@ -45,12 +45,12 @@
 
 | 項目 | 動画ガイドをすぐ開く |
 | --- | --- |
-| **30秒導入＆ `extension` フォルダ** | [▶ Setup 導入＆拡張読込 (`Chrome / Edge / Brave / Firefox`)](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-install) |
+| **A–Z導入＆ `extension` フォルダ** | [▶ 完全A–Z導入動画＆拡張読込 (`Chrome / Edge / Brave / Firefox`)](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-install) |
 | **`M` 同期 vs `Alt+F` 標記の違い** | [▶ `M` は位置同期のみ + AppSample 自動スキップ＆360°追従](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-sync) |
 | **ミニHUD・攻略カード＆ライブレーダー** | [▶ `Alt+H` ガイド画像・レーダー (+2.8倍拡大)・ボーダレス設定](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-hud-radar) |
 | **回収ルート＆全体マップ (`M`) 表示** | [▶ 4タブ ルートセンター・`#gh-route-drawer`・フィルターOFF `Alt+F`・`Alt+V`](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-routes) · [個人ルート作成＆書出し `.ghroute.json`](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-route-export) |
 | **6方向マップ同期＆ Paimon.moe 取込** | [▶ 進捗移行 (`HoYoLAB ↔ AppSample ↔ Kongying`) + 祈願履歴ワンタップ](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-crossmap) |
-| **15ホットキー・パッド＆不具合報告** | [▶ キー変更 / 安全パッドプリセット + UID保護 `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-hotkeys) |
+| **16ホットキー・パッド＆不具合報告** | [▶ キー変更 / 安全パッドプリセット + UID保護 `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-hotkeys) |
 
 ---
 
@@ -68,15 +68,15 @@
 
 ---
 
-## 主な特徴 (`v5.11.0`)
+## 主な特徴 (`v5.12.0`)
 
 **Genshin-Helper** は、**原神 (Windows 10/11 64-bit)** 向けのローカル完結・**100%受動型コンピュータビジョン (CV)** コンパニオンです。Pure Rust 製（外部DLL `0` 個、CPU負荷約 `2%`、待機時 `0%`）で画面ピクセルのみを参照し、ゲームメモリの読み書き、DLLインジェクション、偽装キー送信 (`SendInput`) を一切行いません。
 
-- **マルチマップ 60Hz 同期 (`VI / EN / JA / RU`) & 手動階層ロック:** HoYoLAB・AppSample・Kongying に対応（UI・ピン名も自動翻訳）、360°ミニマップ＆HDRトーンマッピング、`Shift + 右クリック` で階層を即固定。
+- **マルチマップ 60Hz 同期 (`VI / EN / JA / RU`) & 手動階層ロック:** HoYoLAB・AppSample・Kongying に対応（UI・ピン名も自動翻訳）、360°ミニマップ＆HDRトーンマッピング、`Alt + B` / `Shift + 右クリック` で階層を即固定。
 - **ライブレーダー (``Alt + ` ``) & 全体マップ (`M`) ルート重畳:** 既定 OFF (`0%`負荷) の 60fps レーダーに公式アイコン・`▲/▼/↕` 階層バッジ・カメラ視界を表示し、ゲーム内マップ (`M`) にもルートを描画します。
-- **ルートセンター・6方向進捗移行 & Paimon.moe:** 配布パック＋`#gh-route-drawer` 区間切替、`Alt + V` 寄り道 / `Alt + F7` 停止、1クリックUndo対応のマップ間同期、PowerShell 不要の祈願取込。
-- **録画対応ミニHUD・攻略カード (`Alt + H` / `Alt + N`) & パッド:** 設定言語を優先した攻略ヒント（`Alt + N` で切替）、OBS / `Alt + F9` 映し込み切替、`XInput`＋HID (`DualSense` / `Switch Pro`) に対応。
-- **モバイル LAN (`:8766`)・署名済み `.xpi` & SHA-256 自動更新:** QR読取でスマホ1:1マップ、Mozilla 署名済み `.xpi`、`SHA256SUMS.txt`＋GitHub来歴検証、UACなし昇格タスクを搭載。
+- **ルートセンター・6方向進捗移行 & Paimon.moe:** 配布パック＋`#gh-route-drawer` 区間切替・完了/48h復活タイムスタンプ、`Alt + V` 寄り道 / `Alt + F7` 停止、1クリックUndo対応のマップ間同期、PowerShell 不要の祈願取込。
+- **録画対応ミニHUD・攻略カード (`Alt + H` / `Alt + N`) & パッド:** 設定言語を優先した攻略ヒント（`Alt + N` で切替）、OBS / `Alt + F9` 映し込み切替、不具合報告のミニマップ切抜プレビュー、`XInput`＋HID (`DualSense` / `Switch Pro`) に対応。
+- **モバイル LAN (`:8766`)・署名済み `.xpi` & SHA-256 自動更新:** QR読取でスマホ1:1マップ、Mozilla 署名済み `.xpi`、`SHA256SUMS.txt`＋GitHub来歴検証、自動更新リカバリ、UACなし昇格タスクを搭載。
 
 > 各機能の詳しい操作例・画像は **[図解ガイドブック](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-popup)** をご覧ください。
 
@@ -105,12 +105,12 @@
 
 ## クイックスタート
 
-> ▶ **動画で見るほうが早い方へ:** **[30秒セットアップ解説動画](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-install)**（`chrome://extensions` 1クリックコピー付き）をご覧ください。
+> ▶ **動画で見るほうが早い方へ:** **[A–Z導入解説動画ガイド](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-install)**（`chrome://extensions` 1クリックコピー付き）をご覧ください。
 
-1. **アプリを導入:** [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) から **`GenshinHelper-Setup-v5.11.0.exe`** (`~9.0 MB`) を落とし **管理者として実行** *(メイン画面はなくタスクトレイ `^` で常駐し、初回起動時のみ公開マップデータ ~15 MB を保存)*。
+1. **アプリを導入:** [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) から **`GenshinHelper-Setup-v5.12.0.exe`** (`~9.2 MB`) を落とし **管理者として実行** *(メイン画面はなくタスクトレイ `^` で常駐し、初回起動時のみ公開マップデータ ~15 MB を保存)*。
 2. **拡張機能を追加 (初回のみ):** 完了後にセットアップガイドが自動で開きます:
    - **Chrome / Edge / Brave:** `chrome://extensions` → **デベロッパーモード** ON → **パッケージ化されていない拡張機能を読み込む** → インストール先内の **`extension` フォルダ自体** (`C:\Program Files\Genshin Helper\extension`、中の `manifest.json` は選ばない) → ツールバーへピン留め。
-   - **Firefox 140+:** Releases の Mozilla 署名済み **`GenshinHelper-Firefox-v5.11.0.xpi`** を Firefox / `about:addons` へドロップ。
+   - **Firefox 140+:** Releases の Mozilla 署名済み **`GenshinHelper-Firefox-v5.12.0.xpi`** を Firefox / `about:addons` へドロップ。
 3. **対応マップを開いて `ON` を確認:** **HoYoLAB**・**AppSample**・**Kongying v3** を開き (`F5` 更新)、Popup の緑の **`ON`** を確認。
 4. **ボーダレス + `M` キー:** 原神を **ボーダレス** *(または Popup Tab 2 の **ボーダレス起動**)* にしてゲーム内で **`M`** を約1秒押せば同期完了です！ *(更新時は Setup 上書き後に `chrome://extensions` で **再読み込み ↻**)*
 
@@ -132,7 +132,7 @@ cargo run --manifest-path rust/Cargo.toml --release -p gh-app -- --sync-data
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.ps1
 ```
 
-`GenshinHelper.exe` を直接起動（UAC確認、スキップ時は `--no-elevate` または `GH_NO_ELEVATE=1`；Inno Setup 6 環境で `installer/build_release.ps1` を実行すると `dist/installer/GenshinHelper-Setup-v5.11.0.exe` を生成します）。
+`GenshinHelper.exe` を直接起動（UAC確認、スキップ時は `--no-elevate` または `GH_NO_ELEVATE=1`；Inno Setup 6 環境で `installer/build_release.ps1` を実行すると `dist/installer/GenshinHelper-Setup-v5.12.0.exe` を生成します）。
 
 - **CLI フラグ:** `--sync-data`, `--no-tray`, `--standby`, `--minimized`, `--record-minimap <SECONDS>`, `--port <PORT>`, `--lan-port <LAN_PORT>`, `--config <PATH>`, `--no-mutex`, `--no-elevate`.
 - **`hoyolab_sync` (`config.json`):** 起動時に HoYoLAB `map_version` を自動確認 (`"auto_check_on_startup": true`, `"auto_update_mode": "notify_only"` | `"auto_download"` | `"off"`).
@@ -143,7 +143,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 
 <a id="hotkeys"></a>
 
-## 既定のホットキー (`v5.11.0`)
+## 既定のホットキー (`v5.12.0`)
 
 Shift/Ctrl 不要・左手中心の `Alt` コンボ（**拡張機能ポップアップ → Tab 4 (ホットキー)** でキーボード＆コントローラーともに自由に変更可能）：
 
@@ -156,17 +156,17 @@ Shift/Ctrl 不要・左手中心の `Alt` コンボ（**拡張機能ポップア
 | **近くのピンへ寄り道 / ルート停止** | `Alt + V` / `Alt + F7` | ルート進捗を保ったまま周辺のルート外ピンへ一時誘導 / 進行中ルートを即座に終了・クリア。 |
 | **ライブレーダー / ミニHUD** | ``Alt + ` `` / `Alt + X` | 60fps ライブレーダー表示切替 (既定OFF) / ミニHUDの表示/非表示。 |
 | **HUD配置変更 / 画面切替** | `Alt + F3` / `Alt + Q` | ミニHUD＆レーダーのドラッグ移動・拡大縮小 / 原神 ↔ Webマップのフォーカス切替。 |
-| **不具合報告 (`.zip`)** | `Alt + F12` | UIDぼかし済み診断 `.zip` を作成して Discord `#report-a-bug` へ送信。（マップ `M` を開くと位置と階層を自動同期します。） |
+| **地下階層切替 / 不具合報告 (`.zip`)** | `Alt + B` / `Alt + F12` | Alt-Tab なしで重なった地下階層 → 地上 (`G`) → 自動判定を循環切替 / UIDぼかし済み診断 `.zip` を作成して Discord `#report-a-bug` へ送信。（マップ `M` を開くと位置と階層を自動同期します。） |
 
-- **全15ホットキー・パッド安全プリセット＆競合アドバイザ:** 詳細は **[ガイドブック §9](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-hotkeys)** へ（`M` は位置同期のみ — ピン標記は `Alt + F`）。
+- **全16ホットキー・パッド安全プリセット＆競合アドバイザ:** 詳細は **[ガイドブック §9](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-hotkeys)** へ（`M` は位置同期のみ — ピン標記は `Alt + F`）。
 
 <details>
 <summary><strong>⚙️ JIS配列/IME対策・ゲーム内メニュー防止・手動階層ロック・録画Tips</strong></summary>
 <br/>
 
-- **日本語 (JIS) キーボードをご利用の方へ:** MS-IME 等を使用中でもホットキー記録枠は物理キー（`[` / `]`・英数字等）をそのまま認識し、`変換`/`無変換`/`半角/全角` 等の IME 制御キー誤入力を無視します。既定の ``Alt + ` `` が日本語配列上で押しにくい場合や IME の `Alt+半角/全角` と干渉する場合は、**Tab 4 (ホットキー)** 内のアドバイザ確認のうえ押しやすいキー（例: `Alt + B` やマウスサイドボタン等）へ変更してください。
+- **日本語 (JIS) キーボードをご利用の方へ:** MS-IME 等を使用中でもホットキー記録枠は物理キー（`[` / `]`・英数字等）をそのまま認識し、`変換`/`無変換`/`半角/全角` 等の IME 制御キー誤入力を無視します。既定の ``Alt + ` `` が日本語配列上で押しにくい場合や IME の `Alt+半角/全角` と干渉する場合は、**Tab 4 (ホットキー)** 内のアドバイザ確認のうえ押しやすいキー（例: `Alt + G` やマウスサイドボタン等）へ変更してください。
 - **ゲーム内メニュー誤爆を自動防止:** `Alt + F2` / `Alt + F3` / `Alt + F5` / `Alt + F6` は原神のマルチ (`F2`)・祈願 (`F3`)・イベント (`F5`)・星々の幻境 (`F6`) と同じキーですが、ゲームが前面にある間はトリガーキーを自動抑制するため、メニューが開かずダッシュ (`Shift` 押下中) でもそのまま使えます。NVIDIA / AMD / Discord / Steam 等と競合する場合は警告と代替キーを提案し、アプリ更新後も自分のキー設定はそのまま残ります。
-- **手動位置＆階層ロック:** Webマップ上の任意地点で **`Shift + 右クリック`**（またはツールバーの **位置設定**）すると位置と地下階層 (`B1/B2`) を即座に固定できます。
+- **手動位置＆階層ロック:** ゲーム内で **`Alt + B`** を押して重なった地下階層 → 地上 (`G`) → 自動判定を循環切替するか、Webマップ上の任意地点で **`Shift + 右クリック`**（またはツールバーの **位置設定**）すると位置と地下階層 (`B1/B2`) を即座に固定できます。
 - **録画・配信Tips:** OBS / `Win+Shift+S` / 画面共有にHUDを映したい場合はポップアップの **配信・録画に映す** をONにしてください（Alt+Tab時は自動で隠れます）。NVIDIA `Alt + F9` 録画時は `Alt + Z` → 設定 → プライバシー管理 → デスクトップキャプチャも有効にしてください。
 
 </details>

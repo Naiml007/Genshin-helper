@@ -6,21 +6,21 @@
     <strong>English</strong> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.11.0-38bdf8?style=flat-square" alt="Release v5.11.0"></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.12.0-38bdf8?style=flat-square" alt="Release v5.12.0"></a>
     <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Download Setup v5.11.0 (~8.9 MB)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Download Setup v5.12.0 (~9.2 MB)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=en"><img src="https://img.shields.io/badge/Illustrated%20Encyclopedia-13%20Video%20Guides-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Illustrated Encyclopedia — 13 Interactive Video Guides" /></a>
     &nbsp;
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord Community" /></a>
   </p>
   <p>
-    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.11.0 demo: 60 Hz Web Map Sync, M-Map Route Overlay, Live Radar + Guide Card, Mobile LAN Companion, and 100% Passive CV proof" width="800" />
+    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.12.0 demo: 60 Hz Web Map Sync, M-Map Route Overlay, Live Radar + Guide Card, Mobile LAN Companion, and 100% Passive CV proof" width="800" />
     <br/>
     <sub><em>60 Hz Web Map Sync · M-Map Route Overlay · Live Radar &amp; Guide Card · Mobile LAN Companion · ~2% CPU 100% Passive CV</em></sub>
   </p>
@@ -45,7 +45,7 @@
 
 | Topic | Jump Straight to the Video Guide |
 | --- | --- |
-| **30s Setup & Extension Folder** | [▶ Install Setup & Load `extension` (`Chrome / Edge / Brave / Firefox`)](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-install) |
+| **Step-by-Step A–Z Setup & Extension** | [▶ Full A–Z Install Video & Load `extension` (`Chrome / Edge / Brave / Firefox`)](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-install) |
 | **`M` Auto-Sync vs `Alt+F` Mark** | [▶ Why `M` only syncs position + AppSample auto-skip & 360° tracking](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-sync) |
 | **Mini-HUD, Guide Cards & Live Radar** | [▶ `Alt+H` Guide Cards, <code>Alt+`</code> Radar (+2.8× zoom) & Borderless tip](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hud-radar) |
 | **Farming Routes & `M`-Map Overlay** | [▶ 4-Tab Route Center, `#gh-route-drawer`, Filter-OFF `Alt+F` & Detour `Alt+V`](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-routes) · [Create & Export `.ghroute.json`](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-route-export) |
@@ -68,15 +68,15 @@
 
 ---
 
-## Key Features (`v5.11.0`)
+## Key Features (`v5.12.0`)
 
 **Genshin-Helper** is a local-only, **100% passive Computer Vision** companion for **Genshin Impact (Windows 10/11 x64)** — pure Rust (`0` external DLLs, `~2%` CPU, `0%` in Standby) that tracks your real-time position & 360° camera without reading game memory, injecting DLLs, or sending fake inputs.
 
-- **Multi-Map 60 Hz Sync (`VI / EN / JA / RU`) & Manual Floor Lock:** Instant sync across HoYoLAB, AppSample & Kongying with full localization, 360° Minimap tracking + HDR tonemapping, and `Shift + Right-Click` underground floor lock.
+- **Multi-Map 60 Hz Sync (`VI / EN / JA / RU`) & Manual Floor Lock:** Instant sync across HoYoLAB, AppSample & Kongying with full localization, 360° Minimap tracking + HDR tonemapping, and `Alt + B` / `Shift + Right-Click` underground floor lock.
 - **Floating Live Radar (``Alt + ` ``) & M-Map Route Overlay:** Default-OFF 60 fps radar with official icons, floor badges (`▲`/`▼`/`↕`), camera cone, and fullscreen in-game Map (`M`) route projection.
-- **Route Center, 6-Way Sync & 1-Tap Paimon.moe:** Community route packs + `#gh-route-drawer` section picker, `Alt + V` detour / `Alt + F7` stop, 6-way pin migrator with 1-click Undo, and Paimon.moe wish import without PowerShell.
-- **Capture-Ready Mini-HUD, Guide Cards (`Alt + H` / `Alt + N`) & Gamepad:** Language-matched screenshot hints (`Alt + N` cycles tips), OBS / `Alt + F9` visibility switch, and read-only `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
-- **Mobile LAN Companion (`:8766`), Signed `.xpi` & Verified Updates:** Wi-Fi QR mobile map, Mozilla-signed Firefox `.xpi`, `SHA256SUMS.txt` + GitHub build provenance, and zero-UAC Scheduled Task (`GenshinHelper_Elevated`).
+- **Route Center, 6-Way Sync & 1-Tap Paimon.moe:** Community route packs + `#gh-route-drawer` section picker with completion/48h respawn timestamps, `Alt + V` detour / `Alt + F7` stop, 6-way pin migrator with 1-click Undo, and Paimon.moe wish import without PowerShell.
+- **Capture-Ready Mini-HUD, Guide Cards (`Alt + H` / `Alt + N`) & Gamepad:** Language-matched screenshot hints (`Alt + N` cycles tips), OBS / `Alt + F9` visibility switch, live minimap crop preview inside Bug Report, and read-only `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
+- **Mobile LAN Companion (`:8766`), Signed `.xpi` & Verified Updates:** Wi-Fi QR mobile map, Mozilla-signed Firefox `.xpi`, `SHA256SUMS.txt` + GitHub build provenance, silent auto-update recovery, and zero-UAC Scheduled Task (`GenshinHelper_Elevated`).
 
 > Full technical breakdown & screenshots: see the **[Illustrated Encyclopedia](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-popup)**.
 
@@ -105,12 +105,12 @@
 
 ## Quick Start
 
-> ▶ **Prefer watching?** Follow the **[30-Second Install Video Guide](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-install)** (includes 1-click copy buttons for `chrome://extensions` / `about:addons`).
+> ▶ **Prefer watching?** Follow the **[Step-by-Step A–Z Install Video Guide](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-install)** (includes 1-click copy buttons for `chrome://extensions` / `about:addons`).
 
-1. **Install Desktop App:** Download **`GenshinHelper-Setup-v5.11.0.exe`** (`~9.0 MB`) from [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and run as **Administrator** *(no main window — runs quietly in the System Tray `^`, downloads ~15 MB public map metadata on first run)*.
+1. **Install Desktop App:** Download **`GenshinHelper-Setup-v5.12.0.exe`** (`~9.2 MB`) from [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and run as **Administrator** *(no main window — runs quietly in the System Tray `^`, downloads ~15 MB public map metadata on first run)*.
 2. **Load Extension (1-Time):** Setup opens the Setup Guide automatically:
    - **Chrome / Edge / Brave:** Open `chrome://extensions` → **Developer mode** → **Load unpacked** → pick the **`extension` folder** inside your install folder (`C:\Program Files\Genshin Helper\extension`, NOT `manifest.json`) → pin the icon.
-   - **Firefox 140+:** Drag Mozilla-signed **`GenshinHelper-Firefox-v5.11.0.xpi`** from Releases onto Firefox / `about:addons`.
+   - **Firefox 140+:** Drag Mozilla-signed **`GenshinHelper-Firefox-v5.12.0.xpi`** from Releases onto Firefox / `about:addons`.
 3. **Open a Map & Verify `ON`:** Open **HoYoLAB**, **AppSample**, or **Kongying v3** (`F5` if open) and confirm green **`ON`** in the Popup.
 4. **Borderless + Press `M`:** Set Genshin to **Borderless Windowed** *(or click **Launch Borderless** in Tab 2)* → press **`M`** once (~1s) → explore! *(Updating? Re-run Setup EXE and click **Reload ↻** in `chrome://extensions`.)*
 
@@ -132,7 +132,7 @@ cargo run --manifest-path rust/Cargo.toml --release -p gh-app -- --sync-data
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.ps1
 ```
 
-Launch `GenshinHelper.exe` directly (auto-prompts UAC; pass `--no-elevate` or `GH_NO_ELEVATE=1` to skip; run `installer/build_release.ps1` with Inno Setup 6 to build `dist/installer/GenshinHelper-Setup-v5.11.0.exe`).
+Launch `GenshinHelper.exe` directly (auto-prompts UAC; pass `--no-elevate` or `GH_NO_ELEVATE=1` to skip; run `installer/build_release.ps1` with Inno Setup 6 to build `dist/installer/GenshinHelper-Setup-v5.12.0.exe`).
 
 - **CLI Flags:** `--sync-data`, `--no-tray`, `--standby`, `--minimized`, `--record-minimap <SECONDS>`, `--port <PORT>`, `--lan-port <LAN_PORT>`, `--config <PATH>`, `--no-mutex`, `--no-elevate`.
 - **`hoyolab_sync` (`config.json`):** Auto-checks HoYoLAB `map_version` on startup (`"auto_check_on_startup": true`, `"auto_update_mode": "notify_only"` | `"auto_download"` | `"off"`).
@@ -143,7 +143,7 @@ Launch `GenshinHelper.exe` directly (auto-prompts UAC; pass `--no-elevate` or `G
 
 <a id="hotkeys"></a>
 
-## Default Hotkeys (`v5.11.0`)
+## Default Hotkeys (`v5.12.0`)
 
 Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller / Gamepad** combos) in **Extension Popup → Tab 4 (Hotkeys)**:
 
