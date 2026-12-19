@@ -199,6 +199,7 @@ fn radar_pin_from_nav(pin: &NavPin) -> RadarPin {
         is_underground: pin.is_underground,
         icon_sign: 0,
         z_level: 0,
+        category: pin.category.clone(),
     }
 }
 

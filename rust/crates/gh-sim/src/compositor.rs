@@ -180,9 +180,11 @@ pub fn composite_radar_onto_frame(
         floor_short: floor_short.to_owned(),
         pins: Arc::new(Vec::new()),
         excluded_ids: Arc::new(HashSet::new()),
+        focus_keys: Arc::new(HashSet::new()),
         target: None,
         route_anchor: None,
         route_legs: Arc::new(Vec::new()),
+        target_links: Arc::new(Vec::new()),
         capture_visible: false,
         edit_hint: String::new(),
     };

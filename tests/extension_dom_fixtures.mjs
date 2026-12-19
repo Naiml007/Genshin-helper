@@ -856,6 +856,9 @@ async function main() {
         const clearTspRouteFromMap = () => { overlayCalls.push('clear'); };
         const renderTspRouteOnMap = (p) => { overlayCalls.push(p); };
         const scheduleFilterPinRefresh = (ui, fc) => { reqCalls.push({ path: '_scheduleFilterPinRefresh', ui, fc }); };
+        const activeFocusKeys = new Set();
+        const renderFocusBar = () => {};
+        const _pinMatchesFocusSet = (p, fset) => !fset || fset.size === 0 || (Number(p.label_id) > 0 && fset.has('id:' + String(p.label_id)));
 
         ${extractedPageMain}
 

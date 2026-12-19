@@ -433,6 +433,9 @@ pub struct AppConfig {
     /// Opt-in: automatically steer to an uncollected same-floor off-route pin within 15m while
     /// walking along a route (cleared back to route after marking or walking away).
     pub route_auto_detour_nearby: bool,
+    /// Show Kongying-sourced straight marker-link associations for the active target on Radar,
+    /// Mini-HUD (chain glyph), and HoYoLAB/AppSample Web Maps.
+    pub show_marker_links: bool,
     pub gamepad: GamepadConfig,
     pub hoyolab_sync: HoyolabSyncConfig,
     pub instructions: String,
@@ -484,6 +487,7 @@ impl Default for AppConfig {
             auto_check_app_updates: true,
             route_auto_pass_farm: false,
             route_auto_detour_nearby: false,
+            show_marker_links: true,
             gamepad: GamepadConfig::default(),
             hoyolab_sync: HoyolabSyncConfig::default(),
             instructions: DEFAULT_INSTRUCTIONS_VI.to_owned(),
@@ -651,6 +655,7 @@ impl AppConfig {
             parse_bool_or(map.get("route_auto_pass_farm"), cfg.route_auto_pass_farm);
         cfg.route_auto_detour_nearby =
             parse_bool_or(map.get("route_auto_detour_nearby"), cfg.route_auto_detour_nearby);
+        cfg.show_marker_links = parse_bool_or(map.get("show_marker_links"), cfg.show_marker_links);
 
         if let Some(gp_obj) = map.get("gamepad").and_then(Value::as_object) {
             cfg.gamepad = GamepadConfig::from_json_map(gp_obj);

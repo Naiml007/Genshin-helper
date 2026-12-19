@@ -38,6 +38,48 @@ pub const AUTO_DETOUR_ROUTE_CLEARANCE_ENTER_M: f64 = 25.0;
 pub const AUTO_DETOUR_ROUTE_CLEARANCE_EXIT_M: f64 = 22.0;
 pub const AUTO_DETOUR_DISMISS_RESET_M: f64 = 40.0;
 pub const MANUAL_DETOUR_RADIUS_M: f64 = 150.0;
+pub const MAX_FOCUS_KEYS: usize = 256;
+pub const MAX_FOCUS_KEY_LEN: usize = 64;
+
+/// Normalizes a dynamic focus key (e.g. `"id:5"` or `"cat:anemoculus"`).
+/// Rejects empty strings and strings exceeding `MAX_FOCUS_KEY_LEN` bytes.
+pub fn normalize_focus_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_FOCUS_KEY_LEN {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Returns `true` when `focus_keys` is empty (no filter) or the pin matches at least one key
+/// (`id:<label_id>`, `cat:<category_lower>`, or bare `<category_lower>`).
+pub fn pin_matches_focus_keys(
+    label_id: Option<i64>,
+    category: &str,
+    focus_keys: &HashSet<String>,
+) -> bool {
+    if focus_keys.is_empty() {
+        return true;
+    }
+    if let Some(lid) = label_id
+        && lid > 0
+        && focus_keys.contains(&format!("id:{lid}"))
+    {
+        return true;
+    }
+    let cat = category.trim();
+    if !cat.is_empty() {
+        let lower = cat.to_ascii_lowercase();
+        if focus_keys.contains(&lower) {
+            return true;
+        }
+        let prefixed = format!("cat:{lower}");
+        if focus_keys.contains(&prefixed) {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DetourLockResult {
@@ -1083,6 +1125,7 @@ fn eligible_for_space_in<'a>(
     skipped: &HashSet<String>,
     blacklisted: &HashSet<String>,
     space_key: &SpaceKey,
+    focus_keys: &HashSet<String>,
 ) -> Vec<&'a NavPin> {
     let mut same_space = Vec::new();
     for pid in pin_order {
@@ -1091,6 +1134,7 @@ fn eligible_for_space_in<'a>(
         }
         if let Some(pin) = pins_by_id.get(pid)
             && is_same_floor_for_space(pin, space_key)
+            && pin_matches_focus_keys(pin.label_id, &pin.category, focus_keys)
         {
             same_space.push(pin);
         }
@@ -1105,6 +1149,7 @@ fn eligible_for_space_in<'a>(
         }
         if let Some(pin) = pins_by_id.get(pid)
             && pin.map_id == space_key.map_id
+            && pin_matches_focus_keys(pin.label_id, &pin.category, focus_keys)
         {
             same_map.push(pin);
         }
@@ -1301,6 +1346,12 @@ pub struct NavGuidance {
     pub route_section_total: usize,
     #[serde(default)]
     pub route_section_count: usize,
+    #[serde(default)]
+    pub focus_active: bool,
+    #[serde(default)]
+    pub is_detour_target: bool,
+    #[serde(default)]
+    pub has_links: bool,
 }
 
 impl Default for NavGuidance {
@@ -1338,6 +1389,9 @@ impl Default for NavGuidance {
             route_section_done: 0,
             route_section_total: 0,
             route_section_count: 0,
+            focus_active: false,
+            is_detour_target: false,
+            has_links: false,
         }
     }
 }
@@ -1560,11 +1614,14 @@ pub struct NavigationController {
     section_completed_at_ms: BTreeMap<usize, u64>,
     prev_section_completed_at_ms: HashMap<usize, Option<u64>>,
     completed_sections_this_run: HashSet<usize>,
+    focus_keys: HashSet<String>,
+    focus_keys_arc: Option<Arc<HashSet<String>>>,
+    focus_generation: u64,
     pins_generation: u64,
     excluded_generation: u64,
     state_generation: u64,
     excluded_cache: Option<ExcludedIdsCache>,
-    resolved_cache_key: HashMap<SpaceKey, (u64, u64, usize, usize, usize)>,
+    resolved_cache_key: HashMap<SpaceKey, (u64, u64, u64, usize, usize, usize)>,
 }
 
 /// Serializable snapshot of `NavigationController` state captured at session recording start
@@ -1654,6 +1711,9 @@ impl NavigationController {
             section_completed_at_ms: BTreeMap::new(),
             prev_section_completed_at_ms: HashMap::new(),
             completed_sections_this_run: HashSet::new(),
+            focus_keys: HashSet::new(),
+            focus_keys_arc: None,
+            focus_generation: 0,
             pins_generation: 0,
             excluded_generation: 0,
             state_generation: 0,
@@ -2022,6 +2082,60 @@ impl NavigationController {
         self.pins_generation = self.pins_generation.wrapping_add(1);
         self.resolved_cache_key.clear();
         self.bump_state();
+    }
+
+    pub fn has_focus_filter(&self) -> bool {
+        !self.focus_keys.is_empty()
+    }
+
+    pub fn focus_keys_arc(&mut self) -> Arc<HashSet<String>> {
+        if let Some(ref arc) = self.focus_keys_arc {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(self.focus_keys.clone());
+        self.focus_keys_arc = Some(Arc::clone(&arc));
+        arc
+    }
+
+    /// Updates dynamic starred category focus keys for Free-Roam tracking.
+    /// Returns `true` when the normalized key set changed.
+    pub fn set_focus_keys<I>(&mut self, keys: I) -> bool
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut next: HashSet<String> = HashSet::new();
+        for raw in keys {
+            if next.len() >= MAX_FOCUS_KEYS {
+                break;
+            }
+            if let Some(norm) = normalize_focus_key(&raw) {
+                next.insert(norm);
+            }
+        }
+        if next == self.focus_keys {
+            return false;
+        }
+        self.focus_keys = next;
+        self.focus_keys_arc = None;
+        self.focus_generation = self.focus_generation.wrapping_add(1);
+        self.resolved_cache_key.clear();
+        self.orders.clear();
+        self.selected_by_space.clear();
+        self.cycle_order = None;
+        self.closer_candidate = None;
+        self.auto_detour_pin_id = None;
+        self.detour_cycle_order = None;
+        if let Some(ref ov_id) = self.pinned_override_id
+            && self.has_focus_filter()
+            && self
+                .pins_by_id
+                .get(ov_id)
+                .is_some_and(|p| !pin_matches_focus_keys(p.label_id, &p.category, &self.focus_keys))
+        {
+            self.pinned_override_id = None;
+        }
+        self.bump_state();
+        true
     }
 
     pub fn is_excluded(&self, id: &str) -> bool {
@@ -2464,6 +2578,7 @@ impl NavigationController {
                 &self.skipped_ids,
                 &self.blacklisted_ids,
                 &space,
+                &self.focus_keys,
             );
             Self::nearest_of_refs(&eligible, pos, heading).map(|p| p.id.clone())
         };
@@ -3855,10 +3970,22 @@ impl NavigationController {
             return pin;
         }
 
+        if self.route_queue.is_none()
+            && self.has_focus_filter()
+            && self.auto_detour_nearby
+            && let Some(ref det_id) = self.auto_detour_pin_id
+            && !self.is_excluded(det_id)
+            && let Some(det_pin) = self.pins_by_id.get(det_id).cloned()
+            && det_pin.map_id == space_key.map_id
+        {
+            return Some(det_pin);
+        }
+
         if let Some(ref ov_id) = self.pinned_override_id.clone() {
             if let Some(override_pin) = self.pins_by_id.get(ov_id).cloned()
                 && !self.is_excluded(&override_pin.id)
                 && override_pin.map_id == space_key.map_id
+                && pin_matches_focus_keys(override_pin.label_id, &override_pin.category, &self.focus_keys)
             {
                 self.selected_by_space
                     .insert(space_key.clone(), override_pin.id.clone());
@@ -3870,6 +3997,7 @@ impl NavigationController {
         let cache_key = (
             self.pins_generation,
             self.excluded_generation,
+            self.focus_generation,
             self.collected_ids.len(),
             self.skipped_ids.len(),
             self.blacklisted_ids.len(),
@@ -3879,6 +4007,7 @@ impl NavigationController {
             && let Some(selected_id) = self.selected_by_space.get(space_key)
             && !self.is_excluded(selected_id)
             && let Some(pin) = self.pins_by_id.get(selected_id)
+            && pin_matches_focus_keys(pin.label_id, &pin.category, &self.focus_keys)
         {
             return Some(pin.clone());
         }
@@ -3893,6 +4022,7 @@ impl NavigationController {
             &self.skipped_ids,
             &self.blacklisted_ids,
             space_key,
+            &self.focus_keys,
         );
         if eligible.is_empty() {
             self.orders.remove(space_key);
@@ -3999,9 +4129,18 @@ impl NavigationController {
             }
             return None;
         }
+        if self.has_focus_filter()
+            && self.auto_detour_nearby
+            && let Some(ref det_id) = self.auto_detour_pin_id
+            && !self.is_excluded(det_id)
+            && let Some(pin) = self.pins_by_id.get(det_id)
+        {
+            return Some(pin);
+        }
         if let Some(ref ov_id) = self.pinned_override_id
             && !self.is_excluded(ov_id)
             && let Some(pin) = self.pins_by_id.get(ov_id)
+            && pin_matches_focus_keys(pin.label_id, &pin.category, &self.focus_keys)
         {
             return Some(pin);
         }
@@ -4043,9 +4182,18 @@ impl NavigationController {
             return target_id.and_then(|id| self.pins_by_id.get(&id));
         }
 
+        if self.has_focus_filter()
+            && self.auto_detour_nearby
+            && let Some(ref det_id) = self.auto_detour_pin_id
+            && !self.is_excluded(det_id)
+            && self.pins_by_id.contains_key(det_id)
+        {
+            return self.pins_by_id.get(det_id);
+        }
         if let Some(ref ov_id) = self.pinned_override_id
             && !self.is_excluded(ov_id)
-            && self.pins_by_id.contains_key(ov_id)
+            && let Some(pin) = self.pins_by_id.get(ov_id)
+            && pin_matches_focus_keys(pin.label_id, &pin.category, &self.focus_keys)
         {
             return self.pins_by_id.get(ov_id);
         }
@@ -4307,6 +4455,7 @@ impl NavigationController {
                 &self.skipped_ids,
                 &self.blacklisted_ids,
                 active,
+                &self.focus_keys,
             );
             let floor_ids: HashSet<&str> = floor_pins.iter().map(|p| p.id.as_str()).collect();
             let other_floor: Vec<&NavPin> = self
@@ -4321,7 +4470,10 @@ impl NavigationController {
                     ) && !floor_ids.contains(pid.as_str())
                 })
                 .filter_map(|pid| self.pins_by_id.get(pid))
-                .filter(|pin| pin.map_id == active.map_id)
+                .filter(|pin| {
+                    pin.map_id == active.map_id
+                        && pin_matches_focus_keys(pin.label_id, &pin.category, &self.focus_keys)
+                })
                 .collect();
 
             let pool: HashSet<&str> = floor_ids
@@ -4431,6 +4583,15 @@ impl NavigationController {
             }
             return self.next_target().cloned();
         }
+        if self.has_focus_filter()
+            && (self.auto_detour_pin_id.is_some()
+                || self.target_lock_pin.as_ref().is_some_and(|p| {
+                    !pin_matches_focus_keys(p.label_id, &p.category, &self.focus_keys)
+                }))
+        {
+            self.clear_user_locks();
+            return self.current_target().cloned();
+        }
         if !self.selection_ready {
             return self.next_target().cloned();
         }
@@ -4466,6 +4627,7 @@ impl NavigationController {
     ) -> Vec<NavPin> {
         let (plat, plng) = player_pos;
         let in_route = self.is_route_mode();
+        let has_focus = self.has_focus_filter();
         let mut cands: Vec<(f64, &NavPin)> = self
             .pin_order
             .iter()
@@ -4478,6 +4640,12 @@ impl NavigationController {
                     return false;
                 }
                 if in_route && (pin.stop_kind.is_some() || self.is_active_route_stop_id(&pin.id)) {
+                    return false;
+                }
+                if !in_route
+                    && has_focus
+                    && pin_matches_focus_keys(pin.label_id, &pin.category, &self.focus_keys)
+                {
                     return false;
                 }
                 let d = (pin.lat - plat).hypot(pin.lng - plng);
@@ -4555,8 +4723,9 @@ impl NavigationController {
     }
 
     fn update_auto_detour(&mut self, space_key: &SpaceKey, player_pos: (f64, f64)) {
-        if !self.auto_detour_nearby || self.route_queue.is_none() || self.target_lock_pin.is_some() {
-            if !self.auto_detour_nearby || self.route_queue.is_none() {
+        let active_mode = self.route_queue.is_some() || self.has_focus_filter();
+        if !self.auto_detour_nearby || !active_mode || self.target_lock_pin.is_some() {
+            if !self.auto_detour_nearby || !active_mode {
                 self.auto_detour_pin_id = None;
             }
             return;
@@ -4574,8 +4743,21 @@ impl NavigationController {
                 })
         });
 
-        let route_stop = self.sync_route_index_forward();
-        let (route_far_enter, route_far_keep) = match route_stop {
+        let primary_stop: Option<NavPin> = if self.route_queue.is_some() {
+            self.sync_route_index_forward()
+        } else {
+            let eligible_focus = eligible_for_space_in(
+                &self.pin_order,
+                &self.pins_by_id,
+                &self.collected_ids,
+                &self.skipped_ids,
+                &self.blacklisted_ids,
+                space_key,
+                &self.focus_keys,
+            );
+            Self::nearest_of_refs(&eligible_focus, Some(player_pos), None).cloned()
+        };
+        let (route_far_enter, route_far_keep) = match primary_stop {
             Some(ref stop) => {
                 let d = (stop.lat - plat).hypot(stop.lng - plng);
                 let diff_floor = !is_same_floor_for_space(stop, space_key);
@@ -4587,6 +4769,8 @@ impl NavigationController {
             None => (true, true),
         };
 
+        let in_route = self.route_queue.is_some();
+        let has_focus = self.has_focus_filter();
         if let Some(cur_id) = self.auto_detour_pin_id.clone() {
             let keep = !self.is_excluded(&cur_id)
                 && !self.auto_detour_dismissed.contains(&cur_id)
@@ -4594,8 +4778,10 @@ impl NavigationController {
                 && self.pins_by_id.get(&cur_id).is_some_and(|p| {
                     p.map_id == space_key.map_id
                         && is_same_floor_for_space(p, space_key)
-                        && !self.is_active_route_stop_id(&p.id)
-                        && p.stop_kind.is_none()
+                        && (!in_route || (!self.is_active_route_stop_id(&p.id) && p.stop_kind.is_none()))
+                        && (in_route
+                            || !has_focus
+                            || !pin_matches_focus_keys(p.label_id, &p.category, &self.focus_keys))
                         && (p.lat - plat).hypot(p.lng - plng) <= AUTO_DETOUR_EXIT_M
                 });
             if keep {
@@ -4674,6 +4860,7 @@ impl NavigationController {
                 &self.skipped_ids,
                 &self.blacklisted_ids,
                 space_key,
+                &self.focus_keys,
             ) {
                 if pin.id == target.id || !is_same_floor_for_space(pin, space_key) {
                     continue;
@@ -4880,6 +5067,7 @@ impl NavigationController {
                     &self.skipped_ids,
                     &self.blacklisted_ids,
                     space_key,
+                    &self.focus_keys,
                 );
                 Self::nearest_of_refs(&eligible, pos, heading).map(|p| p.id.clone())
             };
@@ -4898,6 +5086,7 @@ impl NavigationController {
             &self.skipped_ids,
             &self.blacklisted_ids,
             space_key,
+            &self.focus_keys,
         )
         .into_iter()
         .map(|p| p.id.as_str())
@@ -5469,6 +5658,9 @@ impl NavigationController {
                 route_section_done,
                 route_section_total,
                 route_section_count,
+                focus_active: !self.is_route_mode() && self.has_focus_filter(),
+                is_detour_target: false,
+                has_links: false,
             };
             self.last_guidance = Some(guidance.clone());
             return guidance;
@@ -5512,6 +5704,9 @@ impl NavigationController {
                 route_section_done: 0,
                 route_section_total: 0,
                 route_section_count: 0,
+                focus_active: !self.is_route_mode() && self.has_focus_filter(),
+                is_detour_target: false,
+                has_links: false,
             };
             self.last_guidance = Some(guidance.clone());
             return guidance;
@@ -5564,6 +5759,9 @@ impl NavigationController {
                 route_section_done,
                 route_section_total,
                 route_section_count,
+                focus_active: !self.is_route_mode() && self.has_focus_filter(),
+                is_detour_target: false,
+                has_links: false,
             };
             self.last_guidance = Some(guidance.clone());
             return guidance;
@@ -5672,6 +5870,9 @@ impl NavigationController {
                 route_section_done,
                 route_section_total,
                 route_section_count,
+                focus_active: !self.is_route_mode() && self.has_focus_filter(),
+                is_detour_target: false,
+                has_links: false,
             };
             self.last_guidance = Some(guidance.clone());
             return guidance;
@@ -5735,6 +5936,10 @@ impl NavigationController {
             rp.map(|r| r.1)
         };
 
+        let is_focus_detour = !self.is_route_mode()
+            && self.has_focus_filter()
+            && !pin_matches_focus_keys(target.label_id, &target.category, &self.focus_keys);
+        let is_detour_target = is_off_route_detour || is_focus_detour;
         let guidance = NavGuidance {
             state,
             target_floor_id: target.floor_id.clone(),
@@ -5768,6 +5973,9 @@ impl NavigationController {
             route_section_done,
             route_section_total,
             route_section_count,
+            focus_active: !self.is_route_mode() && self.has_focus_filter(),
+            is_detour_target,
+            has_links: false,
         };
         self.last_guidance = Some(guidance.clone());
         guidance
@@ -8114,6 +8322,108 @@ mod tests {
         // Walking close to route stop (<= 22m, e.g. lat=20, lng=12 -> dist_route=19.2m <= 22m): clears back to route.
         let g_rt = nav.compute_guidance(20.0, 12.0, Some(0.0), 2, None, false, "TRACKING", "G");
         assert_eq!(g_rt.target.as_ref().unwrap().id, "r_far");
+    }
+
+    #[test]
+    fn focus_mode_tracks_only_starred_category_and_ignores_closer_unstarred_chests() {
+        let mut nav = NavigationController::new();
+        let mut oculus = make_pin("oc_far", "Anemoculus", 120.0, 0.0);
+        oculus.label_id = Some(5);
+        let mut chest = make_pin("ch_near", "Common Chest", 20.0, 0.0);
+        chest.label_id = Some(17);
+        nav.set_pins(vec![chest, oculus], false, None);
+
+        // Unfiltered free-roam picks the closer chest.
+        let g0 = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g0.target.as_ref().unwrap().id, "ch_near");
+        assert!(!g0.focus_active);
+
+        // Starring id:5 switches straight to the farther oculus and keeps focus across ticks.
+        assert!(nav.set_focus_keys(vec!["id:5".to_owned()]));
+        let g1 = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g1.target.as_ref().unwrap().id, "oc_far");
+        assert!(g1.focus_active);
+        assert!(!g1.is_detour_target);
+
+        // Alt+E cycles only within starred category.
+        assert_eq!(nav.lock_or_cycle_target().unwrap().id, "oc_far");
+        assert!(nav.clear_user_locks());
+
+        // Clearing focus restores normal free-roam nearest selection.
+        assert!(nav.set_focus_keys(Vec::<String>::new()));
+        let g2 = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g2.target.as_ref().unwrap().id, "ch_near");
+        assert!(!g2.focus_active);
+    }
+
+    #[test]
+    fn focus_mode_alt_v_detour_cycles_unstarred_pins_and_returns_on_mark_or_unlock() {
+        let mut nav = NavigationController::new();
+        let mut oculus = make_pin("oc_main", "Geoculus", 90.0, 0.0);
+        oculus.label_id = Some(6);
+        let mut ch1 = make_pin("ch_1", "Common Chest", 8.0, 0.0);
+        ch1.label_id = Some(17);
+        let mut ch2 = make_pin("ch_2", "Exquisite Chest", 14.0, 0.0);
+        ch2.label_id = Some(44);
+        nav.set_pins(vec![oculus, ch1, ch2], false, None);
+        assert!(nav.set_focus_keys(vec!["id:6".to_owned()]));
+
+        let g0 = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g0.target.as_ref().unwrap().id, "oc_main");
+
+        // Alt+V locks nearest unstarred chest, second Alt+V cycles to ch_2.
+        assert!(matches!(
+            nav.detour_lock_or_cycle_nearby_pin(),
+            DetourLockResult::Locked(ref p) if p.id == "ch_1"
+        ));
+        let gd = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(gd.target.as_ref().unwrap().id, "ch_1");
+        assert!(gd.is_detour_target);
+        assert!(matches!(
+            nav.detour_lock_or_cycle_nearby_pin(),
+            DetourLockResult::Cycled(ref p) if p.id == "ch_2"
+        ));
+
+        // Alt+E returns cleanly to primary focused pin.
+        assert_eq!(nav.lock_or_cycle_target().unwrap().id, "oc_main");
+        assert!(nav.locked_target_pin().is_none());
+
+        // Alt+V -> Alt+F marks ch_1 and returns straight to oc_main.
+        assert!(matches!(
+            nav.detour_lock_or_cycle_nearby_pin(),
+            DetourLockResult::Locked(ref p) if p.id == "ch_1"
+        ));
+        nav.mark_collected(None);
+        assert!(nav.collected_ids.contains("ch_1"));
+        let g_back = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g_back.target.as_ref().unwrap().id, "oc_main");
+        assert!(!g_back.is_detour_target);
+    }
+
+    #[test]
+    fn focus_mode_auto_detour_hysteresis_and_clearance_against_primary_focus_pin() {
+        let mut nav = NavigationController::new();
+        nav.set_auto_detour_nearby(true);
+        let mut oc = make_pin("oc_far", "Anemoculus", 35.0, 0.0);
+        oc.label_id = Some(5);
+        let mut ch = make_pin("ch_near", "Common Chest", 0.0, 12.0);
+        ch.label_id = Some(17);
+        nav.set_pins(vec![oc, ch], false, None);
+        assert!(nav.set_focus_keys(vec!["id:5".to_owned()]));
+
+        // Primary focus pin is 35m (> 25m clearance) and chest is 12m (<= 15m enter): detours.
+        let g1 = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g1.target.as_ref().unwrap().id, "ch_near");
+        assert!(g1.is_detour_target);
+
+        // Stay inside 20m exit hysteresis -> holds chest.
+        let g2 = nav.compute_guidance(0.0, -6.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g2.target.as_ref().unwrap().id, "ch_near");
+
+        // Move within 22m of primary focus pin -> clears back to focus pin.
+        let g3 = nav.compute_guidance(20.0, 12.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g3.target.as_ref().unwrap().id, "oc_far");
+        assert!(!g3.is_detour_target);
     }
 
     #[test]

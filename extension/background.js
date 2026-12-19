@@ -1430,6 +1430,43 @@ async function focusBestMapTab(targetProvider = null) {
   }
 }
 
+function dispatchPollEvent(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (data.type === 'SHUTDOWN') {
+    engineActive = false;
+    setConnectionState(false);
+    lastEventSeq = -1;
+    return true;
+  }
+  consecutivePollErrors = 0;
+  if (typeof data.engine_active === 'boolean') {
+    engineActive = data.engine_active;
+  }
+  if (data.type && data.type !== 'HEARTBEAT') {
+    syncStatusCacheFromEvent(data);
+    setConnectionState(true);
+    if (data.type === 'FOCUS_MAP_TAB') {
+      focusBestMapTab(data.target_provider || null);
+    }
+    if (data.type === 'DIAGNOSTIC_CAPTURED' && data.folder_name) {
+      attachHoYoLABViewportToBundle(data.folder_name);
+    }
+    if (data.type === 'UNINSTALL_EXTENSION') {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.management && typeof chrome.management.uninstallSelf === 'function') {
+          chrome.management.uninstallSelf({ showConfirmDialog: true }, () => {
+            void (chrome.runtime && chrome.runtime.lastError);
+          });
+        }
+      } catch (e) {}
+    }
+    broadcastToTabs({ kind: 'SERVER_EVENT', data });
+  } else {
+    setConnectionState(true);
+  }
+  return false;
+}
+
 async function pollLoop(gen) {
   if (gen !== pollGeneration || ports.size === 0 || pollInFlight) return;
   pollInFlight = true;
@@ -1438,7 +1475,7 @@ async function pollLoop(gen) {
   pollAbortController = controller;
   const timeoutId = setTimeout(() => controller.abort(), 20000);
 
-  let nextDelay = 20;
+  let nextDelay = 0;
   try {
     if (IS_FIREFOX_EXT) {
       await ensureFirefoxAuthToken(false);
@@ -1453,11 +1490,11 @@ async function pollLoop(gen) {
       }
       return opts;
     };
-    let res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}`, buildPollOpts());
+    let res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}&batch=1`, buildPollOpts());
     if (IS_FIREFOX_EXT && res.status === 403) {
       const refreshed = await ensureFirefoxAuthToken(true);
       if (refreshed) {
-        res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}`, buildPollOpts());
+        res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}&batch=1`, buildPollOpts());
       }
     }
     if (gen !== pollGeneration) return;
@@ -1474,45 +1511,30 @@ async function pollLoop(gen) {
           lastEventSeq = data._seq;
         }
       } else {
-        lastEventSeq = data._seq;
+        lastEventSeq = data._seq > lastEventSeq ? data._seq : lastEventSeq;
       }
     }
 
-    if (data && data.type === 'SHUTDOWN') {
-      engineActive = false;
-      setConnectionState(false);
-      lastEventSeq = -1;
-      nextDelay = 1000;
+    let gotShutdown = false;
+    if (data && data.type === 'BATCH' && Array.isArray(data.events)) {
+      for (let i = 0; i < data.events.length; i++) {
+        const ev = data.events[i];
+        if (ev && typeof ev._seq === 'number' && ev._seq > lastEventSeq) {
+          lastEventSeq = ev._seq;
+        }
+        if (dispatchPollEvent(ev)) {
+          gotShutdown = true;
+          break;
+        }
+      }
     } else {
-      consecutivePollErrors = 0;
-      if (data && typeof data.engine_active === 'boolean') {
-        engineActive = data.engine_active;
-      }
-      if (data && data.type && data.type !== 'HEARTBEAT') {
-        syncStatusCacheFromEvent(data);
-        setConnectionState(true);
-        if (data.type === 'FOCUS_MAP_TAB') {
-          focusBestMapTab(data.target_provider || null);
-        }
-        if (data.type === 'DIAGNOSTIC_CAPTURED' && data.folder_name) {
-          attachHoYoLABViewportToBundle(data.folder_name);
-        }
-        if (data.type === 'UNINSTALL_EXTENSION') {
-          try {
-            if (typeof chrome !== 'undefined' && chrome.management && typeof chrome.management.uninstallSelf === 'function') {
-              chrome.management.uninstallSelf({ showConfirmDialog: true }, () => {
-                void (chrome.runtime && chrome.runtime.lastError);
-              });
-            }
-          } catch (e) {}
-        }
-        broadcastToTabs({ kind: 'SERVER_EVENT', data });
-      } else {
-        setConnectionState(true);
-      }
-      if (!wasConnected) {
-        refreshStatusQuietly();
-      }
+      gotShutdown = dispatchPollEvent(data);
+    }
+
+    if (gotShutdown) {
+      nextDelay = 1000;
+    } else if (!wasConnected) {
+      refreshStatusQuietly();
     }
   } catch (err) {
     if (gen !== pollGeneration) return;

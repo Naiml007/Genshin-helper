@@ -866,5 +866,7 @@
   "paimon.bar.ready_to_save": "Чтение завершено! Проверьте UID и нажмите зелёную кнопку Save ниже.",
   "paimon.bar.saved_state": "Готово! На Paimon.moe автоматически нажата кнопка Save.",
   "paimon.bar.no_new_data": "Проверено — новых молитв с последнего сохранения нет.",
-  "paimon.bar.page_error": "Paimon.moe сообщил об ошибке"
+  "paimon.bar.page_error": "Paimon.moe сообщил об ошибке",
+  "page.focus.label": "Фокус:",
+  "page.focus.tooltip": "Отметьте ★ категории для ведения HUD; остальные метки отмечайте через Alt+V"
 }

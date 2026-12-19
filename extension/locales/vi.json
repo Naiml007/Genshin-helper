@@ -857,5 +857,7 @@
   "paimon.bar.ready_to_save": "Hoàn tất đọc lịch sử! Kiểm tra lại rồi bấm nút Save màu xanh bên dưới.",
   "paimon.bar.saved_state": "Đã hoàn tất & tự động bấm Save lên Paimon.moe!",
   "paimon.bar.no_new_data": "Đã kiểm tra — không có lượt Cầu nguyện mới nào so với dữ liệu hiện tại.",
-  "paimon.bar.page_error": "Paimon.moe báo lỗi"
+  "paimon.bar.page_error": "Paimon.moe báo lỗi",
+  "page.focus.label": "Ưu tiên:",
+  "page.focus.tooltip": "Gắn sao để HUD chỉ dẫn đường tới loại này; các loại còn lại dùng Alt+V để rẽ ngang đánh dấu"
 }

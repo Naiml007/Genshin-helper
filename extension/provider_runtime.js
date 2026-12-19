@@ -207,6 +207,27 @@
       const ug = ctx.vm && ctx.vm.underground_opacity ? 1 : 0;
       return `ky:${this.getCurrentMapId(ctx)}:${sel}:${markedCount}:${ug}`;
     },
+    getActiveCategories(ctx) {
+      const list = (ctx && ctx.mainStore && Array.isArray(ctx.mainStore.selected_item_list))
+        ? ctx.mainStore.selected_item_list
+        : [];
+      const out = [];
+      const seen = new Set();
+      for (const it of list) {
+        if (!it || typeof it !== 'object') continue;
+        const name = String(it.name || '').trim();
+        if (!name || KONGYING_LANDMARK_RE.test(name)) continue;
+        const key = `cat:${name.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        let icon = typeof it.iconUrl === 'string' ? it.iconUrl.trim() : '';
+        if (icon.startsWith('/') && window.location && window.location.origin) {
+          icon = `${window.location.origin}${icon}`;
+        }
+        out.push({ key, name, icon: icon.startsWith('https://') ? icon : '' });
+      }
+      return out;
+    },
     collectVisiblePins(ctx, tf) {
       const mapId = this.getCurrentMapId(ctx);
       const markedSet = kongyingReadMarkedSet();
@@ -992,6 +1013,23 @@
       const sid = Number(st.sid || 0);
       return `as:${this.getCurrentMapId(ctx)}:${types}:${foundSize}:${sid}`;
     },
+    getActiveCategories(ctx) {
+      const st = ctx && ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
+      const types = Array.isArray(st.types) ? st.types : [];
+      const out = [];
+      const seen = new Set();
+      for (const rawType of types) {
+        const typeCode = String(rawType || '').trim();
+        if (!typeCode || APPSAMPLE_LANDMARK_TYPES.has(typeCode)) continue;
+        const name = String(appsampleCategoryLabel(ctx, typeCode) || typeCode).trim();
+        if (!name) continue;
+        const key = `cat:${name.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ key, name, icon: '' });
+      }
+      return out;
+    },
     collectVisiblePins(ctx, tf) {
       const mapId = this.getCurrentMapId(ctx);
       const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
@@ -1405,10 +1443,27 @@
   let lastCalibrationCheckTs = 0;
   let lastCalibrationCheckMapId = null;
   let calibrationInFlight = false;
-  let lastHiddenPanTs = 0;
   let pendingVisiblePanLl = null;
+  let lastHiddenHeadingState = null;
   let prevArrowAngle = null;
   let prevFovAngle = null;
+  const smoothAnim = {
+    rafId: null,
+    lastTs: 0,
+    ctx: null,
+    curLat: null,
+    curLng: null,
+    tgtLat: null,
+    tgtLng: null,
+    curDir: null,
+    tgtDir: null,
+    curRot: null,
+    tgtRot: null,
+    hasFov: false,
+    wantPan: false,
+    panLat: null,
+    panLng: null
+  };
   let isActiveOwnerTab = false;
   let lastMapSwitchTs = 0;
   let lastToastSpec = null;
@@ -1615,6 +1670,29 @@
         position: fixed; left: 20px; bottom: 86px; z-index: 9998;
         display: inline-flex; align-items: center; gap: 6px; pointer-events: auto;
       }
+      #gh-focus-bar {
+        position: fixed; left: 20px; bottom: 124px; z-index: 9998;
+        display: none; align-items: center; flex-wrap: wrap; gap: 5px;
+        max-width: min(520px, calc(100vw - 40px)); padding: 4px 8px; border-radius: 999px;
+        background: rgba(20, 24, 34, 0.90); border: 1px solid rgba(211, 188, 142, 0.36);
+        box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.10), 0 8px 20px rgba(8, 10, 16, 0.55);
+        backdrop-filter: blur(8px); pointer-events: auto;
+      }
+      #gh-focus-bar.is-visible { display: inline-flex; }
+      .gh-focus-lbl {
+        color: #B0A89A; font: 600 11px/1 system-ui, sans-serif; padding: 0 3px 0 4px; user-select: none;
+      }
+      .gh-focus-chip {
+        display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px;
+        border-radius: 999px; border: 1px solid rgba(211, 188, 142, 0.28);
+        background: rgba(34, 39, 53, 0.85); color: #E2DDD2;
+        font: 600 11px/1 system-ui, sans-serif; cursor: pointer; white-space: nowrap;
+      }
+      .gh-focus-chip:hover { border-color: rgba(223, 196, 140, 0.7); background: rgba(48, 55, 74, 0.95); }
+      .gh-focus-chip.is-active {
+        border-color: #FBBF24; background: rgba(92, 66, 20, 0.95); color: #FDE68A;
+      }
+      .gh-focus-chip img { width: 14px; height: 14px; border-radius: 50%; object-fit: contain; flex-shrink: 0; }
       #gh-manual-loc-btn, #gh-manual-lock-badge {
         display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
         border-radius: 999px; border: 1px solid rgba(211, 188, 142, 0.48);
@@ -1671,6 +1749,9 @@
       body.gh-manual-pick-active .leaflet-container { cursor: crosshair !important; }
       .gh-tsp-route-svg {
         position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; z-index: 450;
+      }
+      .gh-target-links-svg {
+        position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; z-index: 440;
       }
       .gh-tsp-stop-label {
         font-family: 'JetBrains Mono', Consolas, monospace; font-size: 10px; font-weight: 700; fill: #F2ECE0;
@@ -2277,7 +2358,7 @@
     const onPickClick = (ev) => {
       if (!manualPickMode || ev.button !== 0) return;
       const target = ev.target;
-      if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, .leaflet-control-container, [class*="underground"], [class*="floor"]')) {
+      if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-bar, .leaflet-control-container, [class*="underground"], [class*="floor"]')) {
         return;
       }
       const mapEl = target && target.closest ? target.closest('.leaflet-container') : null;
@@ -2349,6 +2430,11 @@
     if (document.getElementById('gh-target-lock-pill')) {
       renderTargetLockPill();
     }
+    if (typeof renderFocusBar === 'function') {
+      lastFocusBarSig = '';
+      const fCtx = getLiveContext();
+      if (fCtx) renderFocusBar(fCtx, activeAdapter.getCurrentMapId(fCtx));
+    }
     syncPopupNavigateButtonState();
     if (activeWebRoute && activeWebRoute.active) {
       renderRouteBar(activeWebRoute);
@@ -2388,6 +2474,8 @@
       const distPx = Math.hypot(pt.clientX - downX, pt.clientY - downY);
       if (heldMs > 100 && distPx > 20) {
         autoPanPinned = false;
+        smoothAnim.wantPan = false;
+        cancelSmoothAnim();
         ensureRecenterBtn();
       }
     };
@@ -2401,6 +2489,9 @@
   }
 
   function cleanupMapOverlays() {
+    cancelSmoothAnim();
+    smoothAnim.ctx = null;
+    smoothAnim.wantPan = false;
     try {
       if (playerMarker && typeof playerMarker.remove === 'function') playerMarker.remove();
     } catch (e) {}
@@ -2420,6 +2511,7 @@
     if (tspSvgEl && tspSvgEl.parentNode) tspSvgEl.parentNode.removeChild(tspSvgEl);
     tspSvgEl = null;
     clearTargetReticleOverlay();
+    clearTargetLinksSvg();
     boundDragContainer = null;
   }
 
@@ -2577,9 +2669,156 @@
     return wrap;
   }
 
-  function updatePlayerMarker(ctx, leafletLatLng, headingDeg, cameraHeadingDeg) {
+  function cancelSmoothAnim() {
+    if (smoothAnim.rafId !== null) {
+      try { cancelAnimationFrame(smoothAnim.rafId); } catch (e) {}
+      smoothAnim.rafId = null;
+    }
+    smoothAnim.lastTs = 0;
+  }
+
+  function applyPlayerMarkerPose(ll, dir, hasFov, rot) {
+    if (playerMarker && typeof playerMarker.setLatLng === 'function') {
+      playerMarker.setLatLng(ll);
+    } else if (playerDomEl && activeCtx && activeCtx.map && typeof activeCtx.map.latLngToLayerPoint === 'function') {
+      const pt = activeCtx.map.latLngToLayerPoint(ll);
+      playerDomEl.style.transform = `translate3d(${(pt.x - 22).toFixed(2)}px, ${(pt.y - 22).toFixed(2)}px, 0)`;
+    }
+    const rootEl = playerMarker && typeof playerMarker.getElement === 'function'
+      ? playerMarker.getElement()
+      : playerDomEl;
+    const wrap = rootEl && rootEl.querySelector
+      ? (rootEl.classList.contains('gh-player-marker-wrap') ? rootEl : rootEl.querySelector('.gh-player-marker-wrap'))
+      : null;
+    if (wrap) {
+      wrap.style.setProperty('--gh-dir', dir.toFixed(1));
+      wrap.style.setProperty('--gh-rot', rot.toFixed(1));
+      wrap.classList.toggle('gh-has-fov', hasFov);
+    }
+  }
+
+  function smoothAnimTick(ts) {
+    smoothAnim.rafId = null;
+    if (document.hidden || !smoothAnim.ctx || !smoothAnim.ctx.map) {
+      smoothAnim.lastTs = 0;
+      return;
+    }
+    const rawDt = smoothAnim.lastTs ? (ts - smoothAnim.lastTs) / 1000 : 1 / 60;
+    smoothAnim.lastTs = ts;
+    const dt = Math.max(0.001, Math.min(0.05, Number.isFinite(rawDt) ? rawDt : 1 / 60));
+    const posAlpha = 1 - Math.exp(-dt * 14);
+    const angAlpha = 1 - Math.exp(-dt * 18);
+    const panAlpha = 1 - Math.exp(-dt * 12);
+
+    if (smoothAnim.tgtLat !== null && smoothAnim.tgtLng !== null) {
+      if (smoothAnim.curLat === null || smoothAnim.curLng === null) {
+        smoothAnim.curLat = smoothAnim.tgtLat;
+        smoothAnim.curLng = smoothAnim.tgtLng;
+      } else {
+        smoothAnim.curLat += (smoothAnim.tgtLat - smoothAnim.curLat) * posAlpha;
+        smoothAnim.curLng += (smoothAnim.tgtLng - smoothAnim.curLng) * posAlpha;
+      }
+    }
+    if (smoothAnim.tgtDir !== null) {
+      smoothAnim.curDir = smoothAnim.curDir === null
+        ? smoothAnim.tgtDir
+        : smoothAnim.curDir + (smoothAnim.tgtDir - smoothAnim.curDir) * angAlpha;
+    }
+    if (smoothAnim.hasFov && smoothAnim.tgtRot !== null) {
+      smoothAnim.curRot = smoothAnim.curRot === null
+        ? smoothAnim.tgtRot
+        : smoothAnim.curRot + (smoothAnim.tgtRot - smoothAnim.curRot) * angAlpha;
+    }
+
+    const posSpan = Math.max(Math.abs(smoothAnim.tgtLat || 0), Math.abs(smoothAnim.tgtLng || 0), 1);
+    const posEps = posSpan > 10 ? 0.08 : 1e-6;
+    const posErr = (smoothAnim.curLat !== null && smoothAnim.tgtLat !== null)
+      ? Math.hypot(smoothAnim.tgtLat - smoothAnim.curLat, smoothAnim.tgtLng - smoothAnim.curLng)
+      : 0;
+    const dirErr = (smoothAnim.curDir !== null && smoothAnim.tgtDir !== null)
+      ? Math.abs(smoothAnim.tgtDir - smoothAnim.curDir)
+      : 0;
+    const rotErr = (smoothAnim.hasFov && smoothAnim.curRot !== null && smoothAnim.tgtRot !== null)
+      ? Math.abs(smoothAnim.tgtRot - smoothAnim.curRot)
+      : 0;
+
+    if (posErr < posEps && smoothAnim.tgtLat !== null) {
+      smoothAnim.curLat = smoothAnim.tgtLat;
+      smoothAnim.curLng = smoothAnim.tgtLng;
+    }
+    if (dirErr < 0.15 && smoothAnim.tgtDir !== null) smoothAnim.curDir = smoothAnim.tgtDir;
+    if (rotErr < 0.15 && smoothAnim.hasFov && smoothAnim.tgtRot !== null) smoothAnim.curRot = smoothAnim.tgtRot;
+
+    let panErr = 0;
+    if (smoothAnim.wantPan && autoPanPinned && !routeInspecting && smoothAnim.tgtLat !== null && smoothAnim.tgtLng !== null) {
+      const map = smoothAnim.ctx.map;
+      const curC = typeof map.getCenter === 'function' ? map.getCenter() : null;
+      const baseLat = smoothAnim.panLat !== null ? smoothAnim.panLat : (curC ? curC.lat : smoothAnim.tgtLat);
+      const baseLng = smoothAnim.panLng !== null ? smoothAnim.panLng : (curC ? curC.lng : smoothAnim.tgtLng);
+      const nLat = baseLat + (smoothAnim.tgtLat - baseLat) * panAlpha;
+      const nLng = baseLng + (smoothAnim.tgtLng - baseLng) * panAlpha;
+      panErr = Math.hypot(smoothAnim.tgtLat - nLat, smoothAnim.tgtLng - nLng);
+      const fLat = panErr < posEps ? smoothAnim.tgtLat : nLat;
+      const fLng = panErr < posEps ? smoothAnim.tgtLng : nLng;
+      if (Math.hypot(fLat - baseLat, fLng - baseLng) >= posEps * 0.25) {
+        smoothAnim.panLat = fLat;
+        smoothAnim.panLng = fLng;
+        if (typeof map.panTo === 'function') {
+          map.panTo([fLat, fLng], { animate: false });
+        }
+      }
+      if (panErr < posEps) panErr = 0;
+    }
+
+    if (smoothAnim.curLat !== null && smoothAnim.curLng !== null) {
+      const llNow = [smoothAnim.curLat, smoothAnim.curLng];
+      lastPlayerState = { ll: llNow };
+      applyPlayerMarkerPose(llNow, smoothAnim.curDir || 0, smoothAnim.hasFov, smoothAnim.curRot || 0);
+    }
+
+    if (posErr >= posEps || panErr >= posEps || dirErr >= 0.15 || rotErr >= 0.15) {
+      smoothAnim.rafId = requestAnimationFrame(smoothAnimTick);
+    } else {
+      smoothAnim.lastTs = 0;
+    }
+  }
+
+  function scheduleSmoothAnim() {
+    if (document.hidden || typeof requestAnimationFrame !== 'function') return;
+    if (smoothAnim.rafId === null) {
+      smoothAnim.rafId = requestAnimationFrame(smoothAnimTick);
+    }
+  }
+
+  function updatePlayerMarker(ctx, leafletLatLng, headingDeg, cameraHeadingDeg, opts = null) {
     if (!ctx || !ctx.map || !leafletLatLng) return;
     const map = ctx.map;
+    const dir = Number.isFinite(headingDeg) ? unwrapAngle(prevArrowAngle, headingDeg) : (prevArrowAngle || 0);
+    prevArrowAngle = dir;
+    const hasFov = Number.isFinite(cameraHeadingDeg);
+    const rot = hasFov ? unwrapAngle(prevFovAngle, cameraHeadingDeg) : (prevFovAngle || 0);
+    if (hasFov) prevFovAngle = rot;
+
+    const animate = Boolean(opts && opts.animate && !document.hidden);
+    const snapNow = !animate || smoothAnim.ctx !== ctx || smoothAnim.curLat === null || smoothAnim.curLng === null;
+    smoothAnim.ctx = ctx;
+    smoothAnim.tgtLat = leafletLatLng[0];
+    smoothAnim.tgtLng = leafletLatLng[1];
+    smoothAnim.tgtDir = dir;
+    smoothAnim.tgtRot = rot;
+    smoothAnim.hasFov = hasFov;
+    if (snapNow) {
+      smoothAnim.curLat = leafletLatLng[0];
+      smoothAnim.curLng = leafletLatLng[1];
+      smoothAnim.curDir = dir;
+      smoothAnim.curRot = rot;
+    }
+    lastHiddenHeadingState = { ll: leafletLatLng, heading: headingDeg, cameraHeading: cameraHeadingDeg };
+    if (document.hidden) {
+      cancelSmoothAnim();
+      return;
+    }
+
     let pane = typeof map.getPane === 'function' ? map.getPane('ghPlayerPane') : null;
     if (!pane && typeof map.createPane === 'function') {
       pane = map.createPane('ghPlayerPane');
@@ -2589,23 +2828,18 @@
       }
     }
 
-    const dir = Number.isFinite(headingDeg) ? unwrapAngle(prevArrowAngle, headingDeg) : (prevArrowAngle || 0);
-    prevArrowAngle = dir;
-    const hasFov = Number.isFinite(cameraHeadingDeg);
-    const rot = hasFov ? unwrapAngle(prevFovAngle, cameraHeadingDeg) : (prevFovAngle || 0);
-    if (hasFov) prevFovAngle = rot;
-
     const applyVars = (rootEl) => {
       const wrap = rootEl && rootEl.querySelector ? (rootEl.classList.contains('gh-player-marker-wrap') ? rootEl : rootEl.querySelector('.gh-player-marker-wrap')) : null;
       if (!wrap) return;
-      wrap.style.setProperty('--gh-dir', dir.toFixed(1));
-      wrap.style.setProperty('--gh-rot', rot.toFixed(1));
+      wrap.style.setProperty('--gh-dir', smoothAnim.curDir.toFixed(1));
+      wrap.style.setProperty('--gh-rot', smoothAnim.curRot.toFixed(1));
       wrap.classList.toggle('gh-has-fov', hasFov);
     };
 
+    const drawLl = [smoothAnim.curLat, smoothAnim.curLng];
     if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
       if (!playerMarker) {
-        playerMarker = window.L.marker(leafletLatLng, {
+        playerMarker = window.L.marker(drawLl, {
           icon: window.L.divIcon({
             className: 'gh-player-leaflet-icon',
             html: buildPlayerMarkerHtml(),
@@ -2616,10 +2850,11 @@
           zIndexOffset: 9000,
           pane: pane ? 'ghPlayerPane' : undefined
         }).addTo(map);
-      } else {
-        playerMarker.setLatLng(leafletLatLng);
+      } else if (snapNow) {
+        playerMarker.setLatLng(drawLl);
       }
       applyVars(typeof playerMarker.getElement === 'function' ? playerMarker.getElement() : null);
+      if (!snapNow || smoothAnim.wantPan) scheduleSmoothAnim();
       return;
     }
 
@@ -2643,12 +2878,15 @@
       map.on('move zoom viewreset zoomend', playerMoveHandler);
       playerBoundMap = map;
     }
-    lastPlayerState = { ll: leafletLatLng };
+    lastPlayerState = { ll: drawLl };
     if (playerDomEl && typeof map.latLngToLayerPoint === 'function') {
-      const pt = map.latLngToLayerPoint(leafletLatLng);
-      playerDomEl.style.transform = `translate3d(${(pt.x - 22).toFixed(2)}px, ${(pt.y - 22).toFixed(2)}px, 0)`;
+      if (snapNow) {
+        const pt = map.latLngToLayerPoint(drawLl);
+        playerDomEl.style.transform = `translate3d(${(pt.x - 22).toFixed(2)}px, ${(pt.y - 22).toFixed(2)}px, 0)`;
+      }
       applyVars(playerDomEl);
     }
+    if (!snapNow || smoothAnim.wantPan) scheduleSmoothAnim();
   }
 
   const TARGET_PANE_NAME = 'ghTargetPane';
@@ -2695,6 +2933,21 @@
       mode = isLocked ? 'locked' : (isRouteStop ? 'route' : 'auto');
     }
     const accent = sanitizeHexColor(raw.accent);
+    const links = [];
+    if (Array.isArray(raw.links)) {
+      const lim = Math.min(raw.links.length, 16);
+      for (let i = 0; i < lim; i++) {
+        const seg = raw.links[i];
+        if (!seg || typeof seg !== 'object') continue;
+        const fl = Number(seg.from_lat);
+        const fg = Number(seg.from_lng);
+        const tl = Number(seg.to_lat);
+        const tg = Number(seg.to_lng);
+        if (!Number.isFinite(fl) || !Number.isFinite(fg) || !Number.isFinite(tl) || !Number.isFinite(tg)) continue;
+        const action = typeof seg.action === 'string' ? seg.action.trim().slice(0, 32) : 'DIRECTED';
+        links.push({ from_lat: fl, from_lng: fg, to_lat: tl, to_lng: tg, action });
+      }
+    }
     return {
       id,
       name: String(raw.name || raw.category || `Pin #${id}`),
@@ -2704,8 +2957,184 @@
       is_locked: isLocked || mode === 'locked',
       is_route_stop: isRouteStop || mode === 'route',
       mode,
-      accent: accent || null
+      accent: accent || null,
+      links
     };
+  }
+
+  let targetLinksSvgEl = null;
+  let targetLinksBoundMap = null;
+  let targetLinksBoundTf = null;
+
+  function clearTargetLinksSvg() {
+    if (targetLinksBoundMap && typeof targetLinksBoundMap.off === 'function') {
+      try { targetLinksBoundMap.off('move zoom viewreset zoomend', redrawTargetLinksSvg); } catch (e) {}
+    }
+    targetLinksBoundMap = null;
+    targetLinksBoundTf = null;
+    if (targetLinksSvgEl && targetLinksSvgEl.parentNode) {
+      try { targetLinksSvgEl.parentNode.removeChild(targetLinksSvgEl); } catch (e) {}
+    }
+    targetLinksSvgEl = null;
+  }
+
+  function redrawTargetLinksSvg() {
+    try {
+      if (document.hidden || activeAdapter.id === 'kongying') return;
+      if (!activeNavTarget || !Array.isArray(activeNavTarget.links) || activeNavTarget.links.length === 0) {
+        clearTargetLinksSvg();
+        return;
+      }
+      const map = targetLinksBoundMap;
+      const tf = targetLinksBoundTf;
+      if (!map || !tf || !targetLinksSvgEl || typeof map.latLngToLayerPoint !== 'function') return;
+      const frag = document.createDocumentFragment();
+      const links = activeNavTarget.links;
+      for (let i = 0; i < links.length && i < 16; i++) {
+        const seg = links[i];
+        const ll0 = CT.canonicalToLeaflet(tf, seg.from_lat, seg.from_lng);
+        const ll1 = CT.canonicalToLeaflet(tf, seg.to_lat, seg.to_lng);
+        if (!ll0 || !ll1) continue;
+        const p0 = map.latLngToLayerPoint(ll0);
+        const p1 = map.latLngToLayerPoint(ll1);
+        if (!p0 || !p1 || !Number.isFinite(p0.x) || !Number.isFinite(p0.y) || !Number.isFinite(p1.x) || !Number.isFinite(p1.y)) continue;
+        const dx = p1.x - p0.x;
+        const dy = p1.y - p0.y;
+        const len = Math.hypot(dx, dy);
+        if (!Number.isFinite(len) || len < 3) continue;
+
+        const casing = document.createElementNS(SVG_NS, 'line');
+        casing.setAttribute('x1', p0.x.toFixed(1));
+        casing.setAttribute('y1', p0.y.toFixed(1));
+        casing.setAttribute('x2', p1.x.toFixed(1));
+        casing.setAttribute('y2', p1.y.toFixed(1));
+        casing.setAttribute('stroke', 'rgba(20, 24, 34, 0.72)');
+        casing.setAttribute('stroke-width', '4');
+        casing.setAttribute('stroke-linecap', 'round');
+        casing.setAttribute('stroke-dasharray', '5 4');
+        frag.appendChild(casing);
+
+        const line = document.createElementNS(SVG_NS, 'line');
+        line.setAttribute('x1', p0.x.toFixed(1));
+        line.setAttribute('y1', p0.y.toFixed(1));
+        line.setAttribute('x2', p1.x.toFixed(1));
+        line.setAttribute('y2', p1.y.toFixed(1));
+        line.setAttribute('stroke', '#FBBF24');
+        line.setAttribute('stroke-opacity', '0.88');
+        line.setAttribute('stroke-width', '2');
+        line.setAttribute('stroke-linecap', 'round');
+        line.setAttribute('stroke-dasharray', '5 4');
+        frag.appendChild(line);
+
+        const directed = seg.action !== 'PATH_BI_DIR' && seg.action !== 'RELATED';
+        if (directed && len >= 20) {
+          const ux = dx / len;
+          const uy = dy / len;
+          const px = -uy;
+          const py = ux;
+          const mx = (p0.x + p1.x) * 0.5;
+          const my = (p0.y + p1.y) * 0.5;
+          const pts = `${(mx - ux * 3.5 + px * 3.5).toFixed(1)},${(my - uy * 3.5 + py * 3.5).toFixed(1)} ${(mx + ux * 4.5).toFixed(1)},${(my + uy * 4.5).toFixed(1)} ${(mx - ux * 3.5 - px * 3.5).toFixed(1)},${(my - uy * 3.5 - py * 3.5).toFixed(1)}`;
+          const cheC = document.createElementNS(SVG_NS, 'polyline');
+          cheC.setAttribute('points', pts);
+          cheC.setAttribute('fill', 'none');
+          cheC.setAttribute('stroke', 'rgba(20, 24, 34, 0.72)');
+          cheC.setAttribute('stroke-width', '3.4');
+          cheC.setAttribute('stroke-linecap', 'round');
+          cheC.setAttribute('stroke-linejoin', 'round');
+          frag.appendChild(cheC);
+          const che = document.createElementNS(SVG_NS, 'polyline');
+          che.setAttribute('points', pts);
+          che.setAttribute('fill', 'none');
+          che.setAttribute('stroke', '#FBBF24');
+          che.setAttribute('stroke-width', '1.7');
+          che.setAttribute('stroke-linecap', 'round');
+          che.setAttribute('stroke-linejoin', 'round');
+          frag.appendChild(che);
+        }
+
+        const dot0Ring = document.createElementNS(SVG_NS, 'circle');
+        dot0Ring.setAttribute('cx', p0.x.toFixed(1));
+        dot0Ring.setAttribute('cy', p0.y.toFixed(1));
+        dot0Ring.setAttribute('r', '3.0');
+        dot0Ring.setAttribute('fill', 'rgba(20, 24, 34, 0.78)');
+        frag.appendChild(dot0Ring);
+
+        const dot0Core = document.createElementNS(SVG_NS, 'circle');
+        dot0Core.setAttribute('cx', p0.x.toFixed(1));
+        dot0Core.setAttribute('cy', p0.y.toFixed(1));
+        dot0Core.setAttribute('r', '1.9');
+        dot0Core.setAttribute('fill', '#FBBF24');
+        frag.appendChild(dot0Core);
+
+        const dotHalo = document.createElementNS(SVG_NS, 'circle');
+        dotHalo.setAttribute('cx', p1.x.toFixed(1));
+        dotHalo.setAttribute('cy', p1.y.toFixed(1));
+        dotHalo.setAttribute('r', '5.2');
+        dotHalo.setAttribute('fill', 'rgba(251, 191, 36, 0.36)');
+        frag.appendChild(dotHalo);
+
+        const dotRing = document.createElementNS(SVG_NS, 'circle');
+        dotRing.setAttribute('cx', p1.x.toFixed(1));
+        dotRing.setAttribute('cy', p1.y.toFixed(1));
+        dotRing.setAttribute('r', '3.6');
+        dotRing.setAttribute('fill', 'rgba(20, 24, 34, 0.78)');
+        frag.appendChild(dotRing);
+
+        const dotCore = document.createElementNS(SVG_NS, 'circle');
+        dotCore.setAttribute('cx', p1.x.toFixed(1));
+        dotCore.setAttribute('cy', p1.y.toFixed(1));
+        dotCore.setAttribute('r', '2.3');
+        dotCore.setAttribute('fill', '#FBBF24');
+        frag.appendChild(dotCore);
+      }
+      targetLinksSvgEl.replaceChildren(frag);
+    } catch (e) {}
+  }
+
+  function syncTargetLinksSvg(ctxOverride = null) {
+    try {
+      if (activeAdapter.id === 'kongying') {
+        clearTargetLinksSvg();
+        return;
+      }
+      if (!activeNavTarget || !Array.isArray(activeNavTarget.links) || activeNavTarget.links.length === 0) {
+        clearTargetLinksSvg();
+        return;
+      }
+      const ctx = (ctxOverride && activeAdapter.isAlive(ctxOverride)) ? ctxOverride : getLiveContext();
+      if (!ctx || !ctx.map || typeof ctx.map.latLngToLayerPoint !== 'function') return;
+      const curMapId = activeAdapter.getCurrentMapId(ctx);
+      if (Number(activeNavTarget.map_id) !== Number(curMapId)) {
+        clearTargetLinksSvg();
+        return;
+      }
+      const tf = CT.getTransform(activeAdapter.id, curMapId);
+      if (!tf) {
+        clearTargetLinksSvg();
+        return;
+      }
+      const map = ctx.map;
+      const pane = (typeof map.getPane === 'function' && (map.getPane('overlayPane') || map.getPane('mapPane')))
+        || (typeof map.getPanes === 'function' && map.getPanes() && (map.getPanes().overlayPane || map.getPanes().mapPane));
+      if (!pane) return;
+      if (!targetLinksSvgEl || targetLinksSvgEl.parentNode !== pane || targetLinksBoundMap !== map) {
+        clearTargetLinksSvg();
+        const svg = document.createElementNS(SVG_NS, 'svg');
+        svg.id = 'gh-target-links-svg';
+        svg.setAttribute('class', 'gh-target-links-svg');
+        svg.setAttribute('width', '1');
+        svg.setAttribute('height', '1');
+        pane.appendChild(svg);
+        targetLinksSvgEl = svg;
+        targetLinksBoundMap = map;
+        if (typeof map.on === 'function') {
+          map.on('move zoom viewreset zoomend', redrawTargetLinksSvg);
+        }
+      }
+      targetLinksBoundTf = tf;
+      redrawTargetLinksSvg();
+    } catch (e) {}
   }
 
   function ensureTargetPane(map) {
@@ -2854,6 +3283,7 @@
     }
     targetReticleDomEl = null;
     lastTargetReticleSpec = null;
+    clearTargetLinksSvg();
   }
 
   function resolvePinReticleMetrics(ctx, target, tf) {
@@ -2975,11 +3405,137 @@
   function setActiveNavTarget(targetOrNull) {
     activeNavTarget = normalizeNavTarget(targetOrNull);
     syncTargetReticleOverlay();
+    syncTargetLinksSvg();
   }
 
   // =========================================================================
   // 4. Nearby Pins Feed, LAN Snapshot & TSP Route Overlay
   // =========================================================================
+
+  let focusBarEl = null;
+  let activeFocusKeys = new Set();
+  let loadedFocusMapKey = '';
+  let lastFocusBarSig = '';
+
+  function ensureFocusKeysLoaded(mapId) {
+    const key = `gh_focus_keys_v1:${activeAdapter.id}:${Number(mapId) || 2}`;
+    if (loadedFocusMapKey === key) return key;
+    loadedFocusMapKey = key;
+    activeFocusKeys = new Set();
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item === 'string' && item.trim() && item.trim().length <= 64) {
+              activeFocusKeys.add(item.trim().toLowerCase());
+            }
+            if (activeFocusKeys.size >= 256) break;
+          }
+        }
+      }
+    } catch (e) {}
+    return key;
+  }
+
+  function persistFocusKeys(mapId) {
+    try {
+      sessionStorage.setItem(
+        `gh_focus_keys_v1:${activeAdapter.id}:${Number(mapId) || 2}`,
+        JSON.stringify(Array.from(activeFocusKeys))
+      );
+    } catch (e) {}
+  }
+
+  function pinMatchesFocusSet(pin, focusSet) {
+    if (!focusSet || focusSet.size === 0) return true;
+    const lid = Number(pin.label_id);
+    if (Number.isFinite(lid) && lid > 0 && focusSet.has(`id:${lid}`)) return true;
+    const cat = String(pin.category || '').trim().toLowerCase();
+    return Boolean(cat && (focusSet.has(cat) || focusSet.has(`cat:${cat}`)));
+  }
+
+  function renderFocusBar(ctx, mapId) {
+    try {
+      ensureFocusKeysLoaded(mapId);
+      const inRoute = Boolean(activeWebRoute && activeWebRoute.active);
+      const cats = (!inRoute && typeof activeAdapter.getActiveCategories === 'function')
+        ? activeAdapter.getActiveCategories(ctx)
+        : [];
+      if (!inRoute && cats.length > 0 && activeFocusKeys.size > 0) {
+        const valid = new Set(cats.map((c) => c.key));
+        let pruned = false;
+        for (const k of Array.from(activeFocusKeys)) {
+          if (!valid.has(k)) {
+            activeFocusKeys.delete(k);
+            pruned = true;
+          }
+        }
+        if (pruned) persistFocusKeys(mapId);
+      }
+      if (!focusBarEl || !focusBarEl.isConnected) {
+        focusBarEl = document.getElementById('gh-focus-bar');
+        if (!focusBarEl) {
+          focusBarEl = document.createElement('div');
+          focusBarEl.id = 'gh-focus-bar';
+          document.body.appendChild(focusBarEl);
+        }
+      }
+      if (inRoute || cats.length < 2) {
+        focusBarEl.classList.remove('is-visible');
+        lastFocusBarSig = '';
+        return;
+      }
+      const sig = `${activeAdapter.id}|${mapId}|${cats.map((c) => `${c.key}:${c.name}:${activeFocusKeys.has(c.key) ? 1 : 0}`).join(',')}|${tr('page.focus.label', null, 'Focus:')}`;
+      focusBarEl.classList.add('is-visible');
+      if (sig === lastFocusBarSig) return;
+      lastFocusBarSig = sig;
+      const tip = tr('page.focus.tooltip', null, 'Star categories to keep HUD focused; use Alt+V to mark others');
+      focusBarEl.setAttribute('title', tip);
+
+      const children = [];
+      const lbl = document.createElement('span');
+      lbl.className = 'gh-focus-lbl';
+      lbl.textContent = tr('page.focus.label', null, 'Focus:');
+      children.push(lbl);
+
+      for (const cat of cats) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gh-focus-chip' + (activeFocusKeys.has(cat.key) ? ' is-active' : '');
+        btn.setAttribute('title', tip);
+        const star = document.createElement('span');
+        star.textContent = activeFocusKeys.has(cat.key) ? '★' : '☆';
+        btn.appendChild(star);
+        if (cat.icon && cat.icon.startsWith('https://')) {
+          const img = document.createElement('img');
+          img.src = cat.icon;
+          img.alt = '';
+          img.loading = 'lazy';
+          btn.appendChild(img);
+        }
+        const txt = document.createElement('span');
+        txt.textContent = cat.name;
+        btn.appendChild(txt);
+        btn.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (activeFocusKeys.has(cat.key)) activeFocusKeys.delete(cat.key);
+          else if (activeFocusKeys.size < 256) activeFocusKeys.add(cat.key);
+          persistFocusKeys(mapId);
+          lastFocusBarSig = '';
+          const curCtx = getLiveContext();
+          if (curCtx) {
+            renderFocusBar(curCtx, mapId);
+            pushNearbyPins(curCtx, { force: true, userInitiated: true });
+          }
+        });
+        children.push(btn);
+      }
+      focusBarEl.replaceChildren(...children);
+    } catch (e) {}
+  }
 
   function pushNearbyPins(ctx, opts = {}) {
     if (!ctx || !activeAdapter.isAlive(ctx)) return false;
@@ -2992,6 +3548,7 @@
     const sig = activeAdapter.getFilterSignature(ctx);
     const filterChanged = Boolean(opts.filterChanged) || (lastFilterSig !== '' && sig !== lastFilterSig);
     lastFilterSig = sig;
+    renderFocusBar(ctx, mapId);
 
     let refLat = lastCanonicalPos && lastCanonicalPos.map_id === mapId ? lastCanonicalPos.lat : null;
     let refLng = lastCanonicalPos && lastCanonicalPos.map_id === mapId ? lastCanonicalPos.lng : null;
@@ -3013,21 +3570,57 @@
 
     const allVisible = activeAdapter.collectVisiblePins(ctx, tf);
     const radius = 260;
-    const r2 = radius * radius;
-    const nearby = [];
-    for (let i = 0; i < allVisible.length; i++) {
-      const p = allVisible[i];
-      if (p.marked) continue;
-      const dLat = p.lat - refLat;
-      const dLng = p.lng - refLng;
-      if (Math.abs(dLat) > radius || Math.abs(dLng) > radius) continue;
-      const d2 = dLat * dLat + dLng * dLng;
-      if (d2 <= r2) {
-        nearby.push({ ...p, distance: Math.sqrt(d2) });
+    const inRoute = Boolean(activeWebRoute && activeWebRoute.active);
+    const hasFocus = !inRoute && activeFocusKeys.size > 0;
+    let nearby = [];
+    let coverageRadius = radius;
+    if (hasFocus) {
+      // Anti-starvation split: 20 nearest focused pins (r=1500) + 20 nearest secondary pins (r=260).
+      const focused = [];
+      const secondary = [];
+      for (let i = 0; i < allVisible.length; i++) {
+        const p = allVisible[i];
+        if (p.marked) continue;
+        const dLat = p.lat - refLat;
+        const dLng = p.lng - refLng;
+        const isFoc = pinMatchesFocusSet(p, activeFocusKeys);
+        const maxR = isFoc ? 1500 : radius;
+        if (Math.abs(dLat) > maxR || Math.abs(dLng) > maxR) continue;
+        const d2 = dLat * dLat + dLng * dLng;
+        if (d2 > maxR * maxR) continue;
+        const entry = { ...p, distance: Math.sqrt(d2) };
+        if (isFoc) focused.push(entry);
+        else secondary.push(entry);
+      }
+      focused.sort((a, b) => a.distance - b.distance);
+      secondary.sort((a, b) => a.distance - b.distance);
+      if (focused.length > 20) focused.length = 20;
+      if (secondary.length > 20) secondary.length = 20;
+      if (secondary.length >= 20 && Number.isFinite(secondary[secondary.length - 1].distance)) {
+        coverageRadius = Math.min(radius, secondary[secondary.length - 1].distance);
+      }
+      nearby = focused.concat(secondary);
+    } else {
+      const r2 = radius * radius;
+      for (let i = 0; i < allVisible.length; i++) {
+        const p = allVisible[i];
+        if (p.marked) continue;
+        const dLat = p.lat - refLat;
+        const dLng = p.lng - refLng;
+        if (Math.abs(dLat) > radius || Math.abs(dLng) > radius) continue;
+        const d2 = dLat * dLat + dLng * dLng;
+        if (d2 <= r2) {
+          nearby.push({ ...p, distance: Math.sqrt(d2) });
+        }
+      }
+      nearby.sort((a, b) => a.distance - b.distance);
+      if (nearby.length > 40) {
+        nearby.length = 40;
+        if (Number.isFinite(nearby[nearby.length - 1].distance)) {
+          coverageRadius = Math.min(radius, nearby[nearby.length - 1].distance);
+        }
       }
     }
-    nearby.sort((a, b) => a.distance - b.distance);
-    if (nearby.length > 40) nearby.length = 40;
 
     const userInitiated = Boolean(opts.userInitiated);
     extRequest('/nearby_pins', {
@@ -3039,10 +3632,11 @@
         tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
         user_initiated: userInitiated,
         filter_changed: filterChanged,
+        focus_keys: inRoute ? [] : Array.from(activeFocusKeys),
         lat: refLat,
         lng: refLng,
         map_id: mapId,
-        coverage_radius: radius,
+        coverage_radius: Number(coverageRadius.toFixed(2)),
         pins: nearby
       }
     }).then((resp) => {
@@ -3108,6 +3702,8 @@
     const iconUrls = [];
     const iconIdxMap = new Map();
     const catMap = new Map();
+    const catIdxList = new Map();
+    const catOrder = [];
     const packed = [];
 
     for (const p of limited) {
@@ -3132,10 +3728,14 @@
       }
       const lid = Number.isFinite(p.label_id) ? p.label_id : 0;
       const catKey = lid !== 0 ? String(lid) : `0:${p.category || nm}`;
-      if (!catMap.has(catKey)) {
+      let ci = catIdxList.get(catKey);
+      if (ci === undefined) {
         const catObj = { id: lid, name: p.category || nm, count: 0 };
         if (cleanIconUrl) catObj.icon_url = cleanIconUrl;
+        ci = catOrder.length;
+        catOrder.push(catObj);
         catMap.set(catKey, catObj);
+        catIdxList.set(catKey, ci);
       } else if (cleanIconUrl && !catMap.get(catKey).icon_url) {
         catMap.get(catKey).icon_url = cleanIconUrl;
       }
@@ -3157,7 +3757,8 @@
         isUg,
         iconSign,
         zLevel,
-        ii
+        ii,
+        ci
       ]);
     }
     lastLanPinsFp = fp;
@@ -3175,7 +3776,7 @@
         map_id: mapId,
         names,
         icon_urls: iconUrls,
-        categories: Array.from(catMap.values()).sort((a, b) => b.count - a.count || a.id - b.id),
+        categories: catOrder,
         pins: packed
       }
     }).catch(() => {});
@@ -5123,11 +5724,7 @@
 
     const heading = Number.isFinite(Number(data.heading)) ? Number(data.heading) : null;
     const camHeading = Number.isFinite(Number(data.camera_heading)) ? Number(data.camera_heading) : null;
-    updatePlayerMarker(ctx, ll, heading, camHeading);
-    if (activeNavTarget) {
-      syncTargetReticleOverlay(ctx);
-    }
-
+    const bigJump = Boolean(lastCanonicalPos && lastCanonicalPos.map_id === targetMapId && Math.hypot(lat - lastCanonicalPos.lat, lng - lastCanonicalPos.lng) > 250);
     if (typeof data.is_underground === 'boolean' && typeof activeAdapter.syncUnderground === 'function') {
       const fwdPt = CT.forward(tf, lng, lat);
       activeAdapter.syncUnderground(ctx, data.is_underground, {
@@ -5137,6 +5734,9 @@
 
     if (isManualSync) {
       autoPanPinned = true;
+      smoothAnim.wantPan = false;
+      smoothAnim.panLat = ll[0];
+      smoothAnim.panLng = ll[1];
       ensureRecenterBtn();
       if (keepZoom) {
         ctx.map.panTo(ll, { animate: true, duration: 0.22 });
@@ -5145,21 +5745,34 @@
         ctx.map.setView(ll, targetZoom, { animate: true, duration: 0.25 });
       }
     } else if (autoPanPinned) {
-      const curC = typeof ctx.map.getCenter === 'function' ? ctx.map.getCenter() : null;
-      const alreadyAtPos = Boolean(curC && Math.abs(curC.lat - ll[0]) < 1e-5 && Math.abs(curC.lng - ll[1]) < 1e-5);
-      if (!alreadyAtPos) {
-        if (document.hidden) {
-          pendingVisiblePanLl = ll;
-          const nowPan = Date.now();
-          if (nowPan - lastHiddenPanTs >= 1000) {
-            lastHiddenPanTs = nowPan;
-            ctx.map.panTo(ll, { animate: false });
-          }
-        } else {
-          pendingVisiblePanLl = null;
-          ctx.map.panTo(ll, { animate: false });
+      if (document.hidden) {
+        // Background Tab Idle: skip tile pans/redraws while tab is hidden.
+        smoothAnim.wantPan = false;
+        cancelSmoothAnim();
+        pendingVisiblePanLl = ll;
+      } else if (bigJump) {
+        smoothAnim.wantPan = false;
+        smoothAnim.panLat = ll[0];
+        smoothAnim.panLng = ll[1];
+        pendingVisiblePanLl = null;
+        ctx.map.panTo(ll, { animate: false });
+      } else {
+        const curC = typeof ctx.map.getCenter === 'function' ? ctx.map.getCenter() : null;
+        pendingVisiblePanLl = null;
+        smoothAnim.ctx = ctx;
+        smoothAnim.wantPan = true;
+        if (smoothAnim.panLat === null || smoothAnim.panLng === null) {
+          smoothAnim.panLat = curC ? curC.lat : ll[0];
+          smoothAnim.panLng = curC ? curC.lng : ll[1];
         }
       }
+    } else {
+      smoothAnim.wantPan = false;
+    }
+
+    updatePlayerMarker(ctx, ll, heading, camHeading, { animate: !isManualSync && !bigJump });
+    if (activeNavTarget) {
+      syncTargetReticleOverlay(ctx);
     }
 
     pushNearbyPins(ctx, { force: isManualSync, userInitiated: isManualSync });
@@ -5643,7 +6256,7 @@
   }
 
   function onWindowMessage(e) {
-    if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-page') return;
+    if (e.source !== window || e.origin !== window.location.origin || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-page') return;
     if (e.data.kind === 'API_RESPONSE' && e.data.reqId) {
       const entry = pendingExtRequests.get(e.data.reqId);
       if (entry) {
@@ -5699,13 +6312,26 @@
     const nowVisible = !document.hidden;
     const focused = typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false;
     reportTabVisibility(nowVisible && focused, false);
-    if (nowVisible && pendingVisiblePanLl && autoPanPinned && !routeInspecting) {
+    if (!nowVisible) {
+      cancelSmoothAnim();
+      return;
+    }
+    const ctx = getLiveContext();
+    if (pendingVisiblePanLl && autoPanPinned && !routeInspecting) {
       const llSnap = pendingVisiblePanLl;
       pendingVisiblePanLl = null;
-      const ctx = getLiveContext();
+      smoothAnim.panLat = llSnap[0];
+      smoothAnim.panLng = llSnap[1];
       if (ctx && ctx.map && typeof ctx.map.panTo === 'function') {
         ctx.map.panTo(llSnap, { animate: false });
       }
+    }
+    if (ctx && lastHiddenHeadingState) {
+      const hs = lastHiddenHeadingState;
+      updatePlayerMarker(ctx, hs.ll, hs.heading, hs.cameraHeading, { animate: false });
+    }
+    if (ctx) {
+      syncTargetLinksSvg(ctx);
     }
   };
   const onFocus = () => {
@@ -5749,7 +6375,9 @@
       id === 'gh-mini-toast' ||
       id === 'gh-player-marker-dom' ||
       id === 'gh-target-reticle-dom' ||
-      id === 'gh-tsp-route-svg'
+      id === 'gh-target-links-svg' ||
+      id === 'gh-tsp-route-svg' ||
+      id === 'gh-focus-bar'
     ) {
       return true;
     }
@@ -5759,7 +6387,7 @@
       return true;
     }
     if (typeof el.closest === 'function' && el.closest(
-      '#gh-player-marker-dom, .gh-player-marker-wrap, .gh-player-leaflet-icon, #gh-target-reticle-dom, .gh-target-reticle-wrap, #gh-tsp-route-svg, .leaflet-tile, .leaflet-tile-pane'
+      '#gh-player-marker-dom, .gh-player-marker-wrap, .gh-player-leaflet-icon, #gh-target-reticle-dom, .gh-target-reticle-wrap, #gh-target-links-svg, #gh-tsp-route-svg, #gh-focus-bar, .leaflet-tile, .leaflet-tile-pane'
     )) {
       return true;
     }

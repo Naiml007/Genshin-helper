@@ -1109,8 +1109,14 @@ async function main() {
         is_underground: false
       });
       await waitUntil(
-        () => window.__ghPanToCalls.length > panToBefore && Boolean(document.querySelector('.gh-player-marker-wrap')),
-        { label: 'AppSample LIVE_POSITION panTo and player marker wrap' }
+        () => {
+          const w = document.querySelector('.gh-player-marker-wrap');
+          return window.__ghPanToCalls.length > panToBefore &&
+            Boolean(w) &&
+            parseFloat(w.style.getPropertyValue('--gh-dir')) === 180 &&
+            parseFloat(w.style.getPropertyValue('--gh-rot')) === 225;
+        },
+        { label: 'AppSample LIVE_POSITION panTo and rAF-settled player marker wrap' }
       );
       const panTo = window.__ghPanToCalls[window.__ghPanToCalls.length - 1] || null;
       const wrap = document.querySelector('.gh-player-marker-wrap');
@@ -1269,7 +1275,7 @@ async function main() {
       const CT = window.GHCoordTransform;
       const tf = CT.getTransform('appsample', 2);
 
-      // Part 1: verify canonical 11-element tuple columns + deduplicated icon_urls on existing /lan_pins snapshot
+      // Part 1: verify canonical 12-element tuple columns + deduplicated icon_urls/categories on existing /lan_pins snapshot
       const lanReqs0 = window.__ghRequests.filter((r) => r.path === '/lan_pins');
       const last0 = lanReqs0[lanReqs0.length - 1] && lanReqs0[lanReqs0.length - 1].body;
       const row301 = last0 && Array.isArray(last0.pins) ? last0.pins.find((r) => r[0] === 'appsample:301') : null;
@@ -1277,18 +1283,22 @@ async function main() {
       const iconUrls0 = last0 && Array.isArray(last0.icon_urls) ? last0.icon_urls : [];
       const schemaOk = Boolean(
         last0 &&
-        row301 && row301.length === 11 &&
+        row301 && row301.length === 12 &&
         row301[3] === 5 && row301[4] === null && row301[5] === 0 &&
         last0.names[row301[6]] === 'Anemoculus' &&
         row301[7] === 0 && row301[8] === 0 && row301[9] === 0 &&
         typeof row301[10] === 'number' && row301[10] >= 0 &&
         String(iconUrls0[row301[10]] || '').startsWith('https://') &&
-        row20413 && row20413.length === 11 &&
+        typeof row301[11] === 'number' && row301[11] >= 0 &&
+        Boolean(Array.isArray(last0.categories) && last0.categories[row301[11]]) &&
+        row20413 && row20413.length === 12 &&
         row20413[3] === 111 && row20413[4] === '10' && row20413[5] === 0 &&
         last0.names[row20413[6]] === 'Book' &&
         row20413[7] === 1 && row20413[8] === 1 && row20413[9] === 0 &&
         typeof row20413[10] === 'number' && row20413[10] >= 0 &&
-        String(iconUrls0[row20413[10]] || '').startsWith('https://')
+        String(iconUrls0[row20413[10]] || '').startsWith('https://') &&
+        typeof row20413[11] === 'number' && row20413[11] >= 0 &&
+        Boolean(Array.isArray(last0.categories) && last0.categories[row20413[11]])
       );
 
       // Part 2: reproduce shiinro's AppSample >2000 marker truncation (2200 Mondstadt o17 + 1900 marked Snezhnaya + 5 tail uncollected Snezhnaya)
@@ -2768,8 +2778,11 @@ async function main() {
         camera_heading: 150
       });
       await waitUntil(
-        () => window.__ghPanToCalls.length > panToBefore,
-        { label: 'Kongying LIVE_POSITION panTo' }
+        () => window.__ghPanToCalls.length > panToBefore &&
+          Boolean(wrap) &&
+          parseFloat(wrap.style.getPropertyValue('--gh-dir')) === 120 &&
+          parseFloat(wrap.style.getPropertyValue('--gh-rot')) === 150,
+        { label: 'Kongying LIVE_POSITION panTo and rAF-settled heading' }
       );
       const panTo = window.__ghPanToCalls[window.__ghPanToCalls.length - 1] || null;
       const cssDirLive = wrap ? wrap.style.getPropertyValue('--gh-dir').trim() : null;
@@ -2826,7 +2839,7 @@ async function main() {
         rows.length === 6 &&
         rows.every((r) =>
           Array.isArray(r) &&
-          r.length === 11 &&
+          r.length === 12 &&
           typeof r[0] === 'string' && r[0].startsWith('kongying:') &&
           typeof r[1] === 'number' && typeof r[2] === 'number' &&
           typeof r[3] === 'number' &&
@@ -2836,6 +2849,8 @@ async function main() {
           (r[7] === 0 || r[7] === 1) &&
           typeof r[8] === 'number' && typeof r[9] === 'number' &&
           typeof r[10] === 'number' &&
+          typeof r[11] === 'number' && r[11] >= 0 &&
+          Boolean(Array.isArray(last.categories) && last.categories[r[11]]) &&
           Array.isArray(last.icon_urls)
         ) &&
         row1288 && row1288[4] === null && row1288[7] === 0 && row1288[8] === 0

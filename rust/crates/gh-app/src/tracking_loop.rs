@@ -120,6 +120,7 @@ struct HudSig {
     route_stop_kind: String,
     remaining_count: usize,
     show_spot_card: bool,
+    has_links: bool,
     rect: (i32, i32, i32, i32),
     position: String,
     lang: String,
@@ -164,6 +165,7 @@ impl HudSig {
             && self.route_stop_kind == guidance.route_stop_kind
             && self.remaining_count == guidance.remaining_count
             && self.show_spot_card == guidance.show_spot_card
+            && self.has_links == guidance.has_links
             && self.rect == (game_rect.x, game_rect.y, game_rect.width, game_rect.height)
             && self.position == position
             && self.lang == cur_lang
@@ -1907,6 +1909,13 @@ fn apply_tick_output_inner(
                             }
 
                             let (sync_label, guide_label, _, _) = state.cached_nav_hud_labels();
+                            guidance.has_links = cfg_snap.show_marker_links
+                                && guidance.target.as_ref().is_some_and(|t| {
+                                    !state
+                                        .marker_links
+                                        .query_for_target(t.map_id, t.lat, t.lng)
+                                        .is_empty()
+                                });
                             update_nav_hud_if_changed(
                                 state,
                                 &mut rt.nav_hud_visible,
@@ -2065,6 +2074,7 @@ fn update_nav_hud_if_changed(
         route_stop_kind: guidance.route_stop_kind.clone(),
         remaining_count: guidance.remaining_count,
         show_spot_card: guidance.show_spot_card,
+        has_links: guidance.has_links,
         rect: (game_rect.x, game_rect.y, game_rect.width, game_rect.height),
         position: position.to_owned(),
         lang: cur_lang.clone(),
@@ -2251,6 +2261,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let mut last_res: Option<(i32, i32)> = None;
     let mut uipi_checked_hwnd: Option<isize> = None;
     let mut last_full_step_mono: Option<Instant> = None;
+    let mut step_pacer = AdaptiveStepPacer::default();
     let mut cached_win_info: Option<(isize, i32, i32, i32, i32)> = None;
     let mut cached_win_mono: Option<Instant> = None;
     let mut in_standby = false;
@@ -2489,6 +2500,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
             );
+            step_pacer.reset();
             if sleep_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await {
                 break;
             }
@@ -2582,6 +2594,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
             );
+            step_pacer.reset();
             if sleep_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await {
                 break;
             }
@@ -2635,6 +2648,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
             );
+            step_pacer.reset();
             let mut hud_hwnds: Vec<isize> = state.nav_hud.hwnd().into_iter().collect();
             hud_hwnds.extend(state.mmap_overlay.hwnds());
             if state.is_radar_active()
@@ -2698,6 +2712,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             // Keep overlays strictly excluded from capture during clean session recording.
             state.mmap_overlay.set_capture_visible(false);
         }
+        let full_step_budget_s = step_pacer.target_full_step_s(recorder_active || want_session_frame);
         let heading_fast_ok = should_run_heading_fast(
             in_closed_state,
             minimap_active,
@@ -2705,6 +2720,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             last_full_step_mono,
             tick_start,
             recorder_active || want_session_frame,
+            full_step_budget_s,
         );
         let do_auto_sync = want_mmap_probe;
         let guide_map = if !in_closed_state && route_needs_mmap {
@@ -2816,12 +2832,16 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
 
         match tick_out.mode {
             TickMode::Minimap => {
+                let work_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
                 last_full_step_mono = Some(Instant::now());
+                if !recorder_active && !want_session_frame {
+                    step_pacer.record_full_step_ms(work_ms);
+                }
                 if rate_win_start.is_none() {
                     rate_win_start = Some(tick_start);
                 }
                 rate_minimap_full += 1;
-                rate_work_ms.push(tick_start.elapsed().as_secs_f64() * 1000.0);
+                rate_work_ms.push(work_ms);
             }
             TickMode::MinimapFast => {
                 if rate_win_start.is_none() {
@@ -2831,6 +2851,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 rate_work_ms.push(tick_start.elapsed().as_secs_f64() * 1000.0);
             }
             _ => {
+                step_pacer.reset();
                 reset_rate_window(
                     &mut rate_win_start,
                     &mut rate_minimap_full,
@@ -2853,10 +2874,11 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                         as usize;
                     let p90 = rate_work_ms[p90_idx];
                     tracing::info!(
-                        "[Loop] minimap {:.1} Hz (heading fast {:.0}%, full {:.1} Hz), tick work med {med:.1} ms / p90 {p90:.1} ms",
+                        "[Loop] minimap {:.1} Hz (heading fast {:.0}%, full {:.1} Hz), tick work med {med:.1} ms / p90 {p90:.1} ms, step_budget={:.0}ms",
                         n_ticks as f64 / elapsed_s,
                         (rate_minimap_fast as f64 / n_ticks as f64) * 100.0,
                         rate_minimap_full as f64 / elapsed_s,
+                        step_pacer.target_full_step_s(false) * 1000.0,
                     );
                 }
                 reset_rate_window(
@@ -3044,6 +3066,130 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     state.hide_radar();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacingTier {
+    Fast,
+    Normal,
+    Eco1,
+    Eco2,
+}
+
+impl PacingTier {
+    fn interval_s(self) -> f64 {
+        match self {
+            Self::Fast => 0.035,
+            Self::Normal => MINIMAP_FULL_STEP_S,
+            Self::Eco1 => 0.067,
+            Self::Eco2 => 0.100,
+        }
+    }
+}
+
+/// Self-adapting full-step CV interval pacer with EWMA smoothing and hysteresis.
+/// Scales up to ~28.6 Hz on fast CPUs and eases down to 15/10 Hz under load with zero UI knobs.
+#[derive(Debug, Clone)]
+struct AdaptiveStepPacer {
+    ewma_work_ms: Option<f64>,
+    tier: PacingTier,
+    pending_tier: Option<PacingTier>,
+    pending_streak: u8,
+}
+
+impl Default for AdaptiveStepPacer {
+    fn default() -> Self {
+        Self {
+            ewma_work_ms: None,
+            tier: PacingTier::Normal,
+            pending_tier: None,
+            pending_streak: 0,
+        }
+    }
+}
+
+impl AdaptiveStepPacer {
+    const EWMA_ALPHA: f64 = 0.2;
+    const HYSTERESIS_STEPS: u8 = 4;
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn target_full_step_s(&self, deterministic_recording: bool) -> f64 {
+        if deterministic_recording {
+            MINIMAP_FULL_STEP_S
+        } else {
+            self.tier.interval_s()
+        }
+    }
+
+    fn desired_tier(current: PacingTier, ewma: f64) -> PacingTier {
+        match current {
+            PacingTier::Fast => {
+                if ewma >= 22.0 {
+                    PacingTier::Eco1
+                } else if ewma >= 12.0 {
+                    PacingTier::Normal
+                } else {
+                    PacingTier::Fast
+                }
+            }
+            PacingTier::Normal => {
+                if ewma <= 8.0 {
+                    PacingTier::Fast
+                } else if ewma >= 22.0 {
+                    PacingTier::Eco1
+                } else {
+                    PacingTier::Normal
+                }
+            }
+            PacingTier::Eco1 => {
+                if ewma >= 35.0 {
+                    PacingTier::Eco2
+                } else if ewma <= 16.0 {
+                    PacingTier::Normal
+                } else {
+                    PacingTier::Eco1
+                }
+            }
+            PacingTier::Eco2 => {
+                if ewma <= 26.0 {
+                    PacingTier::Eco1
+                } else {
+                    PacingTier::Eco2
+                }
+            }
+        }
+    }
+
+    fn record_full_step_ms(&mut self, work_ms: f64) {
+        if !work_ms.is_finite() || work_ms < 0.0 {
+            return;
+        }
+        let ewma = match self.ewma_work_ms {
+            Some(prev) => prev * (1.0 - Self::EWMA_ALPHA) + work_ms * Self::EWMA_ALPHA,
+            None => work_ms,
+        };
+        self.ewma_work_ms = Some(ewma);
+        let desired = Self::desired_tier(self.tier, ewma);
+        if desired == self.tier {
+            self.pending_tier = None;
+            self.pending_streak = 0;
+            return;
+        }
+        if self.pending_tier == Some(desired) {
+            self.pending_streak = self.pending_streak.saturating_add(1);
+        } else {
+            self.pending_tier = Some(desired);
+            self.pending_streak = 1;
+        }
+        if self.pending_streak >= Self::HYSTERESIS_STEPS {
+            self.tier = desired;
+            self.pending_tier = None;
+            self.pending_streak = 0;
+        }
+    }
+}
+
 fn should_run_heading_fast(
     in_closed_state: bool,
     minimap_active: bool,
@@ -3051,12 +3197,13 @@ fn should_run_heading_fast(
     last_full_step_mono: Option<Instant>,
     tick_start: Instant,
     recorder_active: bool,
+    full_step_s: f64,
 ) -> bool {
     in_closed_state
         && minimap_active
         && last_pose_tracking
         && last_full_step_mono.is_some_and(|t0| {
-            tick_start.saturating_duration_since(t0).as_secs_f64() < MINIMAP_FULL_STEP_S
+            tick_start.saturating_duration_since(t0).as_secs_f64() < full_step_s
         })
         && !recorder_active
 }
@@ -3064,6 +3211,52 @@ fn should_run_heading_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_step_pacer_transitions_with_hysteresis_and_pins_recording() {
+        let mut p = AdaptiveStepPacer::default();
+        assert_eq!(p.target_full_step_s(false), MINIMAP_FULL_STEP_S);
+
+        // Single fast or slow spike must not switch tier.
+        p.record_full_step_ms(2.0);
+        assert_eq!(p.tier, PacingTier::Normal);
+        p.record_full_step_ms(60.0);
+        assert_eq!(p.tier, PacingTier::Normal);
+
+        // Sustained fast work drops to Fast (35ms).
+        for _ in 0..20 {
+            p.record_full_step_ms(4.0);
+        }
+        assert_eq!(p.tier, PacingTier::Fast);
+        assert!((p.target_full_step_s(false) - 0.035).abs() < 1e-9);
+        // Deterministic recording always pins to 0.05s.
+        assert_eq!(p.target_full_step_s(true), MINIMAP_FULL_STEP_S);
+
+        // Hysteresis keeps Fast at 10ms (between 8ms and 12ms).
+        for _ in 0..20 {
+            p.record_full_step_ms(10.0);
+        }
+        assert_eq!(p.tier, PacingTier::Fast);
+
+        // Sustained heavy load transitions up to Eco1 (67ms) then Eco2 (100ms).
+        for _ in 0..25 {
+            p.record_full_step_ms(28.0);
+        }
+        assert_eq!(p.tier, PacingTier::Eco1);
+        for _ in 0..30 {
+            p.record_full_step_ms(45.0);
+        }
+        assert_eq!(p.tier, PacingTier::Eco2);
+        assert!((p.target_full_step_s(false) - 0.100).abs() < 1e-9);
+
+        // Recovery below 26ms steps back to Eco1, and reset restores Normal.
+        for _ in 0..30 {
+            p.record_full_step_ms(20.0);
+        }
+        assert_eq!(p.tier, PacingTier::Eco1);
+        p.reset();
+        assert_eq!(p.tier, PacingTier::Normal);
+    }
 
     #[test]
     fn heading_fast_schedule_uses_completion_time_not_tick_start() {
@@ -3080,6 +3273,7 @@ mod tests {
             Some(full_start),
             next_tick,
             false,
+            MINIMAP_FULL_STEP_S,
         ));
 
         // Stamping completion time runs fast heading ticks inside the budget,
@@ -3091,6 +3285,7 @@ mod tests {
             Some(completed_at),
             next_tick,
             false,
+            MINIMAP_FULL_STEP_S,
         ));
         assert!(!should_run_heading_fast(
             true,
@@ -3099,6 +3294,7 @@ mod tests {
             Some(completed_at),
             completed_at + Duration::from_millis(55),
             false,
+            MINIMAP_FULL_STEP_S,
         ));
     }
 

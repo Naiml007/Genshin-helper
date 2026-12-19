@@ -561,6 +561,8 @@ const harnessSrc = [
   'let lastMinimapAreaSwitchTs = 0;',
   'let lastMinimapLayerSig = null;',
   'let lastMinimapLayerSyncTs = 0;',
+  'const smoothAnim = { rafId: null, lastTs: 0, activeCtx: null, curLat: null, curLng: null, tgtLat: null, tgtLng: null, curDir: null, tgtDir: null, curRot: null, tgtRot: null, hasCam: false, wantPan: false, panZoom: null, panLat: null, panLng: null };',
+  'function _cancelSmoothAnim() { smoothAnim.rafId = null; smoothAnim.lastTs = 0; }',
   extractFn('clearMinimapAuxTimers'),
   extractFn('scheduleMinimapAuxTimer'),
   extractFn('ensureAreaSwitch'),
@@ -682,6 +684,13 @@ harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natl
 harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2512, lng: -4000, is_underground: false });
 assert.strictEqual(layeredCalls.length, 1, 'Cave->Surface exit should fire once while async quit settles');
 assert.strictEqual(layeredCalls[0].is_underground, false);
+
+// 3b. Background Tab Idle: when document.hidden is true, minimap updates do NOT pan/setView tiles
+const setViewCountBeforeHidden = setViewCalls.length;
+mockDoc.hidden = true;
+harness.handleContinuousMinimapUpdate({ map_id: 2, area_id: 11, area_name: 'Natlan', lat: 2530, lng: -4010, is_underground: false });
+assert.strictEqual(setViewCalls.length, setViewCountBeforeHidden, 'Hidden tab must skip setView tile redraws');
+mockDoc.hidden = false;
 
 // 4. Route hook v3 (URL objects, routesById cache) + page_main.js live Vue/cache route switching & retry
 const routeHookSrc = fs.readFileSync(path.join(root, 'extension', 'route_hook.js'), 'utf8');

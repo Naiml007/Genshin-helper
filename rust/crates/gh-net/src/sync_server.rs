@@ -225,12 +225,59 @@ impl PollState {
 
         best_payload.cloned()
     }
+
+    fn drain_events_since(&self, since_seq: u64, max_events: usize) -> Option<(u64, Vec<Bytes>)> {
+        if max_events == 0 {
+            return None;
+        }
+        let mut items: Vec<(u64, &Bytes)> = Vec::new();
+        let idx = self.event_log.partition_point(|(seq, _)| *seq <= since_seq);
+        for (seq, payload) in self.event_log.iter().skip(idx) {
+            items.push((*seq, payload));
+        }
+        for (seq, payload) in self.ephemeral_events.values() {
+            if *seq > since_seq {
+                items.push((*seq, payload));
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        items.sort_by_key(|(seq, _)| *seq);
+        items.truncate(max_events);
+        let max_seq = items.last().map_or(since_seq, |(seq, _)| *seq);
+        let payloads = items.into_iter().map(|(_, p)| p.clone()).collect();
+        Some((max_seq, payloads))
+    }
+}
+
+const MAX_POLL_BATCH_EVENTS: usize = 32;
+
+fn encode_batch_events_bytes(max_seq: u64, events: &[Bytes]) -> Bytes {
+    if events.len() == 1 {
+        return events[0].clone();
+    }
+    let extra: usize = events.iter().map(|b| b.len() + 1).sum();
+    let mut out = Vec::with_capacity(48 + extra);
+    out.extend_from_slice(br#"{"type":"BATCH","_seq":"#);
+    out.extend_from_slice(max_seq.to_string().as_bytes());
+    out.extend_from_slice(br#","events":["#);
+    for (i, ev) in events.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(ev);
+    }
+    out.extend_from_slice(b"]}");
+    Bytes::from(out)
 }
 
 #[derive(Deserialize)]
 struct PollQuery {
     #[serde(default)]
     since: Option<String>,
+    #[serde(default)]
+    batch: Option<String>,
 }
 
 fn heartbeat_bytes(seq: u64) -> Bytes {
@@ -4892,7 +4939,9 @@ async fn handle_nearby_pins(
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let norm_pins: Vec<NavPin> = raw_pins
+        const MAX_NEARBY_PINS: usize = 10_000;
+        let bounded_pins = &raw_pins[..raw_pins.len().min(MAX_NEARBY_PINS)];
+        let norm_pins: Vec<NavPin> = bounded_pins
             .iter()
             .filter_map(|item| normalize_raw_nav_pin(item, map_id, None))
             .collect();
@@ -4913,9 +4962,22 @@ async fn handle_nearby_pins(
                 _ => None,
             }
         };
+        let focus_keys_opt: Option<Vec<String>> = req
+            .get("focus_keys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(gh_core::nav_controller::MAX_FOCUS_KEYS)
+                    .filter_map(Value::as_str)
+                    .filter_map(gh_core::nav_controller::normalize_focus_key)
+                    .collect()
+            });
         let n = norm_pins.len();
         {
             let mut nav = inner.nav_state.lock().expect("nav_state lock poisoned");
+            if let Some(fkeys) = focus_keys_opt {
+                nav.controller.set_focus_keys(fkeys);
+            }
             nav.controller.set_pins(norm_pins, filter_changed, coverage);
         }
         push_standalone_lan_snapshot(&inner, false);
@@ -6389,6 +6451,10 @@ async fn handle_poll(
         .since
         .as_deref()
         .and_then(|s| s.trim().parse::<i64>().ok());
+    let want_batch = query
+        .batch
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true"));
 
     if let Some(since) = since_seq
         && since < 0
@@ -6427,7 +6493,13 @@ async fn handle_poll(
             if st.shutdown_requested {
                 PollStep::Respond(Bytes::from_static(br#"{"type":"SHUTDOWN"}"#))
             } else if let Some(since) = since_seq {
-                if let Some(ev) = st.next_event_since(since as u64) {
+                let next = if want_batch {
+                    st.drain_events_since(since as u64, MAX_POLL_BATCH_EVENTS)
+                        .map(|(max_seq, events)| encode_batch_events_bytes(max_seq, &events))
+                } else {
+                    st.next_event_since(since as u64)
+                };
+                if let Some(ev) = next {
                     PollStep::Respond(ev)
                 } else if st.active_waiters >= MAX_POLL_WAITERS {
                     PollStep::TooManyWaiters
@@ -7436,6 +7508,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ev_leg["type"], "AUTO_SYNC_UPDATED");
+
+        // Batch poll: single event unwraps cleanly; multiple durable + ephemeral events sort by _seq
+        let batch_base = srv.latest_seq();
+        let single_seq = srv.broadcast(json!({"type": "AUTO_SYNC_UPDATED", "step": 1}), false, false);
+        let single_res: Value = cli
+            .get(format!("{base}/poll?since={batch_base}&batch=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(single_res["type"], "AUTO_SYNC_UPDATED");
+        assert_eq!(single_res["_seq"], single_seq);
+
+        let d1 = srv.broadcast(json!({"type": "AUTO_SYNC_UPDATED", "step": 2}), false, false);
+        let e1 = srv.broadcast_ephemeral(json!({"type": "MINIMAP_POSITION", "idx": 777}));
+        let d2 = srv.broadcast(json!({"type": "AUTO_SYNC_UPDATED", "step": 3}), false, false);
+        let batch_res: Value = cli
+            .get(format!("{base}/poll?since={single_seq}&batch=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(batch_res["type"], "BATCH");
+        assert_eq!(batch_res["_seq"], d2);
+        let evs = batch_res["events"].as_array().expect("BATCH events array");
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[0]["_seq"], d1);
+        assert_eq!(evs[1]["_seq"], e1);
+        assert_eq!(evs[1]["type"], "MINIMAP_POSITION");
+        assert_eq!(evs[2]["_seq"], d2);
+        let after_batch: Value = cli
+            .get(format!("{base}/poll?since={d2}&batch=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_batch["type"], "HEARTBEAT");
 
         // feedback_handled=true pre-seeds _feedback_seen dedup
         let bseq = srv.broadcast(json!({"type": "NAV_MARK_PIN", "pin_id": "101"}), true, false);

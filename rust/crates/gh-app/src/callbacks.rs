@@ -931,6 +931,17 @@ impl ServerCallbacks for AppServerCallbacks {
         }
         let coverage = if filter_changed { None } else { raw_coverage };
 
+        let focus_keys_opt: Option<Vec<String>> = req
+            .and_then(|o| o.get("focus_keys"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(gh_core::nav_controller::MAX_FOCUS_KEYS)
+                    .filter_map(Value::as_str)
+                    .filter_map(gh_core::nav_controller::normalize_focus_key)
+                    .collect()
+            });
+
         let count = norm_pins.len();
         let (any_unmarked, cur_for_fallback) = {
             let mut nav = self
@@ -939,6 +950,9 @@ impl ServerCallbacks for AppServerCallbacks {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let before = nav.collected_ids.len();
+            if let Some(fkeys) = focus_keys_opt {
+                nav.set_focus_keys(fkeys);
+            }
             nav.set_pins(norm_pins, filter_changed, coverage);
             let cur_fb = if any_new_community {
                 nav.current_target()

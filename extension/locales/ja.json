@@ -857,5 +857,7 @@
   "paimon.bar.ready_to_save": "読取完了！UIDを確認して下の緑の Save ボタンを押してください。",
   "paimon.bar.saved_state": "読取完了＆Paimon.moe へ自動保存しました！",
   "paimon.bar.no_new_data": "確認完了 — 前回保存以降の新規祈願データはありません。",
-  "paimon.bar.page_error": "Paimon.moe でエラーが発生しました"
+  "paimon.bar.page_error": "Paimon.moe でエラーが発生しました",
+  "page.focus.label": "優先:",
+  "page.focus.tooltip": "星を付けた種類のみHUD案内（他の表示ピンはAlt+Vで寄り道標記）"
 }
