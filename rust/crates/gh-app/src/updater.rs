@@ -15,6 +15,7 @@
 //!   immediately before invoking `ShellExecuteW` (TOCTOU defense).
 
 use crate::state::AppState;
+use gh_core::assets::{EnsureDataOptions, REQUIRED_ASSETS, ensure_data_ready, verify_data_dir};
 use gh_core::atomic_io::{
     create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
     open_file_no_follow_locked_read, open_file_no_follow_read, write_json_atomic,
@@ -23,6 +24,7 @@ use gh_core::config::VALID_APP_UPDATE_MODES;
 use gh_core::i18n::{get_language, t};
 use gh_core::paths::RuntimeMode;
 use gh_core::sha256::sha256_reader;
+use gh_core::traits::MapVersionCheckResult;
 use gh_core::{APP_VERSION, CoreError, CoreResult};
 use gh_hud::toast::ToastKind;
 use gh_net::hoyolab_sync::{
@@ -514,6 +516,16 @@ impl AppUpdater {
                 g.map_data.restart_recommended = true;
             }
         }
+    }
+
+    pub fn try_begin_map_data_sync(&self, phase: &str) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(g.map_data.phase.as_str(), "checking" | "updating") {
+            return false;
+        }
+        g.map_data.phase = phase.to_owned();
+        g.map_data.last_error = None;
+        true
     }
 
     pub fn record_map_data_phase(&self, phase: &str, err: Option<String>) {
@@ -1904,17 +1916,7 @@ impl AppState {
 
     /// Triggers a manual HoYoLAB map dataset check + atomic download in background.
     pub fn start_manual_map_data_sync(self: &Arc<Self>) -> Value {
-        let already_busy = {
-            let mut g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(g.map_data.phase.as_str(), "checking" | "updating") {
-                true
-            } else {
-                g.map_data.phase = "checking".to_owned();
-                g.map_data.last_error = None;
-                false
-            }
-        };
-        if already_busy {
+        if !self.updater.try_begin_map_data_sync("checking") {
             let mode = self.current_app_update_mode();
             return self.updater.snapshot_json(&mode);
         }
@@ -1933,18 +1935,68 @@ impl AppState {
                 sync_cfg.auto_check_on_startup = true;
                 sync_cfg.auto_update_mode = "auto_download".to_owned();
 
+                let cache_ready = verify_data_dir(
+                    &st.paths.data_dir,
+                    &REQUIRED_ASSETS,
+                    true,
+                    "cache",
+                )
+                .ready;
+                if !cache_ready {
+                    let runner = HoyolabSyncClient::new();
+                    let ensure_opts = EnsureDataOptions {
+                        cache_dir: Some(&st.paths.data_dir),
+                        fallback_bundle_dir: st.paths.dev_data_dir.as_deref(),
+                        required_assets: &REQUIRED_ASSETS,
+                        auto_sync: true,
+                        sync_cfg: &sync_cfg,
+                    };
+                    match ensure_data_ready(&ensure_opts, Some(&runner)) {
+                        Ok(hydrated_dir) => {
+                            if let Err(err) = st.reload_tracking_stack_from_dir(hydrated_dir, false) {
+                                tracing::warn!("[MapDataSync] Reload after repair failed: {err}");
+                                st.updater
+                                    .record_map_data_phase("error", Some(err.to_string()));
+                                st.broadcast_app_update_state();
+                                return;
+                            }
+                            let outcome = StartupUpdateOutcome::Updated(MapVersionCheckResult {
+                                updated_maps: BTreeMap::new(),
+                                new_map_ids: st.maps_db().maps.keys().copied().collect(),
+                                teyvat_changed: true,
+                            });
+                            st.handle_map_data_update_outcome(&outcome, true);
+                        }
+                        Err(e) => {
+                            tracing::warn!("[MapDataSync] Manual repair sync failed: {e}");
+                            st.updater
+                                .record_map_data_phase("error", Some(e.to_string()));
+                            st.broadcast_app_update_state();
+                        }
+                    }
+                    return;
+                }
+
                 let mut local_vers: BTreeMap<i32, String> = BTreeMap::new();
-                for (&mid, meta) in &st.maps_db.maps {
+                let maps_db = st.maps_db();
+                for (&mid, meta) in &maps_db.maps {
                     if let Some(ref d2) = meta.detail_v2
                         && !d2.map_version.trim().is_empty()
                     {
                         local_vers.insert(mid, d2.map_version.clone());
                     }
                 }
+                drop(maps_db);
 
                 let runner = HoyolabSyncClient::new();
                 match check_and_apply_startup_update(&runner, &st.paths, &sync_cfg, &local_vers) {
                     Ok(outcome) => {
+                        if matches!(outcome, StartupUpdateOutcome::Updated(_))
+                            && let Err(err) =
+                                st.reload_tracking_stack_from_dir(st.paths.data_dir.clone(), false)
+                        {
+                            tracing::warn!("[MapDataSync] Reload after update failed: {err}");
+                        }
                         st.handle_map_data_update_outcome(&outcome, true);
                     }
                     Err(e) => {

@@ -1440,7 +1440,7 @@ fn write_bundle_zip(bundle_dir: &Path, zip_path: &Path, folder_name: &str) -> Co
 pub struct DiagnosticManager {
     paths: AppPaths,
     capturer: Arc<dyn FrameCapturer>,
-    locator: Option<Arc<MapLocator>>,
+    locator: RwLock<Option<Arc<MapLocator>>>,
     config: Arc<RwLock<AppConfig>>,
     read_browser_state: BrowserStateReader,
     read_nav_state: NavStateReader,
@@ -1465,7 +1465,7 @@ impl DiagnosticManager {
         Self {
             paths,
             capturer,
-            locator,
+            locator: RwLock::new(locator),
             config,
             read_browser_state,
             read_nav_state,
@@ -1496,6 +1496,10 @@ impl DiagnosticManager {
     pub fn with_env_health_reader(mut self, reader: EnvHealthReader) -> Self {
         self.read_env_health = Some(reader);
         self
+    }
+
+    pub fn set_locator(&self, locator: Option<Arc<MapLocator>>) {
+        *self.locator.write().unwrap_or_else(|e| e.into_inner()) = locator;
     }
 
     pub fn diagnostics_root(&self) -> &Path {
@@ -1940,7 +1944,8 @@ impl DiagnosticManager {
 
         // Step 3: Run CV localization on UNREDACTED game_frame
         let cv_telemetry: Value = if let Some(gf) = game_frame {
-            if let Some(loc) = &self.locator {
+            let loc_opt = self.locator.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(loc) = loc_opt {
                 let res = loc.locate_player_frame(gf.as_view(), true, None);
                 gh_cv::locator::release_thread_scratch();
                 res.map(|r| r.to_json_value())

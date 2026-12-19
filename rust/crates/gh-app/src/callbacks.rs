@@ -1359,7 +1359,10 @@ impl ServerCallbacks for AppServerCallbacks {
                 let raw_wps: Vec<TspWaypointInput> = serde_json::from_value(v.clone())?;
                 normalize_waypoints(&raw_wps)
             }
-            _ => waypoints_from_multimap(&self.state.maps_db, map_id, true),
+            _ => {
+                let maps_db = self.state.maps_db();
+                waypoints_from_multimap(&maps_db, map_id, true)
+            }
         };
 
         let plan = plan_route(
@@ -1552,9 +1555,8 @@ impl ServerCallbacks for AppServerCallbacks {
             .as_object()
             .and_then(|o| json_i64(o.get("map_id")))
             .unwrap_or(2) as i32;
-        let canonical_anchors: Vec<CanonicalAnchor> = self
-            .state
-            .maps_db
+        let maps_db = self.state.maps_db();
+        let canonical_anchors: Vec<CanonicalAnchor> = maps_db
             .maps
             .get(&map_id)
             .map(|m| {
@@ -2004,7 +2006,7 @@ mod tests {
                 paimon_cache_path: tmp_root.join("paimon.npz"),
                 data_dir: tmp_root.join("data"),
                 data_source: "dev".to_owned(),
-                maps_db: Arc::clone(&state.maps_db),
+                maps_db: state.maps_db(),
                 max_queue: 16,
             },
             None,
@@ -2098,7 +2100,7 @@ mod tests {
                 paimon_cache_path: tmp_root.join("paimon.npz"),
                 data_dir: tmp_root.join("data"),
                 data_source: "dev".to_owned(),
-                maps_db: Arc::clone(&state.maps_db),
+                maps_db: state.maps_db(),
                 max_queue: 16,
             },
             None,
@@ -2168,7 +2170,7 @@ mod tests {
                 paimon_cache_path: tmp_root.join("paimon.npz"),
                 data_dir: tmp_root.join("data"),
                 data_source: "dev".to_owned(),
-                maps_db: Arc::clone(&state.maps_db),
+                maps_db: state.maps_db(),
                 max_queue: 16,
             },
             None,
@@ -3873,7 +3875,7 @@ https://gs.hoyoverse.com/gacha?auth_appid=webview_gacha&authkey=TESTKEY333333333
                 paimon_cache_path: tmp_root.join("paimon.npz"),
                 data_dir: tmp_root.join("data"),
                 data_source: "dev".to_owned(),
-                maps_db: Arc::clone(&state.maps_db),
+                maps_db: state.maps_db(),
                 max_queue: 16,
             },
             None,

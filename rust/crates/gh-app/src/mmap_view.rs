@@ -20,7 +20,7 @@ use gh_cv::zoom_slider::{ZoomSliderDetector, ZoomSliderResult};
 use ndarray::{ArrayView3, ShapeBuilder};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -107,16 +107,21 @@ fn frame_view_as_bgr_or_bgra(view: FrameView<'_>) -> Option<ArrayView3<'_, u8>> 
 /// only with the map, so its OCR result is reused for [`REGION_OCR_EVERY`]; a failed
 /// registration drops it, so a map switch is picked up on the next one.
 pub struct LocatorRegistrar {
-    locator: Arc<MapLocator>,
+    locator: RwLock<Arc<MapLocator>>,
     region: Mutex<Option<(RegionStamp, Option<i32>)>>,
 }
 
 impl LocatorRegistrar {
     pub fn new(locator: Arc<MapLocator>) -> Self {
         Self {
-            locator,
+            locator: RwLock::new(locator),
             region: Mutex::new(None),
         }
+    }
+
+    pub fn set_locator(&self, locator: Arc<MapLocator>) {
+        *self.locator.write().unwrap_or_else(|e| e.into_inner()) = locator;
+        *self.region.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn register_bgr(
@@ -125,12 +130,17 @@ impl LocatorRegistrar {
         slider: Option<&ZoomSliderResult>,
         now_s: Option<f64>,
     ) -> Option<ViewRegistration> {
+        let locator = self
+            .locator
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let cached = {
             let g = self.region.lock().unwrap_or_else(|e| e.into_inner());
             g.filter(|(t, _)| t.is_fresh(now_s)).map(|(_, m)| m)
         };
         let map = cached.unwrap_or_else(|| {
-            let m = self.locator.detect_region_name(bgr).0;
+            let m = locator.detect_region_name(bgr).0;
             *self.region.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((RegionStamp::now(now_s), m));
             m
@@ -139,9 +149,7 @@ impl LocatorRegistrar {
             allow_terrain_only: false,
             translation_votes: true,
         };
-        let reg = self
-            .locator
-            .locate_view_with(bgr, slider, map.map_or(ViewHint::None, ViewHint::Map), opts);
+        let reg = locator.locate_view_with(bgr, slider, map.map_or(ViewHint::None, ViewHint::Map), opts);
         if reg.as_ref().is_none_or(|r| !r.is_confident()) {
             *self.region.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }

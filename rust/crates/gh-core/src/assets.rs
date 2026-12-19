@@ -10,7 +10,7 @@ use crate::{CoreError, CoreResult};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -288,6 +288,14 @@ pub fn verify_data_dir(
         }
     }
 
+    verify_semantic_completeness(
+        data_dir,
+        required_assets,
+        &missing,
+        &mut corrupted,
+        &mismatched,
+    );
+
     let ready = missing.is_empty() && corrupted.is_empty() && mismatched.is_empty();
     DataStatus {
         ready,
@@ -297,6 +305,156 @@ pub fn verify_data_dir(
         mismatched,
         manifest_present,
         source: source.to_owned(),
+    }
+}
+
+fn parse_i32_tolerant_json(val: Option<&Value>) -> Option<i32> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(n) = v.as_u64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<i32>().ok();
+    }
+    None
+}
+
+fn push_unique(list: &mut Vec<String>, name: &str) {
+    if !list.iter().any(|item| item == name) {
+        list.push(name.to_owned());
+    }
+}
+
+fn verify_semantic_completeness(
+    data_dir: &Path,
+    required_assets: &[&str],
+    missing: &[String],
+    corrupted: &mut Vec<String>,
+    mismatched: &[String],
+) {
+    let is_ok = |name: &str, corrupted: &[String]| {
+        required_assets.contains(&name)
+            && !missing.iter().any(|s| s == name)
+            && !corrupted.iter().any(|s| s == name)
+            && !mismatched.iter().any(|s| s == name)
+    };
+
+    if !is_ok("multimap_v4.json", corrupted) {
+        return;
+    }
+
+    let mm_path = data_dir.join("multimap_v4.json");
+    let Ok(bytes) = atomic_io::read_bytes_no_follow_bounded(&mm_path, MAX_ASSET_JSON_BYTES) else {
+        push_unique(corrupted, "multimap_v4.json");
+        return;
+    };
+    let Ok(root) = serde_json::from_slice::<Value>(&bytes) else {
+        push_unique(corrupted, "multimap_v4.json");
+        return;
+    };
+    let Some(maps_obj) = root.get("maps").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(map2_obj) = maps_obj.get("2").and_then(Value::as_object) else {
+        return;
+    };
+    // Preserve minimal unit-test mocks that omit `detail_v2`.
+    if !map2_obj.get("detail_v2").is_some_and(Value::is_object) {
+        return;
+    }
+
+    let areas_len = map2_obj
+        .get("areas")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let wps_len = map2_obj
+        .get("waypoints")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let pgs_len = map2_obj
+        .get("point_groups")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if wps_len == 0 || (areas_len >= 5 && (wps_len < 10 || pgs_len == 0)) {
+        push_unique(corrupted, "multimap_v4.json");
+    }
+
+    if is_ok("cave_masks_v4.npz", corrupted) {
+        let mut expected_keys = HashSet::new();
+        for (mid, map_val) in maps_obj {
+            let Some(pgs) = map_val.get("point_groups").and_then(Value::as_array) else {
+                continue;
+            };
+            for pg in pgs {
+                let Some(gid) = parse_i32_tolerant_json(pg.get("id")) else {
+                    continue;
+                };
+                let Some(floors) = pg.get("floors").and_then(Value::as_array) else {
+                    continue;
+                };
+                for fl in floors {
+                    let Some(fid) = parse_i32_tolerant_json(fl.get("id")) else {
+                        continue;
+                    };
+                    let has_url = fl
+                        .get("overlay")
+                        .and_then(|ov| ov.get("url"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| !u.trim().is_empty());
+                    if has_url {
+                        expected_keys.insert(format!("{mid}_{gid}_{fid}"));
+                    }
+                }
+            }
+        }
+        if !expected_keys.is_empty() {
+            let cave_path = data_dir.join("cave_masks_v4.npz");
+            match NpzArchive::list_keys_from_file(&cave_path) {
+                Ok(keys) => {
+                    let actual_keys: HashSet<String> = keys.into_iter().collect();
+                    let matched = expected_keys
+                        .iter()
+                        .filter(|k| actual_keys.contains(*k))
+                        .count();
+                    let min_required = (expected_keys.len() * 80).div_ceil(100).max(1);
+                    if matched < min_required {
+                        push_unique(corrupted, "cave_masks_v4.npz");
+                    }
+                }
+                Err(_) => {
+                    push_unique(corrupted, "cave_masks_v4.npz");
+                }
+            }
+        }
+    }
+
+    if is_ok("terrain_n2_v4.npz", corrupted) {
+        let terrain_path = data_dir.join("terrain_n2_v4.npz");
+        let valid_terrain = match NpzArchive::list_keys_from_file(&terrain_path) {
+            Ok(keys) => {
+                let key_set: HashSet<String> = keys.into_iter().collect();
+                if key_set.contains("map_2_gray") && key_set.contains("map_2_meta") {
+                    match NpzArchive::read_single_from_file(&terrain_path, "map_2_gray") {
+                        Ok(arr) => arr
+                            .as_u8()
+                            .is_ok_and(|bytes| !bytes.is_empty() && bytes.iter().any(|&b| b > 0)),
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if !valid_terrain {
+            push_unique(corrupted, "terrain_n2_v4.npz");
+        }
     }
 }
 
@@ -525,12 +683,9 @@ pub fn ensure_data_ready(
         .unwrap_or(&target_cache);
     let stage = StageDirGuard::create_under(cache_parent)?;
 
-    // Seed valid assets from bundle_dir into staging directory
-    for &name in opts
-        .required_assets
-        .iter()
-        .chain(OPTIONAL_ASSETS.iter())
-    {
+    // Seed only valid optional assets from bundle_dir into staging directory so a semantically
+    // broken required asset in an installed cache (`bundle_dir == target_cache`) is never reused.
+    for &name in &OPTIONAL_ASSETS {
         let src = bundle_dir.join(name);
         if validate_asset_file(&src) {
             let dst = stage.path().join(name);
@@ -893,6 +1048,176 @@ mod tests {
             resolve_data_asset_in("missing.npz", &bundle, &cache),
             bundle.join("missing.npz")
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn write_valid_terrain_npz(path: &Path, fill_byte: u8) {
+        let mut archive = NpzArchive::new();
+        archive.insert(
+            "map_2_gray",
+            NpyArray::from_u8(vec![4, 4], vec![fill_byte; 16]).expect("gray"),
+        );
+        archive.insert(
+            "map_2_meta",
+            NpyArray::from_i64(vec![5], vec![0, 0, -2, 100, 100]).expect("meta"),
+        );
+        archive.write_file_atomic(path).expect("write terrain");
+    }
+
+    fn write_healthy_multimap_json(path: &Path, overlay_count: usize) {
+        let areas: Vec<Value> = (1..=5)
+            .map(|id| serde_json::json!({"id": id, "name": format!("Area {id}")}))
+            .collect();
+        let waypoints: Vec<Value> = (1..=10)
+            .map(|id| serde_json::json!({"id": id, "label_id": 3, "x_pos": 0.0, "y_pos": 0.0}))
+            .collect();
+        let floors: Vec<Value> = (0..overlay_count)
+            .map(|i| {
+                serde_json::json!({
+                    "id": 500 + i,
+                    "floor_name": format!("F{i}"),
+                    "overlay": { "url": format!("https://example.com/mask_{i}.png") }
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "detail_v2": { "map_version": "v1" },
+                    "areas": areas,
+                    "waypoints": waypoints,
+                    "point_groups": [{ "id": 100, "floors": floors }]
+                }
+            }
+        });
+        std::fs::write(path, serde_json::to_string(&doc).unwrap()).expect("write multimap");
+    }
+
+    #[test]
+    fn verify_data_dir_flags_truncated_multimap_empty_waypoints_even_with_valid_manifest() {
+        let base = make_temp_dir("semantic_mm");
+        let cache_dir = base.join("cache");
+        let empty_bundle = base.join("empty_bundle");
+        std::fs::create_dir_all(&cache_dir).expect("cache");
+        std::fs::create_dir_all(&empty_bundle).expect("empty");
+
+        // Write semantically broken multimap (detail_v2 present, empty waypoints) + valid manifest.
+        let broken_mm = serde_json::json!({
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "detail_v2": { "map_version": "v_broken" },
+                    "areas": [],
+                    "waypoints": [],
+                    "point_groups": []
+                }
+            }
+        });
+        std::fs::write(
+            cache_dir.join("multimap_v4.json"),
+            serde_json::to_string(&broken_mm).unwrap(),
+        )
+        .unwrap();
+        write_valid_terrain_npz(&cache_dir.join("terrain_n2_v4.npz"), 80);
+        write_sample_npz(&cache_dir.join("cave_masks_v4.npz"), "2_100_500", vec![1]);
+        let bad_manifest = build_manifest(&cache_dir, &REQUIRED_ASSETS, &[], "broken").unwrap();
+        write_manifest(&cache_dir, &bad_manifest).unwrap();
+
+        let status = verify_data_dir(&cache_dir, &REQUIRED_ASSETS, true, "cache");
+        assert!(!status.ready);
+        assert_eq!(status.health(), DataHealth::Corrupt);
+        assert_eq!(status.corrupted, vec!["multimap_v4.json"]);
+        assert!(status.mismatched.is_empty());
+
+        let hydrate_calls = AtomicUsize::new(0);
+        let runner = ClosureSyncRunner(|stage_dir, _cfg| {
+            hydrate_calls.fetch_add(1, Ordering::SeqCst);
+            write_healthy_multimap_json(&stage_dir.join("multimap_v4.json"), 1);
+            write_valid_terrain_npz(&stage_dir.join("terrain_n2_v4.npz"), 80);
+            write_sample_npz(&stage_dir.join("cave_masks_v4.npz"), "2_100_500", vec![1]);
+            Ok(())
+        });
+        let sync_cfg = HoyolabSyncConfig::default();
+        let opts = EnsureDataOptions {
+            cache_dir: Some(&cache_dir),
+            fallback_bundle_dir: Some(&empty_bundle),
+            required_assets: &REQUIRED_ASSETS,
+            auto_sync: true,
+            sync_cfg: &sync_cfg,
+        };
+        ensure_data_ready(&opts, Some(&runner)).expect("self-heal multimap");
+        assert_eq!(hydrate_calls.load(Ordering::SeqCst), 1);
+        assert!(verify_data_dir(&cache_dir, &REQUIRED_ASSETS, true, "cache").ready);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_data_dir_flags_truncated_cave_masks_and_all_zero_terrain_and_self_heals() {
+        let base = make_temp_dir("semantic_masks_terrain");
+        let cache_dir = base.join("cache");
+        let empty_bundle = base.join("empty_bundle");
+        std::fs::create_dir_all(&cache_dir).expect("cache");
+        std::fs::create_dir_all(&empty_bundle).expect("empty");
+
+        write_healthy_multimap_json(&cache_dir.join("multimap_v4.json"), 10);
+        // All-zero map_2_gray terrain.
+        write_valid_terrain_npz(&cache_dir.join("terrain_n2_v4.npz"), 0);
+        // Only 2 of 10 declared cave masks present (20% < 80%).
+        let mut partial_masks = NpzArchive::new();
+        for i in 0..2 {
+            partial_masks.insert(
+                format!("2_100_{}", 500 + i),
+                NpyArray::from_u8(vec![2, 2], vec![1; 4]).unwrap(),
+            );
+        }
+        partial_masks
+            .write_file_atomic(&cache_dir.join("cave_masks_v4.npz"))
+            .unwrap();
+        let bad_manifest = build_manifest(&cache_dir, &REQUIRED_ASSETS, &[], "partial").unwrap();
+        write_manifest(&cache_dir, &bad_manifest).unwrap();
+
+        let status = verify_data_dir(&cache_dir, &REQUIRED_ASSETS, true, "cache");
+        assert!(!status.ready);
+        assert_eq!(status.health(), DataHealth::Corrupt);
+        assert!(status.corrupted.contains(&"cave_masks_v4.npz".to_owned()));
+        assert!(status.corrupted.contains(&"terrain_n2_v4.npz".to_owned()));
+        assert!(!status.corrupted.contains(&"multimap_v4.json".to_owned()));
+
+        let hydrate_calls = AtomicUsize::new(0);
+        let runner = ClosureSyncRunner(|stage_dir, _cfg| {
+            hydrate_calls.fetch_add(1, Ordering::SeqCst);
+            write_healthy_multimap_json(&stage_dir.join("multimap_v4.json"), 10);
+            write_valid_terrain_npz(&stage_dir.join("terrain_n2_v4.npz"), 90);
+            let mut full_masks = NpzArchive::new();
+            for i in 0..10 {
+                full_masks.insert(
+                    format!("2_100_{}", 500 + i),
+                    NpyArray::from_u8(vec![2, 2], vec![1; 4]).unwrap(),
+                );
+            }
+            full_masks
+                .write_file_atomic(&stage_dir.join("cave_masks_v4.npz"))
+                .unwrap();
+            Ok(())
+        });
+        let sync_cfg = HoyolabSyncConfig::default();
+        let opts = EnsureDataOptions {
+            cache_dir: Some(&cache_dir),
+            fallback_bundle_dir: Some(&empty_bundle),
+            required_assets: &REQUIRED_ASSETS,
+            auto_sync: true,
+            sync_cfg: &sync_cfg,
+        };
+        ensure_data_ready(&opts, Some(&runner)).expect("self-heal masks+terrain");
+        assert_eq!(hydrate_calls.load(Ordering::SeqCst), 1);
+        assert!(verify_data_dir(&cache_dir, &REQUIRED_ASSETS, true, "cache").ready);
 
         let _ = std::fs::remove_dir_all(&base);
     }

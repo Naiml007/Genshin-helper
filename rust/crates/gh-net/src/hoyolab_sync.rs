@@ -44,6 +44,19 @@ const MAX_MASK_DECODE_DIM: u32 = 8192;
 const MAX_MASK_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TERRAIN_CANVAS_DIM: usize = 32_768;
 const MAX_TERRAIN_CANVAS_AREA: usize = 256 * 1024 * 1024;
+const FETCH_MAX_ATTEMPTS: usize = 3;
+
+enum FetchOutcome<T> {
+    Ok(T),
+    NotFound,
+    Failed(String),
+}
+
+enum TileOutcome {
+    Decoded(i32, i32, Vec<u8>),
+    NotFound,
+    Failed,
+}
 
 fn is_safe_map_version(ver: &str) -> bool {
     let trimmed = ver.trim();
@@ -99,6 +112,7 @@ pub struct HoyolabSyncClient {
     api_timeout: Duration,
     list_timeout: Duration,
     bytes_timeout: Duration,
+    retry_base_delay: Duration,
 }
 
 pub type HoyolabSyncRunner = HoyolabSyncClient;
@@ -106,9 +120,10 @@ pub type HoyolabSyncRunner = HoyolabSyncClient;
 impl Default for HoyolabSyncClient {
     fn default() -> Self {
         Self {
-            api_timeout: Duration::from_secs(15),
-            list_timeout: Duration::from_secs(20),
-            bytes_timeout: Duration::from_secs(12),
+            api_timeout: Duration::from_secs(25),
+            list_timeout: Duration::from_secs(60),
+            bytes_timeout: Duration::from_secs(20),
+            retry_base_delay: Duration::from_millis(500),
         }
     }
 }
@@ -123,11 +138,23 @@ impl HoyolabSyncClient {
         list_timeout: Duration,
         bytes_timeout: Duration,
     ) -> Self {
+        let clamped_api = api_timeout.max(Duration::from_millis(100));
+        let retry_base_delay = if clamped_api <= Duration::from_secs(5) {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(500)
+        };
         Self {
-            api_timeout: api_timeout.max(Duration::from_millis(100)),
+            api_timeout: clamped_api,
             list_timeout: list_timeout.max(Duration::from_millis(100)),
             bytes_timeout: bytes_timeout.max(Duration::from_millis(100)),
+            retry_base_delay,
         }
+    }
+
+    pub fn with_retry_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
     }
 
     pub fn discover_active_maps(
@@ -223,6 +250,11 @@ impl HoyolabSyncClient {
                 "Failed to reach HoYoLAB map API (no active maps discovered).".to_owned(),
             ));
         }
+        if sync_cfg.default_map_ids.contains(&2) && !active_maps.contains_key(&2) {
+            return Err(CoreError::Sync(
+                "Failed to discover required primary map 2 (Teyvat) from HoYoLAB API.".to_owned(),
+            ));
+        }
 
         let client = self.clone();
         let cfg = sync_cfg.clone();
@@ -305,6 +337,7 @@ impl HoyolabSyncClient {
 
         let sem = Arc::new(Semaphore::new(DISCOVERY_CONCURRENCY));
         let mut join_set = JoinSet::new();
+        let retry_delay = self.retry_base_delay;
 
         for mid in probe_ids {
             let permit = Arc::clone(&sem);
@@ -316,14 +349,19 @@ impl HoyolabSyncClient {
                 let Ok(_guard) = permit.acquire_owned().await else {
                     return None;
                 };
-                let data = fetch_json_opt(
+                let data = match fetch_json_with_retry(
                     &http,
                     &url,
                     &headers,
                     info_timeout,
                     MAX_HOYOLAB_JSON_BYTES,
+                    retry_delay,
                 )
-                .await?;
+                .await
+                {
+                    FetchOutcome::Ok(v) => v,
+                    FetchOutcome::NotFound | FetchOutcome::Failed(_) => return None,
+                };
                 if !is_retcode_ok(&data) {
                     return None;
                 }
@@ -379,50 +417,116 @@ impl HoyolabSyncClient {
         let pg_en_url =
             format!("{base_api}/v2/map/point_group?map_id={mid}&app_sn=ys_obc&lang=en-us");
 
-        let (areas_resp, areas_en_resp, tree_resp, pts_resp, pg_resp, pg_en_resp) = tokio::join!(
-            fetch_json_opt(
+        let retry_delay = self.retry_base_delay;
+        let (areas_res, areas_en_res, tree_res, pts_res, pg_res, pg_en_res) = tokio::join!(
+            fetch_json_with_retry(
                 http,
                 &areas_url,
                 &headers,
                 self.api_timeout,
-                MAX_HOYOLAB_JSON_BYTES
+                MAX_HOYOLAB_JSON_BYTES,
+                retry_delay,
             ),
-            fetch_json_opt(
+            fetch_json_with_retry(
                 http,
                 &areas_en_url,
                 &headers,
                 self.api_timeout,
-                MAX_HOYOLAB_JSON_BYTES
+                MAX_HOYOLAB_JSON_BYTES,
+                retry_delay,
             ),
-            fetch_json_opt(
+            fetch_json_with_retry(
                 http,
                 &tree_url,
                 &headers,
                 self.api_timeout,
-                MAX_HOYOLAB_JSON_BYTES
+                MAX_HOYOLAB_JSON_BYTES,
+                retry_delay,
             ),
-            fetch_json_opt(
+            fetch_json_with_retry(
                 http,
                 &pts_url,
                 &headers,
                 self.list_timeout,
-                MAX_HOYOLAB_POINT_LIST_JSON_BYTES
+                MAX_HOYOLAB_POINT_LIST_JSON_BYTES,
+                retry_delay,
             ),
-            fetch_json_opt(
+            fetch_json_with_retry(
                 http,
                 &pg_url,
                 &headers,
                 self.api_timeout,
-                MAX_HOYOLAB_JSON_BYTES
+                MAX_HOYOLAB_JSON_BYTES,
+                retry_delay,
             ),
-            fetch_json_opt(
+            fetch_json_with_retry(
                 http,
                 &pg_en_url,
                 &headers,
                 self.api_timeout,
-                MAX_HOYOLAB_JSON_BYTES
+                MAX_HOYOLAB_JSON_BYTES,
+                retry_delay,
             ),
         );
+
+        let require_ok = |name: &str, outcome: FetchOutcome<Value>| -> CoreResult<Value> {
+            match outcome {
+                FetchOutcome::Ok(val) if is_retcode_ok(&val) => Ok(val),
+                FetchOutcome::Ok(val) => {
+                    let rc = val.get("retcode").cloned().unwrap_or(Value::Null);
+                    Err(CoreError::Sync(format!(
+                        "failed to fetch {name} for map {mid}: non-zero retcode={rc}"
+                    )))
+                }
+                FetchOutcome::NotFound => Err(CoreError::Sync(format!(
+                    "failed to fetch {name} for map {mid}: HTTP 404"
+                ))),
+                FetchOutcome::Failed(err) => Err(CoreError::Sync(format!(
+                    "failed to fetch {name} for map {mid}: {err}"
+                ))),
+            }
+        };
+
+        let areas_val = require_ok("areas", areas_res)?;
+        let tree_val = require_ok("label/tree", tree_res)?;
+        let pts_val = require_ok("point/list", pts_res)?;
+        let pg_val = require_ok("point_group", pg_res)?;
+
+        let areas_resp = Some(areas_val);
+        let tree_resp = Some(tree_val);
+        let pts_resp = Some(pts_val);
+        let pg_resp = Some(pg_val);
+        let areas_en_resp = match areas_en_res {
+            FetchOutcome::Ok(v) => Some(v),
+            FetchOutcome::NotFound | FetchOutcome::Failed(_) => None,
+        };
+        let pg_en_resp = match pg_en_res {
+            FetchOutcome::Ok(v) => Some(v),
+            FetchOutcome::NotFound | FetchOutcome::Failed(_) => None,
+        };
+
+        if pts_resp
+            .as_ref()
+            .and_then(|v| v.get("data"))
+            .and_then(|v| v.get("point_list"))
+            .and_then(Value::as_array)
+            .is_none()
+        {
+            return Err(CoreError::Sync(format!(
+                "failed to fetch point/list for map {mid}: missing data.point_list array"
+            )));
+        }
+        if pg_resp
+            .as_ref()
+            .and_then(|v| v.get("data"))
+            .and_then(|v| v.get("list"))
+            .and_then(Value::as_array)
+            .is_none()
+        {
+            return Err(CoreError::Sync(format!(
+                "failed to fetch point_group for map {mid}: missing data.list array"
+            )));
+        }
 
         let mut areas_en_by_id: HashMap<i32, String> = HashMap::new();
         if let Some(arr) = areas_en_resp
@@ -712,9 +816,11 @@ impl HoyolabSyncClient {
             }
         }
 
+        let total_tasks = tasks.len();
         let sem = Arc::new(Semaphore::new(ASSET_CONCURRENCY));
         let mut join_set = JoinSet::new();
         let timeout = self.bytes_timeout;
+        let retry_delay = self.retry_base_delay;
 
         for (key, url) in tasks {
             let permit = Arc::clone(&sem);
@@ -724,8 +830,19 @@ impl HoyolabSyncClient {
                 let Ok(_guard) = permit.acquire_owned().await else {
                     return None;
                 };
-                let raw =
-                    fetch_bytes_opt(&http, &url, &headers, timeout, MAX_HOYOLAB_MASK_BYTES).await?;
+                let raw = match fetch_bytes_with_retry(
+                    &http,
+                    &url,
+                    &headers,
+                    timeout,
+                    MAX_HOYOLAB_MASK_BYTES,
+                    retry_delay,
+                )
+                .await
+                {
+                    FetchOutcome::Ok(bytes) => bytes,
+                    FetchOutcome::NotFound | FetchOutcome::Failed(_) => return None,
+                };
                 decode_and_binarize_cave_mask(&key, &raw)
             });
         }
@@ -737,6 +854,14 @@ impl HoyolabSyncClient {
             }
         }
         let count = archive.len();
+        if total_tasks > 0 {
+            let min_required = (total_tasks * 90).div_ceil(100).max(1);
+            if count < min_required {
+                return Err(CoreError::Sync(format!(
+                    "cave mask sync incomplete: downloaded {count}/{total_tasks} masks (required >= {min_required})"
+                )));
+            }
+        }
         archive.write_file_atomic(out_npz)?;
         Ok(count)
     }
@@ -833,6 +958,7 @@ impl HoyolabSyncClient {
 
             let sem = Arc::new(Semaphore::new(ASSET_CONCURRENCY));
             let mut join_set = JoinSet::new();
+            let retry_delay = self.retry_base_delay;
 
             for ty in ty_start..=ty_end {
                 for tx in tx_start..=tx_end {
@@ -846,27 +972,61 @@ impl HoyolabSyncClient {
                     let headers = Arc::clone(&headers);
                     join_set.spawn(async move {
                         let Ok(_guard) = permit.acquire_owned().await else {
-                            return None;
+                            return TileOutcome::Failed;
                         };
-                        let raw =
-                            fetch_bytes_opt(&http, &url, &headers, tile_timeout, MAX_HOYOLAB_TILE_BYTES)
-                                .await?;
-                        decode_terrain_tile(mid, tx, ty, &raw)
+                        let raw = match fetch_bytes_with_retry(
+                            &http,
+                            &url,
+                            &headers,
+                            tile_timeout,
+                            MAX_HOYOLAB_TILE_BYTES,
+                            retry_delay,
+                        )
+                        .await
+                        {
+                            FetchOutcome::Ok(bytes) => bytes,
+                            FetchOutcome::NotFound => return TileOutcome::NotFound,
+                            FetchOutcome::Failed(_) => return TileOutcome::Failed,
+                        };
+                        match decode_terrain_tile(mid, tx, ty, &raw) {
+                            Some((dx, dy, tile_bytes)) => TileOutcome::Decoded(dx, dy, tile_bytes),
+                            None => TileOutcome::Failed,
+                        }
                     });
                 }
             }
 
+            let mut decoded_tiles: usize = 0;
+            let mut failed_tiles: usize = 0;
             while let Some(res) = join_set.join_next().await {
-                if let Ok(Some((tx, ty, tile_bytes))) = res {
-                    let ox_px = ((tx - tx_start) as usize) * 256;
-                    let oy_px = ((ty - ty_start) as usize) * 256;
-                    for row in 0..256usize {
-                        let dst_off = (oy_px + row) * canvas_w + ox_px;
-                        let src_off = row * 256;
-                        canvas[dst_off..dst_off + 256]
-                            .copy_from_slice(&tile_bytes[src_off..src_off + 256]);
+                match res {
+                    Ok(TileOutcome::Decoded(tx, ty, tile_bytes)) => {
+                        decoded_tiles += 1;
+                        let ox_px = ((tx - tx_start) as usize) * 256;
+                        let oy_px = ((ty - ty_start) as usize) * 256;
+                        for row in 0..256usize {
+                            let dst_off = (oy_px + row) * canvas_w + ox_px;
+                            let src_off = row * 256;
+                            canvas[dst_off..dst_off + 256]
+                                .copy_from_slice(&tile_bytes[src_off..src_off + 256]);
+                        }
+                    }
+                    Ok(TileOutcome::NotFound) => {}
+                    Ok(TileOutcome::Failed) | Err(_) => {
+                        failed_tiles += 1;
                     }
                 }
+            }
+            if decoded_tiles == 0 && failed_tiles > 0 {
+                return Err(CoreError::Sync(format!(
+                    "terrain tile sync failed for map {mid}: 0 decoded, {failed_tiles} failed"
+                )));
+            }
+            let non_404 = decoded_tiles + failed_tiles;
+            if non_404 >= 8 && failed_tiles * 10 > non_404 {
+                return Err(CoreError::Sync(format!(
+                    "terrain tile sync incomplete for map {mid}: {failed_tiles}/{non_404} non-404 tiles failed"
+                )));
             }
 
             archive.insert(
@@ -1143,80 +1303,154 @@ fn build_bytes_headers(sync_cfg: &HoyolabSyncConfig) -> CoreResult<HeaderMap> {
 }
 
 async fn read_limited_async_body(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
-    if let Some(cl) = resp.content_length()
+    let expected_len = resp.content_length();
+    if let Some(cl) = expected_len
         && cl > max_bytes as u64
     {
         return None;
     }
     let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return None;
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                eprintln!("[gh-net::hoyolab_sync] response stream error: {err}");
+                return None;
+            }
         }
-        out.extend_from_slice(&chunk);
+    }
+    if let Some(cl) = expected_len
+        && (out.len() as u64) != cl
+    {
+        eprintln!(
+            "[gh-net::hoyolab_sync] truncated response body: received {} of {cl} bytes",
+            out.len()
+        );
+        return None;
     }
     Some(out)
 }
 
-async fn fetch_json_opt(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HeaderMap,
-    timeout: Duration,
-    max_bytes: usize,
-) -> Option<Value> {
-    let resp = match client
-        .get(url)
-        .headers(headers.clone())
-        .timeout(timeout)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("[gh-net::hoyolab_sync] request failed ({url}): {err}");
-            return None;
-        }
-    };
-    let status = resp.status();
-    if status == StatusCode::NOT_FOUND {
-        return None;
-    }
-    if !status.is_success() {
-        eprintln!("[gh-net::hoyolab_sync] HTTP {status} fetching {url}");
-        return None;
-    }
-    let Some(bytes) = read_limited_async_body(resp, max_bytes).await else {
-        eprintln!("[gh-net::hoyolab_sync] oversized or truncated response from {url}");
-        return None;
-    };
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(val) => Some(val),
-        Err(err) => {
-            eprintln!("[gh-net::hoyolab_sync] invalid JSON from {url}: {err}");
-            None
-        }
-    }
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
 }
 
-async fn fetch_bytes_opt(
+async fn fetch_json_with_retry(
     client: &reqwest::Client,
     url: &str,
     headers: &HeaderMap,
     timeout: Duration,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
-    let resp = client
-        .get(url)
-        .headers(headers.clone())
-        .timeout(timeout)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    retry_base_delay: Duration,
+) -> FetchOutcome<Value> {
+    let mut last_err = String::from("request failed");
+    for attempt in 0..FETCH_MAX_ATTEMPTS {
+        let should_retry = match client
+            .get(url)
+            .headers(headers.clone())
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == StatusCode::NOT_FOUND {
+                    return FetchOutcome::NotFound;
+                }
+                if !status.is_success() {
+                    last_err = format!("HTTP {status}");
+                    eprintln!("[gh-net::hoyolab_sync] HTTP {status} fetching {url}");
+                    is_retryable_status(status)
+                } else if let Some(bytes) = read_limited_async_body(resp, max_bytes).await {
+                    match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(val) => return FetchOutcome::Ok(val),
+                        Err(err) => {
+                            last_err = format!("invalid JSON: {err}");
+                            eprintln!("[gh-net::hoyolab_sync] invalid JSON from {url}: {err}");
+                            true
+                        }
+                    }
+                } else {
+                    last_err = "oversized or truncated response".to_owned();
+                    eprintln!("[gh-net::hoyolab_sync] oversized or truncated response from {url}");
+                    true
+                }
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                eprintln!("[gh-net::hoyolab_sync] request failed ({url}): {err}");
+                true
+            }
+        };
+
+        if !should_retry || attempt + 1 >= FETCH_MAX_ATTEMPTS {
+            break;
+        }
+        let shift = attempt.min(4) as u32;
+        let delay = retry_base_delay.saturating_mul(1u32 << shift);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
-    read_limited_async_body(resp, max_bytes).await
+    FetchOutcome::Failed(last_err)
+}
+
+async fn fetch_bytes_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &HeaderMap,
+    timeout: Duration,
+    max_bytes: usize,
+    retry_base_delay: Duration,
+) -> FetchOutcome<Vec<u8>> {
+    let mut last_err = String::from("request failed");
+    for attempt in 0..FETCH_MAX_ATTEMPTS {
+        let should_retry = match client
+            .get(url)
+            .headers(headers.clone())
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == StatusCode::NOT_FOUND {
+                    return FetchOutcome::NotFound;
+                }
+                if !status.is_success() {
+                    last_err = format!("HTTP {status}");
+                    is_retryable_status(status)
+                } else if let Some(bytes) = read_limited_async_body(resp, max_bytes).await {
+                    return FetchOutcome::Ok(bytes);
+                } else {
+                    last_err = "oversized or truncated response".to_owned();
+                    true
+                }
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                true
+            }
+        };
+
+        if !should_retry || attempt + 1 >= FETCH_MAX_ATTEMPTS {
+            break;
+        }
+        let shift = attempt.min(4) as u32;
+        let delay = retry_base_delay.saturating_mul(1u32 << shift);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    FetchOutcome::Failed(last_err)
 }
 
 fn decode_bounded_image(
@@ -2184,5 +2418,452 @@ mod tests {
         assert_eq!(gray[0], 104);
         assert_eq!(gray[200], gh_core::frame::rgb_px_to_gray(97, 145, 165));
         assert_eq!(gray[200], 133);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_fails_closed_when_point_list_fails_without_writing_manifest() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let pts_calls = Arc::new(AtomicUsize::new(0));
+        let pts_calls_srv = Arc::clone(&pts_calls);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/map/info",
+                get(|| async {
+                    axum::Json(json!({
+                        "retcode": 0,
+                        "data": {
+                            "info": {
+                                "id": 2,
+                                "name": "Teyvat",
+                                "detail_v2": {
+                                    "map_version": "v_fail",
+                                    "total_size": [512, 512],
+                                    "padding": [0, 0],
+                                    "origin": [256, 256],
+                                    "min_zoom": -2,
+                                    "max_zoom": 0
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/map/get_area_pageLabel",
+                get(|| async { axum::Json(json!({ "retcode": 0, "data": { "list": [] } })) }),
+            )
+            .route(
+                "/api/v1/map/label/tree",
+                get(|| async {
+                    axum::Json(json!({ "retcode": 0, "data": { "tree": [{ "id": 1, "children": [] }] } }))
+                }),
+            )
+            .route(
+                "/api/v2/map/point/list",
+                get(move || {
+                    let c = Arc::clone(&pts_calls_srv);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/map/point_group",
+                get(|| async { axum::Json(json!({ "retcode": 0, "data": { "list": [] } })) }),
+            );
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let base = make_temp_dir("fail_point_list");
+        let cache_dir = base.join("cache");
+        let empty_bundle = base.join("empty_bundle");
+        std::fs::create_dir_all(&empty_bundle).unwrap();
+        let cfg = HoyolabSyncConfig {
+            base_api: format!("http://{addr}/api"),
+            tile_base: format!("http://{addr}/tiles"),
+            default_map_ids: vec![2],
+            probe_id_range: [2, 2],
+            ..HoyolabSyncConfig::default()
+        };
+        let runner = HoyolabSyncClient::with_timeouts(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .with_retry_delay(Duration::from_millis(5));
+        let opts = EnsureDataOptions {
+            cache_dir: Some(&cache_dir),
+            fallback_bundle_dir: Some(&empty_bundle),
+            required_assets: &REQUIRED_ASSETS,
+            auto_sync: true,
+            sync_cfg: &cfg,
+        };
+        let err = ensure_data_ready(&opts, Some(&runner)).expect_err("must fail closed");
+        assert!(matches!(err, CoreError::Sync(_)));
+        assert_eq!(pts_calls.load(Ordering::SeqCst), FETCH_MAX_ATTEMPTS);
+        assert!(!cache_dir.join("manifest.json").exists());
+        assert!(!cache_dir.join("multimap_v4.json").exists());
+
+        let _ = tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_fails_closed_when_cave_masks_drop_below_threshold() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let mask_png = encode_luma_png(8, 8, |_, _| 255);
+        let tile_webp = encode_luma_webp(256, 256, 80);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/map/info",
+                get(|| async {
+                    axum::Json(json!({
+                        "retcode": 0,
+                        "data": {
+                            "info": {
+                                "id": 2,
+                                "name": "Teyvat",
+                                "detail_v2": {
+                                    "map_version": "v_masks",
+                                    "total_size": [512, 512],
+                                    "padding": [0, 0],
+                                    "origin": [256, 256],
+                                    "min_zoom": -2,
+                                    "max_zoom": 0
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/map/get_area_pageLabel",
+                get(|| async { axum::Json(json!({ "retcode": 0, "data": { "list": [{ "id": 1, "name": "A1" }] } })) }),
+            )
+            .route(
+                "/api/v1/map/label/tree",
+                get(|| async {
+                    axum::Json(json!({ "retcode": 0, "data": { "tree": [{ "id": 1, "children": [{ "id": 2, "name": "WP" }] }] } }))
+                }),
+            )
+            .route(
+                "/api/v2/map/point/list",
+                get(|| async {
+                    axum::Json(json!({
+                        "retcode": 0,
+                        "data": { "point_list": [{ "id": 1, "label_id": 2, "x_pos": 0.0, "y_pos": 0.0 }] }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v2/map/point_group",
+                get(move || {
+                    let b = base_url.clone();
+                    async move {
+                        let floors: Vec<serde_json::Value> = (0..10)
+                            .map(|i| {
+                                json!({
+                                    "id": 500 + i,
+                                    "floor_name": format!("F{i}"),
+                                    "overlay": { "url": format!("{b}/mask/{i}.png"), "l_x": 0, "l_y": 0, "r_x": 10, "r_y": 10 }
+                                })
+                            })
+                            .collect();
+                        axum::Json(json!({
+                            "retcode": 0,
+                            "data": { "list": [{ "id": 100, "name": "Cave", "floors": floors }] }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mask/{file}",
+                get(move |AxumPath(file): AxumPath<String>| {
+                    let png = mask_png.clone();
+                    async move {
+                        let idx: usize = file
+                            .strip_suffix(".png")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(99);
+                        if idx < 2 {
+                            ([(axum::http::header::CONTENT_TYPE, "image/png")], png).into_response()
+                        } else {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "timeout").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/tiles/{mid}/{ver}/{file}",
+                get(move || {
+                    let t = tile_webp.clone();
+                    async move { ([(axum::http::header::CONTENT_TYPE, "image/webp")], t) }
+                }),
+            );
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let base = make_temp_dir("fail_masks");
+        let cache_dir = base.join("cache");
+        let empty_bundle = base.join("empty_bundle");
+        std::fs::create_dir_all(&empty_bundle).unwrap();
+        let cfg = HoyolabSyncConfig {
+            base_api: format!("http://{addr}/api"),
+            tile_base: format!("http://{addr}/tiles"),
+            default_map_ids: vec![2],
+            probe_id_range: [2, 2],
+            ..HoyolabSyncConfig::default()
+        };
+        let runner = HoyolabSyncClient::with_timeouts(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .with_retry_delay(Duration::from_millis(5));
+        let opts = EnsureDataOptions {
+            cache_dir: Some(&cache_dir),
+            fallback_bundle_dir: Some(&empty_bundle),
+            required_assets: &REQUIRED_ASSETS,
+            auto_sync: true,
+            sync_cfg: &cfg,
+        };
+        let err = ensure_data_ready(&opts, Some(&runner)).expect_err("must fail closed");
+        assert!(matches!(err, CoreError::Sync(_)));
+        assert!(!cache_dir.join("cave_masks_v4.npz").exists());
+        assert!(!cache_dir.join("manifest.json").exists());
+
+        let _ = tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_retries_transient_500_on_point_list_and_masks_and_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let pts_calls = Arc::new(AtomicUsize::new(0));
+        let mask_calls = Arc::new(AtomicUsize::new(0));
+        let pts_srv = Arc::clone(&pts_calls);
+        let mask_srv = Arc::clone(&mask_calls);
+        let mask_png = encode_luma_png(8, 8, |_, _| 255);
+        let tile_webp = encode_luma_webp(256, 256, 90);
+
+        let app = Router::new()
+            .route(
+                "/api/v1/map/info",
+                get(|| async {
+                    axum::Json(json!({
+                        "retcode": 0,
+                        "data": {
+                            "info": {
+                                "id": 2,
+                                "name": "Teyvat",
+                                "detail_v2": {
+                                    "map_version": "v_retry",
+                                    "total_size": [512, 512],
+                                    "padding": [0, 0],
+                                    "origin": [256, 256],
+                                    "min_zoom": -2,
+                                    "max_zoom": 0
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/map/get_area_pageLabel",
+                get(|| async { axum::Json(json!({ "retcode": 0, "data": { "list": [{ "id": 1, "name": "A1" }] } })) }),
+            )
+            .route(
+                "/api/v1/map/label/tree",
+                get(|| async {
+                    axum::Json(json!({ "retcode": 0, "data": { "tree": [{ "id": 1, "children": [{ "id": 2, "name": "WP" }] }] } }))
+                }),
+            )
+            .route(
+                "/api/v2/map/point/list",
+                get(move || {
+                    let c = Arc::clone(&pts_srv);
+                    async move {
+                        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "transient").into_response()
+                        } else {
+                            axum::Json(json!({
+                                "retcode": 0,
+                                "data": { "point_list": [{ "id": 42, "label_id": 2, "x_pos": 10.0, "y_pos": 20.0 }] }
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/map/point_group",
+                get(move || {
+                    let b = base_url.clone();
+                    async move {
+                        axum::Json(json!({
+                            "retcode": 0,
+                            "data": {
+                                "list": [{
+                                    "id": 100,
+                                    "name": "Cave",
+                                    "floors": [{
+                                        "id": 500,
+                                        "floor_name": "F0",
+                                        "overlay": { "url": format!("{b}/mask/0.png"), "l_x": 0, "l_y": 0, "r_x": 10, "r_y": 10 }
+                                    }]
+                                }]
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mask/0.png",
+                get(move || {
+                    let c = Arc::clone(&mask_srv);
+                    let png = mask_png.clone();
+                    async move {
+                        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::SERVICE_UNAVAILABLE, "transient").into_response()
+                        } else {
+                            ([(axum::http::header::CONTENT_TYPE, "image/png")], png).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/tiles/{mid}/{ver}/{file}",
+                get(move || {
+                    let t = tile_webp.clone();
+                    async move { ([(axum::http::header::CONTENT_TYPE, "image/webp")], t) }
+                }),
+            );
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let base = make_temp_dir("retry_ok");
+        let cfg = HoyolabSyncConfig {
+            base_api: format!("http://{addr}/api"),
+            tile_base: format!("http://{addr}/tiles"),
+            default_map_ids: vec![2],
+            probe_id_range: [2, 2],
+            ..HoyolabSyncConfig::default()
+        };
+        let runner = HoyolabSyncClient::with_timeouts(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .with_retry_delay(Duration::from_millis(5));
+        runner
+            .sync_to_directory_with_cfg(&base, &cfg, None, None)
+            .expect("retry sync should succeed");
+
+        assert_eq!(pts_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mask_calls.load(Ordering::SeqCst), 2);
+        let db = MultimapDb::from_json_str(
+            &std::fs::read_to_string(base.join("multimap_v4.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(db.waypoints_for_map(2).len(), 1);
+        let masks = NpzArchive::read_file(&base.join("cave_masks_v4.npz")).unwrap();
+        assert!(masks.get("2_100_500").is_some());
+
+        let _ = tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_limited_async_body_rejects_truncated_content_length() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            for _ in 0..FETCH_MAX_ATTEMPTS {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{\"a\":1}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let headers = HeaderMap::new();
+        let url = format!("http://{addr}/truncated");
+
+        let bytes_res = fetch_bytes_with_retry(
+            &client,
+            &url,
+            &headers,
+            Duration::from_secs(2),
+            1024 * 1024,
+            Duration::from_millis(5),
+        )
+        .await;
+        assert!(matches!(bytes_res, FetchOutcome::Failed(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), FETCH_MAX_ATTEMPTS);
+
+        // Also test JSON helper against a fresh truncated server.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let server2 = tokio::spawn(async move {
+            for _ in 0..FETCH_MAX_ATTEMPTS {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let json_res = fetch_json_with_retry(
+            &client,
+            &format!("http://{addr2}/truncated.json"),
+            &headers,
+            Duration::from_secs(2),
+            1024 * 1024,
+            Duration::from_millis(5),
+        )
+        .await;
+        assert!(matches!(json_res, FetchOutcome::Failed(_)));
+
+        let _ = server.await;
+        let _ = server2.await;
     }
 }

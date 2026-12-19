@@ -750,6 +750,14 @@ const RADAR_NEARBY_COVERAGE_INSIDE_FACTOR: f64 = 0.95;
 const RADAR_NEARBY_COVERAGE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 const NEARBY_PINS_QUERY_LIMIT: usize = 40;
 
+#[derive(Clone)]
+pub struct LiveMapAssets {
+    pub locator: Option<Arc<MapLocator>>,
+    pub maps_db: Arc<MultimapDb>,
+    pub hd_provider: Arc<HoyolabHdTileProvider>,
+    pub ug_provider: Arc<UndergroundOverlayProvider>,
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub config_path: PathBuf,
@@ -775,7 +783,6 @@ pub struct AppState {
     pub last_bcast_active_target_sig: Mutex<String>,
     pub community_download_active: std::sync::atomic::AtomicUsize,
     pub tracker: Mutex<Option<(HybridMinimapTracker, f64)>>,
-    pub locator: Option<Arc<MapLocator>>,
     pub state_machine: Mutex<MapScreenStateMachine>,
     pub capturer: Arc<dyn FrameCapturer>,
     pub server: SyncServer,
@@ -784,6 +791,8 @@ pub struct AppState {
     pub mmap_overlay: Arc<MMapOverlayController>,
     /// Live M-Map view tracking for route guidance (`None` without a map locator).
     pub mmap_view: Option<Arc<MMapViewEngine>>,
+    /// Shared locator registrar backing `mmap_view` for hot-reloading map datasets (`None` in tests).
+    pub mmap_registrar: Option<Arc<crate::mmap_view::LocatorRegistrar>>,
     /// Opt-in Native Floating Live Radar Map (`None` when disabled = strict zero-overhead).
     pub radar_map: Mutex<Option<RadarMapController>>,
     pub radar_active: AtomicBool,
@@ -805,10 +814,8 @@ pub struct AppState {
     pub guide_fetcher: PinGuideFetcher,
     pub label_catalog: HoYoLABLabelCatalog,
     pub marker_links: Arc<MarkerLinkStore>,
-    pub maps_db: Arc<MultimapDb>,
+    pub live_assets: Arc<RwLock<LiveMapAssets>>,
     pub affine_registry: PerMapAffineRegistry,
-    pub hd_provider: Arc<HoyolabHdTileProvider>,
-    pub ug_provider: Arc<UndergroundOverlayProvider>,
     pub minimap_recorder: Mutex<Option<Arc<MinimapRecorder>>>,
     pub session_recorder: Mutex<Option<Arc<SessionRecorder>>>,
     pub minimap_ring: MinimapPreLostRingBuffer,
@@ -1010,10 +1017,124 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner()) = Some(srec);
     }
 
+    pub fn live_assets(&self) -> LiveMapAssets {
+        self.live_assets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn locator(&self) -> Option<Arc<MapLocator>> {
+        self.live_assets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .locator
+            .clone()
+    }
+
+    pub fn maps_db(&self) -> Arc<MultimapDb> {
+        Arc::clone(
+            &self
+                .live_assets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .maps_db,
+        )
+    }
+
+    pub fn hd_provider(&self) -> Arc<HoyolabHdTileProvider> {
+        Arc::clone(
+            &self
+                .live_assets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .hd_provider,
+        )
+    }
+
+    pub fn ug_provider(&self) -> Arc<UndergroundOverlayProvider> {
+        Arc::clone(
+            &self
+                .live_assets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .ug_provider,
+        )
+    }
+
+    /// Atomically swaps live map datasets, tracker, state machine, diagnostics locator,
+    /// M-Map registrar, and LAN Companion assets without restarting the process.
+    pub fn reload_tracking_stack(&self, stack: crate::tracking_stack::TrackingStack) {
+        let new_locator = Arc::clone(&stack.locator);
+        let new_maps_db = Arc::clone(&stack.maps_db);
+        let new_ug = Arc::clone(&stack.ug_provider);
+        let new_assets = LiveMapAssets {
+            locator: Some(Arc::clone(&new_locator)),
+            maps_db: Arc::clone(&new_maps_db),
+            hd_provider: Arc::clone(&stack.hd_provider),
+            ug_provider: Arc::clone(&new_ug),
+        };
+        let old_assets = {
+            let mut guard = self.live_assets.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, new_assets)
+        };
+        {
+            let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((stack.minimap_tracker, 0.0));
+        }
+        {
+            let mut sm = self.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+            *sm = stack.state_machine;
+        }
+        {
+            let mut ov = self
+                .radar_overlay_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *ov = None;
+        }
+        self.diagnostics.set_locator(Some(Arc::clone(&new_locator)));
+        if let Some(ref reg) = self.mmap_registrar {
+            reg.set_locator(new_locator);
+        }
+        self.lan_companion
+            .set_map_assets(gh_net::lan_companion::LanMapAssets {
+                maps_db: new_maps_db,
+                tile_cache_dir: self.paths.tiles_dir.clone(),
+                ug_provider: new_ug,
+                guide_fetcher: self.guide_fetcher.clone(),
+                icon_cache: self.pin_icon_cache.clone(),
+            });
+        old_assets.hd_provider.close();
+        old_assets.ug_provider.close();
+    }
+
+    /// Rebuilds the live tracking stack from `data_dir` and hot-reloads it into `AppState`.
+    pub fn reload_tracking_stack_from_dir(
+        &self,
+        data_dir: PathBuf,
+        offline_mode: bool,
+    ) -> gh_core::CoreResult<()> {
+        let ocr: Option<Arc<dyn gh_core::traits::OcrProvider>> =
+            gh_win32::win_ocr::WindowsOcrService::try_new()
+                .ok()
+                .map(|s| Arc::new(s) as Arc<dyn gh_core::traits::OcrProvider>);
+        let mut opts = crate::tracking_stack::TrackingStackOptions::for_live(
+            &self.paths,
+            offline_mode,
+            ocr,
+        );
+        opts.explicit_data_dir = Some(data_dir);
+        let stack = crate::tracking_stack::build_tracking_stack(opts)?;
+        self.reload_tracking_stack(stack);
+        Ok(())
+    }
+
     pub fn floor_resolver(&self) -> AppFloorResolver {
+        let assets = self.live_assets();
         AppFloorResolver {
-            locator: self.locator.clone(),
-            maps_db: Arc::clone(&self.maps_db),
+            locator: assets.locator,
+            maps_db: assets.maps_db,
             label_catalog: self.label_catalog.clone(),
         }
     }
@@ -1783,11 +1904,12 @@ impl AppState {
         }
 
         let loaded = load_persisted_route_state(&self.paths.route_state_path());
+        let maps_db = self.maps_db();
         let restored: Option<(Option<String>, String, RouteDocument)> = loaded
             .active_filename
             .as_ref()
             .and_then(|fname| {
-                load_saved_route(&self.paths.routes_dir(), fname, Some(&self.maps_db))
+                load_saved_route(&self.paths.routes_dir(), fname, Some(&maps_db))
                     .ok()
                     .map(|doc| (Some(fname.clone()), fname.clone(), doc))
             })
@@ -1812,7 +1934,7 @@ impl AppState {
         }
 
         if let Some((_, _, mut doc)) = restored {
-            doc.normalize_and_enrich(Some(&self.maps_db));
+            doc.normalize_and_enrich(Some(&maps_db));
             if route_doc_needs_guide_enrichment(&doc) {
                 let _ = enrich_route_doc_guide_pins_cached_only(
                     &self.paths.cache_dir,
@@ -2046,7 +2168,8 @@ impl AppState {
                         ));
                     }
                 }
-                let mut doc = parse_route_auto(payload, Some(&self.maps_db))?;
+                let maps_db = self.maps_db();
+                let mut doc = parse_route_auto(payload, Some(&maps_db))?;
                 if !doc.source.provider.eq_ignore_ascii_case("hoyolab") {
                     let lang_tag = hoyolab_lang_tag(Some(&get_language()));
                     for sec in &mut doc.sections {
@@ -2337,7 +2460,8 @@ impl AppState {
                 };
                 let fname = json_str_trimmed(req.get("filename"));
                 if !fname.is_empty() {
-                    let doc = load_saved_route(&self.paths.routes_dir(), &fname, Some(&self.maps_db))?;
+                    let maps_db = self.maps_db();
+                    let doc = load_saved_route(&self.paths.routes_dir(), &fname, Some(&maps_db))?;
                     let out = filter_enabled(&doc);
                     return Ok(json!({
                         "filename": out.suggested_filename(),
@@ -2361,13 +2485,14 @@ impl AppState {
                     || req.contains_key("document")
                     || req.contains_key("raw");
                 let only_enabled = json_truthy(req.get("only_enabled"), false);
+                let maps_db = self.maps_db();
                 let mut doc = if is_explicit {
                     let candidate = req
                         .get("doc")
                         .or_else(|| req.get("document"))
                         .or_else(|| req.get("raw"))
                         .unwrap_or(payload);
-                    parse_route_auto(candidate, Some(&self.maps_db))?
+                    parse_route_auto(candidate, Some(&maps_db))?
                 } else {
                     let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
                     nav.active_route_doc().map(|(d, _)| d.clone()).ok_or_else(|| {
@@ -2383,7 +2508,7 @@ impl AppState {
                 let custom_title = json_str_trimmed(req.get("title"));
                 if !custom_title.is_empty() {
                     doc.title = custom_title;
-                    doc.normalize_and_enrich(Some(&self.maps_db));
+                    doc.normalize_and_enrich(Some(&maps_db));
                 }
                 let _ = save_route_to_library(&self.paths.routes_dir(), &doc)?;
                 let fname = doc.suggested_filename();
@@ -2434,7 +2559,8 @@ impl AppState {
                 if fname.is_empty() {
                     return Err(CoreError::InvalidArgument("Missing filename".to_owned()));
                 }
-                let mut doc = load_saved_route(&self.paths.routes_dir(), &fname, Some(&self.maps_db))?;
+                let maps_db = self.maps_db();
+                let mut doc = load_saved_route(&self.paths.routes_dir(), &fname, Some(&maps_db))?;
                 if route_doc_needs_guide_enrichment(&doc) {
                     let _ = enrich_route_doc_guide_pins_cached_only(
                         &self.paths.cache_dir,
@@ -2501,7 +2627,8 @@ impl AppState {
                 if fname.is_empty() {
                     return Err(CoreError::InvalidArgument("Missing filename".to_owned()));
                 }
-                let doc = load_saved_route(&self.paths.routes_dir(), &fname, Some(&self.maps_db))?;
+                let maps_db = self.maps_db();
+                let doc = load_saved_route(&self.paths.routes_dir(), &fname, Some(&maps_db))?;
                 let doc_stop_ids: Vec<String> = doc
                     .sections
                     .iter()
@@ -2604,15 +2731,16 @@ impl AppState {
                         "Too many route files to merge (max 200)".to_owned(),
                     ));
                 }
+                let maps_db = self.maps_db();
                 let mut docs = Vec::with_capacity(items.len());
                 for item in items {
-                    docs.push(parse_route_auto(item, Some(&self.maps_db))?);
+                    docs.push(parse_route_auto(item, Some(&maps_db))?);
                 }
                 let title = json_str_trimmed(req.get("title"));
                 let filter_map = json_i64(req.get("map_id"))
                     .filter(|&m| m > 0)
                     .map(|m| m as i32);
-                let mut merged = merge_route_documents(&title, docs, filter_map, Some(&self.maps_db))?;
+                let mut merged = merge_route_documents(&title, docs, filter_map, Some(&maps_db))?;
                 if route_doc_needs_guide_enrichment(&merged) {
                     let _ = enrich_route_doc_guide_pins_cached_only(
                         &self.paths.cache_dir,
@@ -2667,6 +2795,7 @@ impl AppState {
                     .get("max_stops_per_section")
                     .and_then(Value::as_u64)
                     .unwrap_or(18) as usize;
+                let maps_db = self.maps_db();
                 let doc = build_route_doc_from_pins(
                     &title,
                     map_id,
@@ -2677,7 +2806,7 @@ impl AppState {
                         cluster_by_teleport,
                         max_stops_per_section,
                     },
-                    Some(&self.maps_db),
+                    Some(&maps_db),
                 )?;
                 let saved_filename = if json_truthy(req.get("save"), false) {
                     let _ = save_route_to_library(&self.paths.routes_dir(), &doc)?;
@@ -2862,7 +2991,7 @@ impl AppState {
                         selected_paths,
                         job_id,
                     },
-                    Some(&self.maps_db),
+                    Some(&self.maps_db()),
                     Some(&progress_reg),
                 )?;
                 let doc = out.doc;
@@ -2960,7 +3089,8 @@ impl AppState {
                 drop(nav);
                 pin.name = self.resolve_pin_display_name(&pin, lang);
                 let mname = self.localized_map_name(pin.map_id, "", lang);
-                let sdoc = build_single_pin_route_doc(&self.maps_db, &pin, &mname);
+                let maps_db = self.maps_db();
+                let sdoc = build_single_pin_route_doc(&maps_db, &pin, &mname);
                 let sdone = vec![vec![false; sdoc.sections.first().map_or(0, |s| s.stops.len())]];
                 (sdoc, 0usize, sdone)
             } else {
@@ -3012,14 +3142,16 @@ impl AppState {
                 drop(nav);
                 pin.name = self.resolve_pin_display_name(&pin, lang);
                 let mname = self.localized_map_name(pin.map_id, "", lang);
-                (build_single_pin_route_doc(&self.maps_db, &pin, &mname), 0usize)
+                let maps_db = self.maps_db();
+                (build_single_pin_route_doc(&maps_db, &pin, &mname), 0usize)
             } else {
                 let (doc, active) = nav.active_route_doc()?;
                 (doc.clone(), active)
             }
         };
         let route_map_name = self.localized_map_name(doc.map_id, &doc.map_name, lang);
-        let region = section_area_name(&self.maps_db, &doc, active, lang);
+        let maps_db = self.maps_db();
+        let region = section_area_name(&maps_db, &doc, active, lang);
         compute_fallback_scene(&FallbackInput {
             doc: &doc,
             active,
@@ -3033,8 +3165,9 @@ impl AppState {
     }
 
     fn localized_map_name(&self, map_id: i32, raw: &str, lang: &str) -> String {
+        let maps_db = self.maps_db();
         let raw = if raw.trim().is_empty() {
-            self.maps_db.map_name(map_id).unwrap_or("")
+            maps_db.map_name(map_id).unwrap_or("")
         } else {
             raw
         };
@@ -3075,8 +3208,9 @@ impl AppState {
         is_underground: bool,
         lang: &str,
     ) -> LocalizedFloor {
+        let maps_db = self.maps_db();
         localize_floor_names(
-            &self.maps_db,
+            &maps_db,
             &self.label_catalog,
             map_id,
             floor_id,
@@ -3094,8 +3228,9 @@ impl AppState {
         raw_area_name: Option<&str>,
         lang: &str,
     ) -> Option<String> {
+        let maps_db = self.maps_db();
         localize_area_name(
-            &self.maps_db,
+            &maps_db,
             &self.label_catalog,
             map_id,
             area_id,
@@ -3108,8 +3243,8 @@ impl AppState {
         if lang.trim().to_ascii_lowercase().starts_with("vi") {
             return;
         }
-        let mut map_ids: Vec<i32> = self
-            .maps_db
+        let maps_db = self.maps_db();
+        let mut map_ids: Vec<i32> = maps_db
             .maps
             .iter()
             .filter(|&(&mid, meta)| mid == 2 || !meta.point_groups.is_empty())
@@ -3297,21 +3432,21 @@ impl AppState {
                 "Manual location requires finite coordinates".to_owned(),
             ));
         }
+        let maps_db = self.maps_db();
         let eff_map_id = if map_id > 0 { map_id } else { 2 };
-        let has_map_meta = self.maps_db.map(eff_map_id).is_some();
+        let has_map_meta = maps_db.map(eff_map_id).is_some();
         let eff_fid = if is_underground {
             floor_id
                 .filter(|&f| {
-                    f > 0 && (!has_map_meta || self.maps_db.get_floor_overlay(eff_map_id, f, None).is_some())
+                    f > 0 && (!has_map_meta || maps_db.get_floor_overlay(eff_map_id, f, None).is_some())
                 })
                 .or_else(|| {
-                    self.maps_db
+                    maps_db
                         .infer_unique_underground_floor(eff_map_id, world_y, world_x, 20.0)
                         .map(|(fid, _)| fid)
                 })
                 .or_else(|| {
-                    let mut cands = self
-                        .maps_db
+                    let mut cands = maps_db
                         .find_overlapping_floors(eff_map_id, world_x, world_y, 20.0);
                     cands.sort_by(|a, b| {
                         let ia = a.lx <= world_x && world_x <= a.rx && a.ly <= world_y && world_y <= a.ry;
@@ -3330,7 +3465,7 @@ impl AppState {
         let eff_gid = if is_underground {
             group_id
                 .filter(|&g| g > 0)
-                .or_else(|| eff_fid.and_then(|f| self.maps_db.resolve_floor_group_id(eff_map_id, f)))
+                .or_else(|| eff_fid.and_then(|f| maps_db.resolve_floor_group_id(eff_map_id, f)))
         } else {
             None
         };
@@ -3348,8 +3483,7 @@ impl AppState {
         } else {
             "G".to_owned()
         };
-        let (eff_area_id, raw_area_name) = self
-            .maps_db
+        let (eff_area_id, raw_area_name) = maps_db
             .nearest_area_for_pos(eff_map_id, world_x, world_y)
             .map(|(aid, aname)| (Some(aid), aname))
             .unwrap_or((None, None));
@@ -3358,7 +3492,7 @@ impl AppState {
         let eff_map_name = HoYoLABLabelCatalog::get_map_name(
             eff_map_id,
             Some(&lang),
-            self.maps_db.map_name(eff_map_id).unwrap_or(""),
+            maps_db.map_name(eff_map_id).unwrap_or(""),
         );
 
         self.prefetch_underground_overlays_around(eff_map_id, world_x, world_y);
@@ -4871,7 +5005,8 @@ impl AppState {
             }
         };
 
-        let (terrain_count, cave_count, ui_anchors_count, ocr_available) = self
+        let assets = self.live_assets();
+        let (terrain_count, cave_count, ui_anchors_count, ocr_available) = assets
             .locator
             .as_ref()
             .map(|l| {
@@ -4972,14 +5107,14 @@ impl AppState {
             "game_hwnd": game_hwnd,
             "uipi_status": uipi_val,
             "datasets": {
-                "multimap_maps_count": self.maps_db.maps.len(),
+                "multimap_maps_count": assets.maps_db.maps.len(),
                 "terrain_maps_count": terrain_count,
                 "cave_masks_count": cave_count,
                 "ui_anchors_count": ui_anchors_count,
                 "paimon_bootstrapped": paimon_bootstrapped,
                 "global_relocator_ready": global_relocator_ready,
                 "ocr_available": ocr_available,
-                "hd_tile_downloads": self.hd_provider.downloads(),
+                "hd_tile_downloads": assets.hd_provider.downloads(),
             },
             "minimap_tracker": tracker_json,
             "wgc_window_capture": self.capturer.window_capture_status(),
@@ -5503,7 +5638,8 @@ impl AppState {
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some());
 
-        let mut floors = self.maps_db.find_overlapping_floors(map_id, wx, wy, 80.0);
+        let maps_db = self.maps_db();
+        let mut floors = maps_db.find_overlapping_floors(map_id, wx, wy, 80.0);
         floors.sort_by_key(|r| (r.group_id, r.floor_id));
         floors.dedup_by_key(|r| r.floor_id);
         if floors.is_empty() {
@@ -5900,10 +6036,8 @@ impl AppState {
         }
         self.pin_icon_cache.reopen();
         let assets: Arc<dyn RadarAssetSource> = Arc::new(AppRadarAssetSource {
-            hd_provider: Arc::clone(&self.hd_provider),
-            ug_provider: Arc::clone(&self.ug_provider),
+            live_assets: Arc::clone(&self.live_assets),
             icon_cache: self.pin_icon_cache.clone(),
-            maps_db: Arc::clone(&self.maps_db),
         });
         let st_weak = Arc::downgrade(self);
         let on_layout_saved: gh_hud::radar_map::RadarLayoutCallback =
@@ -5963,7 +6097,7 @@ impl AppState {
             .and_then(|v| json_i64(v.get("map_id")))
             .map(|i| i as i32)
             .unwrap_or(2);
-        self.hd_provider.prefetch_coarse_overview_async(cur_mid);
+        self.hd_provider().prefetch_coarse_overview_async(cur_mid);
     }
 
     pub fn set_radar(self: &Arc<Self>, payload: &Value) -> CoreResult<Value> {
@@ -6205,11 +6339,13 @@ impl AppState {
         if !world_x.is_finite() || !world_y.is_finite() {
             return;
         }
-        for rec in self
+        let assets = self.live_assets();
+        for rec in assets
             .maps_db
             .find_overlapping_floors(map_id, world_x, world_y, 120.0)
         {
-            self.ug_provider
+            assets
+                .ug_provider
                 .prefetch_overlay_async(map_id, Some(rec.group_id), rec.floor_id);
         }
     }
@@ -6218,7 +6354,8 @@ impl AppState {
         if !self.radar_active.load(Ordering::Acquire) {
             return;
         }
-        let Some(d2) = self
+        let assets = self.live_assets();
+        let Some(d2) = assets
             .maps_db
             .map(map_id)
             .and_then(|m| m.detail_v2.as_ref())
@@ -6245,7 +6382,7 @@ impl AppState {
                 tiles.push((tz, tx, ty));
             }
         }
-        self.hd_provider.prefetch_color_tiles_async(map_id, &tiles);
+        assets.hd_provider.prefetch_color_tiles_async(map_id, &tiles);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6709,7 +6846,6 @@ fn make_test_state_full(
         last_bcast_active_target_sig: Mutex::new(String::new()),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(None),
-        locator: None,
         state_machine: Mutex::new(MapScreenStateMachine::with_anchors_path(None)),
         capturer,
         server,
@@ -6722,6 +6858,7 @@ fn make_test_state_full(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
         mmap_view: None,
+        mmap_registrar: None,
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
@@ -6750,10 +6887,13 @@ fn make_test_state_full(
             .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),
         label_catalog: test_label_catalog,
         marker_links: Arc::new(MarkerLinkStore::new_offline()),
-        maps_db,
+        live_assets: Arc::new(RwLock::new(LiveMapAssets {
+            locator: None,
+            maps_db,
+            hd_provider,
+            ug_provider,
+        })),
         affine_registry: PerMapAffineRegistry::new(),
-        hd_provider,
-        ug_provider,
         minimap_recorder: Mutex::new(None),
         session_recorder: Mutex::new(None),
         minimap_ring: test_mm_ring,
@@ -6768,19 +6908,27 @@ fn make_test_state_full(
 }
 
 pub struct AppRadarAssetSource {
-    pub hd_provider: Arc<HoyolabHdTileProvider>,
-    pub ug_provider: Arc<UndergroundOverlayProvider>,
+    pub live_assets: Arc<RwLock<LiveMapAssets>>,
     pub icon_cache: PinIconCache,
-    pub maps_db: Arc<MultimapDb>,
 }
 
 impl RadarAssetSource for AppRadarAssetSource {
     fn maps_db(&self) -> Arc<MultimapDb> {
-        Arc::clone(&self.maps_db)
+        Arc::clone(
+            &self
+                .live_assets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .maps_db,
+        )
     }
 
     fn tile_generation(&self) -> u64 {
-        self.hd_provider.tile_generation()
+        self.live_assets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .hd_provider
+            .tile_generation()
     }
 
     fn icon_generation(&self) -> u64 {
@@ -6788,18 +6936,38 @@ impl RadarAssetSource for AppRadarAssetSource {
     }
 
     fn get_color_tile_bytes(&self, map_id: i32, zoom: i32, tx: i32, ty: i32) -> Option<Vec<u8>> {
-        self.hd_provider
-            .get_color_tile_bytes(map_id, zoom, tx, ty, Some(true))
+        let hd = Arc::clone(
+            &self
+                .live_assets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .hd_provider,
+        );
+        hd.get_color_tile_bytes(map_id, zoom, tx, ty, Some(true))
     }
 
     fn prefetch_color_tiles_async(&self, map_id: i32, tiles: &[(i32, i32, i32)]) {
-        self.hd_provider.prefetch_color_tiles_async(map_id, tiles);
+        let hd = Arc::clone(
+            &self
+                .live_assets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .hd_provider,
+        );
+        hd.prefetch_color_tiles_async(map_id, tiles);
     }
 
     fn get_ug_overlay_bytes(&self, map_id: i32, group_id: i32, floor_id: i32) -> Option<Vec<u8>> {
         use gh_core::traits::UndergroundOverlaySource;
+        let ug = Arc::clone(
+            &self
+                .live_assets
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .ug_provider,
+        );
         let spec = format!("{group_id}:{floor_id}");
-        self.ug_provider.get_overlay_bytes(map_id, &spec, true)
+        ug.get_overlay_bytes(map_id, &spec, true)
     }
 
     fn get_icon_bytes_or_request(&self, map_id: i32, label_id: i32) -> Option<Vec<u8>> {
@@ -10261,6 +10429,81 @@ mod tests {
         assert!(state.clear_floor_cycle());
         assert!(state.floor_cycle.lock().unwrap().is_none());
 
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reload_tracking_stack_swaps_live_assets_atomically_without_deadlock() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_reload_stack_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state(&root);
+        let radar_src = AppRadarAssetSource {
+            live_assets: Arc::clone(&state.live_assets),
+            icon_cache: state.pin_icon_cache.clone(),
+        };
+        assert_eq!(state.maps_db().maps.len(), 0);
+        assert_eq!(radar_src.maps_db().maps.len(), 0);
+        assert!(state.locator().is_none());
+
+        let data_dir = root.join("synthetic_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mm_json = json!({
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat Reloaded",
+                    "priority": 1,
+                    "detail_v2": {
+                        "total_size": [512, 512],
+                        "padding": [0, 0],
+                        "origin": [256, 256],
+                        "map_version": "v_reload",
+                        "min_zoom": -2,
+                        "max_zoom": 0
+                    },
+                    "areas": [],
+                    "waypoints": [{
+                        "id": 1,
+                        "label_id": 2,
+                        "x_pos": 0.0,
+                        "y_pos": 0.0
+                    }],
+                    "point_groups": []
+                }
+            }
+        });
+        std::fs::write(
+            data_dir.join("multimap_v4.json"),
+            serde_json::to_string(&mm_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut opts = crate::tracking_stack::TrackingStackOptions::for_live(&state.paths, true, None);
+        opts.explicit_data_dir = Some(data_dir);
+        let stack = crate::tracking_stack::build_tracking_stack(opts).expect("build stack");
+        let expected_loc = Arc::clone(&stack.locator);
+        state.reload_tracking_stack(stack);
+
+        assert_eq!(state.maps_db().map_name(2), Some("Teyvat Reloaded"));
+        assert_eq!(radar_src.maps_db().map_name(2), Some("Teyvat Reloaded"));
+        assert!(state.locator().is_some());
+        assert!(Arc::ptr_eq(&state.locator().unwrap(), &expected_loc));
+        assert!(state.tracker.lock().unwrap().is_some());
+
+        let assets = state.live_assets();
+        assets.hd_provider.close();
+        assets.ug_provider.close();
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

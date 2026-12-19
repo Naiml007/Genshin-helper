@@ -1181,10 +1181,11 @@ fn apply_tick_output_inner(
                                     );
                                 }
                                 let lang = get_language();
+                                let maps_db = state.maps_db();
                                 let payload = build_sync_position_only_payload_with_catalog(
                                     &res,
                                     &lang,
-                                    &state.maps_db,
+                                    &maps_db,
                                     &state.label_catalog,
                                 );
                                 if emit_ui {
@@ -1256,10 +1257,11 @@ fn apply_tick_output_inner(
                                 {
                                     let mid = v_res.map_id.unwrap_or(2);
                                     let lang = get_language();
+                                    let maps_db = state.maps_db();
                                     let payload = build_sync_position_only_payload_with_catalog(
                                         &v_res,
                                         &lang,
-                                        &state.maps_db,
+                                        &maps_db,
                                         &state.label_catalog,
                                     );
                                     if emit_ui {
@@ -1515,9 +1517,10 @@ fn apply_tick_output_inner(
                             });
                         (Some(aid), aname)
                     } else {
+                        let assets = state.live_assets();
                         resolve_minimap_area(
-                            &state.maps_db,
-                            state.locator.as_deref(),
+                            &assets.maps_db,
+                            assets.locator.as_deref(),
                             eff_mid,
                             eff_wx,
                             eff_wy,
@@ -1537,8 +1540,9 @@ fn apply_tick_output_inner(
                         eff_fname
                     };
                     let eff_group_id = if eff_ug {
+                        let maps_db = state.maps_db();
                         eff_fid
-                            .and_then(|fid| state.maps_db.resolve_floor_group_id(eff_mid, fid))
+                            .and_then(|fid| maps_db.resolve_floor_group_id(eff_mid, fid))
                             .or_else(|| {
                                 if !should_bc_pos && allow_heading_only {
                                     prev_last
@@ -1661,7 +1665,7 @@ fn apply_tick_output_inner(
                                 let eff_map_name = HoYoLABLabelCatalog::get_map_name(
                                     eff_mid,
                                     Some(&lang),
-                                    state.maps_db.map_name(eff_mid).unwrap_or(""),
+                                    state.maps_db().map_name(eff_mid).unwrap_or(""),
                                 );
                                 state.server.broadcast_ephemeral(json!({
                                     "type": "MINIMAP_POSITION",
@@ -1784,7 +1788,7 @@ fn apply_tick_output_inner(
                             || eff_floor_name.eq_ignore_ascii_case("G")
                             || eff_floor_name.chars().all(|c| c.is_ascii_digit()))
                         && let Some(fid) = eff_floor_id
-                        && let Some(ref loc) = state.locator
+                        && let Some(ref loc) = state.locator()
                     {
                         let resolved_lbl = loc.resolve_floor_label(eff_map_id, fid);
                         if !resolved_lbl.is_empty() {
@@ -2891,7 +2895,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         }
 
         let locate_res = if let Some(kind) = prepare_tick_locate(&mut rt, cfg_snap, &tick_out)
-            && let Some(ref loc) = state.locator
+            && let Some(ref loc) = state.locator()
             && let Some(ref frame_arc) = tick_out.full_frame
         {
             let slider_hint = tick_out

@@ -296,12 +296,16 @@ async fn async_main() {
         auto_sync: !offline_mode,
         sync_cfg: &cfg.hoyolab_sync,
     };
-    match ensure_data_ready(&ensure_opts, Some(&sync_client)) {
-        Ok(dir) => tracing::info!("[Startup] Map data ready: {}", dir.display()),
+    let initial_data_ready = match ensure_data_ready(&ensure_opts, Some(&sync_client)) {
+        Ok(dir) => {
+            tracing::info!("[Startup] Map data ready: {}", dir.display());
+            true
+        }
         Err(err) => {
             tracing::warn!("[Startup] Map data hydration skipped/incomplete ({err}); using available assets.");
+            false
         }
-    }
+    };
 
     let capturer: Arc<dyn FrameCapturer> = Arc::new(ScreenCapturer::new(DIB_POOL_SLOTS));
     let ocr: Option<Arc<dyn OcrProvider>> = WindowsOcrService::try_new()
@@ -531,9 +535,8 @@ async fn async_main() {
 
     let (stop_tx, shutdown_rx) = watch::channel(false);
 
-    let mmap_view = Arc::new(mmap_view::MMapViewEngine::new(Arc::new(
-        mmap_view::LocatorRegistrar::new(Arc::clone(&locator)),
-    )));
+    let mmap_registrar = Arc::new(mmap_view::LocatorRegistrar::new(Arc::clone(&locator)));
+    let mmap_view = Arc::new(mmap_view::MMapViewEngine::new(Arc::clone(&mmap_registrar)));
     let state_slot_gp = Arc::clone(&state_slot);
     let gamepad_mgr = GamepadManager::new(
         cfg.gamepad.clone(),
@@ -582,7 +585,6 @@ async fn async_main() {
         last_bcast_active_target_sig: Mutex::new(String::new()),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(Some((minimap_tracker, 0.0))),
-        locator: Some(locator),
         state_machine: Mutex::new(state_machine),
         capturer,
         server: server.clone(),
@@ -590,6 +592,7 @@ async fn async_main() {
         nav_hud: Arc::clone(&nav_hud),
         mmap_overlay: Arc::new(MMapOverlayController::new()),
         mmap_view: Some(mmap_view),
+        mmap_registrar: Some(mmap_registrar),
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
@@ -614,10 +617,13 @@ async fn async_main() {
         marker_links: Arc::new(gh_net::marker_links::MarkerLinkStore::load_from_cache(
             &paths.cache_dir,
         )),
-        maps_db: Arc::clone(&maps_db),
+        live_assets: Arc::new(RwLock::new(gh_app::state::LiveMapAssets {
+            locator: Some(locator),
+            maps_db: Arc::clone(&maps_db),
+            hd_provider,
+            ug_provider,
+        })),
         affine_registry: PerMapAffineRegistry::new(),
-        hd_provider,
-        ug_provider,
         minimap_recorder: Mutex::new(None),
         session_recorder: Mutex::new(None),
         minimap_ring,
@@ -632,9 +638,9 @@ async fn async_main() {
     *state_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state));
 
     lan_companion.set_map_assets(gh_net::lan_companion::LanMapAssets {
-        maps_db: Arc::clone(&state.maps_db),
+        maps_db: state.maps_db(),
         tile_cache_dir: paths.tiles_dir.clone(),
-        ug_provider: Arc::clone(&state.ug_provider),
+        ug_provider: state.ug_provider(),
         guide_fetcher: state.guide_fetcher.clone(),
         icon_cache: state.pin_icon_cache.clone(),
     });
@@ -746,7 +752,7 @@ async fn async_main() {
                         paimon_cache_path: paths_rec.paimon_cache_path(),
                         data_dir: data_dir_rec.clone(),
                         data_source: data_source_rec.clone(),
-                        maps_db: Arc::clone(&st_rec.maps_db),
+                        maps_db: st_rec.maps_db(),
                         max_queue: 64,
                     },
                     Some(Box::new(move |out_dir, frames| {
@@ -1008,7 +1014,18 @@ async fn async_main() {
         args.no_tray,
         shutdown_rx.clone(),
     );
-    if !offline_mode {
+    let mut hydration_retry_handle = None;
+    if !offline_mode && !initial_data_ready {
+        state.updater.record_map_data_phase(
+            "error",
+            Some("initial hydration incomplete; retrying in background".to_owned()),
+        );
+        hydration_retry_handle = Some(tokio::spawn(run_data_hydration_retry_loop(
+            Arc::clone(&state),
+            shutdown_rx.clone(),
+            &[15, 30, 60, 120, 300],
+        )));
+    } else if !offline_mode {
         prefetch_startup_labels_if_online(&state);
         let st_map_up = Arc::clone(&state);
         let paths_up = paths.clone();
@@ -1045,6 +1062,14 @@ async fn async_main() {
                                     "[Startup] HoYoLAB map dataset updated atomically: {:?}",
                                     res.updated_maps.keys().collect::<Vec<_>>()
                                 );
+                                if let Err(err) = st_map_up.reload_tracking_stack_from_dir(
+                                    st_map_up.paths.data_dir.clone(),
+                                    false,
+                                ) {
+                                    tracing::warn!(
+                                        "[Startup] Failed to hot-reload updated map data: {err}"
+                                    );
+                                }
                             }
                         }
                         st_map_up.handle_map_data_update_outcome(&outcome, false);
@@ -1174,6 +1199,14 @@ async fn async_main() {
         tracing::warn!("[Shutdown] update_scheduler did not stop within 1000ms; aborting");
         update_handle.abort();
     }
+    if let Some(mut retry_handle) = hydration_retry_handle.take()
+        && tokio::time::timeout(Duration::from_millis(1000), &mut retry_handle)
+            .await
+            .is_err()
+    {
+        tracing::warn!("[Shutdown] hydration_retry_loop did not stop within 1000ms; aborting");
+        retry_handle.abort();
+    }
 
     state.lan_companion.stop().await;
     state.guide_fetcher.stop();
@@ -1190,8 +1223,9 @@ async fn async_main() {
     state.gamepad_mgr.stop();
     state.audio.close();
     state.capturer.close();
-    state.hd_provider.close();
-    state.ug_provider.close();
+    let assets = state.live_assets();
+    assets.hd_provider.close();
+    assets.ug_provider.close();
 
     // Release single-instance mutex before optionally launching silent install-on-exit
     // so Inno Setup never encounters a live port, tray window, or mutex lock.
@@ -1204,6 +1238,179 @@ async fn async_main() {
     diagnostics::record_session_exit(&paths.cache_dir, "clean");
     // Avoid waiting forever on detached startup HTTP/spawn_blocking threads during Tokio drop.
     std::process::exit(0);
+}
+
+async fn run_data_hydration_retry_loop(
+    state: Arc<AppState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    backoff_secs: &[u64],
+) {
+    if backoff_secs.is_empty() {
+        return;
+    }
+    let mut attempt: usize = 0;
+    let mut idx: usize = 0;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let delay = Duration::from_secs(backoff_secs[idx]);
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let sync_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .hoyolab_sync
+            .clone();
+        if !sync_cfg.auto_check_on_startup || sync_cfg.auto_update_mode.eq_ignore_ascii_case("off") {
+            continue;
+        }
+
+        attempt += 1;
+        if !state.updater.try_begin_map_data_sync("updating") {
+            continue;
+        }
+        state.broadcast_app_update_state();
+
+        let st_sync = Arc::clone(&state);
+        let ensure_res = tokio::task::spawn_blocking(move || {
+            if gh_core::assets::verify_data_dir(
+                &st_sync.paths.data_dir,
+                &REQUIRED_ASSETS,
+                true,
+                "cache",
+            )
+            .ready
+            {
+                return Ok((st_sync.paths.data_dir.clone(), true));
+            }
+            let runner = HoyolabSyncClient::new();
+            let opts = EnsureDataOptions {
+                cache_dir: Some(&st_sync.paths.data_dir),
+                fallback_bundle_dir: st_sync.paths.dev_data_dir.as_deref(),
+                required_assets: &REQUIRED_ASSETS,
+                auto_sync: true,
+                sync_cfg: &sync_cfg,
+            };
+            ensure_data_ready(&opts, Some(&runner)).map(|dir| (dir, false))
+        })
+        .await;
+
+        match ensure_res {
+            Ok(Ok((hydrated_dir, already_ready))) => {
+                if already_ready {
+                    if state.maps_db().maps.is_empty() {
+                        let st_reload = Arc::clone(&state);
+                        match tokio::task::spawn_blocking(move || {
+                            st_reload.reload_tracking_stack_from_dir(hydrated_dir, false)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    "[StartupRetry] Reload failed for already-ready data (attempt={attempt}): {err}"
+                                );
+                                state
+                                    .updater
+                                    .record_map_data_phase("error", Some(err.to_string()));
+                                state.broadcast_app_update_state();
+                                continue;
+                            }
+                            Err(join_err) => {
+                                tracing::warn!(
+                                    "[StartupRetry] Reload task panicked for already-ready data (attempt={attempt}): {join_err}"
+                                );
+                                state
+                                    .updater
+                                    .record_map_data_phase("error", Some(join_err.to_string()));
+                                state.broadcast_app_update_state();
+                                continue;
+                            }
+                        }
+                    }
+                    state.updater.record_map_data_phase("up_to_date", None);
+                    state.broadcast_app_update_state();
+                    prefetch_startup_labels_if_online(&state);
+                    break;
+                }
+                let st_reload = Arc::clone(&state);
+                let reload_res = tokio::task::spawn_blocking(move || {
+                    st_reload.reload_tracking_stack_from_dir(hydrated_dir, false)
+                })
+                .await;
+                match reload_res {
+                    Ok(Ok(())) => {
+                        tracing::info!(
+                            "[StartupRetry] Map data hydrated and tracking stack reloaded (attempt={attempt})"
+                        );
+                        prefetch_startup_labels_if_online(&state);
+                        let outcome = StartupUpdateOutcome::Updated(
+                            gh_core::traits::MapVersionCheckResult {
+                                updated_maps: BTreeMap::new(),
+                                new_map_ids: state.maps_db().maps.keys().copied().collect(),
+                                teyvat_changed: true,
+                            },
+                        );
+                        state.handle_map_data_update_outcome(&outcome, false);
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            "[StartupRetry] Reload failed after hydration (attempt={attempt}): {err}"
+                        );
+                        state
+                            .updater
+                            .record_map_data_phase("error", Some(err.to_string()));
+                        state.broadcast_app_update_state();
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(
+                            "[StartupRetry] Reload task panicked (attempt={attempt}): {join_err}"
+                        );
+                        state
+                            .updater
+                            .record_map_data_phase("error", Some(join_err.to_string()));
+                        state.broadcast_app_update_state();
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                let next_idx = (idx + 1).min(backoff_secs.len() - 1);
+                tracing::warn!(
+                    "[StartupRetry] Hydration attempt {attempt} failed ({err}); next retry in {}s",
+                    backoff_secs[next_idx]
+                );
+                state
+                    .updater
+                    .record_map_data_phase("error", Some(err.to_string()));
+                state.broadcast_app_update_state();
+                idx = next_idx;
+            }
+            Err(join_err) => {
+                let next_idx = (idx + 1).min(backoff_secs.len() - 1);
+                tracing::warn!(
+                    "[StartupRetry] Hydration task panicked (attempt={attempt}): {join_err}; next retry in {}s",
+                    backoff_secs[next_idx]
+                );
+                state
+                    .updater
+                    .record_map_data_phase("error", Some(join_err.to_string()));
+                state.broadcast_app_update_state();
+                idx = next_idx;
+            }
+        }
+    }
 }
 
 struct PeerInspectorCache {
