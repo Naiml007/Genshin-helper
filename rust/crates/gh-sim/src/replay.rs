@@ -911,7 +911,6 @@ fn build_offline_replay_state_with_ocr_cache(
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),
         label_catalog: offline_catalog,
-        marker_links: Arc::new(gh_net::marker_links::MarkerLinkStore::new_offline()),
         live_assets: Arc::new(std::sync::RwLock::new(gh_app::state::LiveMapAssets {
             locator: Some(Arc::clone(&stack.locator)),
             maps_db: stack.maps_db,

@@ -858,6 +858,8 @@
   "paimon.bar.saved_state": "読取完了＆Paimon.moe へ自動保存しました！",
   "paimon.bar.no_new_data": "確認完了 — 前回保存以降の新規祈願データはありません。",
   "paimon.bar.page_error": "Paimon.moe でエラーが発生しました",
-  "page.focus.label": "優先:",
-  "page.focus.tooltip": "星を付けた種類のみHUD案内（他の表示ピンはAlt+Vで寄り道標記）"
+  "page.focus.tooltip": "星を付けた種類のみHUD案内（他の表示ピンはAlt+Vで寄り道標記）",
+  "page.focus.star_add": "星を付けてHUD案内をこの種類に絞る（他はAlt+V）",
+  "page.focus.star_remove": "この種類の優先を解除",
+  "page.focus.clear_title": "{count}種類を優先中 — クリックで全解除"
 }

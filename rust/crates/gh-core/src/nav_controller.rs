@@ -1350,8 +1350,6 @@ pub struct NavGuidance {
     pub focus_active: bool,
     #[serde(default)]
     pub is_detour_target: bool,
-    #[serde(default)]
-    pub has_links: bool,
 }
 
 impl Default for NavGuidance {
@@ -1391,7 +1389,6 @@ impl Default for NavGuidance {
             route_section_count: 0,
             focus_active: false,
             is_detour_target: false,
-            has_links: false,
         }
     }
 }
@@ -5660,7 +5657,6 @@ impl NavigationController {
                 route_section_count,
                 focus_active: !self.is_route_mode() && self.has_focus_filter(),
                 is_detour_target: false,
-                has_links: false,
             };
             self.last_guidance = Some(guidance.clone());
             return guidance;
@@ -5706,7 +5702,6 @@ impl NavigationController {
                 route_section_count: 0,
                 focus_active: !self.is_route_mode() && self.has_focus_filter(),
                 is_detour_target: false,
-                has_links: false,
             };
             self.last_guidance = Some(guidance.clone());
             return guidance;
@@ -5761,7 +5756,6 @@ impl NavigationController {
                 route_section_count,
                 focus_active: !self.is_route_mode() && self.has_focus_filter(),
                 is_detour_target: false,
-                has_links: false,
             };
             self.last_guidance = Some(guidance.clone());
             return guidance;
@@ -5872,7 +5866,6 @@ impl NavigationController {
                 route_section_count,
                 focus_active: !self.is_route_mode() && self.has_focus_filter(),
                 is_detour_target: false,
-                has_links: false,
             };
             self.last_guidance = Some(guidance.clone());
             return guidance;
@@ -5975,7 +5968,6 @@ impl NavigationController {
             route_section_count,
             focus_active: !self.is_route_mode() && self.has_focus_filter(),
             is_detour_target,
-            has_links: false,
         };
         self.last_guidance = Some(guidance.clone());
         guidance

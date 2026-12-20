@@ -614,9 +614,6 @@ async fn async_main() {
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher,
         label_catalog,
-        marker_links: Arc::new(gh_net::marker_links::MarkerLinkStore::load_from_cache(
-            &paths.cache_dir,
-        )),
         live_assets: Arc::new(RwLock::new(gh_app::state::LiveMapAssets {
             locator: Some(locator),
             maps_db: Arc::clone(&maps_db),
@@ -689,18 +686,6 @@ async fn async_main() {
     state.refresh_nav_hud_labels();
     state.init_route_persistence();
     state.maybe_spawn_route_guide_enrichment();
-    if cfg.show_marker_links {
-        let ml = Arc::clone(&state.marker_links);
-        let st_ml = Arc::clone(&state);
-        let cache_dir = paths.cache_dir.clone();
-        let gen_before = ml.generation();
-        tokio::spawn(async move {
-            ml.refresh_in_background(cache_dir).await;
-            if ml.generation() != gen_before {
-                st_ml.broadcast_active_target_state(false);
-            }
-        });
-    }
 
     // Optional MinimapRecorder (--record-minimap)
     if args.record_minimap > 0.0 {

@@ -1908,31 +1908,9 @@ const STAGE1_GROUPS: &[&str] = &[
     "MoraChest",
 ];
 
-/// Canonical straight-segment marker association projected into HoYoLAB world coords
-/// (`lat = y_pos`, `lng = x_pos`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MarkerLinkSegment {
-    pub from_lat: f64,
-    pub from_lng: f64,
-    pub to_lat: f64,
-    pub to_lng: f64,
-    pub action: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub group_id: String,
-}
+type WarpControlPoint = (f64, f64, f64, f64, f64);
 
-impl MarkerLinkSegment {
-    /// Returns `true` for directed Kongying link actions (`DIRECTED`, `TRIGGER`, `TRIGGER_ALL`,
-    /// `PATH_UNI_DIR`); returns `false` for bidirectional/undirected ones.
-    #[inline]
-    pub fn is_directed(&self) -> bool {
-        !matches!(self.action.as_str(), "PATH_BI_DIR" | "RELATED")
-    }
-}
-
-pub type WarpControlPoint = (f64, f64, f64, f64, f64);
-
-pub fn build_kongying_warp(
+fn build_kongying_warp(
     map_id: i64,
     anchor_markers: &[KongyingMarkerLite],
     hoyo_pts: &[HoyolabPointLite],
@@ -2000,7 +1978,7 @@ pub fn build_kongying_warp(
 }
 
 #[inline]
-pub fn project_kongying_point(
+fn project_kongying_point(
     base_af: Affine2D,
     ctrl_pts: &[WarpControlPoint],
     kx: f64,

@@ -328,8 +328,10 @@
       "page.unpin.recenter_btn": "Bám lại vị trí",
       "page.unpin.recenter_title": "Bật lại tự động bám vị trí người chơi",
       "page.unpin.resumed_toast": "🎯 Đã bật lại tự động bám vị trí người chơi",
-      "page.focus.label": "Ưu tiên:",
       "page.focus.tooltip": "Gắn sao để HUD chỉ dẫn đường tới loại này; các loại còn lại dùng Alt+V để rẽ ngang đánh dấu",
+      "page.focus.star_add": "Gắn sao ưu tiên loại này cho HUD (các loại khác dùng Alt+V)",
+      "page.focus.star_remove": "Bỏ ưu tiên loại này",
+      "page.focus.clear_title": "Đang ưu tiên {count} loại ghim — Bấm để bỏ tất cả",
       "page.unpin.toast": "✋ Đã tạm ngưng bám vị trí — Nhấn nút để căn giữa lại"
     },
     "en": {
@@ -468,8 +470,10 @@
       "page.unpin.recenter_btn": "Re-center",
       "page.unpin.recenter_title": "Resume auto-following player position",
       "page.unpin.resumed_toast": "🎯 Resumed auto-following player position",
-      "page.focus.label": "Focus:",
       "page.focus.tooltip": "Star categories to keep the HUD focused on them; use Alt+V to quick-mark other visible pins",
+      "page.focus.star_add": "Star to focus HUD on this category (use Alt+V for others)",
+      "page.focus.star_remove": "Remove HUD focus from this category",
+      "page.focus.clear_title": "Focusing {count} categories — Click to clear all",
       "page.unpin.toast": "✋ Auto-follow paused — Click button to re-center"
     },
     "ja": {
@@ -608,8 +612,10 @@
       "page.unpin.recenter_btn": "中央に戻す",
       "page.unpin.recenter_title": "現在地の自動追従を再開",
       "page.unpin.resumed_toast": "🎯 現在地の自動追従を再開しました",
-      "page.focus.label": "優先:",
       "page.focus.tooltip": "星を付けた種類のみHUD案内（他の表示ピンはAlt+Vで寄り道標記）",
+      "page.focus.star_add": "星を付けてHUD案内をこの種類に絞る（他はAlt+V）",
+      "page.focus.star_remove": "この種類の優先を解除",
+      "page.focus.clear_title": "{count}種類を優先中 — クリックで全解除",
       "page.unpin.toast": "✋ 自動追従を一時停止中 — ボタンで再中央寄せ"
     },
     "ru": {
@@ -748,8 +754,10 @@
       "page.unpin.recenter_btn": "К игроку",
       "page.unpin.recenter_title": "Возобновить автоследование за игроком",
       "page.unpin.resumed_toast": "🎯 Автоследование за позицией возобновлено",
-      "page.focus.label": "Фокус:",
       "page.focus.tooltip": "Отметьте ★ категории для ведения HUD; остальные метки отмечайте через Alt+V",
+      "page.focus.star_add": "Отметить ★ для фокуса HUD (остальные через Alt+V)",
+      "page.focus.star_remove": "Убрать фокус HUD с этой категории",
+      "page.focus.clear_title": "В фокусе категорий: {count} — нажмите для сброса",
       "page.unpin.toast": "✋ Автоследование на паузе — нажмите кнопку для центровки"
     }
   };

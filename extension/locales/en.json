@@ -858,6 +858,8 @@
   "paimon.bar.saved_state": "Finished & auto-clicked Save on Paimon.moe!",
   "paimon.bar.no_new_data": "Checked — no new wishes found since your last save.",
   "paimon.bar.page_error": "Paimon.moe reported an error",
-  "page.focus.label": "Focus:",
-  "page.focus.tooltip": "Star categories to keep the HUD focused on them; use Alt+V to quick-mark other visible pins"
+  "page.focus.tooltip": "Star categories to keep the HUD focused on them; use Alt+V to quick-mark other visible pins",
+  "page.focus.star_add": "Star to focus HUD on this category (use Alt+V for others)",
+  "page.focus.star_remove": "Remove HUD focus from this category",
+  "page.focus.clear_title": "Focusing {count} categories — Click to clear all"
 }

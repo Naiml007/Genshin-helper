@@ -45,8 +45,7 @@ use gh_hud::mmap_overlay::{
 use gh_hud::nav_hud::{HudPalette, NavMiniHud, PositionMode};
 use gh_hud::radar_map::{
     DEFAULT_RADAR_ROUTE_COLOR, RadarAssetSource, RadarEditPlaceholder, RadarMapController,
-    RadarMarkerLink, RadarPin, RadarRouteLeg, RadarScene, RadarTargetHint,
-    parse_radar_pins_payload,
+    RadarPin, RadarRouteLeg, RadarScene, RadarTargetHint, parse_radar_pins_payload,
 };
 use gh_hud::toast::{HudToastOverlay, ToastKind};
 use gh_net::community_guide::{CommunitySource, text_for_hud_lang};
@@ -58,7 +57,6 @@ use gh_net::community_routes::{
 };
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
-use gh_net::marker_links::MarkerLinkStore;
 use gh_net::pin_guide::{
     HoYoLABLabelCatalog, NextSuggestion, PinGuide, PinGuideFetcher, PinIconCache, clean_guide_text,
     hoyolab_lang_tag,
@@ -235,14 +233,12 @@ pub struct CachedRadarOverlay {
     pub nav_sig: (u64, usize, usize, usize),
     pub radar_pins_gen: u64,
     pub legs_gen: u64,
-    pub marker_links_key: u64,
     pub pins: Arc<Vec<RadarPin>>,
     pub excluded_ids: Arc<HashSet<String>>,
     pub focus_keys: Arc<HashSet<String>>,
     pub target: Option<RadarTargetHint>,
     pub route_anchor: Option<RadarTargetHint>,
     pub route_legs: Arc<Vec<RadarRouteLeg>>,
-    pub target_links: Arc<Vec<RadarMarkerLink>>,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -813,7 +809,6 @@ pub struct AppState {
     pub conflict_advisor: Arc<HotkeyConflictAdvisor>,
     pub guide_fetcher: PinGuideFetcher,
     pub label_catalog: HoYoLABLabelCatalog,
-    pub marker_links: Arc<MarkerLinkStore>,
     pub live_assets: Arc<RwLock<LiveMapAssets>>,
     pub affine_registry: PerMapAffineRegistry,
     pub minimap_recorder: Mutex<Option<Arc<MinimapRecorder>>>,
@@ -4191,17 +4186,6 @@ impl AppState {
             "auto"
         };
         let lang = get_language();
-        let show_links = self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .show_marker_links;
-        let links = if show_links {
-            self.marker_links
-                .query_for_target(pin.map_id, pin.lat, pin.lng)
-        } else {
-            Vec::new()
-        };
         let mut val = self.localized_pin_for_wire(&pin, &lang).to_wire_json();
         if let Value::Object(ref mut m) = val {
             m.insert("is_locked".to_owned(), Value::Bool(is_locked));
@@ -4211,28 +4195,12 @@ impl AppState {
                 "accent".to_owned(),
                 accent.map(Value::String).unwrap_or(Value::Null),
             );
-            if !links.is_empty() {
-                let arr: Vec<Value> = links
-                    .into_iter()
-                    .map(|seg| {
-                        json!({
-                            "from_lat": seg.from_lat,
-                            "from_lng": seg.from_lng,
-                            "to_lat": seg.to_lat,
-                            "to_lng": seg.to_lng,
-                            "action": seg.action,
-                        })
-                    })
-                    .collect();
-                m.insert("links".to_owned(), Value::Array(arr));
-            }
         }
         val
     }
 
     pub fn broadcast_active_target_state(&self, force: bool) {
         let target_val = self.active_target_wire_json();
-        let links_gen = self.marker_links.generation();
         let sig = match target_val.as_object() {
             Some(obj) => {
                 let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
@@ -4242,11 +4210,7 @@ impl AppState {
                 let lat = obj.get("lat").and_then(Value::as_f64).unwrap_or(0.0);
                 let lng = obj.get("lng").and_then(Value::as_f64).unwrap_or(0.0);
                 let accent = obj.get("accent").and_then(Value::as_str).unwrap_or("");
-                let links_n = obj
-                    .get("links")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                format!("{id}|{name}|{mode}|{map_id}|{lat:.2}|{lng:.2}|{accent}|{links_n}|{links_gen}")
+                format!("{id}|{name}|{mode}|{map_id}|{lat:.2}|{lng:.2}|{accent}")
             }
             None => String::new(),
         };
@@ -6404,16 +6368,6 @@ impl AppState {
         }
         let pins_gen = self.radar_pins_gen.load(Ordering::Acquire);
         let legs_gen = self.radar_legs_gen.load(Ordering::Acquire);
-        let show_links = self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .show_marker_links;
-        let marker_links_key = if show_links {
-            self.marker_links.generation()
-        } else {
-            u64::MAX
-        };
         let nav_sig = {
             let nav = self
                 .nav_controller
@@ -6436,11 +6390,10 @@ impl AppState {
                     && c.nav_sig == nav_sig
                     && c.radar_pins_gen == pins_gen
                     && c.legs_gen == legs_gen
-                    && c.marker_links_key == marker_links_key
             })
             .cloned();
 
-        let (pins, excluded_ids, focus_keys, target, route_anchor, route_legs, target_links) =
+        let (pins, excluded_ids, focus_keys, target, route_anchor, route_legs) =
             if let Some(hit) = cached {
                 (
                     hit.pins,
@@ -6449,7 +6402,6 @@ impl AppState {
                     hit.target,
                     hit.route_anchor,
                     hit.route_legs,
-                    hit.target_links,
                 )
             } else {
             let filter_pins = {
@@ -6505,25 +6457,6 @@ impl AppState {
                     (Arc::new(legs_out), rs.legs_gen)
                 }
             };
-            let target_links: Arc<Vec<RadarMarkerLink>> = if show_links
-                && let Some(ref tgt) = target
-            {
-                Arc::new(
-                    self.marker_links
-                        .query_for_target(map_id, tgt.lat, tgt.lng)
-                        .into_iter()
-                        .map(|seg| RadarMarkerLink {
-                            directed: seg.is_directed(),
-                            from_lat: seg.from_lat,
-                            from_lng: seg.from_lng,
-                            to_lat: seg.to_lat,
-                            to_lng: seg.to_lng,
-                        })
-                        .collect(),
-                )
-            } else {
-                Arc::new(Vec::new())
-            };
             *self
                 .radar_overlay_cache
                 .lock()
@@ -6532,14 +6465,12 @@ impl AppState {
                 nav_sig: nav_sig_after,
                 radar_pins_gen: pins_gen,
                 legs_gen: legs_gen_used,
-                marker_links_key,
                 pins: Arc::clone(&pins),
                 excluded_ids: Arc::clone(&excluded_ids),
                 focus_keys: Arc::clone(&focus_keys),
                 target: target.clone(),
                 route_anchor: route_anchor.clone(),
                 route_legs: Arc::clone(&route_legs),
-                target_links: Arc::clone(&target_links),
             });
             (
                 pins,
@@ -6548,7 +6479,6 @@ impl AppState {
                 target,
                 route_anchor,
                 route_legs,
-                target_links,
             )
         };
         let edit_hint = self.cached_radar_edit_hint();
@@ -6575,7 +6505,6 @@ impl AppState {
                 target,
                 route_anchor,
                 route_legs,
-                target_links,
                 capture_visible,
                 edit_hint,
             });
@@ -6886,7 +6815,6 @@ fn make_test_state_full(
         guide_fetcher: custom_guide_fetcher
             .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),
         label_catalog: test_label_catalog,
-        marker_links: Arc::new(MarkerLinkStore::new_offline()),
         live_assets: Arc::new(RwLock::new(LiveMapAssets {
             locator: None,
             maps_db,

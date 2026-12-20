@@ -858,6 +858,8 @@
   "paimon.bar.saved_state": "Đã hoàn tất & tự động bấm Save lên Paimon.moe!",
   "paimon.bar.no_new_data": "Đã kiểm tra — không có lượt Cầu nguyện mới nào so với dữ liệu hiện tại.",
   "paimon.bar.page_error": "Paimon.moe báo lỗi",
-  "page.focus.label": "Ưu tiên:",
-  "page.focus.tooltip": "Gắn sao để HUD chỉ dẫn đường tới loại này; các loại còn lại dùng Alt+V để rẽ ngang đánh dấu"
+  "page.focus.tooltip": "Gắn sao để HUD chỉ dẫn đường tới loại này; các loại còn lại dùng Alt+V để rẽ ngang đánh dấu",
+  "page.focus.star_add": "Gắn sao ưu tiên loại này cho HUD (các loại khác dùng Alt+V)",
+  "page.focus.star_remove": "Bỏ ưu tiên loại này",
+  "page.focus.clear_title": "Đang ưu tiên {count} loại ghim — Bấm để bỏ tất cả"
 }

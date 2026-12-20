@@ -137,16 +137,6 @@ pub struct RadarTargetHint {
     pub accent: Option<[u8; 4]>,
 }
 
-/// Straight Kongying marker-link segment rendered in warm gold beneath Radar pins.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RadarMarkerLink {
-    pub from_lat: f64,
-    pub from_lng: f64,
-    pub to_lat: f64,
-    pub to_lng: f64,
-    pub directed: bool,
-}
-
 /// Immutable per-tick scene snapshot pushed from `tracking_loop` to `RadarMapController`.
 #[derive(Debug, Clone)]
 pub struct RadarScene {
@@ -169,7 +159,6 @@ pub struct RadarScene {
     /// Suggested teleport waypoint for the active route section (highlighted just like M-Map).
     pub route_anchor: Option<RadarTargetHint>,
     pub route_legs: Arc<Vec<RadarRouteLeg>>,
-    pub target_links: Arc<Vec<RadarMarkerLink>>,
     pub capture_visible: bool,
     pub edit_hint: String,
 }
@@ -252,7 +241,6 @@ fn placeholder_scene(p: &RadarEditPlaceholder) -> RadarScene {
         target: None,
         route_anchor: None,
         route_legs: Arc::new(Vec::new()),
-        target_links: Arc::new(Vec::new()),
         capture_visible: false,
         edit_hint: p.edit_hint.clone(),
     }
@@ -924,7 +912,6 @@ fn frame_render_signature(
     (Arc::as_ptr(&scene.excluded_ids) as usize, scene.excluded_ids.len()).hash(&mut hasher);
     (Arc::as_ptr(&scene.focus_keys) as usize, scene.focus_keys.len()).hash(&mut hasher);
     (Arc::as_ptr(&scene.route_legs) as usize, scene.route_legs.len()).hash(&mut hasher);
-    (Arc::as_ptr(&scene.target_links) as usize, scene.target_links.len()).hash(&mut hasher);
     let hash_hint = |hash: &mut DefaultHasher, opt: Option<&RadarTargetHint>| {
         if let Some(t) = opt {
             true.hash(hash);
@@ -2186,22 +2173,6 @@ impl RadarUiState {
                     self.clip_mask.as_ref(),
                 );
             }
-        }
-
-        // 6b. Kongying target marker links (warm-gold dashed lines beneath pins).
-        if !scene.target_links.is_empty() {
-            draw_radar_target_links(
-                &mut pm,
-                &scene.target_links,
-                rx,
-                ry,
-                scale_px_per_world,
-                cx,
-                cy,
-                wf,
-                hf,
-                self.clip_mask.as_ref(),
-            );
         }
 
         // 7. Pins from `/lan_pins` + active Route stops (Phương án A), filtered live by `excluded_ids`.
@@ -4056,203 +4027,6 @@ fn draw_hoyolab_marker(
     }
 }
 
-/// Draws warm-gold dashed Kongying marker-link segments beneath Radar pins, with optional midpoint
-/// directional chevrons and glowing dots at the far (`to`) endpoint.
-#[allow(clippy::too_many_arguments)]
-fn draw_radar_target_links(
-    pm: &mut Pixmap,
-    links: &[RadarMarkerLink],
-    rx: f64,
-    ry: f64,
-    scale_px_per_world: f64,
-    cx: f32,
-    cy: f32,
-    wf: f32,
-    hf: f32,
-    mask: Option<&Mask>,
-) {
-    const LINK_GOLD: [u8; 4] = [251, 191, 36, 220];
-    const LINK_DOT_HALO: [u8; 4] = [251, 191, 36, 95];
-    const LINK_DOT_CORE: [u8; 4] = [251, 191, 36, 240];
-    const LINK_CASING: [u8; 4] = [20, 24, 34, 185];
-    let dash = tiny_skia::StrokeDash::new(vec![5.0, 4.0], 0.0);
-    let mut p_casing = Paint {
-        anti_alias: true,
-        ..Default::default()
-    };
-    p_casing.set_color_rgba8(
-        LINK_CASING[0],
-        LINK_CASING[1],
-        LINK_CASING[2],
-        LINK_CASING[3],
-    );
-    let st_casing = Stroke {
-        width: 4.0,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        dash: dash.clone(),
-        ..Stroke::default()
-    };
-    let mut p_gold = Paint {
-        anti_alias: true,
-        ..Default::default()
-    };
-    p_gold.set_color_rgba8(LINK_GOLD[0], LINK_GOLD[1], LINK_GOLD[2], LINK_GOLD[3]);
-    let st_gold = Stroke {
-        width: 2.0,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        dash,
-        ..Stroke::default()
-    };
-
-    for link in links.iter().take(16) {
-        if !link.from_lat.is_finite()
-            || !link.from_lng.is_finite()
-            || !link.to_lat.is_finite()
-            || !link.to_lng.is_finite()
-        {
-            continue;
-        }
-        let (x0, y0) = world_to_radar_px_scaled(
-            link.from_lng,
-            link.from_lat,
-            rx,
-            ry,
-            scale_px_per_world,
-            cx,
-            cy,
-        );
-        let (x1, y1) = world_to_radar_px_scaled(
-            link.to_lng,
-            link.to_lat,
-            rx,
-            ry,
-            scale_px_per_world,
-            cx,
-            cy,
-        );
-        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-            continue;
-        }
-        if (x0 < -24.0 && x1 < -24.0)
-            || (x0 > wf + 24.0 && x1 > wf + 24.0)
-            || (y0 < -24.0 && y1 < -24.0)
-            || (y0 > hf + 24.0 && y1 > hf + 24.0)
-        {
-            continue;
-        }
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        let seg_len = dx.hypot(dy);
-        if !seg_len.is_finite() || seg_len < 3.0 {
-            continue;
-        }
-        let mut pb = PathBuilder::new();
-        pb.move_to(x0, y0);
-        pb.line_to(x1, y1);
-        if let Some(path) = pb.finish() {
-            pm.stroke_path(&path, &p_casing, &st_casing, Transform::identity(), mask);
-            pm.stroke_path(&path, &p_gold, &st_gold, Transform::identity(), mask);
-        }
-
-        if link.directed && seg_len >= 20.0 {
-            let ux = dx / seg_len;
-            let uy = dy / seg_len;
-            let px = -uy;
-            let py = ux;
-            let mx = (x0 + x1) * 0.5;
-            let my = (y0 + y1) * 0.5;
-            let tip_x = mx + ux * 4.5;
-            let tip_y = my + uy * 4.5;
-            let wing_b = 3.5;
-            let wing_s = 3.5;
-            let mut cpb = PathBuilder::new();
-            cpb.move_to(mx - ux * wing_b + px * wing_s, my - uy * wing_b + py * wing_s);
-            cpb.line_to(tip_x, tip_y);
-            cpb.line_to(mx - ux * wing_b - px * wing_s, my - uy * wing_b - py * wing_s);
-            if let Some(cpath) = cpb.finish() {
-                let sc = Stroke {
-                    width: 3.4,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                let sf = Stroke {
-                    width: 1.7,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pm.stroke_path(&cpath, &p_casing, &sc, Transform::identity(), mask);
-                pm.stroke_path(&cpath, &p_gold, &sf, Transform::identity(), mask);
-            }
-        }
-
-        if x0 >= -8.0 && x0 <= wf + 8.0 && y0 >= -8.0 && y0 <= hf + 8.0 {
-            if let Some(ring0) = PathBuilder::from_circle(x0, y0, 3.0) {
-                pm.fill_path(
-                    &ring0,
-                    &p_casing,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    mask,
-                );
-            }
-            if let Some(core0) = PathBuilder::from_circle(x0, y0, 1.9) {
-                let mut pc0 = Paint {
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                pc0.set_color_rgba8(
-                    LINK_DOT_CORE[0],
-                    LINK_DOT_CORE[1],
-                    LINK_DOT_CORE[2],
-                    LINK_DOT_CORE[3],
-                );
-                pm.fill_path(&core0, &pc0, FillRule::Winding, Transform::identity(), mask);
-            }
-        }
-        if x1 >= -8.0 && x1 <= wf + 8.0 && y1 >= -8.0 && y1 <= hf + 8.0 {
-            if let Some(halo) = PathBuilder::from_circle(x1, y1, 5.2) {
-                let mut ph = Paint {
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                ph.set_color_rgba8(
-                    LINK_DOT_HALO[0],
-                    LINK_DOT_HALO[1],
-                    LINK_DOT_HALO[2],
-                    LINK_DOT_HALO[3],
-                );
-                pm.fill_path(&halo, &ph, FillRule::Winding, Transform::identity(), mask);
-            }
-            if let Some(ring) = PathBuilder::from_circle(x1, y1, 3.6) {
-                pm.fill_path(
-                    &ring,
-                    &p_casing,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    mask,
-                );
-            }
-            if let Some(core) = PathBuilder::from_circle(x1, y1, 2.3) {
-                let mut pc = Paint {
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                pc.set_color_rgba8(
-                    LINK_DOT_CORE[0],
-                    LINK_DOT_CORE[1],
-                    LINK_DOT_CORE[2],
-                    LINK_DOT_CORE[3],
-                );
-                pm.fill_path(&core, &pc, FillRule::Winding, Transform::identity(), mask);
-            }
-        }
-    }
-}
-
 /// Draws a glowing M-Map-style double ring around an active Route stop or Teleport Waypoint.
 fn draw_target_beacon_ring(
     pm: &mut Pixmap,
@@ -4959,7 +4733,6 @@ mod tests {
                 color: [253, 224, 71, 235],
                 emphasized: true,
             }]),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: "Edit".to_owned(),
         });
@@ -5001,7 +4774,6 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -5137,7 +4909,6 @@ mod tests {
                     emphasized: false,
                 },
             ]),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -5243,7 +5014,6 @@ mod tests {
                     emphasized: true,
                 },
             ]),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -5386,7 +5156,6 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -5459,7 +5228,6 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -5647,7 +5415,6 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         }
@@ -5793,7 +5560,6 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -6031,7 +5797,6 @@ mod tests {
             }),
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -6328,7 +6093,6 @@ mod tests {
                 }),
                 route_anchor: None,
                 route_legs: Arc::new(Vec::new()),
-                target_links: Arc::new(Vec::new()),
                 capture_visible: false,
                 edit_hint: String::new(),
             }
@@ -6563,7 +6327,6 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -6737,7 +6500,6 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(Vec::new()),
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -6752,96 +6514,5 @@ mod tests {
             .render_scene_rgba(&base_scene(focus), 320, 240, 0.0, false)
             .expect("render focused");
         assert_ne!(rgba_all, rgba_foc, "focus_keys must visibly dim unfocused pins");
-    }
-
-    #[test]
-    fn target_links_render_warm_gold_dashed_pixels_and_skip_degenerate() {
-        let mut r =
-            HeadlessRadarRenderer::new(Arc::new(MockRadarAssets::new()) as Arc<dyn RadarAssetSource>);
-        let make_scene = |links: Vec<RadarMarkerLink>| RadarScene {
-            game_rect: RectI32 {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-            },
-            map_id: 2,
-            world_x: 0.0,
-            world_y: 0.0,
-            vx: 0.0,
-            vy: 0.0,
-            body_heading: Some(0.0),
-            camera_heading: Some(0.0),
-            is_underground: false,
-            group_id: None,
-            floor_id: None,
-            floor_short: String::new(),
-            pins: Arc::new(Vec::new()),
-            excluded_ids: Arc::new(HashSet::new()),
-            focus_keys: Arc::new(HashSet::new()),
-            target: None,
-            route_anchor: None,
-            route_legs: Arc::new(Vec::new()),
-            target_links: Arc::new(links),
-            capture_visible: false,
-            edit_hint: String::new(),
-        };
-
-        let (_, _, rgba_base) = r
-            .render_scene_rgba(&make_scene(Vec::new()), 320, 240, 0.0, false)
-            .expect("render base");
-        let rgba_base = rgba_base.to_vec();
-
-        let deg_links = vec![
-            RadarMarkerLink {
-                from_lat: f64::NAN,
-                from_lng: 0.0,
-                to_lat: 50.0,
-                to_lng: 50.0,
-                directed: true,
-            },
-            RadarMarkerLink {
-                from_lat: 10.0,
-                from_lng: 10.0,
-                to_lat: 10.0,
-                to_lng: 10.0,
-                directed: true,
-            },
-            RadarMarkerLink {
-                from_lat: 99_999.0,
-                from_lng: 99_999.0,
-                to_lat: 100_050.0,
-                to_lng: 99_999.0,
-                directed: false,
-            },
-        ];
-        let (_, _, rgba_deg) = r
-            .render_scene_rgba(&make_scene(deg_links), 320, 240, 0.0, false)
-            .expect("render degenerate links");
-        assert_eq!(rgba_base, rgba_deg, "degenerate/offscreen links must not draw");
-
-        let valid_links = vec![RadarMarkerLink {
-            from_lat: -20.0,
-            from_lng: -40.0,
-            to_lat: 20.0,
-            to_lng: 55.0,
-            directed: true,
-        }];
-        let (_, _, rgba_link) = r
-            .render_scene_rgba(&make_scene(valid_links), 320, 240, 0.0, false)
-            .expect("render valid link");
-        let gold_pixels = rgba_link
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(rgba_base.as_chunks::<4>().0.iter())
-            .filter(|(after, before)| {
-                after != before && after[0] > 180 && after[1] > 130 && after[2] < 100
-            })
-            .count();
-        assert!(
-            gold_pixels > 20,
-            "expected warm-gold dashed link pixels, got {gold_pixels}"
-        );
     }
 }

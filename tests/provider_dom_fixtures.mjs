@@ -2808,6 +2808,70 @@ async function main() {
     })()`);
     record('appsample_unmarkable_guard_and_nav_mark_feedback', asUnmarkableRes.ok, JSON.stringify(asUnmarkableRes));
 
+    // (g3) AppSample in-panel corner focus stars (no #gh-focus-bar, valid <span role="button"> inside <button>)
+    const asFocusStarsRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+      const origTypes = [...h.store.getState().types];
+      const host = document.createElement('aside');
+      host.innerHTML = \`
+        <button type="button" aria-pressed="true" title="Anemoculus (65)" class="marker-btn-lg" id="gh-test-as-lg">
+          <img src="https://game-cdn.appsample.com/gim/markers/o5.png?v=3" alt="" width="32" height="32" />
+          <span>Anemoculus</span>
+        </button>
+        <button type="button" aria-pressed="true" title="Geoculus (131)" class="marker-btn-sm" id="gh-test-as-sm">
+          <img src="https://game-cdn.appsample.com/gim/markers/o6.png?v=3" alt="" width="32" height="32" />
+          <span>Geoculus</span>
+        </button>
+        <button type="button" aria-pressed="false" title="Electroculus (181)" class="marker-btn-lg" id="gh-test-as-off">
+          <img src="https://game-cdn.appsample.com/gim/markers/o194.png?v=3" alt="" width="32" height="32" />
+          <span>Electroculus</span>
+        </button>
+      \`;
+      document.body.appendChild(host);
+      let parentClicks = 0;
+      host.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { parentClicks += 1; }));
+      try {
+        h.store.setState({ types: ['o5', 'o6'] });
+        window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'GH_CMD_REFRESH_PINS' }, window.location.origin);
+        await waitUntil(
+          () => Boolean(document.querySelector('#gh-test-as-lg > .gh-filter-star-btn') && document.querySelector('#gh-test-as-sm > .gh-filter-star-btn')),
+          { label: 'AppSample corner focus stars mounted' }
+        );
+        const hasFocusBar = Boolean(document.getElementById('gh-focus-bar'));
+        const lgStar = document.querySelector('#gh-test-as-lg > .gh-filter-star-btn');
+        const smStar = document.querySelector('#gh-test-as-sm > .gh-filter-star-btn');
+        const offStar = document.querySelector('#gh-test-as-off > .gh-filter-star-btn');
+        const nestedButtons = host.querySelectorAll('button button').length;
+        const validSpanRole = Boolean(lgStar && lgStar.tagName === 'SPAN' && lgStar.getAttribute('role') === 'button' && smStar && smStar.tagName === 'SPAN');
+        lgStar.click();
+        await waitUntil(
+          () => lgStar.classList.contains('is-active'),
+          { label: 'AppSample star active after click' }
+        );
+        const clearBtn = document.getElementById('gh-focus-clear-btn');
+        const clearOk = Boolean(clearBtn && clearBtn.style.display === 'inline-flex' && clearBtn.textContent === '★ 1 ×');
+        const parentUntouched = parentClicks === 0;
+        if (clearBtn) clearBtn.click();
+        await waitUntil(
+          () => !lgStar.classList.contains('is-active') && (!clearBtn || clearBtn.style.display === 'none'),
+          { label: 'AppSample focus cleared via dock badge' }
+        );
+        return {
+          ok: !hasFocusBar && nestedButtons === 0 && validSpanRole && !offStar && clearOk && parentUntouched,
+          hasFocusBar,
+          nestedButtons,
+          validSpanRole,
+          hasOffStar: Boolean(offStar),
+          clearOk,
+          parentClicks
+        };
+      } finally {
+        host.remove();
+        h.store.setState({ types: origTypes });
+      }
+    })()`);
+    record('appsample_in_panel_focus_stars', asFocusStarsRes.ok, JSON.stringify(asFocusStarsRes));
+
     // =========================================================================
     // 2. Kongying v3 Offline Fixture Suite (b, c, e, f, g)
     // =========================================================================
@@ -3541,6 +3605,71 @@ async function main() {
       };
     })()`);
     record('kongying_parity_subscribe_routes_ug_and_lan_cap', kyAdvParityRes.ok, JSON.stringify(kyAdvParityRes));
+
+    // (g4) Kongying in-panel corner focus stars (.item_option.on -> .item_option_avatar > .gh-filter-star-btn)
+    const kyFocusStarsRes = await page.eval(`(async () => {
+      const ctx = window.__GH_BRIDGE__.getContext();
+      const origSel = ctx && ctx.mainStore && Array.isArray(ctx.mainStore.selected_item_list)
+        ? [...ctx.mainStore.selected_item_list]
+        : [];
+      const host = document.createElement('div');
+      host.className = 'item_selector';
+      host.innerHTML = \`
+        <div class="item_option row on" id="gh-test-ky-1">
+          <div class="item_option_avatar"><img src="https://assets.yuanshen.site/icons/chest1.png" alt="" /></div>
+          <div class="col"><span class="item_option_title">Common Chest</span></div>
+        </div>
+        <div class="item_option row on" id="gh-test-ky-2">
+          <div class="item_option_avatar"><img src="https://assets.yuanshen.site/icons/chest2.png" alt="" /></div>
+          <div class="col"><span class="item_option_title">Exquisite Chest</span></div>
+        </div>
+        <div class="item_option row" id="gh-test-ky-off">
+          <div class="item_option_avatar"><img src="https://assets.yuanshen.site/icons/off.png" alt="" /></div>
+          <div class="col"><span class="item_option_title">Sweet Flower</span></div>
+        </div>
+      \`;
+      document.body.appendChild(host);
+      let parentClicks = 0;
+      host.querySelectorAll('.item_option').forEach((el) => el.addEventListener('click', () => { parentClicks += 1; }));
+      try {
+        ctx.mainStore.selected_item_list = [
+          { name: 'Common Chest', iconUrl: 'https://assets.yuanshen.site/icons/chest1.png' },
+          { name: 'Exquisite Chest', iconUrl: 'https://assets.yuanshen.site/icons/chest2.png' }
+        ];
+        window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'GH_CMD_REFRESH_PINS' }, window.location.origin);
+        await waitUntil(
+          () => Boolean(document.querySelector('#gh-test-ky-1 .item_option_avatar > .gh-filter-star-btn') && document.querySelector('#gh-test-ky-2 .item_option_avatar > .gh-filter-star-btn')),
+          { label: 'Kongying corner focus stars mounted' }
+        );
+        const hasFocusBar = Boolean(document.getElementById('gh-focus-bar'));
+        const star1 = document.querySelector('#gh-test-ky-1 .item_option_avatar > .gh-filter-star-btn');
+        const offStar = document.querySelector('#gh-test-ky-off .gh-filter-star-btn');
+        star1.click();
+        await waitUntil(
+          () => star1.classList.contains('is-active'),
+          { label: 'Kongying star active after click' }
+        );
+        const clearBtn = document.getElementById('gh-focus-clear-btn');
+        const clearOk = Boolean(clearBtn && clearBtn.style.display === 'inline-flex' && clearBtn.textContent === '★ 1 ×');
+        const parentUntouched = parentClicks === 0;
+        if (clearBtn) clearBtn.click();
+        await waitUntil(
+          () => !star1.classList.contains('is-active') && (!clearBtn || clearBtn.style.display === 'none'),
+          { label: 'Kongying focus cleared via dock badge' }
+        );
+        return {
+          ok: !hasFocusBar && !offStar && clearOk && parentUntouched,
+          hasFocusBar,
+          hasOffStar: Boolean(offStar),
+          clearOk,
+          parentClicks
+        };
+      } finally {
+        host.remove();
+        ctx.mainStore.selected_item_list = origSel;
+      }
+    })()`);
+    record('kongying_in_panel_focus_stars', kyFocusStarsRes.ok, JSON.stringify(kyFocusStarsRes));
 
     // =========================================================================
     // 3. HoYoLAB Isolation Suite (d)

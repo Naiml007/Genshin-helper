@@ -299,10 +299,10 @@
 
     function isProtectedSpaNode(el) {
         if (!el || el.nodeType !== 1) return true;
-        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-bar, #gh-target-links-svg')) {
+        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn')) {
             return true;
         }
-        if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-bar, #gh-target-links-svg')) {
+        if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn')) {
             return true;
         }
         if (el.querySelector && el.querySelector('.leaflet-container')) {
@@ -607,7 +607,7 @@
             }
             if (typeof renderManualLocDock === 'function') renderManualLocDock();
             if (typeof renderManualLocBanner === 'function') renderManualLocBanner();
-            if (typeof renderFocusBar === 'function') renderFocusBar(findMapContext(), getCurrentWebMapId());
+            if (typeof renderFocusStars === 'function') renderFocusStars(findMapContext(), getCurrentWebMapId());
             lastLanPinsFp = '';
             const curCtx = typeof findMapContext === 'function' ? findMapContext() : null;
             if (typeof _isHoyolabRouteDetailActive === 'function' && !_isHoyolabRouteDetailActive(curCtx)) {
@@ -757,7 +757,7 @@
             #gh-recenter-btn, #gh-recenter-btn *,
             #gh-mini-toast, #gh-mini-toast *,
             #gh-manual-loc-dock, #gh-manual-loc-dock *,
-            #gh-focus-bar, #gh-focus-bar *,
+            #gh-focus-clear-btn, .gh-filter-star-btn,
             #gh-manual-loc-banner, #gh-manual-loc-banner *,
             #gh-manual-loc-ctx, #gh-manual-loc-ctx * {
                 font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif !important;
@@ -889,64 +889,72 @@
                 gap: 6px;
                 pointer-events: auto;
             }
-            #gh-focus-bar {
-                position: fixed;
-                left: 20px;
-                bottom: 124px;
-                z-index: 2147483645;
-                display: none;
-                align-items: center;
-                flex-wrap: wrap;
-                gap: 5px;
-                max-width: min(520px, calc(100vw - 40px));
-                padding: 4px 8px;
-                border-radius: 999px;
-                background: rgba(20, 24, 34, 0.90);
-                border: 1px solid rgba(211, 188, 142, 0.36);
-                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.10), 0 8px 20px rgba(8, 10, 16, 0.55);
-                backdrop-filter: blur(8px);
-                pointer-events: auto;
-            }
-            #gh-focus-bar.is-visible { display: inline-flex; }
-            .gh-focus-lbl {
-                color: #B0A89A;
+            .gh-filter-star-btn {
+                position: absolute;
+                top: 2px;
+                left: 2px;
+                z-index: 4;
+                width: 18px;
+                height: 18px;
+                padding: 0;
+                border-radius: 50%;
+                border: 1px solid rgba(211, 188, 142, 0.45);
+                background: rgba(16, 20, 30, 0.78);
+                color: #D8D1C2;
                 font-size: 11px;
-                font-weight: 600;
-                padding: 0 3px 0 4px;
-                user-select: none;
-            }
-            .gh-focus-chip {
+                line-height: 1;
                 display: inline-flex;
                 align-items: center;
+                justify-content: center;
+                cursor: pointer;
+                opacity: 0.82;
+                box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
+                transition: transform 0.12s ease, opacity 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+            }
+            .gh-filter-star-btn:hover {
+                opacity: 1;
+                transform: scale(1.1);
+                border-color: #FBBF24;
+                color: #FDE68A;
+                background: rgba(48, 38, 18, 0.94);
+            }
+            .gh-filter-star-btn.is-active {
+                opacity: 1;
+                border-color: #FBBF24;
+                background: rgba(92, 66, 20, 0.96);
+                color: #FBBF24;
+                box-shadow: 0 0 6px rgba(251, 191, 36, 0.45);
+            }
+            .gh-filter-star-btn--rail {
+                top: -2px;
+                left: -2px;
+                width: 15px;
+                height: 15px;
+                font-size: 9.5px;
+            }
+            .gh-filter-item-focused {
+                box-shadow: inset 0 0 0 1.5px rgba(251, 191, 36, 0.85) !important;
+            }
+            #gh-focus-clear-btn {
+                display: none;
+                align-items: center;
                 gap: 4px;
-                height: 24px;
-                padding: 0 9px;
+                height: 30px;
+                padding: 0 10px;
                 border-radius: 999px;
-                border: 1px solid rgba(211, 188, 142, 0.28);
-                background: rgba(34, 39, 53, 0.85);
-                color: #E2DDD2;
-                font-size: 11px;
+                border: 1px solid #FBBF24;
+                background: rgba(92, 66, 20, 0.94);
+                color: #FDE68A;
+                font-size: 12px;
                 font-weight: 600;
                 line-height: 1;
                 cursor: pointer;
                 white-space: nowrap;
-                transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+                box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.18), 0 8px 20px rgba(8, 10, 16, 0.55);
             }
-            .gh-focus-chip:hover {
-                border-color: rgba(223, 196, 140, 0.7);
-                background: rgba(48, 55, 74, 0.95);
-            }
-            .gh-focus-chip.is-active {
-                border-color: #FBBF24;
-                background: rgba(92, 66, 20, 0.95);
-                color: #FDE68A;
-            }
-            .gh-focus-chip img {
-                width: 14px;
-                height: 14px;
-                border-radius: 50%;
-                object-fit: contain;
-                flex-shrink: 0;
+            #gh-focus-clear-btn:hover {
+                background: rgba(118, 84, 24, 0.96);
+                color: #FFFBEB;
             }
             #gh-manual-loc-btn,
             #gh-manual-lock-badge {
@@ -1159,14 +1167,6 @@
                 pointer-events: none;
                 overflow: visible;
                 z-index: 450;
-            }
-            .gh-target-links-svg {
-                position: absolute;
-                left: 0;
-                top: 0;
-                pointer-events: none;
-                overflow: visible;
-                z-index: 440;
             }
             .gh-tsp-chevron-text {
                 font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
@@ -2979,21 +2979,6 @@
             mode = isLocked ? 'locked' : (isRouteStop ? 'route' : 'auto');
         }
         const accent = _sanitizeHexColor(raw.accent);
-        const links = [];
-        if (Array.isArray(raw.links)) {
-            const lim = Math.min(raw.links.length, 16);
-            for (let i = 0; i < lim; i++) {
-                const seg = raw.links[i];
-                if (!seg || typeof seg !== 'object') continue;
-                const fl = Number(seg.from_lat);
-                const fg = Number(seg.from_lng);
-                const tl = Number(seg.to_lat);
-                const tg = Number(seg.to_lng);
-                if (!Number.isFinite(fl) || !Number.isFinite(fg) || !Number.isFinite(tl) || !Number.isFinite(tg)) continue;
-                const action = typeof seg.action === 'string' ? seg.action.trim().slice(0, 32) : 'DIRECTED';
-                links.push({ from_lat: fl, from_lng: fg, to_lat: tl, to_lng: tg, action });
-            }
-        }
         return {
             id,
             name: String(raw.name || raw.category || `Pin #${id}`),
@@ -3003,177 +2988,8 @@
             is_locked: isLocked || mode === 'locked',
             is_route_stop: isRouteStop || mode === 'route',
             mode,
-            accent: accent || null,
-            links
+            accent: accent || null
         };
-    }
-
-    let targetLinksSvgEl = null;
-    let targetLinksBoundMap = null;
-
-    function _clearTargetLinksSvg() {
-        if (targetLinksBoundMap && typeof targetLinksBoundMap.off === 'function') {
-            try { targetLinksBoundMap.off('move zoom viewreset zoomend', _redrawTargetLinksSvg); } catch (e) {}
-        }
-        targetLinksBoundMap = null;
-        if (targetLinksSvgEl && targetLinksSvgEl.parentNode) {
-            try { targetLinksSvgEl.parentNode.removeChild(targetLinksSvgEl); } catch (e) {}
-        }
-        targetLinksSvgEl = null;
-        try {
-            const stray = document.getElementById('gh-target-links-svg');
-            if (stray && stray.parentNode) stray.parentNode.removeChild(stray);
-        } catch (e) {}
-    }
-
-    function _redrawTargetLinksSvg() {
-        try {
-            if (document.hidden) return;
-            if (!activeNavTarget || !Array.isArray(activeNavTarget.links) || activeNavTarget.links.length === 0) {
-                _clearTargetLinksSvg();
-                return;
-            }
-            if (Number(activeNavTarget.map_id) !== Number(getCurrentWebMapId())) {
-                _clearTargetLinksSvg();
-                return;
-            }
-            const map = targetLinksBoundMap;
-            if (!map || typeof map.latLngToLayerPoint !== 'function' || !targetLinksSvgEl) return;
-            const SVG_NS = 'http://www.w3.org/2000/svg';
-            const frag = document.createDocumentFragment();
-            const links = activeNavTarget.links;
-            for (let i = 0; i < links.length && i < 16; i++) {
-                const seg = links[i];
-                const p0 = map.latLngToLayerPoint([seg.from_lat, seg.from_lng]);
-                const p1 = map.latLngToLayerPoint([seg.to_lat, seg.to_lng]);
-                if (!p0 || !p1 || !Number.isFinite(p0.x) || !Number.isFinite(p0.y) || !Number.isFinite(p1.x) || !Number.isFinite(p1.y)) continue;
-                const dx = p1.x - p0.x;
-                const dy = p1.y - p0.y;
-                const len = Math.hypot(dx, dy);
-                if (!Number.isFinite(len) || len < 3) continue;
-
-                const casing = document.createElementNS(SVG_NS, 'line');
-                casing.setAttribute('x1', p0.x.toFixed(1));
-                casing.setAttribute('y1', p0.y.toFixed(1));
-                casing.setAttribute('x2', p1.x.toFixed(1));
-                casing.setAttribute('y2', p1.y.toFixed(1));
-                casing.setAttribute('stroke', 'rgba(20, 24, 34, 0.72)');
-                casing.setAttribute('stroke-width', '4');
-                casing.setAttribute('stroke-linecap', 'round');
-                casing.setAttribute('stroke-dasharray', '5 4');
-                frag.appendChild(casing);
-
-                const line = document.createElementNS(SVG_NS, 'line');
-                line.setAttribute('x1', p0.x.toFixed(1));
-                line.setAttribute('y1', p0.y.toFixed(1));
-                line.setAttribute('x2', p1.x.toFixed(1));
-                line.setAttribute('y2', p1.y.toFixed(1));
-                line.setAttribute('stroke', '#FBBF24');
-                line.setAttribute('stroke-opacity', '0.88');
-                line.setAttribute('stroke-width', '2');
-                line.setAttribute('stroke-linecap', 'round');
-                line.setAttribute('stroke-dasharray', '5 4');
-                frag.appendChild(line);
-
-                const directed = seg.action !== 'PATH_BI_DIR' && seg.action !== 'RELATED';
-                if (directed && len >= 20) {
-                    const ux = dx / len;
-                    const uy = dy / len;
-                    const px = -uy;
-                    const py = ux;
-                    const mx = (p0.x + p1.x) * 0.5;
-                    const my = (p0.y + p1.y) * 0.5;
-                    const pts = `${(mx - ux * 3.5 + px * 3.5).toFixed(1)},${(my - uy * 3.5 + py * 3.5).toFixed(1)} ${(mx + ux * 4.5).toFixed(1)},${(my + uy * 4.5).toFixed(1)} ${(mx - ux * 3.5 - px * 3.5).toFixed(1)},${(my - uy * 3.5 - py * 3.5).toFixed(1)}`;
-                    const cheC = document.createElementNS(SVG_NS, 'polyline');
-                    cheC.setAttribute('points', pts);
-                    cheC.setAttribute('fill', 'none');
-                    cheC.setAttribute('stroke', 'rgba(20, 24, 34, 0.72)');
-                    cheC.setAttribute('stroke-width', '3.4');
-                    cheC.setAttribute('stroke-linecap', 'round');
-                    cheC.setAttribute('stroke-linejoin', 'round');
-                    frag.appendChild(cheC);
-                    const che = document.createElementNS(SVG_NS, 'polyline');
-                    che.setAttribute('points', pts);
-                    che.setAttribute('fill', 'none');
-                    che.setAttribute('stroke', '#FBBF24');
-                    che.setAttribute('stroke-width', '1.7');
-                    che.setAttribute('stroke-linecap', 'round');
-                    che.setAttribute('stroke-linejoin', 'round');
-                    frag.appendChild(che);
-                }
-
-                const dot0Ring = document.createElementNS(SVG_NS, 'circle');
-                dot0Ring.setAttribute('cx', p0.x.toFixed(1));
-                dot0Ring.setAttribute('cy', p0.y.toFixed(1));
-                dot0Ring.setAttribute('r', '3.0');
-                dot0Ring.setAttribute('fill', 'rgba(20, 24, 34, 0.78)');
-                frag.appendChild(dot0Ring);
-
-                const dot0Core = document.createElementNS(SVG_NS, 'circle');
-                dot0Core.setAttribute('cx', p0.x.toFixed(1));
-                dot0Core.setAttribute('cy', p0.y.toFixed(1));
-                dot0Core.setAttribute('r', '1.9');
-                dot0Core.setAttribute('fill', '#FBBF24');
-                frag.appendChild(dot0Core);
-
-                const dotHalo = document.createElementNS(SVG_NS, 'circle');
-                dotHalo.setAttribute('cx', p1.x.toFixed(1));
-                dotHalo.setAttribute('cy', p1.y.toFixed(1));
-                dotHalo.setAttribute('r', '5.2');
-                dotHalo.setAttribute('fill', 'rgba(251, 191, 36, 0.36)');
-                frag.appendChild(dotHalo);
-
-                const dotRing = document.createElementNS(SVG_NS, 'circle');
-                dotRing.setAttribute('cx', p1.x.toFixed(1));
-                dotRing.setAttribute('cy', p1.y.toFixed(1));
-                dotRing.setAttribute('r', '3.6');
-                dotRing.setAttribute('fill', 'rgba(20, 24, 34, 0.78)');
-                frag.appendChild(dotRing);
-
-                const dotCore = document.createElementNS(SVG_NS, 'circle');
-                dotCore.setAttribute('cx', p1.x.toFixed(1));
-                dotCore.setAttribute('cy', p1.y.toFixed(1));
-                dotCore.setAttribute('r', '2.3');
-                dotCore.setAttribute('fill', '#FBBF24');
-                frag.appendChild(dotCore);
-            }
-            targetLinksSvgEl.replaceChildren(frag);
-        } catch (e) {}
-    }
-
-    function _syncTargetLinksSvg(ctxOverride = null) {
-        try {
-            if (!activeNavTarget || !Array.isArray(activeNavTarget.links) || activeNavTarget.links.length === 0) {
-                _clearTargetLinksSvg();
-                return;
-            }
-            if (Number(activeNavTarget.map_id) !== Number(getCurrentWebMapId())) {
-                _clearTargetLinksSvg();
-                return;
-            }
-            const ctx = (ctxOverride && ctxOverride.map) ? ctxOverride : findMapContext();
-            const map = ctx && ctx.map ? ctx.map : null;
-            if (!map || typeof map.latLngToLayerPoint !== 'function') return;
-            const pane = (typeof map.getPane === 'function' && (map.getPane('overlayPane') || map.getPane('mapPane')))
-                || (typeof map.getPanes === 'function' && map.getPanes() && (map.getPanes().overlayPane || map.getPanes().mapPane));
-            if (!pane) return;
-            if (!targetLinksSvgEl || targetLinksSvgEl.parentNode !== pane || targetLinksBoundMap !== map) {
-                _clearTargetLinksSvg();
-                const SVG_NS = 'http://www.w3.org/2000/svg';
-                const svg = document.createElementNS(SVG_NS, 'svg');
-                svg.setAttribute('id', 'gh-target-links-svg');
-                svg.setAttribute('class', 'gh-target-links-svg');
-                svg.setAttribute('width', '1');
-                svg.setAttribute('height', '1');
-                pane.appendChild(svg);
-                targetLinksSvgEl = svg;
-                targetLinksBoundMap = map;
-                if (typeof map.on === 'function') {
-                    map.on('move zoom viewreset zoomend', _redrawTargetLinksSvg);
-                }
-            }
-            _redrawTargetLinksSvg();
-        } catch (e) {}
     }
 
     function _applyTargetReticleProps(wrapEl, target) {
@@ -3246,7 +3062,6 @@
         targetReticleDomWrapEl = null;
         targetReticleDomMapRef = null;
         _cleanupOrphanTargetReticles(null);
-        _clearTargetLinksSvg();
     }
 
     function _clearMountedReticlePreservingTarget() {
@@ -3270,7 +3085,6 @@
         targetReticleDomWrapEl = null;
         targetReticleDomMapRef = null;
         _cleanupOrphanTargetReticles(null);
-        _clearTargetLinksSvg();
     }
 
     function syncTargetReticleOverlay(ctxOverride = null) {
@@ -3397,7 +3211,6 @@
     function setActiveNavTarget(targetOrNull) {
         activeNavTarget = normalizeNavTarget(targetOrNull);
         syncTargetReticleOverlay();
-        _syncTargetLinksSvg();
     }
 
     function selectElevatorFloorExact(data, targetFloor = null) {
@@ -4025,7 +3838,6 @@
                     _repositionDomPlayerMarker();
                 }
                 _scheduleTspRouteRedraw();
-                _syncTargetLinksSvg(ctx);
                 forceRefreshCaveCanvas(resolveGisVm(ctx));
             }
         } catch (e) {}
@@ -5877,6 +5689,17 @@
             });
             manualLocDockEl.appendChild(setBtn);
             manualLocDockEl.appendChild(lockBadge);
+            const focusClearBtn = document.createElement('button');
+            focusClearBtn.id = 'gh-focus-clear-btn';
+            focusClearBtn.type = 'button';
+            focusClearBtn.style.display = 'none';
+            focusClearBtn.addEventListener('click', (evt) => {
+                evt.preventDefault();
+                evt.stopPropagation();
+                if (typeof evt.stopImmediatePropagation === 'function') evt.stopImmediatePropagation();
+                _clearAllFocusKeys(getCurrentWebMapId());
+            });
+            manualLocDockEl.appendChild(focusClearBtn);
             root.appendChild(manualLocDockEl);
         }
         const setBtn = manualLocDockEl.querySelector('#gh-manual-loc-btn');
@@ -6101,7 +5924,7 @@
         const onPickClick = (ev) => {
             if (!manualPickMode || ev.button !== 0) return;
             const target = ev.target;
-            if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-bar, #underground-elevator, .underground-elevator, [class*="underground"]')) {
+            if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn, #underground-elevator, .underground-elevator, [class*="underground"]')) {
                 return;
             }
             const mapEl = target && target.closest ? target.closest('.leaflet-container') : null;
@@ -7741,10 +7564,12 @@
         }
     }
 
-    let focusBarEl = null;
     let activeFocusKeys = new Set();
     let loadedFocusMapId = null;
-    let lastFocusBarSig = '';
+    let isSyncingFocusStars = false;
+    let focusPanelObserver = null;
+    let focusPanelObservedEl = null;
+    let focusPanelObserverTimer = null;
 
     function _focusStorageKey(mapId) {
         return `gh_focus_keys_v1:${Number(mapId) || 2}`;
@@ -7795,16 +7620,146 @@
                 const key = `id:${rawId.toLowerCase()}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
-                const locName = _labelNameFor(rawId, mapId) || String(entry.name || rawId).trim();
+                const rawName = String(entry.name || '').trim();
+                const locName = _labelNameFor(rawId, mapId) || rawName || rawId;
                 const iconCandidate = _labelIconFor(rawId, mapId) || String(entry.icon || '').trim();
                 const icon = iconCandidate.startsWith('https://') ? iconCandidate : '';
-                out.push({ key, id: rawId, name: locName, icon });
+                const baseIcon = icon ? icon.split('?')[0] : '';
+                out.push({ key, id: rawId, name: locName, rawName, icon, baseIcon });
             }
         } catch (e) {}
         return out;
     }
 
-    function renderFocusBar(ctx, mapId) {
+    function _clearInjectedFocusStars() {
+        try {
+            document.querySelectorAll('.gh-filter-star-btn').forEach((el) => el.remove());
+            document.querySelectorAll('.gh-filter-item-focused').forEach((el) => el.classList.remove('gh-filter-item-focused'));
+        } catch (e) {}
+    }
+
+    function _pushFocusNearbyUpdate(mid) {
+        if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+            pushNearbyPinsToServer(
+                playerLastState.lat,
+                playerLastState.lng,
+                mid,
+                playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
+                { force: true, userInitiated: true }
+            );
+        }
+    }
+
+    function _toggleFocusKey(catKey, mapId) {
+        if (!catKey) return;
+        const mid = Number(mapId) || getCurrentWebMapId();
+        _ensureFocusKeysLoaded(mid);
+        if (activeFocusKeys.has(catKey)) {
+            activeFocusKeys.delete(catKey);
+        } else if (activeFocusKeys.size < 256) {
+            activeFocusKeys.add(catKey);
+        }
+        _persistFocusKeys(mid);
+        renderFocusStars(findMapContext(), mid);
+        _pushFocusNearbyUpdate(mid);
+    }
+
+    function _clearAllFocusKeys(mapId) {
+        const mid = Number(mapId) || getCurrentWebMapId();
+        _ensureFocusKeysLoaded(mid);
+        if (activeFocusKeys.size === 0) return;
+        activeFocusKeys.clear();
+        _persistFocusKeys(mid);
+        renderFocusStars(findMapContext(), mid);
+        _pushFocusNearbyUpdate(mid);
+    }
+
+    function _syncFocusClearBadge(mid, inRoute) {
+        try {
+            let btn = document.getElementById('gh-focus-clear-btn');
+            const dock = document.getElementById('gh-manual-loc-dock');
+            if (!btn && dock) {
+                btn = document.createElement('button');
+                btn.id = 'gh-focus-clear-btn';
+                btn.type = 'button';
+                btn.addEventListener('click', (evt) => {
+                    evt.preventDefault();
+                    evt.stopPropagation();
+                    if (typeof evt.stopImmediatePropagation === 'function') evt.stopImmediatePropagation();
+                    _clearAllFocusKeys(getCurrentWebMapId());
+                });
+                dock.appendChild(btn);
+            }
+            if (!btn) return;
+            const count = (!inRoute && activeFocusKeys) ? activeFocusKeys.size : 0;
+            if (count > 0) {
+                btn.textContent = `★ ${count} ×`;
+                btn.title = tr('page.focus.clear_title', { count });
+                btn.style.display = 'inline-flex';
+            } else {
+                btn.style.display = 'none';
+            }
+        } catch (e) {}
+    }
+
+    function _attachFocusPanelObserver(fpEl) {
+        if (!fpEl || typeof MutationObserver !== 'function') return;
+        if (focusPanelObservedEl === fpEl && focusPanelObserver) return;
+        if (focusPanelObserver) {
+            try { focusPanelObserver.disconnect(); } catch (e) {}
+            focusPanelObserver = null;
+        }
+        focusPanelObservedEl = fpEl;
+        focusPanelObserver = new MutationObserver(() => {
+            if (isSyncingFocusStars) return;
+            if (focusPanelObserverTimer) clearTimeout(focusPanelObserverTimer);
+            focusPanelObserverTimer = setTimeout(() => {
+                focusPanelObserverTimer = null;
+                renderFocusStars(findMapContext(), getCurrentWebMapId());
+            }, 80);
+        });
+        focusPanelObserver.observe(fpEl, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['class'],
+        });
+    }
+
+    function _mountFocusStarButton(hostEl, catKey, isRail, mid) {
+        const isActive = activeFocusKeys.has(catKey);
+        let btn = hostEl.querySelector(':scope > .gh-filter-star-btn');
+        if (!btn) {
+            btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'gh-filter-star-btn' + (isRail ? ' gh-filter-star-btn--rail' : '');
+            const block = (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+            };
+            btn.addEventListener('pointerdown', block, true);
+            btn.addEventListener('mousedown', block, true);
+            btn.addEventListener('click', (ev) => {
+                block(ev);
+                _toggleFocusKey(btn.dataset.ghFocusKey, btn.dataset.ghFocusMapId || mid);
+            });
+            hostEl.appendChild(btn);
+        }
+        btn.dataset.ghFocusKey = catKey;
+        btn.dataset.ghFocusMapId = String(mid);
+        btn.classList.toggle('is-active', isActive);
+        btn.classList.toggle('gh-filter-star-btn--rail', Boolean(isRail));
+        btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        const tip = isActive ? tr('page.focus.star_remove') : tr('page.focus.star_add');
+        btn.setAttribute('title', tip);
+        btn.setAttribute('aria-label', tip);
+        btn.textContent = isActive ? '★' : '☆';
+    }
+
+    function renderFocusStars(ctx, mapId) {
+        if (isSyncingFocusStars) return;
+        isSyncingFocusStars = true;
         try {
             const mid = Number(mapId) || getCurrentWebMapId();
             _ensureFocusKeysLoaded(mid);
@@ -7821,75 +7776,104 @@
                 }
                 if (pruned) _persistFocusKeys(mid);
             }
-            if (!focusBarEl || !focusBarEl.isConnected) {
-                focusBarEl = document.getElementById('gh-focus-bar');
-                if (!focusBarEl) {
-                    focusBarEl = document.createElement('div');
-                    focusBarEl.id = 'gh-focus-bar';
-                    document.body.appendChild(focusBarEl);
-                }
-            }
-            if (inRoute || cats.length < 2) {
-                focusBarEl.classList.remove('is-visible');
-                lastFocusBarSig = '';
+            const fpEl = document.querySelector('.filter-panel');
+            if (fpEl) _attachFocusPanelObserver(fpEl);
+
+            const eligible = !inRoute && cats.length >= 2;
+            if (!eligible) {
+                _clearInjectedFocusStars();
+                _syncFocusClearBadge(mid, true);
                 return;
             }
             injectThemeStyles();
-            const sig = `${mid}|${cats.map((c) => `${c.key}:${c.name}:${activeFocusKeys.has(c.key) ? 1 : 0}`).join(',')}|${tr('page.focus.label')}`;
-            focusBarEl.classList.add('is-visible');
-            if (sig === lastFocusBarSig) return;
-            lastFocusBarSig = sig;
-            focusBarEl.setAttribute('title', tr('page.focus.tooltip'));
 
-            const children = [];
-            const lbl = document.createElement('span');
-            lbl.className = 'gh-focus-lbl';
-            lbl.textContent = tr('page.focus.label');
-            children.push(lbl);
-
+            const byKey = new Map();
+            const byNameAndIcon = new Map();
+            const byName = new Map();
+            const nameCounts = new Map();
+            const byIcon = new Map();
+            const iconCounts = new Map();
             for (const cat of cats) {
-                const btn = document.createElement('button');
-                btn.type = 'button';
-                btn.className = 'gh-focus-chip' + (activeFocusKeys.has(cat.key) ? ' is-active' : '');
-                btn.setAttribute('title', tr('page.focus.tooltip'));
-                const star = document.createElement('span');
-                star.textContent = activeFocusKeys.has(cat.key) ? '★' : '☆';
-                btn.appendChild(star);
-                if (cat.icon) {
-                    const img = document.createElement('img');
-                    img.src = cat.icon;
-                    img.alt = '';
-                    img.loading = 'lazy';
-                    btn.appendChild(img);
+                byKey.set(cat.key, cat);
+                const names = new Set();
+                if (cat.name) names.add(cat.name.trim().toLowerCase());
+                if (cat.rawName) names.add(cat.rawName.trim().toLowerCase());
+                for (const nm of names) {
+                    nameCounts.set(nm, (nameCounts.get(nm) || 0) + 1);
+                    if (!byName.has(nm)) byName.set(nm, cat);
+                    if (cat.baseIcon) byNameAndIcon.set(`${nm}|${cat.baseIcon}`, cat);
                 }
-                const txt = document.createElement('span');
-                txt.textContent = cat.name;
-                btn.appendChild(txt);
-                btn.addEventListener('click', (ev) => {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    if (activeFocusKeys.has(cat.key)) {
-                        activeFocusKeys.delete(cat.key);
-                    } else if (activeFocusKeys.size < 256) {
-                        activeFocusKeys.add(cat.key);
-                    }
-                    _persistFocusKeys(mid);
-                    lastFocusBarSig = '';
-                    renderFocusBar(findMapContext(), mid);
-                    if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
-                        pushNearbyPinsToServer(
-                            playerLastState.lat,
-                            playerLastState.lng,
-                            mid,
-                            playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
-                            { force: true, userInitiated: true }
-                        );
-                    }
-                });
-                children.push(btn);
+                if (cat.baseIcon) {
+                    iconCounts.set(cat.baseIcon, (iconCounts.get(cat.baseIcon) || 0) + 1);
+                    if (!byIcon.has(cat.baseIcon)) byIcon.set(cat.baseIcon, cat);
+                }
             }
-            focusBarEl.replaceChildren(...children);
-        } catch (e) {}
+            const resolveUniqueName = (nm) => (nm && nameCounts.get(nm) === 1 ? byName.get(nm) : null);
+            const resolveUniqueIcon = (ico) => (ico && iconCounts.get(ico) === 1 ? byIcon.get(ico) : null);
+
+            if (fpEl) {
+                const items = fpEl.querySelectorAll('.filter-item');
+                for (let i = 0; i < items.length; i++) {
+                    const el = items[i];
+                    const imgBox = el.querySelector('.filter-item__img') || el;
+                    if (!el.classList.contains('filter-item--selected')) {
+                        const oldBtn = imgBox.querySelector(':scope > .gh-filter-star-btn');
+                        if (oldBtn) oldBtn.remove();
+                        imgBox.classList.remove('gh-filter-item-focused');
+                        continue;
+                    }
+                    const titleRaw = (el.getAttribute('title') || '').trim();
+                    const textEl = el.querySelector('.filter-item__text');
+                    const textRaw = textEl ? (textEl.textContent || '').trim() : '';
+                    const nm = (titleRaw || textRaw).toLowerCase();
+                    const picEl = el.querySelector('img.filter-item__img-pic') || el.querySelector('img');
+                    const baseSrc = picEl && picEl.src ? String(picEl.src).split('?')[0] : '';
+                    let cat = null;
+                    if (nm && baseSrc) cat = byNameAndIcon.get(`${nm}|${baseSrc}`) || null;
+                    if (!cat && textRaw && baseSrc) cat = byNameAndIcon.get(`${textRaw.toLowerCase()}|${baseSrc}`) || null;
+                    if (!cat) cat = resolveUniqueName(nm) || resolveUniqueName(textRaw.toLowerCase()) || resolveUniqueIcon(baseSrc) || null;
+                    if (!cat) {
+                        const oldBtn = imgBox.querySelector(':scope > .gh-filter-star-btn');
+                        if (oldBtn) oldBtn.remove();
+                        imgBox.classList.remove('gh-filter-item-focused');
+                        continue;
+                    }
+                    _mountFocusStarButton(imgBox, cat.key, false, mid);
+                    imgBox.classList.toggle('gh-filter-item-focused', activeFocusKeys.has(cat.key));
+                }
+            }
+
+            const fpVm = resolveFilterPanelVm(ctx);
+            const selectedTypes = fpVm && Array.isArray(fpVm.selectedMarkerTypes) ? fpVm.selectedMarkerTypes : null;
+            const cartItems = document.querySelectorAll('.filter-panel__cart .cart__item, .cart .cart__item');
+            for (let i = 0; i < cartItems.length; i++) {
+                const cEl = cartItems[i];
+                const picEl = cEl.querySelector('img.cart__item-pic') || cEl.querySelector('img');
+                const baseSrc = picEl && picEl.src ? String(picEl.src).split('?')[0] : '';
+                let cat = null;
+                if (selectedTypes && cartItems.length === selectedTypes.length) {
+                    const st = selectedTypes[i];
+                    const stIcon = st && typeof st.icon === 'string' ? st.icon.split('?')[0] : '';
+                    if (st && st.id !== undefined && st.id !== null && (!stIcon || !baseSrc || stIcon === baseSrc)) {
+                        cat = byKey.get(`id:${String(st.id).trim().toLowerCase()}`) || null;
+                    }
+                }
+                if (!cat) cat = resolveUniqueIcon(baseSrc);
+                if (!cat) {
+                    const oldBtn = cEl.querySelector(':scope > .gh-filter-star-btn');
+                    if (oldBtn) oldBtn.remove();
+                    cEl.classList.remove('gh-filter-item-focused');
+                    continue;
+                }
+                _mountFocusStarButton(cEl, cat.key, true, mid);
+                cEl.classList.toggle('gh-filter-item-focused', activeFocusKeys.has(cat.key));
+            }
+
+            _syncFocusClearBadge(mid, false);
+        } catch (e) {
+        } finally {
+            isSyncingFocusStars = false;
+        }
     }
 
     function _pinMatchesFocusSet(pin, focusSet) {
@@ -7942,7 +7926,7 @@
 
             _ensureLabelNames(resolvedMapId);
             const curCtxForSig = findMapContext();
-            renderFocusBar(curCtxForSig, resolvedMapId);
+            renderFocusStars(curCtxForSig, resolvedMapId);
             const inRouteDetail = _isHoyolabRouteDetailActive(curCtxForSig);
             const curCatSig = _getEnabledCategorySignature(curCtxForSig, resolvedMapId);
             let autoFilterChanged = false;
@@ -11272,6 +11256,9 @@
                 }, 600);
                 return;
             }
+            if (ev && ev.target && ev.target.closest && ev.target.closest('.gh-filter-star-btn, #gh-focus-clear-btn')) {
+                return;
+            }
             const filterTarget = ev.target && ev.target.closest
                 ? ev.target.closest('.filter-panel, [class*="filter-item"], [class*="label-item"], [class*="category-item"], [class*="selected-labels"]')
                 : null;
@@ -11346,6 +11333,18 @@
             if (manualLocDockEl) { manualLocDockEl.remove(); manualLocDockEl = null; }
             if (manualLocBannerEl) { manualLocBannerEl.remove(); manualLocBannerEl = null; }
             if (manualLocCtxEl) { manualLocCtxEl.remove(); manualLocCtxEl = null; }
+            if (focusPanelObserver) {
+                focusPanelObserver.disconnect();
+                focusPanelObserver = null;
+                focusPanelObservedEl = null;
+            }
+            if (focusPanelObserverTimer) {
+                clearTimeout(focusPanelObserverTimer);
+                focusPanelObserverTimer = null;
+            }
+            _clearInjectedFocusStars();
+            const focusClearEl = document.getElementById('gh-focus-clear-btn');
+            if (focusClearEl) focusClearEl.remove();
         } catch (e) {}
         try {
             _clearPendingRouteFit();

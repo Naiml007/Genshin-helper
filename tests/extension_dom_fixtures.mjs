@@ -857,7 +857,7 @@ async function main() {
         const renderTspRouteOnMap = (p) => { overlayCalls.push(p); };
         const scheduleFilterPinRefresh = (ui, fc) => { reqCalls.push({ path: '_scheduleFilterPinRefresh', ui, fc }); };
         const activeFocusKeys = new Set();
-        const renderFocusBar = () => {};
+        const renderFocusStars = () => {};
         const _pinMatchesFocusSet = (p, fset) => !fset || fset.size === 0 || (Number(p.label_id) > 0 && fset.has('id:' + String(p.label_id)));
 
         ${extractedPageMain}
@@ -1442,6 +1442,133 @@ async function main() {
         }
       } finally {
         await new Promise((r) => srv.close(r));
+      }
+    });
+
+    await runExtraCheck('hoyolab_in_panel_focus_stars', async () => {
+      const pmSrc = readFileSync(PAGE_MAIN_PATH, 'utf8');
+      const helperNames = [
+        '_focusStorageKey',
+        '_ensureFocusKeysLoaded',
+        '_persistFocusKeys',
+        '_getVisibleFocusCategories',
+        '_clearInjectedFocusStars',
+        '_pushFocusNearbyUpdate',
+        '_toggleFocusKey',
+        '_clearAllFocusKeys',
+        '_syncFocusClearBadge',
+        '_attachFocusPanelObserver',
+        '_mountFocusStarButton',
+        'renderFocusStars',
+      ];
+      const extracted = helperNames.map((n) => extractFunctionSource(pmSrc, n)).join('\n');
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      await sleep(50);
+      const res = await hubPage.eval(`(() => {
+        document.body.innerHTML = \`
+          <div class="filter-panel">
+            <div class="filter-item filter-item--selected" title="Common Chest" data-id="17">
+              <div class="filter-item__img"><img class="filter-item__img-pic" src="https://act-webstatic.hoyoverse.com/chest_common.png?w=85" alt="" /></div>
+              <div class="filter-item__text">Common Chest</div>
+            </div>
+            <div class="filter-item filter-item--selected" title="Exquisite Chest" data-id="44">
+              <div class="filter-item__img"><img class="filter-item__img-pic" src="https://act-webstatic.hoyoverse.com/chest_exq.png?w=85" alt="" /></div>
+              <div class="filter-item__text">Exquisite Chest</div>
+            </div>
+            <div class="filter-item" title="Sweet Flower" data-id="99">
+              <div class="filter-item__img"><img class="filter-item__img-pic" src="https://act-webstatic.hoyoverse.com/flower.png?w=85" alt="" /></div>
+              <div class="filter-item__text">Sweet Flower</div>
+            </div>
+            <div class="filter-panel__cart">
+              <div class="cart__item"><img class="cart__item-pic" src="https://act-webstatic.hoyoverse.com/chest_common.png" alt="" /></div>
+              <div class="cart__item"><img class="cart__item-pic" src="https://act-webstatic.hoyoverse.com/chest_exq.png" alt="" /></div>
+            </div>
+          </div>
+          <div id="gh-manual-loc-dock"><button id="gh-manual-loc-btn" type="button">Set</button></div>
+        \`;
+        let parentClicks = 0;
+        let nearbyPushes = 0;
+        document.querySelectorAll('.filter-item, .cart__item').forEach((el) => {
+          el.addEventListener('click', () => { parentClicks += 1; });
+        });
+        const mockSelected = [
+          { id: 17, name: 'Common Chest', icon: 'https://act-webstatic.hoyoverse.com/chest_common.png', layerVisible: true },
+          { id: 44, name: 'Exquisite Chest', icon: 'https://act-webstatic.hoyoverse.com/chest_exq.png', layerVisible: true },
+          { id: 99, name: 'Sweet Flower', icon: 'https://act-webstatic.hoyoverse.com/flower.png', layerVisible: false },
+        ];
+        let activeFocusKeys = new Set();
+        let loadedFocusMapId = null;
+        let isSyncingFocusStars = false;
+        let focusPanelObserver = null;
+        let focusPanelObservedEl = null;
+        let focusPanelObserverTimer = null;
+        const activeWebRoute = null;
+        const playerLastState = { lat: 100, lng: 100 };
+        const getCurrentWebMapId = () => 2;
+        const findMapContext = () => ({});
+        const _isHoyolabRouteDetailActive = () => false;
+        const resolveFilterPanelVm = () => ({ selectedMarkerTypes: mockSelected.slice(0, 2) });
+        const _getFilterPanelFlatConfig = () => mockSelected;
+        const _collectSelectedMarkerIds = () => new Set(['17', '44']);
+        const _isFilterEntryVisible = (e) => Boolean(e && e.layerVisible);
+        const _labelNameFor = (id) => (mockSelected.find((x) => String(x.id) === String(id)) || {}).name || '';
+        const _labelIconFor = (id) => (mockSelected.find((x) => String(x.id) === String(id)) || {}).icon || '';
+        const injectThemeStyles = () => {};
+        const tr = (k, p) => (p && p.count !== undefined ? k + ':' + p.count : k);
+        const pushNearbyPinsToServer = () => { nearbyPushes += 1; };
+
+        ${extracted}
+
+        renderFocusStars({}, 2);
+        const hasFocusBar = Boolean(document.getElementById('gh-focus-bar'));
+        const panelStars = document.querySelectorAll('.filter-item .gh-filter-star-btn').length;
+        const unselectedStars = document.querySelectorAll('.filter-item:not(.filter-item--selected) .gh-filter-star-btn').length;
+        const railStars = document.querySelectorAll('.cart__item .gh-filter-star-btn--rail').length;
+        const firstStar = document.querySelector('.filter-item--selected .gh-filter-star-btn');
+        if (firstStar) firstStar.click();
+        const clearBtn = document.getElementById('gh-focus-clear-btn');
+        const activeAfterClick = firstStar ? firstStar.classList.contains('is-active') : false;
+        const starTextAfterClick = firstStar ? firstStar.textContent : '';
+        const clearDisplayAfterClick = clearBtn ? clearBtn.style.display : '';
+        const clearTextAfterClick = clearBtn ? clearBtn.textContent : '';
+        const pushesAfterClick = nearbyPushes;
+        const parentClicksAfterStar = parentClicks;
+        if (clearBtn) clearBtn.click();
+        const clearDisplayAfterReset = clearBtn ? clearBtn.style.display : '';
+        const activeCountAfterReset = activeFocusKeys.size;
+        if (focusPanelObserver) focusPanelObserver.disconnect();
+        return {
+          hasFocusBar,
+          panelStars,
+          unselectedStars,
+          railStars,
+          activeAfterClick,
+          starTextAfterClick,
+          clearDisplayAfterClick,
+          clearTextAfterClick,
+          pushesAfterClick,
+          parentClicksAfterStar,
+          clearDisplayAfterReset,
+          activeCountAfterReset,
+        };
+      })()`);
+      if (
+        res.hasFocusBar ||
+        res.panelStars !== 2 ||
+        res.unselectedStars !== 0 ||
+        res.railStars !== 2 ||
+        !res.activeAfterClick ||
+        res.starTextAfterClick !== '★' ||
+        res.clearDisplayAfterClick !== 'inline-flex' ||
+        res.clearTextAfterClick !== '★ 1 ×' ||
+        res.pushesAfterClick !== 1 ||
+        res.parentClicksAfterStar !== 0 ||
+        res.clearDisplayAfterReset !== 'none' ||
+        res.activeCountAfterReset !== 0
+      ) {
+        throw new Error('HoYoLAB in-panel focus stars failed: ' + JSON.stringify(res));
       }
     });
   } finally {

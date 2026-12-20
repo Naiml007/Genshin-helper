@@ -1041,7 +1041,10 @@ impl ServerCallbacks for AppServerCallbacks {
             };
             let lang = get_language();
             let disp = self.state.resolve_pin_display_name(&locked_pin, &lang);
-            let target_wire = self.state.localized_pin_for_wire(&locked_pin, &lang).to_wire_json();
+            let target_wire = self
+                .state
+                .localized_pin_for_wire(&locked_pin, &lang)
+                .to_wire_json();
             self.state.nav_flash(
                 "hud.flash.locked_target",
                 gh_hud::nav_hud::HudPalette::Info,

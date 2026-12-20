@@ -36,7 +36,7 @@ const HEADER_RPC_MAP_VERSION: HeaderName = HeaderName::from_static("x-rpc-map_ve
 const HOYOLAB_STATIC_BASE: &str =
     "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc";
 const KONGYING_WEB_ROOT: &str = "https://v3.yuanshen.site";
-pub(crate) const KONGYING_API_BASE: &str = "https://cloud.yuanshen.site";
+const KONGYING_API_BASE: &str = "https://cloud.yuanshen.site";
 const ALLOWED_CROSSMAP_HOSTS: &[&str] = &[
     "sg-public-api-static.hoyolab.com",
     "v3.yuanshen.site",
@@ -53,7 +53,7 @@ const MAX_INLINE_IMPORT_ITEMS: usize = 200_000;
 const MAX_INLINE_KONGYING_ANCHORS: usize = 50_000;
 const MAX_CROSSMAP_CACHE_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HOYOLAB_POINTS_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_KONGYING_API_BYTES: usize = 16 * 1024 * 1024;
+const MAX_KONGYING_API_BYTES: usize = 16 * 1024 * 1024;
 const MAX_KONGYING_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_KONGYING_JS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_KONGYING_SCRIPTS: usize = 24;
@@ -72,14 +72,14 @@ fn read_cached_json_bounded(path: &Path) -> Option<Value> {
     serde_json::from_slice(&buf).ok()
 }
 
-pub(crate) fn now_unix_secs() -> u64 {
+fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-pub(crate) fn is_allowed_crossmap_redirect_url(url: &Url) -> bool {
+fn is_allowed_crossmap_redirect_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
@@ -89,7 +89,7 @@ pub(crate) fn is_allowed_crossmap_redirect_url(url: &Url) -> bool {
             .is_some_and(|h| ALLOWED_CROSSMAP_HOSTS.iter().any(|a| h.eq_ignore_ascii_case(a)))
 }
 
-pub(crate) fn build_http_client_with_redirect(policy: redirect::Policy) -> CoreResult<Client> {
+fn build_http_client_with_redirect(policy: redirect::Policy) -> CoreResult<Client> {
     let mut headers = HeaderMap::new();
     headers.insert(
         USER_AGENT,
@@ -107,7 +107,7 @@ pub(crate) fn build_http_client_with_redirect(policy: redirect::Policy) -> CoreR
         .map_err(|e| CoreError::Sync(format!("HTTP client init failed: {e}")))
 }
 
-pub(crate) fn build_http_client() -> CoreResult<Client> {
+fn build_http_client() -> CoreResult<Client> {
     let policy = redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 3 {
             return attempt.error("too many redirects");
@@ -121,11 +121,11 @@ pub(crate) fn build_http_client() -> CoreResult<Client> {
     build_http_client_with_redirect(policy)
 }
 
-pub(crate) fn build_no_redirect_http_client() -> CoreResult<Client> {
+fn build_no_redirect_http_client() -> CoreResult<Client> {
     build_http_client_with_redirect(redirect::Policy::none())
 }
 
-pub(crate) async fn read_limited_response_bytes(
+async fn read_limited_response_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
     label: &str,
@@ -166,8 +166,7 @@ pub(crate) async fn read_limited_response_bytes(
     Ok(out)
 }
 
-#[allow(dead_code)]
-pub(crate) fn file_is_fresh(path: &Path, ttl_secs: u64) -> bool {
+fn file_is_fresh(path: &Path, ttl_secs: u64) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
@@ -240,7 +239,7 @@ fn streamed_to_hoyolab_points_lite(
     Ok(out)
 }
 
-pub(crate) async fn fetch_hoyolab_map_points_cached(
+async fn fetch_hoyolab_map_points_cached(
     client: &Client,
     cache_dir: &Path,
     map_id: i64,
@@ -333,18 +332,18 @@ pub(crate) async fn fetch_hoyolab_map_points_cached(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct KongyingItemMeta {
-    pub(crate) area_code: String,
-    pub(crate) map_id: i64,
-    pub(crate) item_name: String,
-    pub(crate) group: Option<String>,
+struct KongyingItemMeta {
+    area_code: String,
+    map_id: i64,
+    item_name: String,
+    group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct KongyingRefCache {
-    pub(crate) fetched_at: u64,
-    pub(crate) item_meta: HashMap<i64, KongyingItemMeta>,
-    pub(crate) anchor_markers: Vec<KongyingMarkerLite>,
+struct KongyingRefCache {
+    fetched_at: u64,
+    item_meta: HashMap<i64, KongyingItemMeta>,
+    anchor_markers: Vec<KongyingMarkerLite>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,7 +446,7 @@ fn extract_guest_basic_token(js: &str) -> Option<String> {
     None
 }
 
-pub(crate) async fn post_kongying_json_retry(
+async fn post_kongying_json_retry(
     client: &Client,
     url: &str,
     auth_header: &str,
@@ -491,7 +490,7 @@ pub(crate) async fn post_kongying_json_retry(
     )))
 }
 
-pub(crate) async fn obtain_kongying_guest_bearer(
+async fn obtain_kongying_guest_bearer(
     client: &Client,
     auth_client: &Client,
 ) -> CoreResult<String> {
@@ -551,7 +550,7 @@ async fn obtain_kongying_guest_bearer_from(
     Ok(format!("Bearer {access}"))
 }
 
-pub(crate) fn raw_kongying_marker_to_lite(
+fn raw_kongying_marker_to_lite(
     m: &Value,
     item_meta: &HashMap<i64, KongyingItemMeta>,
 ) -> Option<KongyingMarkerLite> {
@@ -648,7 +647,7 @@ pub(crate) fn raw_kongying_marker_to_lite(
     })
 }
 
-pub(crate) async fn load_or_fetch_kongying_ref(
+async fn load_or_fetch_kongying_ref(
     client: &Client,
     cache_dir: &Path,
     bearer: &str,

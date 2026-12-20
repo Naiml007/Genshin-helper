@@ -883,47 +883,6 @@ pub(crate) fn draw_padlock_glyph(
     }
 }
 
-/// Renders a crisp 2-ring interlocked vector chain-link glyph centered at `(cx, cy)`.
-pub(crate) fn draw_chain_link_glyph(
-    pm: &mut Pixmap,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color: [u8; 4],
-    casing_color: [u8; 4],
-    mask: Option<&Mask>,
-) {
-    if !size.is_finite() || size <= 0.0 || !cx.is_finite() || !cy.is_finite() {
-        return;
-    }
-    let rx = size * 0.28;
-    let ry = size * 0.16;
-    let dx = size * 0.18;
-    let xform = Transform::from_rotate_at(-35.0, cx, cy);
-    let draw_pair = |pm: &mut Pixmap, rgba: [u8; 4], width: f32| {
-        let st = Stroke {
-            width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        let paint = make_paint(rgba);
-        for offset in [-dx, dx] {
-            if let Some(p) = build_rounded_rect_path(
-                cx + offset - rx,
-                cy - ry,
-                rx * 2.0,
-                ry * 2.0,
-                ry,
-            ) {
-                pm.stroke_path(&p, &paint, &st, xform, mask);
-            }
-        }
-    };
-    draw_pair(pm, casing_color, (size * 0.23).max(2.0));
-    draw_pair(pm, color, (size * 0.13).max(1.15));
-}
-
 fn rgba_image_to_premultiplied_pixmap_into(img: &RgbaImage, dst_pm: &mut Pixmap) -> bool {
     if img.width() != dst_pm.width() || img.height() != dst_pm.height() {
         return false;
@@ -2000,7 +1959,6 @@ struct CardKey {
     spot_desc: String,
     palette: HudPalette,
     target_locked: bool,
-    has_links: bool,
     show_guide: bool,
     guide_placeholder: String,
     guide_footer: String,
@@ -3037,7 +2995,6 @@ impl NavHudRenderer {
         floor_tag: &str,
         palette: HudPalette,
         target_locked: bool,
-        has_links: bool,
         expanded: bool,
         scale: f32,
         hold_progress: f32,
@@ -3106,15 +3063,10 @@ impl NavHudRenderer {
         let lock_w = (12.0 * s).round() as i32;
         let lock_gap = (5.0 * s).round() as i32;
         let lock_reserve = if target_locked { lock_w + lock_gap } else { 0 };
-        let link_sz = (13.0 * s).round();
-        let link_w = (14.0 * s).round() as i32;
-        let link_gap = (5.0 * s).round() as i32;
-        let link_reserve = if has_links { link_gap + link_w } else { 0 };
 
         let avail_title_w = ((110.0 * s).round() as i32).max(
             max_text_w
                 - lock_reserve
-                - link_reserve
                 - if !floor_tag.is_empty() {
                     tag_w + gap_tag
                 } else {
@@ -3171,7 +3123,6 @@ impl NavHudRenderer {
 
         let top_row_w = lock_reserve
             + title_w
-            + link_reserve
             + if !floor_tag.is_empty() {
                 gap_tag + tag_w
             } else {
@@ -3456,7 +3407,7 @@ impl NavHudRenderer {
         // Floor tag pill
         let text_x = pad_x + badge_px + gap_badge;
         let text_top = (pill_h - text_block_h) / 2;
-        let tag_x = text_x + lock_reserve + title_w + link_reserve + gap_tag;
+        let tag_x = text_x + lock_reserve + title_w + gap_tag;
         let tag_y = text_top + ((title_h.max(tag_h) - tag_h) / 2).max(0);
         if !floor_tag.is_empty()
             && let Some(tag_path) = build_rounded_rect_path(
@@ -3648,17 +3599,6 @@ impl NavHudRenderer {
                 None,
             );
         }
-        if has_links {
-            draw_chain_link_glyph(
-                &mut pixmap,
-                (text_x + lock_reserve + title_w + link_gap) as f32 + link_w as f32 * 0.5,
-                title_y as f32 + title_h as f32 * 0.5,
-                link_sz,
-                [251, 191, 36, 235],
-                [15, 23, 42, 200],
-                None,
-            );
-        }
 
         // Pill text overlay (drawn last on Layer 1)
         let mut pm_mut = pixmap.as_mut();
@@ -3811,7 +3751,6 @@ impl NavHudRenderer {
         let has_target =
             target.is_some() && !matches!(guidance.state, NavState::Lost | NavState::Idle);
         let target_locked = guidance.is_single_pin_locked && !opts.edit_mode && has_target;
-        let has_links = guidance.has_links && has_target && !opts.edit_mode;
         let show_guide = opts.guide_open && has_target;
         let show_spot = guidance.show_spot_card && target.is_some() && !show_guide;
 
@@ -3933,7 +3872,6 @@ impl NavHudRenderer {
             spot_desc: spot_desc_eff.clone(),
             palette,
             target_locked,
-            has_links,
             show_guide,
             guide_placeholder: guide_placeholder.clone(),
             guide_footer: guide_footer.clone(),
@@ -3960,7 +3898,6 @@ impl NavHudRenderer {
                     &floor_tag,
                     palette,
                     target_locked,
-                    has_links,
                     expanded,
                     scale_f,
                     hold_q as f32 / 20.0,
@@ -8631,62 +8568,5 @@ mod tests {
             );
         }
         assert!(r.card_cache.len() < 32);
-    }
-
-    #[test]
-    fn has_links_renders_chain_glyph_beside_title() {
-        let mut r = NavHudRenderer::new();
-        let make = |has_links: bool| NavGuidance {
-            state: NavState::Tracking,
-            target: Some(NavPin {
-                id: "link_pin".into(),
-                name: "Seelie".into(),
-                ..Default::default()
-            }),
-            distance_m: 32.0,
-            target_distance_m: Some(32.0),
-            delta_deg: Some(0.0),
-            is_locked_on: true,
-            has_links,
-            ..Default::default()
-        };
-        let opts = NavRenderOptions {
-            lang: Some("en"),
-            hotkey_label: "Alt+F",
-            guide_hotkey_label: "Alt+H",
-            scale: 1.0,
-            delta_deg: Some(0.0),
-            ..Default::default()
-        };
-        let pm_plain = r.render(&make(false), &opts).expect("render without links");
-        let plain_bytes = pm_plain.data().to_vec();
-        let plain_dims = (pm_plain.width(), pm_plain.height());
-        let pm_link = r.render(&make(true), &opts).expect("render with links");
-        assert!(
-            !r.last_meta().card_cache_hit,
-            "toggling has_links must bust card cache"
-        );
-        assert!(
-            pm_link.width() >= plain_dims.0,
-            "chain-link glyph should not shrink pill: {} vs {}",
-            pm_link.width(),
-            plain_dims.0
-        );
-        assert_ne!(
-            pm_link.data(),
-            plain_bytes.as_slice(),
-            "chain-link glyph must visibly alter rendered pixels"
-        );
-        let gold_px = pm_link
-            .data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|px| px[3] > 180 && px[0] > 190 && px[1] > 140 && px[2] < 90)
-            .count();
-        assert!(
-            gold_px >= 6,
-            "expected warm-gold chain-link pixels, got {gold_px}"
-        );
     }
 }

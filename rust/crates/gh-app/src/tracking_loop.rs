@@ -120,7 +120,6 @@ struct HudSig {
     route_stop_kind: String,
     remaining_count: usize,
     show_spot_card: bool,
-    has_links: bool,
     rect: (i32, i32, i32, i32),
     position: String,
     lang: String,
@@ -165,7 +164,6 @@ impl HudSig {
             && self.route_stop_kind == guidance.route_stop_kind
             && self.remaining_count == guidance.remaining_count
             && self.show_spot_card == guidance.show_spot_card
-            && self.has_links == guidance.has_links
             && self.rect == (game_rect.x, game_rect.y, game_rect.width, game_rect.height)
             && self.position == position
             && self.lang == cur_lang
@@ -1913,13 +1911,6 @@ fn apply_tick_output_inner(
                             }
 
                             let (sync_label, guide_label, _, _) = state.cached_nav_hud_labels();
-                            guidance.has_links = cfg_snap.show_marker_links
-                                && guidance.target.as_ref().is_some_and(|t| {
-                                    !state
-                                        .marker_links
-                                        .query_for_target(t.map_id, t.lat, t.lng)
-                                        .is_empty()
-                                });
                             update_nav_hud_if_changed(
                                 state,
                                 &mut rt.nav_hud_visible,
@@ -2078,7 +2069,6 @@ fn update_nav_hud_if_changed(
         route_stop_kind: guidance.route_stop_kind.clone(),
         remaining_count: guidance.remaining_count,
         show_spot_card: guidance.show_spot_card,
-        has_links: guidance.has_links,
         rect: (game_rect.x, game_rect.y, game_rect.width, game_rect.height),
         position: position.to_owned(),
         lang: cur_lang.clone(),
