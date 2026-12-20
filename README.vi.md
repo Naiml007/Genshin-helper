@@ -141,7 +141,7 @@ Chạy thẳng `GenshinHelper.exe` (tự xin quyền Admin; truyền `--no-eleva
 
 </details>
 
-> 🐧 **Linux (thử nghiệm):** Ứng dụng desktop cũng chạy được trên Linux khi game chạy qua Proton/Wine (XWayland) cùng một Wayland compositor hỗ trợ layer-shell (đã thử trên Hyprland với Firefox). Build và cài đặt bằng `scripts/install_linux.sh`; xem [**docs/linux.md**](docs/linux.md) (tiếng Anh) để biết cách thiết lập và các giới hạn hiện tại.
+> 🐧 **Linux (thử nghiệm, do cộng đồng duy trì theo khả năng; tác giả chỉ kiểm thử trên Windows):** Ứng dụng desktop cũng chạy được trên Linux khi game chạy qua Proton/Wine (XWayland) cùng một Wayland compositor hỗ trợ layer-shell (đã thử trên Hyprland với Firefox). Build và cài đặt bằng `scripts/install_linux.sh`; xem [**docs/linux.md**](docs/linux.md) (tiếng Anh) để biết cách thiết lập và các giới hạn hiện tại.
 
 ---
 

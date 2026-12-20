@@ -141,7 +141,7 @@ Launch `GenshinHelper.exe` directly (auto-prompts UAC; pass `--no-elevate` or `G
 
 </details>
 
-> 🐧 **Linux (experimental):** The desktop app also runs on Linux with the game under Proton/Wine (XWayland) and a Wayland compositor with layer-shell (tested on Hyprland, with Firefox). Build and install with `scripts/install_linux.sh`; see [**docs/linux.md**](docs/linux.md) for setup and current limits.
+> 🐧 **Linux (experimental, community-maintained, best effort; the maintainer tests on Windows only):** The desktop app also runs on Linux with the game under Proton/Wine (XWayland) and a Wayland compositor with layer-shell (tested on Hyprland, with Firefox). Build and install with `scripts/install_linux.sh`; see [**docs/linux.md**](docs/linux.md) for setup and current limits.
 
 ---
 

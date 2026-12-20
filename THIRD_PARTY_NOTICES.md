@@ -43,6 +43,7 @@ Run `.\.venv\Scripts\python.exe scripts/collect_licenses.py --cargo-manifest rus
 | `zip` + `md-5` + `serde` / `serde_json` | `.npz` archive I/O, checksum validation & protocol JSON | MIT / Apache-2.0 | <https://serde.rs/> |
 | `clap` + `tracing` + `subtle` + `rand` + `thiserror` | CLI parsing, logging, constant-time auth & RNG | MIT / Apache-2.0 / BSD-3-Clause | <https://crates.io/> |
 | `winresource` (build-only) | Windows icon & version resource embedding | MIT | <https://github.com/mxre/winres> |
+| `x11rb` + `smithay-client-toolkit` + `ksni` (Linux only) | XWayland capture, hotkeys & RandR; Wayland layer-shell HUD; StatusNotifierItem tray | MIT / Apache-2.0 / Unlicense | <https://github.com/psychon/x11rb> |
 | `SDL_GameControllerDB` (embedded mapping subset) | Community-verified controller HID button/axis mappings for Windows | zlib License | <https://github.com/mdqinc/SDL_GameControllerDB> |
 | Inno Setup (build-only) | Windows installer packaging | Inno Setup License | <https://jrsoftware.org/isinfo.php> |
 
