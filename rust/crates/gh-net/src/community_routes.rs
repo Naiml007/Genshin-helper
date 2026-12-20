@@ -11,14 +11,16 @@ use crate::pin_guide::{
     HoYoLABLabelCatalog, allowlisted_icon_url, hoyolab_lang_tag, short_lang, walk_label_icons,
     walk_label_tree,
 };
+use crate::route_search_aliases::{match_character_query, score_character_material_match};
 use gh_core::atomic_io::{
     create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
     open_file_no_follow_read, read_bytes_no_follow_bounded, write_bytes_atomic, write_json_atomic,
 };
 use gh_core::multimap::MultimapDb;
 use gh_core::route_doc::{
-    BetterGiRouteAdapter, GhRouteJsonAdapter, HoYoLabRouteAdapter, MAX_ROUTE_NODES, RouteAdapter,
-    RouteDocument, RouteStopKind, fold_latin_diacritics_to_ascii, merge_route_documents,
+    BetterGiRouteAdapter, BuildRouteFromPinsOptions, GhRouteJsonAdapter, HoYoLabRouteAdapter,
+    MAX_ROUTE_NODES, RouteAdapter, RouteDocument, RoutePinInput, RouteStopKind,
+    build_route_doc_from_pins, fold_latin_diacritics_to_ascii, merge_route_documents,
     parse_hoyolab_route_share_url,
 };
 use gh_core::{CoreError, CoreResult};
@@ -53,9 +55,22 @@ const MAX_TREE_JSON_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_BGI_FILES: usize = 250;
 const HARD_MAX_BGI_FILES: usize = 250;
 const PARALLEL_DOWNLOAD_THREADS: usize = 6;
+const DEFAULT_CATALOG_PAGE_LIMIT: usize = 60;
+const MAX_CATALOG_PAGE_LIMIT: usize = 240;
+const OCULI_SURFACE_BUCKET_SIZE: usize = 24;
 const MAX_JOB_ID_BYTES: usize = 128;
 const MAX_JOB_TITLE_BYTES: usize = 256;
 const MAX_PROGRESS_REGISTRY_ENTRIES: usize = 64;
+
+const ALLOWED_BGI_JS_PREFIXES: &[&str] = &[
+    "repo/js/AutoArtifacts_A_B_Extra/assets/",
+    "repo/js/AAA-Artifacts-Bulk-Supply/assets/ArtifactsPath/",
+    "repo/js/AutoHoeingOneDragon/pathing/",
+    "repo/js/AbundantOre/assets/矿物/",
+    "repo/js/AutoWoodcutting-Pathing/assets/AutoPath/",
+    "repo/js/AutoFishingTeyvat/assets/pathing/",
+    "repo/js/LinneaMining/paths/",
+];
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -196,11 +211,19 @@ pub struct CommunityDownloadOutcome {
     pub downloaded_files: usize,
     pub total_selected_files: usize,
     pub truncated_files: usize,
+    pub total_pins_before_exclude: usize,
+    pub excluded_pin_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommunityCatalogResponse {
     pub packs: Vec<CommunityRoutePack>,
+    #[serde(default)]
+    pub total_count: usize,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hoyolab_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,6 +238,8 @@ pub struct CommunityCatalogRequest {
     pub lang: String,
     pub query: String,
     pub refresh: bool,
+    pub offset: usize,
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -229,6 +254,7 @@ pub struct CommunityDownloadRequest {
     pub refresh: bool,
     pub selected_paths: Vec<String>,
     pub job_id: Option<String>,
+    pub exclude_pin_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +344,356 @@ const CURATED_BGI_PACKS: &[CuratedBgiPackSpec] = &[
         author: "BetterGI Community",
         map_id: 40,
         repo_prefix: "repo/pathing/锄地专区/挪德卡莱锄地小怪/",
+    },
+    CuratedBgiPackSpec {
+        pack_id: "bgi_artifacts_aaa",
+        category: "artifacts",
+        title: "AAA Artifact Investigation Pack (98-Spot Lines)",
+        subtitle: "Multi-line 12h/24h Artifact Fodder (Line 1/2, Express, Extra)",
+        author: "AAA Bulk Supply",
+        map_id: 2,
+        repo_prefix: "repo/js/AAA-Artifacts-Bulk-Supply/assets/ArtifactsPath/",
+    },
+    CuratedBgiPackSpec {
+        pack_id: "bgi_mora_onedragon",
+        category: "mora",
+        title: "One-Dragon Mora / Elite Farming Pack",
+        subtitle: "Complete daily Mora & Elite lines (Legend, Xi, Mo variants)",
+        author: "AutoHoeingOneDragon",
+        map_id: 2,
+        repo_prefix: "repo/js/AutoHoeingOneDragon/pathing/",
+    },
+    CuratedBgiPackSpec {
+        pack_id: "bgi_minerals_abundant",
+        category: "minerals",
+        title: "Abundant Ore Mining Pack (All Regions)",
+        subtitle: "Crystal, Amethyst, Condessence & Rainbowdrop ore routes",
+        author: "AbundantOre",
+        map_id: 2,
+        repo_prefix: "repo/js/AbundantOre/assets/矿物/",
+    },
+    CuratedBgiPackSpec {
+        pack_id: "bgi_minerals_linnea",
+        category: "minerals",
+        title: "Linnea Ore Mining Pack (Natlan & Nod-Krai)",
+        subtitle: "Fast Natlan & Nod-Krai ore routes",
+        author: "LinneaMining",
+        map_id: 40,
+        repo_prefix: "repo/js/LinneaMining/paths/",
+    },
+    CuratedBgiPackSpec {
+        pack_id: "bgi_wood_teyvat",
+        category: "other",
+        title: "Teyvat Woodcutting Routes",
+        subtitle: "Grouped wood farming routes for Serenitea Pot across all regions",
+        author: "AutoWoodcutting",
+        map_id: 2,
+        repo_prefix: "repo/js/AutoWoodcutting-Pathing/assets/AutoPath/",
+    },
+    CuratedBgiPackSpec {
+        pack_id: "bgi_fishing_teyvat",
+        category: "other",
+        title: "Teyvat Fishing Spots Pack",
+        subtitle: "Approach pathing to fishing spots across Teyvat",
+        author: "AutoFishingTeyvat",
+        map_id: 2,
+        repo_prefix: "repo/js/AutoFishingTeyvat/assets/pathing/",
+    },
+];
+
+struct OculiPackSpec {
+    pack_id: &'static str,
+    map_id: i32,
+    label_ids: &'static [i32],
+    primary_label_id: i32,
+    approx_count: usize,
+    title_vi: &'static str,
+    title_en: &'static str,
+    title_ja: &'static str,
+    title_ru: &'static str,
+    sub_vi: &'static str,
+    sub_en: &'static str,
+    sub_ja: &'static str,
+    sub_ru: &'static str,
+    search_aliases: &'static str,
+}
+
+impl OculiPackSpec {
+    fn localized_title(&self, short: &str) -> &'static str {
+        match short {
+            "vi" => self.title_vi,
+            "ja" => self.title_ja,
+            "ru" => self.title_ru,
+            _ => self.title_en,
+        }
+    }
+
+    fn localized_subtitle(&self, short: &str) -> &'static str {
+        match short {
+            "vi" => self.sub_vi,
+            "ja" => self.sub_ja,
+            "ru" => self.sub_ru,
+            _ => self.sub_en,
+        }
+    }
+}
+
+const OCULI_PACKS: &[OculiPackSpec] = &[
+    OculiPackSpec {
+        pack_id: "oculi_anemoculus",
+        map_id: 2,
+        label_ids: &[5],
+        primary_label_id: 5,
+        approx_count: 66,
+        title_vi: "Phong Thần Đồng (Mondstadt)",
+        title_en: "Anemoculus (Mondstadt)",
+        title_ja: "風神の瞳 (モンド)",
+        title_ru: "Анемокул (Мондштадт)",
+        sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 66 điểm (hỗ trợ bỏ qua điểm đã đánh dấu)",
+        sub_en: "Auto TP-clustered TSP route · 66 pins (supports skipping marked HoYoLAB pins)",
+        sub_ja: "ワープ別TSPルート · 66ヶ所 (HoYoLABチェック済み除外対応)",
+        sub_ru: "TSP-маршрут от телепортов · 66 точек (пропуск отмеченных HoYoLAB)",
+        search_aliases: "anemoculus phong than dong mondstadt 風神の瞳 ふうじんのひとみ анемокул",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_geoculus",
+        map_id: 2,
+        label_ids: &[6],
+        primary_label_id: 6,
+        approx_count: 131,
+        title_vi: "Nham Thần Đồng (Liyue)",
+        title_en: "Geoculus (Liyue)",
+        title_ja: "岩神の瞳 (璃月)",
+        title_ru: "Геокул (Ли Юэ)",
+        sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 131 điểm (hỗ trợ bỏ qua điểm đã đánh dấu)",
+        sub_en: "Auto TP-clustered TSP route · 131 pins (supports skipping marked HoYoLAB pins)",
+        sub_ja: "ワープ別TSPルート · 131ヶ所 (HoYoLABチェック済み除外対応)",
+        sub_ru: "TSP-маршрут от телепортов · 131 точка (пропуск отмеченных HoYoLAB)",
+        search_aliases: "geoculus nham than dong liyue 岩神の瞳 いわしんのひとみ геокул",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_electroculus",
+        map_id: 2,
+        label_ids: &[194],
+        primary_label_id: 194,
+        approx_count: 181,
+        title_vi: "Lôi Thần Đồng (Inazuma)",
+        title_en: "Electroculus (Inazuma)",
+        title_ja: "雷神の瞳 (稲妻)",
+        title_ru: "Электрокул (Инадзума)",
+        sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 181 điểm (tách riêng Mặt đất & Hang ngầm)",
+        sub_en: "Auto TP-clustered TSP route · 181 pins (Surface & Underground split)",
+        sub_ja: "ワープ別TSPルート · 181ヶ所 (地上・地下分離対応)",
+        sub_ru: "TSP-маршрут от телепортов · 181 точка (поверхность и подземелье)",
+        search_aliases: "electroculus loi than dong inazuma 雷神の瞳 らいじんのひとみ электрокул",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_dendroculus",
+        map_id: 2,
+        label_ids: &[403],
+        primary_label_id: 403,
+        approx_count: 271,
+        title_vi: "Thảo Thần Đồng (Sumeru)",
+        title_en: "Dendroculus (Sumeru)",
+        title_ja: "草神の瞳 (スメール)",
+        title_ru: "Дендрокул (Сумеру)",
+        sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 271 điểm (tách riêng Mặt đất & Hang ngầm)",
+        sub_en: "Auto TP-clustered TSP route · 271 pins (Surface & Underground split)",
+        sub_ja: "ワープ別TSPルート · 271ヶ所 (地上・地下分離対応)",
+        sub_ru: "TSP-маршрут от телепортов · 271 точка (поверхность и подземелье)",
+        search_aliases: "dendroculus thao than dong sumeru 草神の瞳 そうしんのひとみ дендрокул",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_hydroculus_teyvat",
+        map_id: 2,
+        label_ids: &[508],
+        primary_label_id: 508,
+        approx_count: 225,
+        title_vi: "Thủy Thần Đồng (Fontaine)",
+        title_en: "Hydroculus (Fontaine)",
+        title_ja: "水神の瞳 (フォンテーヌ)",
+        title_ru: "Гидрокул (Фонтейн)",
+        sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 225 điểm (tách riêng Mặt đất & Dưới nước/Hang)",
+        sub_en: "Auto TP-clustered TSP route · 225 pins (Surface & Underground split)",
+        sub_ja: "ワープ別TSPルート · 225ヶ所 (地上・地下分離対応)",
+        sub_ru: "TSP-маршрут от телепортов · 225 точек (поверхность и подземелье)",
+        search_aliases: "hydroculus thuy than dong fontaine 水神の瞳 すいしんのひとみ гидрокул",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_hydroculus_bygone",
+        map_id: 34,
+        label_ids: &[508],
+        primary_label_id: 508,
+        approx_count: 46,
+        title_vi: "Thủy Thần Đồng (Biển Kỷ Nguyên Cũ)",
+        title_en: "Hydroculus (Sea of Bygone Eras)",
+        title_ja: "水神の瞳 (往日の海)",
+        title_ru: "Гидрокул (Море древности)",
+        sub_vi: "Bản đồ 34 · 46 điểm Thủy Thần Đồng (tách riêng Mặt đất & Hang ngầm)",
+        sub_en: "Map 34 · 46 Hydroculus pins (Surface & Underground split)",
+        sub_ja: "マップ34 · 水神の瞳 46ヶ所 (地上・地下分離対応)",
+        sub_ru: "Карта 34 · 46 гидрокулов (поверхность и подземелье)",
+        search_aliases: "hydroculus thuy than dong bygone sea of bygone eras bien ky nguyen cu 往日の海 旧日之海 море древности",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_pyroculus_teyvat",
+        map_id: 2,
+        label_ids: &[626],
+        primary_label_id: 626,
+        approx_count: 249,
+        title_vi: "Hỏa Thần Đồng (Natlan)",
+        title_en: "Pyroculus (Natlan)",
+        title_ja: "炎神の瞳 (ナタ)",
+        title_ru: "Пирокул (Натлан)",
+        sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 249 điểm (tách riêng Mặt đất & Hang ngầm)",
+        sub_en: "Auto TP-clustered TSP route · 249 pins (Surface & Underground split)",
+        sub_ja: "ワープ別TSPルート · 249ヶ所 (地上・地下分離対応)",
+        sub_ru: "TSP-маршрут от телепортов · 249 точек (поверхность и подземелье)",
+        search_aliases: "pyroculus hoa than dong natlan 炎神の瞳 えんしんのひとみ пирокул",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_pyroculus_mountain",
+        map_id: 36,
+        label_ids: &[626],
+        primary_label_id: 626,
+        approx_count: 22,
+        title_vi: "Hỏa Thần Đồng (Núi Thánh Cổ)",
+        title_en: "Pyroculus (Ancient Sacred Mountain)",
+        title_ja: "炎神の瞳 (古の聖山)",
+        title_ru: "Пирокул (Древняя Священная гора)",
+        sub_vi: "Bản đồ 36 · 22 điểm Hỏa Thần Đồng (tách riêng Mặt đất & Hang ngầm)",
+        sub_en: "Map 36 · 22 Pyroculus pins (Surface & Underground split)",
+        sub_ja: "マップ36 · 炎神の瞳 22ヶ所 (地上・地下分離対応)",
+        sub_ru: "Карта 36 · 22 пирокула (поверхность и подземелье)",
+        search_aliases: "pyroculus hoa than dong mountain ancient sacred nui thanh co 古の聖山 远古圣山 священная гора",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_lunoculus_teyvat",
+        map_id: 2,
+        label_ids: &[694],
+        primary_label_id: 694,
+        approx_count: 197,
+        title_vi: "Nguyệt Thần Đồng (Teyvat)",
+        title_en: "Lunoculus (Teyvat)",
+        title_ja: "月神の瞳 (テイワット)",
+        title_ru: "Лунокул (Тейват)",
+        sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 197 điểm (tách riêng Mặt đất & Hang ngầm)",
+        sub_en: "Auto TP-clustered TSP route · 197 pins (Surface & Underground split)",
+        sub_ja: "ワープ別TSPルート · 197ヶ所 (地上・地下分離対応)",
+        sub_ru: "TSP-маршрут от телепортов · 197 точек (поверхность и подземелье)",
+        search_aliases: "lunoculus nguyet than dong nod krai 月神の瞳 げっしんのひとみ лунокул",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_lunoculus_nodkrai",
+        map_id: 40,
+        label_ids: &[694],
+        primary_label_id: 694,
+        approx_count: 74,
+        title_vi: "Nguyệt Thần Đồng (Nod-Krai)",
+        title_en: "Lunoculus (Nod-Krai)",
+        title_ja: "月神の瞳 (ナド・クライ)",
+        title_ru: "Лунокул (Нод-Край)",
+        sub_vi: "Bản đồ 40 · 74 điểm Nguyệt Thần Đồng (tách riêng Mặt đất & Hang ngầm)",
+        sub_en: "Map 40 · 74 Lunoculus pins (Surface & Underground split)",
+        sub_ja: "マップ40 · 月神の瞳 74ヶ所 (地上・地下分離対応)",
+        sub_ru: "Карта 40 · 74 лунокула (поверхность и подземелье)",
+        search_aliases: "lunoculus nguyet than dong nod krai nod-krai ナド クライ нод край лунокул",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_cryoculus",
+        map_id: 2,
+        label_ids: &[833],
+        primary_label_id: 833,
+        approx_count: 230,
+        title_vi: "Băng Thần Đồng (Snezhnaya)",
+        title_en: "Cryoculus (Snezhnaya)",
+        title_ja: "氷神の瞳 (スネージナヤ)",
+        title_ru: "Криокул (Снежная)",
+        sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 230 điểm (tách riêng Mặt đất & Hang ngầm)",
+        sub_en: "Auto TP-clustered TSP route · 230 pins (Surface & Underground split)",
+        sub_ja: "ワープ別TSPルート · 230ヶ所 (地上・地下分離対応)",
+        sub_ru: "TSP-маршрут от телепортов · 230 точек (поверхность и подземелье)",
+        search_aliases: "cryoculus bang than dong snezhnaya 氷神の瞳 ひょうしんのひとみ криокул снежная",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_crimson_agate",
+        map_id: 2,
+        label_ids: &[141],
+        primary_label_id: 141,
+        approx_count: 80,
+        title_vi: "Mã Não Đỏ Thẫm (Long Tích Tuyết Sơn)",
+        title_en: "Crimson Agate (Dragonspine)",
+        title_ja: "緋紅玉髄 (ドラゴンスパイン)",
+        title_ru: "Багровый агат (Драконий хребет)",
+        sub_vi: "Vật phẩm hiến tế Cây Chịu Lạnh · 80 điểm tại Long Tích Tuyết Sơn",
+        sub_en: "Frostbearing Tree offering · 80 Dragonspine pins",
+        sub_ja: "冬忍びの樹奉納アイテム · 80ヶ所 (ドラゴンスパイン)",
+        sub_ru: "Дерево вечной мерзлоты · 80 точек (Драконий хребет)",
+        search_aliases: "crimson agate ma nao do tham dragonspine tuyet son 緋紅玉髄 绯红玉髓 багровый агат",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_lumenspar",
+        map_id: 9,
+        label_ids: &[357],
+        primary_label_id: 357,
+        approx_count: 83,
+        title_vi: "Lưu Minh Tinh Thạch (Vực Đá Sâu Ngầm)",
+        title_en: "Lumenspar (Chasm Underground)",
+        title_ja: "流明晶石 (層岩巨淵・地下)",
+        title_ru: "Светоносный кристалл (Разлом)",
+        sub_vi: "Bản đồ 9 · 83 điểm tại Khu Mỏ Ngầm Vực Đá Sâu",
+        sub_en: "Map 9 · 83 pins in The Chasm: Underground Mines",
+        sub_ja: "マップ9 · 層岩巨淵地下 83ヶ所",
+        sub_ru: "Карта 9 · 83 точки в подземных шахтах Разлома",
+        search_aliases: "lumenspar luu minh tinh thach chasm vuc da sau 流明晶石 светоносный кристалл",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_spirit_carp",
+        map_id: 2,
+        label_ids: &[554],
+        primary_label_id: 554,
+        approx_count: 50,
+        title_vi: "Cá Chép Thương Linh (Trầm Ngọc Cốc)",
+        title_en: "Spirit Carp (Chenyu Vale)",
+        title_ja: "蒼霊の鯉 (沈玉の谷)",
+        title_ru: "Духовный карп (Долина Чэньюй)",
+        sub_vi: "Vật phẩm hiến tế Cẩm Lạc Đình · 50 điểm tại Trầm Ngọc Cốc",
+        sub_en: "Rainjade Oblation offering · 50 Chenyu Vale pins",
+        sub_ja: "祀瓏奉納アイテム · 50ヶ所 (沈玉の谷)",
+        sub_ru: "Подношение Заветному нефриту · 50 точек (Долина Чэньюй)",
+        search_aliases: "spirit carp ca chep thuong linh chenyu tram ngoc coc 蒼霊の鯉 苍灵鲤 духовный карп",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_plume_light",
+        map_id: 2,
+        label_ids: &[470],
+        primary_label_id: 470,
+        approx_count: 36,
+        title_vi: "Tịnh Quang Vũ (Sa Mạc Sumeru)",
+        title_en: "Plume of Purifying Light (Sumeru)",
+        title_ja: "浄光の羽根 (スメール砂漠)",
+        title_ru: "Перо очищающего света (Сумеру)",
+        sub_vi: "Vật phẩm hiến tế Ao Amrita · 36 điểm tại sa mạc Sumeru",
+        sub_en: "Amrita Pool offering · 36 Sumeru desert pins",
+        sub_ja: "甘露の池奉納アイテム · 36ヶ所 (スメール砂漠)",
+        sub_ru: "Озеро Амриты · 36 точек (пустыня Сумеру)",
+        search_aliases: "plume of purifying light tinh quang vu amrita sumeru 浄光の羽根 净光翎 перо очищающего света",
+    },
+    OculiPackSpec {
+        pack_id: "oculi_key_sigils",
+        map_id: 7,
+        label_ids: &[320, 325, 326, 327, 328],
+        primary_label_id: 320,
+        approx_count: 59,
+        title_vi: "Ấn Khóa I–V (Enkanomiya)",
+        title_en: "Key Sigils I–V (Enkanomiya)",
+        title_ja: "鍵紋 I–V (淵下宮)",
+        title_ru: "Знаки-ключи I–V (Энканомия)",
+        sub_vi: "Bản đồ 7 · 59 điểm Ấn Khóa (gộp cả 5 loại I–V)",
+        sub_en: "Map 7 · 59 Key Sigil pins (types I–V combined)",
+        sub_ja: "マップ7 · 鍵紋 I〜V 合計59ヶ所",
+        sub_ru: "Карта 7 · 59 знаков-ключей (типы I–V)",
+        search_aliases: "key sigil an khoa enkanomiya 鍵紋 键纹 знаки ключи энканомия",
     },
 ];
 
@@ -814,6 +1190,78 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
             "Фарм моры — Враги Нод-Края",
             "Маршрут фарма моры в Нод-Крае (Карта 40)",
         ),
+        ("bgi_artifacts_aaa", "vi") => (
+            "Di Vật — Bộ 98 Điểm AAA (Đa Tuyến)",
+            "Tuyến 98 điểm Di Vật 12h/24h (Tuyến 1/2, Cao Tốc, Bổ Sung)",
+        ),
+        ("bgi_artifacts_aaa", "ja") => (
+            "聖遺物回収 AAA 98ヶ所 (複数ライン)",
+            "毎日聖遺物回収 12h/24h (1号線・2号線・高速・追加)",
+        ),
+        ("bgi_artifacts_aaa", "ru") => (
+            "Артефакты — Набор AAA 98 точек",
+            "Мульти-маршрут артефактов 12ч/24ч (Линии 1/2, Экспресс, Доп.)",
+        ),
+        ("bgi_mora_onedragon", "vi") => (
+            "Farm Mora — Tổng Hợp Một Mạch (One-Dragon)",
+            "Tuyến Mora & Tinh Anh đầy đủ (Huyền thoại, nhánh 汐 & 莫)",
+        ),
+        ("bgi_mora_onedragon", "ja") => (
+            "モラ周回 一括パック (One-Dragon)",
+            "伝説・精鋭・一般ルート一括 (汐ルート / 莫ルート切替可)",
+        ),
+        ("bgi_mora_onedragon", "ru") => (
+            "Фарм моры — Единый пак (One-Dragon)",
+            "Полный сбор моры и элиток (Легенды, ветки 汐 и 莫)",
+        ),
+        ("bgi_minerals_abundant", "vi") => (
+            "Đào Khoáng Tổng Hợp (Tất cả vùng)",
+            "Mảnh Pha Lê, Tử Tinh, Tinh Thể Ngưng Tụ & Cầu Vồng (nhiều bản đồ)",
+        ),
+        ("bgi_minerals_abundant", "ja") => (
+            "鉱石採掘 総合パック (全地域)",
+            "水晶・紫晶・萃凝晶・虹滴晶ルート (複数マップ対応)",
+        ),
+        ("bgi_minerals_abundant", "ru") => (
+            "Добыча руды — Сводный пак (Все регионы)",
+            "Кристаллы, аметист, конденсация и радужная руда (все карты)",
+        ),
+        ("bgi_minerals_linnea", "vi") => (
+            "Đào Khoáng Nhanh (Natlan & Nod-Krai)",
+            "Tuyến đào khoáng tối ưu tại Natlan & Nod-Krai",
+        ),
+        ("bgi_minerals_linnea", "ja") => (
+            "高速鉱石ルート (ナタ・ナド・クライ)",
+            "ナタ・ナド・クライ向け高効率鉱石ルート",
+        ),
+        ("bgi_minerals_linnea", "ru") => (
+            "Быстрая руда (Натлан и Нод-Край)",
+            "Оптимизированные маршруты руды в Натлане и Нод-Крае",
+        ),
+        ("bgi_wood_teyvat", "vi") => (
+            "Chặt Gỗ Ấm Trần Ca (Tất cả vùng)",
+            "Tuyến chặt các loại gỗ phổ biến khắp Teyvat",
+        ),
+        ("bgi_wood_teyvat", "ja") => (
+            "木材伐採ルート (全地域・塵歌壺)",
+            "テイワット全域の木材伐採まとめルート",
+        ),
+        ("bgi_wood_teyvat", "ru") => (
+            "Рубка древесины (Чайник безмятежности)",
+            "Маршруты сбора древесины по всему Тейвату",
+        ),
+        ("bgi_fishing_teyvat", "vi") => (
+            "Tuyến Chạy Điểm Câu Cá (Teyvat)",
+            "Đường đi tới các điểm câu cá khắp Teyvat",
+        ),
+        ("bgi_fishing_teyvat", "ja") => (
+            "テイワット釣りスポット巡回",
+            "各地の釣り場への移動ルート一括パック",
+        ),
+        ("bgi_fishing_teyvat", "ru") => (
+            "Точки рыбалки (Весь Тейват)",
+            "Маршруты подходов к местам рыбалки по Тейвату",
+        ),
         _ => (spec.title, spec.subtitle),
     }
 }
@@ -866,7 +1314,28 @@ fn region_to_map_id(zh_region: &str) -> i32 {
         "挪德卡莱" => 40,
         "渊下宫" => 7,
         "层岩巨渊" => 9,
+        "旧日之海" => 34,
+        "远古圣山" | "古圣山" => 36,
+        "空之神殿" | "空间神殿" => 37,
         _ => 2,
+    }
+}
+
+fn detect_map_id_in_path(path: &str) -> i32 {
+    if path.contains("挪德卡莱") {
+        40
+    } else if path.contains("渊下宫") {
+        7
+    } else if path.contains("层岩巨渊") && (path.contains("地下") || path.contains("矿区")) {
+        9
+    } else if path.contains("旧日之海") {
+        34
+    } else if path.contains("远古圣山") || path.contains("古圣山") {
+        36
+    } else if path.contains("空之神殿") || path.contains("空间神殿") {
+        37
+    } else {
+        2
     }
 }
 
@@ -957,6 +1426,27 @@ fn bgi_shorthand_override(
         "愚人众特辖队" => Some(("Đặc Nhiệm Fatui", "Fatui Special Corps", "ファデュイ特轄隊", "Спецкорпус Фатуи", None)),
         "大灵显化身" => Some(("Hóa Thân Đại Linh", "Wayob Manifestation", "大霊の化身", "Воплощение Вайоб", None)),
         "熔岩游像" => Some(("Thủy Tượng Dung Nham", "Lava Avatar", "溶岩の像", "Воплощение лавы", None)),
+        "堇瓜" => Some(("Dưa Tím", "Lavender Melon", "スミレウリ", "Фиалковая дыня", Some("堇瓜"))),
+        "爱可菲" => Some(("Nguyên Liệu Escoffier", "Escoffier Ingredients", "エスコフィエ素材", "Ингредиенты Эскофье", None)),
+        "瓦雷莎家的果园" => Some(("Vườn Quả Varesa", "Varesa's Orchard", "ヴァレサの果樹園", "Фруктовый сад Варесы", None)),
+        "提瓦特食材一条龙" => Some((
+            "Tổng Hợp Nguyên Liệu Teyvat",
+            "Teyvat All-in-One Ingredients",
+            "テイワット食材一括ルート",
+            "Единый маршрут ингредиентов Тейвата",
+            None,
+        )),
+        "纳塔食材一条龙" => Some((
+            "Tổng Hợp Nguyên Liệu Natlan",
+            "Natlan All-in-One Ingredients",
+            "ナタ食材一括ルート",
+            "Единый маршрут ингредиентов Натлана",
+            None,
+        )),
+        "晶蝶" => Some(("Hạt Nhân Pha Lê (Tinh Điệp)", "Crystal Core (Crystalfly)", "晶核 (晶蝶)", "Кристальное ядро (Кристальная бабочка)", Some("冰晶蝶"))),
+        "木材伐木点" => Some(("Điểm Chặt Gỗ", "Woodcutting Spots", "木材伐採スポット", "Точки рубки древесины", None)),
+        "提瓦特钓鱼指南" => Some(("Tuyến Câu Cá Teyvat", "Teyvat Fishing Guide", "テイワット釣りガイド", "Гид по рыбалке в Тейвате", None)),
+        "成就" => Some(("Thành Tựu", "Achievements", "アチーブメント", "Достижения", None)),
         _ => None,
     }
 }
@@ -1279,6 +1769,9 @@ pub fn normalize_search_text(input: &str) -> String {
 
 fn category_search_aliases(cat: &str) -> &'static str {
     match cat {
+        "oculi" => {
+            "oculi oculus than dong phong than dong nham than dong loi than dong thao than dong thuy than dong hoa than dong nguyet than dong bang than dong anemoculus geoculus electroculus dendroculus hydroculus pyroculus lunoculus cryoculus crimson agate lumenspar spirit carp key sigil plume 神瞳 瞳 風神の瞳 岩神の瞳 雷神の瞳 草神の瞳 水神の瞳 炎神の瞳 月神の瞳 氷神の瞳 緋紅玉髄 流明晶石 蒼霊の鯉 鍵紋 окул окулы анемокул геокул электрокул дендрокул гидрокул пирокул лунокул криокул"
+        }
         "artifacts" => {
             "tdv tdb di vat thanh di vat artifact artifacts arti artis af investigation invest sparkle shiny 12h 24h exp fodder 聖遺物 聖遺物回収 せいいぶつ せいぶつ キラキラ きらきら 調査 ちょうさ 餌 えさ 狗粮 арт арты артефакт артефакты осмотр"
         }
@@ -1294,6 +1787,12 @@ fn category_search_aliases(cat: &str) -> &'static str {
         "minerals" => {
             "khoang khoang thach quang pha le ore ores mineral minerals chunk chunks crystal mining 鉱石 鉱石掘り こうせき 水晶 すいしょう 掘り ほり 魔晶 ましょう 矿物 矿石 руда руды кристаллы кристалл обломки добыча"
         }
+        "ingredients" => {
+            "nguyen lieu nau an food cooking ingredient ingredients alchemy gia kim thuc an bac ha trung cua 食材 料理 錬金 しょくざい りょうり ингредиенты готовка кулинария алхимия"
+        }
+        "other" => {
+            "go chat go cau ca thanh tuu wood woodcutting fish fishing achievement teapot 伐採 木材 釣り アチーブメント древесина рыбалка достижения"
+        }
         "hoyolab" => "hoyolab recommend official de xuat 公式 おすすめ рекомендуемые официалка",
         _ => "",
     }
@@ -1304,6 +1803,39 @@ fn expand_query_category_hints(norm_query: &str) -> Vec<&'static str> {
     let padded = format!(" {norm_query} ");
     let has_word = |words: &[&str]| words.iter().any(|w| padded.contains(&format!(" {w} ")));
     let has_substr = |needles: &[&str]| needles.iter().any(|n| norm_query.contains(n));
+
+    if has_word(&["oculi", "oculus", "окул", "окулы"])
+        || has_substr(&[
+            "than dong",
+            "anemoculus",
+            "geoculus",
+            "electroculus",
+            "dendroculus",
+            "hydroculus",
+            "pyroculus",
+            "lunoculus",
+            "cryoculus",
+            "crimson agate",
+            "lumenspar",
+            "spirit carp",
+            "key sigil",
+            "神瞳",
+            "の瞳",
+            "緋紅玉髄",
+            "流明晶石",
+            "鍵紋",
+            "анемокул",
+            "геокул",
+            "электрокул",
+            "дендрокул",
+            "гидрокул",
+            "пирокул",
+            "лунокул",
+            "криокул",
+        ])
+    {
+        cats.push("oculi");
+    }
 
     if has_word(&[
         "tdv", "tdb", "af", "art", "arti", "artis", "exp", "12h", "24h", "shiny",
@@ -1414,6 +1946,40 @@ fn expand_query_category_hints(norm_query: &str) -> Vec<&'static str> {
         ])
     {
         cats.push("minerals");
+    }
+    if has_word(&["food", "cooking", "alchemy"])
+        || has_substr(&[
+            "nau an",
+            "ingredient",
+            "gia kim",
+            "食材",
+            "料理",
+            "錬金",
+            "ингредиент",
+            "кулинар",
+            "готовк",
+            "алхими",
+        ])
+    {
+        cats.push("ingredients");
+    }
+    if has_word(&["wood", "fish", "fishing"])
+        || has_substr(&[
+            "chat go",
+            "cau ca",
+            "thanh tuu",
+            "woodcut",
+            "achievement",
+            "伐採",
+            "木材",
+            "釣り",
+            "アチーブメント",
+            "древесин",
+            "рыбалк",
+            "достижени",
+        ])
+    {
+        cats.push("other");
     }
     cats
 }
@@ -1565,7 +2131,7 @@ fn fetch_bgi_tree_paths(
     cache_dir: &Path,
     refresh: bool,
 ) -> CoreResult<Vec<String>> {
-    const TREE_CACHE_FILE: &str = "bgi_tree_main.json";
+    const TREE_CACHE_FILE: &str = "bgi_tree_main_v2.json";
     if !refresh && let Some(cached) = read_disk_cache(cache_dir, TREE_CACHE_FILE, CACHE_TTL_SECS)
         && let Some(arr) = cached.as_array()
     {
@@ -1599,8 +2165,8 @@ fn fetch_bgi_tree_paths(
         if !path.ends_with(".json") || path.contains("..") || path.contains('\\') {
             continue;
         }
-        if path.starts_with("repo/js/AutoArtifacts_A_B_Extra/assets/")
-            || path.starts_with("repo/pathing/")
+        if path.starts_with("repo/pathing/")
+            || ALLOWED_BGI_JS_PREFIXES.iter().any(|pfx| path.starts_with(pfx))
         {
             json_paths.push(path.to_owned());
         }
@@ -1616,24 +2182,32 @@ fn bgi_subtitle_text(category: &str, count: usize, region_opt: Option<&str>, sho
             ("specialties", Some(reg)) => format!("Đặc sản {reg} · {count} đoạn đường"),
             ("monsters", _) => format!("Tuyến farm quái · {count} đoạn đường"),
             ("minerals", _) => format!("Tuyến đào khoáng · {count} đoạn đường"),
+            ("ingredients", _) => format!("Nguyên liệu nấu ăn / giả kim · {count} đoạn đường"),
+            ("other", _) => format!("Tuyến phụ (Gỗ / Câu cá / Thành tựu) · {count} đoạn đường"),
             _ => format!("Tuyến BetterGI · {count} đoạn đường"),
         },
         "ja" => match (category, reg_str) {
             ("specialties", Some(reg)) => format!("{reg} 特産品 · {count}ルート"),
             ("monsters", _) => format!("魔物・素材ルート · {count}ルート"),
             ("minerals", _) => format!("鉱石採取ルート · {count}ルート"),
+            ("ingredients", _) => format!("食材・錬金素材 · {count}ルート"),
+            ("other", _) => format!("その他 (伐採・釣り・実績) · {count}ルート"),
             _ => format!("BetterGI ルート · {count}ルート"),
         },
         "ru" => match (category, reg_str) {
             ("specialties", Some(reg)) => format!("Диковинки: {reg} · {count} сегм."),
             ("monsters", _) => format!("Маршрут на врагов · {count} сегм."),
             ("minerals", _) => format!("Маршрут добычи руды · {count} сегм."),
+            ("ingredients", _) => format!("Ингредиенты / алхимия · {count} сегм."),
+            ("other", _) => format!("Прочее (дерево / рыбалка / достижения) · {count} сегм."),
             _ => format!("Маршрут BetterGI · {count} сегм."),
         },
         _ => match (category, reg_str) {
             ("specialties", Some(reg)) => format!("{reg} Local Specialty · {count} segments"),
             ("monsters", _) => format!("Monster Material Route · {count} segments"),
             ("minerals", _) => format!("Ore Mining Route · {count} segments"),
+            ("ingredients", _) => format!("Cooking / Alchemy Ingredient · {count} segments"),
+            ("other", _) => format!("Utility Route (Wood / Fishing / Achievements) · {count} segments"),
             _ => format!("BetterGI {category} route · {count} scripts"),
         },
     }
@@ -1643,6 +2217,65 @@ struct CatalogPackEntry {
     pack: CommunityRoutePack,
     search_extra: String,
     is_curated: bool,
+    supported_map_ids: HashSet<i32>,
+    tier: u8,
+}
+
+fn collect_oculi_catalog_entries(
+    short: &str,
+    label_entries: &[LabelIndexEntry],
+    cache_dir: &Path,
+) -> Vec<CatalogPackEntry> {
+    OCULI_PACKS
+        .iter()
+        .map(|spec| {
+            let icon_url = label_entries
+                .iter()
+                .find(|e| e.label_id == spec.primary_label_id)
+                .map(|e| e.icon_url.clone())
+                .unwrap_or_default();
+            let mut supported_map_ids = HashSet::new();
+            supported_map_ids.insert(spec.map_id);
+            let web_url = format!(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/{}",
+                spec.map_id
+            );
+            let pack = CommunityRoutePack {
+                pack_id: spec.pack_id.to_owned(),
+                source: "hoyolab_oculi".to_owned(),
+                category: "oculi".to_owned(),
+                title: spec.localized_title(short).to_owned(),
+                subtitle: spec.localized_subtitle(short).to_owned(),
+                author: "HoYoLAB Pins · TSP".to_owned(),
+                map_id: spec.map_id,
+                section_hint: spec.approx_count,
+                source_url: web_url.clone(),
+                share_url: None,
+                cached: is_download_cached(cache_dir, "hoyolab_oculi", spec.pack_id, spec.map_id, short),
+                orig_title: String::new(),
+                icon_url,
+                lang_badge: String::new(),
+                web_url,
+                has_branches: true,
+            };
+            let search_extra = format!(
+                "{} {} {} {} {} {}",
+                spec.title_en,
+                spec.title_vi,
+                spec.title_ja,
+                spec.title_ru,
+                spec.search_aliases,
+                category_search_aliases("oculi")
+            );
+            CatalogPackEntry {
+                pack,
+                search_extra,
+                is_curated: false,
+                supported_map_ids,
+                tier: 1,
+            }
+        })
+        .collect()
 }
 
 fn collect_bgi_specialty_packs(
@@ -1721,10 +2354,14 @@ fn collect_bgi_specialty_packs(
                 bgi_item_extra_search_aliases(&item_zh),
                 category_search_aliases("specialties")
             );
+            let mut supported_map_ids = HashSet::new();
+            supported_map_ids.insert(map_id);
             CatalogPackEntry {
                 pack,
                 search_extra,
                 is_curated: false,
+                supported_map_ids,
+                tier: 3,
             }
         })
         .collect()
@@ -1741,7 +2378,7 @@ struct BgiFolderScanCtx<'a> {
 }
 
 fn collect_bgi_folder_packs(paths: &[String], ctx: &BgiFolderScanCtx<'_>) -> Vec<CatalogPackEntry> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut counts: BTreeMap<String, (usize, HashMap<i32, usize>)> = BTreeMap::new();
     for p in paths {
         let Some(rest) = p.strip_prefix(ctx.root_prefix) else {
             continue;
@@ -1752,15 +2389,31 @@ fn collect_bgi_folder_packs(paths: &[String], ctx: &BgiFolderScanCtx<'_>) -> Vec
         if subdir.trim().is_empty() {
             continue;
         }
-        *counts.entry(subdir.to_owned()).or_insert(0) += 1;
+        let detected = detect_map_id_in_path(p);
+        let entry = counts.entry(subdir.to_owned()).or_insert_with(|| (0, HashMap::new()));
+        entry.0 += 1;
+        *entry.1.entry(detected).or_insert(0) += 1;
     }
+    let tier = match ctx.category {
+        "monsters" => 4,
+        "minerals" => 5,
+        "ingredients" => 6,
+        "other" => 7,
+        _ => 6,
+    };
     counts
         .into_iter()
-        .map(|(subdir, count)| {
+        .map(|(subdir, (count, map_hist))| {
             let folder_rel = format!("{}{subdir}/", ctx.root_prefix);
             let encoded = encode_repo_url_path(&folder_rel);
             let resolved = resolve_bgi_item_label(&subdir, ctx.short, ctx.label_entries);
             let title = resolved.display.clone();
+            let supported_map_ids: HashSet<i32> = map_hist.keys().copied().collect();
+            let map_id = map_hist
+                .into_iter()
+                .max_by(|(ma, ca), (mb, cb)| ca.cmp(cb).then_with(|| mb.cmp(ma)))
+                .map(|(m, _)| m)
+                .unwrap_or(2);
             let pack = CommunityRoutePack {
                 pack_id: format!("bgi_dir:{folder_rel}"),
                 source: "bettergi".to_owned(),
@@ -1768,7 +2421,7 @@ fn collect_bgi_folder_packs(paths: &[String], ctx: &BgiFolderScanCtx<'_>) -> Vec
                 title,
                 subtitle: bgi_subtitle_text(ctx.category, count, None, ctx.short),
                 author: ctx.author.to_owned(),
-                map_id: 2,
+                map_id,
                 section_hint: count,
                 source_url: format!(
                     "{}/{encoded}",
@@ -1779,7 +2432,7 @@ fn collect_bgi_folder_packs(paths: &[String], ctx: &BgiFolderScanCtx<'_>) -> Vec
                     ctx.cache_dir,
                     "bettergi",
                     &format!("bgi_dir:{folder_rel}"),
-                    2,
+                    map_id,
                     ctx.short,
                 ),
                 orig_title: if resolved.display != subdir {
@@ -1806,9 +2459,70 @@ fn collect_bgi_folder_packs(paths: &[String], ctx: &BgiFolderScanCtx<'_>) -> Vec
                 pack,
                 search_extra,
                 is_curated: false,
+                supported_map_ids,
+                tier,
             }
         })
         .collect()
+}
+
+fn is_generic_hoyolab_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    if matches!(low.as_str(), "" | "hoyolab route" | "harvest routes" | "routes" | "route") {
+        return true;
+    }
+    let norm = normalize_search_text(title);
+    matches!(
+        norm.as_str(),
+        "" | "tuyen duong hai"
+            | "cac tuyen duong hai"
+            | "cac tuyen hai"
+            | "lo trinh hai"
+            | "con duong hai"
+            | "harvest routes"
+            | "harvest route"
+            | "routes"
+            | "route"
+            | "採集ルート"
+            | "ルート"
+            | "маршруты"
+            | "маршрут"
+            | "маршруты сбора"
+    )
+}
+
+fn extract_hoyolab_item_prefix(subtitle: &str) -> Option<String> {
+    let head = subtitle.split(['*', '×']).next()?.trim();
+    if head.is_empty() || head.chars().count() > 48 {
+        None
+    } else {
+        Some(head.to_owned())
+    }
+}
+
+fn match_label_entry_for_hoyolab<'a>(
+    entries: &'a [LabelIndexEntry],
+    title: &str,
+    subtitle: &str,
+) -> Option<&'a LabelIndexEntry> {
+    let hay = normalize_search_text(&format!("{title} {subtitle}"));
+    if hay.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, &'a LabelIndexEntry)> = None;
+    for entry in entries {
+        for cand in [&entry.localized, &entry.en, &entry.zh] {
+            let norm_c = normalize_search_text(cand);
+            let char_len = norm_c.chars().count();
+            if char_len < 3 {
+                continue;
+            }
+            if hay.contains(&norm_c) && best.is_none_or(|(bl, _)| char_len > bl) {
+                best = Some((char_len, entry));
+            }
+        }
+    }
+    best.map(|(_, e)| e)
 }
 
 fn fetch_hoyolab_catalog_packs_for_lang(
@@ -1878,7 +2592,13 @@ fn fetch_hoyolab_catalog_packs_for_lang(
             continue;
         }
         let item_map_id = parsed_url.as_ref().map(|(m, _)| *m).unwrap_or(map_id);
-        let title = obj
+        let subtitle = obj
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let mut title = obj
             .get("path_name")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -1887,12 +2607,11 @@ fn fetch_hoyolab_catalog_packs_for_lang(
             .filter(|s| !s.is_empty())
             .unwrap_or("HoYoLAB Route")
             .to_owned();
-        let subtitle = obj
-            .get("content")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned();
+        if is_generic_hoyolab_title(&title)
+            && let Some(item_prefix) = extract_hoyolab_item_prefix(&subtitle)
+        {
+            title = format!("{item_prefix} — {title}");
+        }
         let count = obj
             .get("point_cnt_without_trans")
             .and_then(Value::as_u64)
@@ -1979,16 +2698,24 @@ fn fetch_community_catalog_with_endpoints(
 
     let want_hoyolab = (src.is_empty() || src == "all" || src == "hoyolab")
         && (cat.is_empty() || cat == "all" || cat == "hoyolab");
-    let want_bgi = (src.is_empty() || src == "all" || src == "bettergi") && cat != "hoyolab";
+    let want_oculi = (src.is_empty() || src == "all" || src == "hoyolab_oculi")
+        && (cat.is_empty() || cat == "all" || cat == "oculi");
+    let want_bgi = (src.is_empty() || src == "all" || src == "bettergi")
+        && cat != "hoyolab"
+        && cat != "oculi";
 
     let mut entries: Vec<CatalogPackEntry> = Vec::new();
     let mut hoyolab_error = None;
     let mut repo_error = None;
 
-    if want_bgi {
-        let need_tree =
-            matches!(cat.as_str(), "specialties" | "monsters" | "minerals") || !norm_q.is_empty();
-        let tree_paths = if need_tree {
+    let tree_paths = if want_bgi {
+        let need_tree = cat.is_empty()
+            || matches!(
+                cat.as_str(),
+                "all" | "specialties" | "monsters" | "minerals" | "ingredients" | "other"
+            )
+            || !norm_q.is_empty();
+        if need_tree {
             match fetch_bgi_tree_paths(&client, endpoints, cache_dir, req.refresh) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -1998,32 +2725,44 @@ fn fetch_community_catalog_with_endpoints(
             }
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
 
-        let label_entries = if need_tree && tree_paths.is_some() {
-            fetch_multilang_label_index(&client, endpoints, cache_dir, short, req.refresh)
-        } else {
-            Vec::new()
-        };
+    let need_labels = (want_bgi && tree_paths.is_some()) || want_hoyolab || want_oculi;
+    let label_entries = if need_labels {
+        fetch_multilang_label_index(&client, endpoints, cache_dir, short, req.refresh)
+    } else {
+        Vec::new()
+    };
 
+    if want_bgi {
         for spec in CURATED_BGI_PACKS {
             if !cat.is_empty() && cat != "all" && spec.category != cat {
                 continue;
             }
-            if let Some(mid) = filter_map
-                && spec.map_id != mid
-            {
-                continue;
-            }
+            let mut supported_map_ids = HashSet::new();
+            supported_map_ids.insert(spec.map_id);
             let section_hint = tree_paths
                 .as_ref()
                 .map(|paths| {
-                    paths
-                        .iter()
-                        .filter(|p| p.starts_with(spec.repo_prefix))
-                        .count()
+                    let mut count = 0usize;
+                    for p in paths {
+                        if p.starts_with(spec.repo_prefix) {
+                            count += 1;
+                            supported_map_ids.insert(detect_map_id_in_path(p));
+                        }
+                    }
+                    count
                 })
                 .unwrap_or(0);
+            if let Some(mid) = filter_map
+                && spec.map_id != mid
+                && !supported_map_ids.contains(&mid)
+            {
+                continue;
+            }
             let (loc_title, loc_sub) = curated_localized_meta(spec, short);
             let encoded = encode_repo_url_path(spec.repo_prefix);
             let pack = CommunityRoutePack {
@@ -2059,12 +2798,14 @@ fn fetch_community_catalog_with_endpoints(
                 pack,
                 search_extra,
                 is_curated: true,
+                supported_map_ids,
+                tier: 0,
             });
         }
 
         if let Some(paths) = &tree_paths {
-            let scan_all_for_search = cat == "all" && !norm_q.is_empty();
-            if cat == "specialties" || scan_all_for_search {
+            let scan_all = cat.is_empty() || cat == "all";
+            if cat == "specialties" || scan_all {
                 entries.extend(collect_bgi_specialty_packs(
                     paths,
                     short,
@@ -2073,7 +2814,7 @@ fn fetch_community_catalog_with_endpoints(
                     cache_dir,
                 ));
             }
-            if cat == "monsters" || scan_all_for_search {
+            if cat == "monsters" || scan_all {
                 entries.extend(collect_bgi_folder_packs(
                     paths,
                     &BgiFolderScanCtx {
@@ -2087,7 +2828,7 @@ fn fetch_community_catalog_with_endpoints(
                     },
                 ));
             }
-            if cat == "minerals" || scan_all_for_search {
+            if cat == "minerals" || scan_all {
                 entries.extend(collect_bgi_folder_packs(
                     paths,
                     &BgiFolderScanCtx {
@@ -2101,11 +2842,43 @@ fn fetch_community_catalog_with_endpoints(
                     },
                 ));
             }
+            if cat == "ingredients" || scan_all {
+                entries.extend(collect_bgi_folder_packs(
+                    paths,
+                    &BgiFolderScanCtx {
+                        root_prefix: "repo/pathing/食材与炼金/",
+                        category: "ingredients",
+                        author: "BetterGI Community",
+                        short,
+                        label_entries: &label_entries,
+                        endpoints,
+                        cache_dir,
+                    },
+                ));
+            }
+            if cat == "other" || scan_all {
+                entries.extend(collect_bgi_folder_packs(
+                    paths,
+                    &BgiFolderScanCtx {
+                        root_prefix: "repo/pathing/其他/",
+                        category: "other",
+                        author: "BetterGI Community",
+                        short,
+                        label_entries: &label_entries,
+                        endpoints,
+                        cache_dir,
+                    },
+                ));
+            }
         }
     }
 
+    if want_oculi {
+        entries.extend(collect_oculi_catalog_entries(short, &label_entries, cache_dir));
+    }
+
     if let Some(mid) = filter_map {
-        entries.retain(|e| e.pack.map_id == mid);
+        entries.retain(|e| e.pack.map_id == mid || e.supported_map_ids.contains(&mid));
     }
 
     if want_hoyolab {
@@ -2119,11 +2892,31 @@ fn fetch_community_catalog_with_endpoints(
             req.refresh,
         ) {
             Ok(hl_packs) => {
-                for p in hl_packs {
+                for mut p in hl_packs {
+                    let mut extra = category_search_aliases("hoyolab").to_owned();
+                    if let Some(matched) =
+                        match_label_entry_for_hoyolab(&label_entries, &p.title, &p.subtitle)
+                    {
+                        extra.push(' ');
+                        extra.push_str(&matched.zh);
+                        extra.push(' ');
+                        extra.push_str(&matched.en);
+                        extra.push(' ');
+                        extra.push_str(&matched.localized);
+                        extra.push(' ');
+                        extra.push_str(bgi_item_extra_search_aliases(&matched.zh));
+                        if p.icon_url.is_empty() && !matched.icon_url.is_empty() {
+                            p.icon_url = matched.icon_url.clone();
+                        }
+                    }
+                    let mut supported_map_ids = HashSet::new();
+                    supported_map_ids.insert(p.map_id);
                     entries.push(CatalogPackEntry {
-                        search_extra: category_search_aliases("hoyolab").to_owned(),
+                        search_extra: extra,
                         pack: p,
                         is_curated: false,
+                        supported_map_ids,
+                        tier: 2,
                     });
                 }
             }
@@ -2131,13 +2924,20 @@ fn fetch_community_catalog_with_endpoints(
         }
     }
 
-    let mut packs: Vec<CommunityRoutePack> = if !norm_q.is_empty() {
+    let char_match = if !norm_q.is_empty() {
+        match_character_query(&norm_q, short)
+    } else {
+        None
+    };
+    let search_hint = char_match.as_ref().map(|m| m.hint_label.clone());
+
+    let mut all_packs: Vec<CommunityRoutePack> = if !norm_q.is_empty() {
         let query_tokens: Vec<String> = norm_q
             .split_whitespace()
             .map(str::to_owned)
             .collect();
         let hinted_cats = expand_query_category_hints(&norm_q);
-        let mut scored: Vec<(i32, bool, usize, CommunityRoutePack)> = Vec::new();
+        let mut scored: Vec<(i32, bool, u8, usize, CommunityRoutePack)> = Vec::new();
         for e in entries {
             let norm_title = normalize_search_text(&e.pack.title);
             let raw_hay = format!(
@@ -2151,7 +2951,7 @@ fn fetch_community_catalog_with_endpoints(
                 e.search_extra
             );
             let norm_hay = normalize_search_text(&raw_hay);
-            let sc = score_pack_search(
+            let mut sc = score_pack_search(
                 &e.pack,
                 &norm_hay,
                 &norm_title,
@@ -2159,25 +2959,47 @@ fn fetch_community_catalog_with_endpoints(
                 &query_tokens,
                 &hinted_cats,
             );
+            if let Some(ref cm) = char_match {
+                sc += score_character_material_match(&norm_hay, cm.material_terms);
+            }
             if sc > 0 {
-                scored.push((sc, e.is_curated, e.pack.section_hint, e.pack));
+                scored.push((sc, e.is_curated, e.tier, e.pack.section_hint, e.pack));
             }
         }
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.3.title.cmp(&b.3.title))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.4.title.cmp(&b.4.title))
         });
-        scored.into_iter().map(|x| x.3).collect()
+        scored.into_iter().map(|x| x.4).collect()
     } else {
+        entries.sort_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| b.is_curated.cmp(&a.is_curated))
+                .then_with(|| a.pack.title.cmp(&b.pack.title))
+        });
         entries.into_iter().map(|e| e.pack).collect()
     };
 
-    packs.truncate(120);
+    let total_count = all_packs.len();
+    let effective_limit = if req.limit == 0 {
+        DEFAULT_CATALOG_PAGE_LIMIT
+    } else {
+        req.limit.clamp(1, MAX_CATALOG_PAGE_LIMIT)
+    };
+    let start = req.offset.min(total_count);
+    let end = start.saturating_add(effective_limit).min(total_count);
+    let has_more = end < total_count;
+    let packs = all_packs.drain(start..end).collect();
 
     Ok(CommunityCatalogResponse {
         packs,
+        total_count,
+        has_more,
+        search_hint,
         hoyolab_error,
         repo_error,
     })
@@ -2218,7 +3040,7 @@ fn resolve_bgi_pack_info(pack_id: &str, short: &str) -> CoreResult<BgiPackInfo> 
         || clean.contains('\\')
         || clean.chars().any(|c| c.is_control())
         || !(clean.starts_with("repo/pathing/")
-            || clean.starts_with("repo/js/AutoArtifacts_A_B_Extra/assets/"))
+            || ALLOWED_BGI_JS_PREFIXES.iter().any(|pfx| clean.starts_with(pfx)))
     {
         return Err(CoreError::InvalidArgument(
             "Invalid BetterGI directory pack_id".to_owned(),
@@ -2233,9 +3055,21 @@ fn resolve_bgi_pack_info(pack_id: &str, short: &str) -> CoreResult<BgiPackInfo> 
         "specialties"
     } else if normalized.starts_with("repo/pathing/敌人与魔物/") {
         "monsters"
-    } else if normalized.starts_with("repo/pathing/矿物/") {
+    } else if normalized.starts_with("repo/pathing/矿物/")
+        || normalized.starts_with("repo/js/AbundantOre/")
+        || normalized.starts_with("repo/js/LinneaMining/")
+    {
         "minerals"
-    } else if normalized.starts_with("repo/js/AutoArtifacts_A_B_Extra/") {
+    } else if normalized.starts_with("repo/pathing/食材与炼金/") {
+        "ingredients"
+    } else if normalized.starts_with("repo/pathing/其他/")
+        || normalized.starts_with("repo/js/AutoWoodcutting-Pathing/")
+        || normalized.starts_with("repo/js/AutoFishingTeyvat/")
+    {
+        "other"
+    } else if normalized.starts_with("repo/js/AutoArtifacts_A_B_Extra/")
+        || normalized.starts_with("repo/js/AAA-Artifacts-Bulk-Supply/")
+    {
         "artifacts"
     } else {
         "mora"
@@ -2246,7 +3080,7 @@ fn resolve_bgi_pack_info(pack_id: &str, short: &str) -> CoreResult<BgiPackInfo> 
         .strip_prefix("repo/pathing/地方特产/")
         .and_then(|r| r.split('/').next())
         .map(region_to_map_id)
-        .unwrap_or(2);
+        .unwrap_or_else(|| detect_map_id_in_path(&normalized));
 
     let raw_item = normalized
         .trim_end_matches('/')
@@ -2325,6 +3159,94 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "ja" => "仕上げルート".to_owned(),
             "ru" => "Добор точек".to_owned(),
             _ => "Finisher Spots".to_owned(),
+        };
+    }
+    if clean.starts_with("0-汐酱") {
+        return match short {
+            "vi" => "Nhánh 汐 (Xi · Mặc định)".to_owned(),
+            "ja" => "汐ルート (既定)".to_owned(),
+            "ru" => "Ветка 汐 (Xi · осн.)".to_owned(),
+            _ => "Xi Line (Default)".to_owned(),
+        };
+    }
+    if clean.starts_with("1-莫酱") {
+        return match short {
+            "vi" => "Nhánh 莫 (Mo · Thay thế)".to_owned(),
+            "ja" => "莫ルート (代替)".to_owned(),
+            "ru" => "Ветка 莫 (Mo · альт.)".to_owned(),
+            _ => "Mo Line (Alternative)".to_owned(),
+        };
+    }
+    if clean == "普通98点1号线" {
+        return match short {
+            "vi" => "Tuyến 98 điểm #1 (Mặc định)".to_owned(),
+            "ja" => "通常98ヶ所 1号線 (既定)".to_owned(),
+            "ru" => "98 точек · Линия 1 (осн.)".to_owned(),
+            _ => "98-Spot Line 1 (Default)".to_owned(),
+        };
+    }
+    if clean == "普通98点2号线" {
+        return match short {
+            "vi" => "Tuyến 98 điểm #2 (Thay thế)".to_owned(),
+            "ja" => "通常98ヶ所 2号線 (代替)".to_owned(),
+            "ru" => "98 точек · Линия 2 (альт.)".to_owned(),
+            _ => "98-Spot Line 2 (Alternative)".to_owned(),
+        };
+    }
+    if clean == "高铁" {
+        return match short {
+            "vi" => "Tuyến Cao Tốc (Express)".to_owned(),
+            "ja" => "高速ライン (Express)".to_owned(),
+            "ru" => "Экспресс-линия".to_owned(),
+            _ => "Express Line".to_owned(),
+        };
+    }
+    if clean == "优先收尾路线" {
+        return match short {
+            "vi" => "Dọn nốt ưu tiên".to_owned(),
+            "ja" => "優先仕上げルート".to_owned(),
+            "ru" => "Приоритетный добор".to_owned(),
+            _ => "Priority Finisher".to_owned(),
+        };
+    }
+    if clean == "额外" {
+        return match short {
+            "vi" => "Bổ sung (Extra)".to_owned(),
+            "ja" => "追加スポット (Extra)".to_owned(),
+            "ru" => "Доп. точки (Extra)".to_owned(),
+            _ => "Extra Spots".to_owned(),
+        };
+    }
+    if clean == "水晶块" {
+        return match short {
+            "vi" => "Mảnh Pha Lê".to_owned(),
+            "ja" => "水晶の塊".to_owned(),
+            "ru" => "Обломок кристалла".to_owned(),
+            _ => "Crystal Chunk".to_owned(),
+        };
+    }
+    if clean == "紫晶块" {
+        return match short {
+            "vi" => "Mảnh Tử Tinh".to_owned(),
+            "ja" => "紫晶の塊".to_owned(),
+            "ru" => "Кусок аметиста".to_owned(),
+            _ => "Amethyst Lump".to_owned(),
+        };
+    }
+    if clean == "萃凝晶" {
+        return match short {
+            "vi" => "Tinh Thể Ngưng Tụ".to_owned(),
+            "ja" => "萃凝晶".to_owned(),
+            "ru" => "Кристалл конденсации".to_owned(),
+            _ => "Condessence Crystal".to_owned(),
+        };
+    }
+    if clean == "虹滴晶" {
+        return match short {
+            "vi" => "Tinh Thể Cầu Vồng".to_owned(),
+            "ja" => "虹滴晶".to_owned(),
+            "ru" => "Радужный кристалл".to_owned(),
+            _ => "Rainbowdrop Crystal".to_owned(),
         };
     }
     if is_low_efficiency_folder(clean) {
@@ -2560,6 +3482,10 @@ fn build_bgi_branches(
             let br_label = localize_bgi_branch_name(&subdir, short);
             let br_default = if let Some(ref primary) = primary_variant {
                 &subdir == primary
+            } else if prefix.contains("AutoHoeingOneDragon/") {
+                !is_low_efficiency_folder(&subdir) && !subdir.starts_with("1-莫酱")
+            } else if prefix.contains("AAA-Artifacts-Bulk-Supply/") {
+                subdir == "普通98点1号线"
             } else {
                 !is_low_efficiency_folder(&subdir)
             };
@@ -2692,24 +3618,222 @@ fn default_selected_bgi_paths(branches: &[CommunityPackBranch], all_matching: &[
     picked
 }
 
+struct OculiPartition {
+    branches: Vec<CommunityPackBranch>,
+    buckets: HashMap<String, Vec<GuideCandidatePin>>,
+}
+
+fn find_oculi_spec(pack_id: &str) -> CoreResult<&'static OculiPackSpec> {
+    let id = pack_id.trim();
+    OCULI_PACKS
+        .iter()
+        .find(|s| s.pack_id == id)
+        .ok_or_else(|| CoreError::InvalidArgument(format!("Unknown Oculi pack_id: {id}")))
+}
+
+fn build_oculi_partition(
+    pins: Vec<GuideCandidatePin>,
+    map_id: i32,
+    short: &str,
+    db: Option<&MultimapDb>,
+) -> OculiPartition {
+    let mut surface: Vec<GuideCandidatePin> = Vec::new();
+    let mut ug_by_floor: BTreeMap<i32, Vec<GuideCandidatePin>> = BTreeMap::new();
+    for pin in pins {
+        if let Some(fid) = pin.floor_id.filter(|&f| f > 0) {
+            ug_by_floor.entry(fid).or_default().push(pin);
+        } else {
+            surface.push(pin);
+        }
+    }
+
+    surface.sort_by(|a, b| {
+        (a.lng + a.lat)
+            .total_cmp(&(b.lng + b.lat))
+            .then_with(|| a.lat.total_cmp(&b.lat))
+            .then_with(|| a.lng.total_cmp(&b.lng))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let map_name = HoYoLABLabelCatalog::get_map_name(map_id, Some(short), "");
+    let mut branches = Vec::new();
+    let mut buckets: HashMap<String, Vec<GuideCandidatePin>> = HashMap::new();
+
+    if !surface.is_empty() {
+        let mut segs = Vec::new();
+        for (idx, chunk) in surface.chunks(OCULI_SURFACE_BUCKET_SIZE).enumerate() {
+            let rel_path = format!("sf:{idx}");
+            let cnt = chunk.len();
+            let label = match short {
+                "vi" => format!("#{} · {map_name} · {cnt} điểm", idx + 1),
+                "ja" => format!("#{} · {map_name} · {cnt}ヶ所", idx + 1),
+                "ru" => format!("#{} · {map_name} · {cnt} т.", idx + 1),
+                _ => format!("#{} · {map_name} · {cnt} pins", idx + 1),
+            };
+            segs.push(CommunityPackSegment {
+                rel_path: rel_path.clone(),
+                label,
+                spot_count_hint: cnt,
+                is_recovery: false,
+                default_selected: true,
+            });
+            buckets.insert(rel_path, chunk.to_vec());
+        }
+        let br_label = match short {
+            "vi" => "Mặt đất",
+            "ja" => "地上",
+            "ru" => "Поверхность",
+            _ => "Surface",
+        }
+        .to_owned();
+        let seg_count = segs.len();
+        branches.push(CommunityPackBranch {
+            branch_id: "surface".to_owned(),
+            label: br_label,
+            default_selected: true,
+            segment_count: seg_count,
+            segments: segs,
+        });
+    }
+
+    if !ug_by_floor.is_empty() {
+        let mut segs = Vec::new();
+        for (fid, mut floor_pins) in ug_by_floor {
+            floor_pins.sort_by_key(|p| p.id);
+            let rel_path = format!("ug:{fid}");
+            let cnt = floor_pins.len();
+            let fl_name = db
+                .and_then(|d| d.resolve_floor_label(map_id, fid))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Floor #{fid}"));
+            let label = match short {
+                "vi" => format!("{fl_name} · {cnt} điểm"),
+                "ja" => format!("{fl_name} · {cnt}ヶ所"),
+                "ru" => format!("{fl_name} · {cnt} т."),
+                _ => format!("{fl_name} · {cnt} pins"),
+            };
+            segs.push(CommunityPackSegment {
+                rel_path: rel_path.clone(),
+                label,
+                spot_count_hint: cnt,
+                is_recovery: false,
+                default_selected: true,
+            });
+            buckets.insert(rel_path, floor_pins);
+        }
+        let br_label = match short {
+            "vi" => "Hang ngầm",
+            "ja" => "地下",
+            "ru" => "Подземелье",
+            _ => "Underground",
+        }
+        .to_owned();
+        let seg_count = segs.len();
+        branches.push(CommunityPackBranch {
+            branch_id: "underground".to_owned(),
+            label: br_label,
+            default_selected: true,
+            segment_count: seg_count,
+            segments: segs,
+        });
+    }
+
+    OculiPartition { branches, buckets }
+}
+
 /// Previews branches and selectable segments of a community route pack (zero raw file downloads).
 pub fn preview_community_pack(
     cache_dir: &Path,
     req: &CommunityPreviewRequest,
 ) -> CoreResult<CommunityPackPreview> {
-    preview_community_pack_with_endpoints(cache_dir, req, &CommunityEndpoints::default())
+    preview_community_pack_with_db(cache_dir, req, None)
 }
 
+/// Previews branches and selectable segments with optional `MultimapDb` floor-label enrichment.
+pub fn preview_community_pack_with_db(
+    cache_dir: &Path,
+    req: &CommunityPreviewRequest,
+    db: Option<&MultimapDb>,
+) -> CoreResult<CommunityPackPreview> {
+    preview_community_pack_with_db_and_endpoints(
+        cache_dir,
+        req,
+        db,
+        &CommunityEndpoints::default(),
+    )
+}
+
+#[cfg(test)]
 fn preview_community_pack_with_endpoints(
     cache_dir: &Path,
     req: &CommunityPreviewRequest,
     endpoints: &CommunityEndpoints,
 ) -> CoreResult<CommunityPackPreview> {
+    preview_community_pack_with_db_and_endpoints(cache_dir, req, None, endpoints)
+}
+
+fn preview_community_pack_with_db_and_endpoints(
+    cache_dir: &Path,
+    req: &CommunityPreviewRequest,
+    db: Option<&MultimapDb>,
+    endpoints: &CommunityEndpoints,
+) -> CoreResult<CommunityPackPreview> {
     let short = short_lang(Some(&req.lang));
     let src = req.source.trim().to_ascii_lowercase();
+    if src == "hoyolab_oculi" {
+        let spec = find_oculi_spec(&req.pack_id)?;
+        let client = build_blocking_client(endpoints.allow_loopback)?;
+        let index = load_or_build_hoyolab_guide_index(
+            cache_dir,
+            spec.map_id,
+            true,
+            Some(&client),
+            endpoints,
+        )
+        .ok_or_else(|| {
+            CoreError::Sync(format!(
+                "Failed to load HoYoLAB pin catalog for map {}",
+                spec.map_id
+            ))
+        })?;
+        let label_set: HashSet<i32> = spec.label_ids.iter().copied().collect();
+        let pins: Vec<GuideCandidatePin> = index
+            .pins
+            .iter()
+            .filter(|p| label_set.contains(&p.label_id))
+            .cloned()
+            .collect();
+        if pins.is_empty() {
+            return Err(CoreError::InvalidData(format!(
+                "No HoYoLAB pins found for {}",
+                spec.pack_id
+            )));
+        }
+        let part = build_oculi_partition(pins, spec.map_id, short, db);
+        let total_segments: usize = part.branches.iter().map(|b| b.segment_count).sum();
+        let default_selected_count: usize = part
+            .branches
+            .iter()
+            .flat_map(|b| b.segments.iter())
+            .filter(|s| s.default_selected)
+            .count();
+        return Ok(CommunityPackPreview {
+            pack_id: req.pack_id.clone(),
+            source: "hoyolab_oculi".to_owned(),
+            title: spec.localized_title(short).to_owned(),
+            map_id: spec.map_id,
+            web_url: format!(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/{}",
+                spec.map_id
+            ),
+            total_segments,
+            default_selected_count,
+            branches: part.branches,
+        });
+    }
     if src != "bettergi" {
         return Err(CoreError::InvalidArgument(
-            "Segment preview is currently available for BetterGI packs".to_owned(),
+            "Segment preview is currently available for BetterGI and Oculi packs".to_owned(),
         ));
     }
     let info = resolve_bgi_pack_info(&req.pack_id, short)?;
@@ -3054,7 +4178,7 @@ fn download_community_route_with_endpoints(
 ) -> CoreResult<CommunityDownloadOutcome> {
     let src = req.source.trim().to_ascii_lowercase();
     let short = short_lang(Some(&req.lang));
-    let h_lang = if src == "bettergi" {
+    let h_lang = if src == "bettergi" || src == "hoyolab_oculi" {
         short
     } else {
         normalize_hoyolab_lang(&req.lang)
@@ -3066,6 +4190,10 @@ fn download_community_route_with_endpoints(
                 .map(|i| i.default_map)
                 .unwrap_or(2)
         })
+    } else if src == "hoyolab_oculi" {
+        find_oculi_spec(&req.pack_id)
+            .map(|s| s.map_id)
+            .unwrap_or(req_map)
     } else {
         req_map
     };
@@ -3085,9 +4213,12 @@ fn download_community_route_with_endpoints(
         MAX_JOB_TITLE_BYTES,
     );
 
+    let is_oculi = src == "hoyolab_oculi";
+    let skip_disk_cache = is_oculi && !req.exclude_pin_ids.is_empty();
     let cache_fname =
         download_cache_filename(&src, &req.pack_id, cache_key_map, h_lang, &req.selected_paths);
     if !req.refresh
+        && !skip_disk_cache
         && let Some(cached_val) = read_disk_cache(cache_dir, &cache_fname, CACHE_TTL_SECS)
         && let Ok(mut doc) = GhRouteJsonAdapter.parse(&cached_val, db)
     {
@@ -3124,6 +4255,8 @@ fn download_community_route_with_endpoints(
             downloaded_files: secs,
             total_selected_files: secs,
             truncated_files: 0,
+            total_pins_before_exclude: 0,
+            excluded_pin_count: 0,
         });
     }
 
@@ -3161,8 +4294,173 @@ fn download_community_route_with_endpoints(
     let mut downloaded_files = 1usize;
     let mut total_selected_files = 1usize;
     let mut truncated_files = 0usize;
+    let mut total_pins_before_exclude = 0usize;
+    let mut excluded_pin_count = 0usize;
 
     let doc_res: CoreResult<RouteDocument> = match src.as_str() {
+        "hoyolab_oculi" => {
+            let spec = find_oculi_spec(&req.pack_id)?;
+            let index = load_or_build_hoyolab_guide_index(
+                cache_dir,
+                spec.map_id,
+                true,
+                Some(&client),
+                endpoints,
+            )
+            .ok_or_else(|| {
+                CoreError::Sync(format!(
+                    "Failed to load HoYoLAB pin catalog for map {}",
+                    spec.map_id
+                ))
+            })?;
+            let label_set: HashSet<i32> = spec.label_ids.iter().copied().collect();
+            let raw_pins: Vec<GuideCandidatePin> = index
+                .pins
+                .iter()
+                .filter(|p| label_set.contains(&p.label_id))
+                .cloned()
+                .collect();
+            if raw_pins.is_empty() {
+                return Err(CoreError::InvalidData(format!(
+                    "No HoYoLAB pins found for {}",
+                    spec.pack_id
+                )));
+            }
+
+            let mut filtered_pins = if !req.selected_paths.is_empty() {
+                let part = build_oculi_partition(raw_pins, spec.map_id, short, db);
+                let mut seen = HashSet::new();
+                let mut picked = Vec::new();
+                for sel in &req.selected_paths {
+                    let key = sel.trim();
+                    let Some(bucket) = part.buckets.get(key) else {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "Invalid Oculi segment path: {key}"
+                        )));
+                    };
+                    if seen.insert(key.to_owned()) {
+                        picked.extend(bucket.iter().cloned());
+                    }
+                }
+                if picked.is_empty() {
+                    return Err(CoreError::InvalidArgument(
+                        "No valid Oculi segments selected".to_owned(),
+                    ));
+                }
+                picked
+            } else {
+                raw_pins
+            };
+
+            total_pins_before_exclude = filtered_pins.len();
+            if !req.exclude_pin_ids.is_empty() {
+                let excluded_set: HashSet<i64> = req
+                    .exclude_pin_ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| id > 0)
+                    .collect();
+                filtered_pins.retain(|p| !excluded_set.contains(&p.id));
+                excluded_pin_count = total_pins_before_exclude.saturating_sub(filtered_pins.len());
+            }
+
+            if filtered_pins.is_empty() {
+                if excluded_pin_count > 0 {
+                    return Err(CoreError::InvalidData(format!(
+                        "ALL_OCULI_MARKED: All {total_pins_before_exclude} pins in {} are already marked",
+                        spec.title_en
+                    )));
+                }
+                return Err(CoreError::InvalidData(format!(
+                    "No HoYoLAB pins found for {}",
+                    spec.pack_id
+                )));
+            }
+
+            let label_entries = read_cached_bgi_label_index_any_lang(cache_dir);
+            let pack_icon_url = label_entries
+                .iter()
+                .find(|e| e.label_id == spec.primary_label_id)
+                .map(|e| e.icon_url.clone())
+                .unwrap_or_default();
+            let item_title = spec.localized_title(short);
+            let pin_inputs: Vec<RoutePinInput> = filtered_pins
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| RoutePinInput {
+                    id: p.id.to_string(),
+                    lat: p.lat,
+                    lng: p.lng,
+                    name: format!("{item_title} #{}", idx + 1),
+                    note: String::new(),
+                    label_id: p.label_id,
+                    floor_id: p.floor_id.map(|f| f.to_string()),
+                    floor_name: String::new(),
+                    is_underground: p.floor_id.is_some(),
+                    img_url: String::new(),
+                    icon_url: pack_icon_url.clone(),
+                    is_custom: false,
+                })
+                .collect();
+
+            let mut doc = build_route_doc_from_pins(
+                item_title,
+                spec.map_id,
+                "hoyolab",
+                &pin_inputs,
+                BuildRouteFromPinsOptions {
+                    optimize: true,
+                    cluster_by_teleport: true,
+                    max_stops_per_section: 12,
+                },
+                db,
+            )?;
+
+            let map_fallback = HoYoLABLabelCatalog::get_map_name(spec.map_id, Some(short), &doc.map_name);
+            let mut stop_seq = 0usize;
+            for (sec_idx, sec) in doc.sections.iter_mut().enumerate() {
+                let area_or_map = sec
+                    .area_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(map_fallback.as_str());
+                let c_count = sec.collectible_count();
+                let mut sec_name = match short {
+                    "vi" => format!("Chặng {} · {area_or_map} · {c_count} điểm", sec_idx + 1),
+                    "ja" => format!("区間 {} · {area_or_map} · {c_count}ヶ所", sec_idx + 1),
+                    "ru" => format!("Участок {} · {area_or_map} · {c_count} т.", sec_idx + 1),
+                    _ => format!("Section {} · {area_or_map} · {c_count} pins", sec_idx + 1),
+                };
+                if let Some(fl) = sec
+                    .stops
+                    .iter()
+                    .find(|s| s.is_underground && !s.floor_name.is_empty())
+                    .map(|s| s.floor_name.clone())
+                    && !sec_name.contains(&fl)
+                {
+                    sec_name = format!("{sec_name} · {fl}");
+                }
+                sec.name = sec_name;
+                for stop in &mut sec.stops {
+                    if stop.kind == RouteStopKind::Collectible {
+                        stop_seq += 1;
+                        stop.name = format!("{item_title} #{stop_seq}");
+                    }
+                }
+            }
+
+            doc.source.provider = "hoyolab".to_owned();
+            doc.source.path_id = Some(req.pack_id.clone());
+            doc.source.share_url = Some(format!(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/{}",
+                spec.map_id
+            ));
+            doc.source.author = Some("HoYoLAB Pins · TSP".to_owned());
+            downloaded_files = doc.sections.len();
+            total_selected_files = doc.sections.len();
+            Ok(doc)
+        }
         "hoyolab" => {
             let (raw_path_id, raw_share_id) = match req.pack_id.split_once('|') {
                 Some((p, s)) => (p.trim(), s.trim()),
@@ -3533,7 +4831,9 @@ fn download_community_route_with_endpoints(
         );
     }
 
-    if let Ok(val) = doc.to_value() {
+    if !skip_disk_cache
+        && let Ok(val) = doc.to_value()
+    {
         write_disk_cache(cache_dir, &cache_fname, &val);
     }
 
@@ -3559,6 +4859,8 @@ fn download_community_route_with_endpoints(
         downloaded_files,
         total_selected_files,
         truncated_files,
+        total_pins_before_exclude,
+        excluded_pin_count,
     })
 }
 
@@ -4203,6 +5505,7 @@ fn match_route_doc_guide_pins(
             Some("specialties") => Some(HOYOLAB_PARENT_SPECIALTIES),
             Some("minerals") => Some(HOYOLAB_PARENT_ORES),
             Some("monsters" | "mora") => Some(HOYOLAB_PARENT_ENEMIES),
+            Some("ingredients") => Some(HOYOLAB_PARENT_MATERIALS),
             _ => None,
         };
         let parent_set = parent_id
@@ -5814,5 +7117,539 @@ mod tests {
         );
         fs::write(&path, expired_json.as_bytes()).unwrap();
         assert!(!is_download_cached(tmp.path(), "bgi", "pack_x", 2, "en"));
+    }
+
+    #[test]
+    fn oculi_catalog_preview_download_exclude_and_all_marked_guard() {
+        let tmp = TempTestDir::new("oculi_full");
+        let (base, _hits, handle) = spawn_mock_http(|target, _| {
+            if target.contains("/v1/map/label/tree") {
+                return (
+                    200,
+                    json!({
+                        "retcode": 0,
+                        "data": {
+                            "tree": [{
+                                "id": 1,
+                                "name": "Special Items",
+                                "children": [
+                                    { "id": 508, "name": "Hydroculus", "icon": "https://upload-os-bbs.hoyolab.com/hydro.png" }
+                                ]
+                            }]
+                        }
+                    }),
+                );
+            }
+            if target.contains("/v2/map/point/list") && target.contains("map_id=34") {
+                return (
+                    200,
+                    json!({
+                        "retcode": 0,
+                        "data": {
+                            "point_list": [
+                                { "id": 9001, "label_id": 508, "x_pos": 10.0, "y_pos": 20.0 },
+                                { "id": 9002, "label_id": 508, "x_pos": 30.0, "y_pos": 40.0 },
+                                { "id": 9003, "label_id": 508, "x_pos": 50.0, "y_pos": 60.0, "point_group": { "group_id": 1, "floor_id": 222 } },
+                                { "id": 9004, "label_id": 5, "x_pos": 70.0, "y_pos": 80.0 }
+                            ]
+                        }
+                    }),
+                );
+            }
+            if target.contains("/v2/map/get_recommend_path") {
+                return (200, json!({ "retcode": 0, "data": { "list": [] } }));
+            }
+            if target.contains("/git/trees/main") {
+                return (200, json!({ "truncated": false, "tree": [] }));
+            }
+            (404, json!({}))
+        });
+
+        let endpoints = CommunityEndpoints {
+            hoyolab_api_base: format!("{base}/hl"),
+            hoyolab_static_base: format!("{base}/hl"),
+            github_api_base: format!("{base}/gh"),
+            github_raw_base: format!("{base}/raw"),
+            github_web_base: format!("{base}/web"),
+            allow_loopback: true,
+        };
+
+        // 1. All 16 Oculi packs listed under category=oculi
+        let all_oculi = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "all".to_owned(),
+                category: "oculi".to_owned(),
+                lang: "vi".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("all oculi");
+        assert_eq!(all_oculi.packs.len(), 16);
+        assert_eq!(all_oculi.total_count, 16);
+        assert!(!all_oculi.has_more);
+        assert!(all_oculi.packs.iter().all(|p| p.source == "hoyolab_oculi" && p.has_branches));
+
+        // Sub-map filtering picks exact Oculi packs
+        for (mid, expected_id) in [
+            (34, "oculi_hydroculus_bygone"),
+            (36, "oculi_pyroculus_mountain"),
+            (40, "oculi_lunoculus_nodkrai"),
+            (9, "oculi_lumenspar"),
+            (7, "oculi_key_sigils"),
+        ] {
+            let sub = fetch_community_catalog_with_endpoints(
+                tmp.path(),
+                &CommunityCatalogRequest {
+                    source: "all".to_owned(),
+                    category: "oculi".to_owned(),
+                    map_id: Some(mid),
+                    lang: "en".to_owned(),
+                    ..Default::default()
+                },
+                &endpoints,
+            )
+            .expect("submap oculi");
+            assert_eq!(sub.packs.len(), 1, "map={mid}");
+            assert_eq!(sub.packs[0].pack_id, expected_id);
+        }
+
+        // Explicit source=hoyolab excludes Oculi for backward compatibility
+        let hl_only = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "hoyolab".to_owned(),
+                lang: "en".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("hoyolab only");
+        assert!(hl_only.packs.is_empty());
+
+        // 2. Preview splits Surface and Underground cleanly
+        let prev = preview_community_pack_with_db_and_endpoints(
+            tmp.path(),
+            &CommunityPreviewRequest {
+                source: "hoyolab_oculi".to_owned(),
+                pack_id: "oculi_hydroculus_bygone".to_owned(),
+                map_id: Some(34),
+                lang: "vi".to_owned(),
+                ..Default::default()
+            },
+            None,
+            &endpoints,
+        )
+        .expect("oculi preview");
+        assert_eq!(prev.branches.len(), 2);
+        assert_eq!(prev.branches[0].branch_id, "surface");
+        assert_eq!(prev.branches[0].segments[0].spot_count_hint, 2);
+        assert_eq!(prev.branches[1].branch_id, "underground");
+        assert_eq!(prev.branches[1].segments[0].rel_path, "ug:222");
+
+        // 3. Filtered download excludes marked pin & keeps non-repeatable numeric HoYoLAB IDs
+        let dl_filtered = download_community_route_with_endpoints(
+            tmp.path(),
+            &CommunityDownloadRequest {
+                source: "hoyolab_oculi".to_owned(),
+                pack_id: "oculi_hydroculus_bygone".to_owned(),
+                map_id: Some(34),
+                lang: "vi".to_owned(),
+                exclude_pin_ids: vec![9001],
+                ..Default::default()
+            },
+            None,
+            &endpoints,
+            None,
+        )
+        .expect("filtered oculi download");
+        assert_eq!(dl_filtered.total_pins_before_exclude, 3);
+        assert_eq!(dl_filtered.excluded_pin_count, 1);
+        assert_eq!(dl_filtered.doc.total_collectibles(), 2);
+        assert_eq!(dl_filtered.doc.source.provider, "hoyolab");
+        assert!(!gh_core::route_doc::is_repeatable_farm_doc(&dl_filtered.doc));
+        let stop_ids: HashSet<String> = dl_filtered
+            .doc
+            .sections
+            .iter()
+            .flat_map(|s| s.stops.iter())
+            .filter(|s| s.kind == RouteStopKind::Collectible)
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(stop_ids.contains("9002") && stop_ids.contains("9003") && !stop_ids.contains("9001"));
+        assert!(
+            !is_download_cached(tmp.path(), "hoyolab_oculi", "oculi_hydroculus_bygone", 34, "vi"),
+            "excluded-only download must not write disk cache"
+        );
+
+        // 4. Full download afterwards must NOT be poisoned by the excluded download above
+        let dl_full = download_community_route_with_endpoints(
+            tmp.path(),
+            &CommunityDownloadRequest {
+                source: "hoyolab_oculi".to_owned(),
+                pack_id: "oculi_hydroculus_bygone".to_owned(),
+                map_id: Some(34),
+                lang: "en".to_owned(),
+                ..Default::default()
+            },
+            None,
+            &endpoints,
+            None,
+        )
+        .expect("full oculi download");
+        assert_eq!(dl_full.doc.total_collectibles(), 3);
+        assert!(
+            is_download_cached(tmp.path(), "hoyolab_oculi", "oculi_hydroculus_bygone", 34, "en"),
+            "full oculi download must populate disk cache"
+        );
+        let cat_cached = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "all".to_owned(),
+                category: "oculi".to_owned(),
+                map_id: Some(34),
+                lang: "en".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("cached catalog check");
+        assert!(cat_cached.packs[0].cached, "catalog must report cached=true after full download");
+
+        // 5. selected_paths restricts to Underground only
+        let dl_ug = download_community_route_with_endpoints(
+            tmp.path(),
+            &CommunityDownloadRequest {
+                source: "hoyolab_oculi".to_owned(),
+                pack_id: "oculi_hydroculus_bygone".to_owned(),
+                map_id: Some(34),
+                lang: "en".to_owned(),
+                selected_paths: vec!["ug:222".to_owned()],
+                ..Default::default()
+            },
+            None,
+            &endpoints,
+            None,
+        )
+        .expect("ug only");
+        assert_eq!(dl_ug.doc.total_collectibles(), 1);
+
+        // 6. All pins excluded returns ALL_OCULI_MARKED
+        let err = download_community_route_with_endpoints(
+            tmp.path(),
+            &CommunityDownloadRequest {
+                source: "hoyolab_oculi".to_owned(),
+                pack_id: "oculi_hydroculus_bygone".to_owned(),
+                map_id: Some(34),
+                lang: "en".to_owned(),
+                exclude_pin_ids: vec![9001, 9002, 9003],
+                ..Default::default()
+            },
+            None,
+            &endpoints,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ALL_OCULI_MARKED"), "got {err}");
+
+        stop_mock(&base, handle);
+    }
+
+    #[test]
+    fn bgi_new_categories_js_packs_multimap_and_branch_defaults() {
+        let tmp = TempTestDir::new("bgi_new_packs");
+        let (base, _hits, handle) = spawn_mock_http(|target, _| {
+            if target.contains("/git/trees/main") {
+                return (
+                    200,
+                    json!({
+                        "truncated": false,
+                        "tree": [
+                            { "type": "blob", "path": "repo/pathing/食材与炼金/薄荷/01-蒙德-薄荷.json" },
+                            { "type": "blob", "path": "repo/pathing/食材与炼金/提瓦特食材一条龙/01-璃月.json" },
+                            { "type": "blob", "path": "repo/pathing/其他/木材伐木点/[稻妻] 梦见木.json" },
+                            { "type": "blob", "path": "repo/pathing/其他/提瓦特钓鱼指南/01-枫丹.json" },
+                            { "type": "blob", "path": "repo/pathing/其他/成就/01-成就.json" },
+                            { "type": "blob", "path": "repo/pathing/矿物/水晶块/层岩巨渊·地下矿区/01.json" },
+                            { "type": "blob", "path": "repo/pathing/矿物/水晶块/璃月/01.json" },
+                            { "type": "blob", "path": "repo/js/AAA-Artifacts-Bulk-Supply/assets/ArtifactsPath/普通98点1号线/执行/01.json" },
+                            { "type": "blob", "path": "repo/js/AAA-Artifacts-Bulk-Supply/assets/ArtifactsPath/普通98点2号线/执行/02.json" },
+                            { "type": "blob", "path": "repo/js/AutoHoeingOneDragon/pathing/0-传奇/01.json" },
+                            { "type": "blob", "path": "repo/js/AutoHoeingOneDragon/pathing/0-汐酱/02.json" },
+                            { "type": "blob", "path": "repo/js/AutoHoeingOneDragon/pathing/1-莫酱/03.json" },
+                            { "type": "blob", "path": "repo/js/AbundantOre/assets/矿物/紫晶块/渊下宫/01.json" },
+                            { "type": "blob", "path": "repo/js/LinneaMining/paths/挪德卡莱/01.json" },
+                            { "type": "blob", "path": "repo/js/AutoWoodcutting-Pathing/assets/AutoPath/01.json" },
+                            { "type": "blob", "path": "repo/js/AutoFishingTeyvat/assets/pathing/01.json" }
+                        ]
+                    }),
+                );
+            }
+            if target.contains("/v1/map/label/tree") {
+                let is_zh = target.contains("lang=zh-cn");
+                let mint = if is_zh { "薄荷" } else { "Mint" };
+                let crystal = if is_zh { "水晶块" } else { "Crystal Chunk" };
+                return (
+                    200,
+                    json!({
+                        "retcode": 0,
+                        "data": {
+                            "tree": [
+                                { "id": 1, "name": "Items", "children": [
+                                    { "id": 10, "name": mint },
+                                    { "id": 11, "name": crystal }
+                                ]}
+                            ]
+                        }
+                    }),
+                );
+            }
+            if target.contains("/v2/map/get_recommend_path") {
+                return (200, json!({ "retcode": 0, "data": { "list": [] } }));
+            }
+            (404, json!({}))
+        });
+
+        let endpoints = CommunityEndpoints {
+            hoyolab_api_base: format!("{base}/hl"),
+            hoyolab_static_base: format!("{base}/hl"),
+            github_api_base: format!("{base}/gh"),
+            github_raw_base: format!("{base}/raw"),
+            github_web_base: format!("{base}/web"),
+            allow_loopback: true,
+        };
+
+        // 1. Default All loads BetterGI tree packs + curated packs
+        let all_cat = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "all".to_owned(),
+                category: "all".to_owned(),
+                lang: "vi".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("all cat");
+        assert!(all_cat.packs.iter().any(|p| p.pack_id == "bgi_artifacts_aaa"));
+        assert!(all_cat.packs.iter().any(|p| p.pack_id == "bgi_mora_onedragon"));
+        assert!(all_cat.packs.iter().any(|p| p.pack_id == "bgi_minerals_abundant"));
+        assert!(all_cat.packs.iter().any(|p| p.pack_id == "bgi_wood_teyvat"));
+        assert!(all_cat.packs.iter().any(|p| p.pack_id == "bgi_fishing_teyvat"));
+        assert!(all_cat.packs.iter().any(|p| p.category == "ingredients"));
+        assert!(all_cat.packs.iter().any(|p| p.category == "other"));
+
+        // 2. Multi-map filtering surfaces AbundantOre on Enkanomiya (map 7) and Crystal Chunk on Chasm (map 9)
+        let enka = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "bettergi".to_owned(),
+                category: "minerals".to_owned(),
+                map_id: Some(7),
+                lang: "en".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("enka minerals");
+        assert!(enka.packs.iter().any(|p| p.pack_id == "bgi_minerals_abundant"));
+
+        let chasm = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "bettergi".to_owned(),
+                category: "minerals".to_owned(),
+                map_id: Some(9),
+                lang: "en".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("chasm minerals");
+        assert!(chasm.packs.iter().any(|p| p.orig_title == "水晶块"));
+
+        // 3. Branch defaults isolate Line 1 vs Line 2 and Xi vs Mo
+        let prev_aaa = preview_community_pack_with_endpoints(
+            tmp.path(),
+            &CommunityPreviewRequest {
+                source: "bettergi".to_owned(),
+                pack_id: "bgi_artifacts_aaa".to_owned(),
+                lang: "vi".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("prev aaa");
+        assert_eq!(prev_aaa.default_selected_count, 1);
+        assert!(prev_aaa.branches.iter().any(|b| b.branch_id == "普通98点1号线" && b.default_selected));
+        assert!(prev_aaa.branches.iter().any(|b| b.branch_id == "普通98点2号线" && !b.default_selected));
+
+        let prev_dragon = preview_community_pack_with_endpoints(
+            tmp.path(),
+            &CommunityPreviewRequest {
+                source: "bettergi".to_owned(),
+                pack_id: "bgi_mora_onedragon".to_owned(),
+                lang: "vi".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("prev one dragon");
+        assert_eq!(prev_dragon.default_selected_count, 2);
+        assert!(prev_dragon.branches.iter().any(|b| b.branch_id == "1-莫酱" && !b.default_selected));
+
+        stop_mock(&base, handle);
+    }
+
+    #[test]
+    fn hoyolab_title_repair_character_search_hint_and_pagination() {
+        let tmp = TempTestDir::new("search_page");
+        let mut fake_specs = Vec::new();
+        for i in 0..70 {
+            fake_specs.push(json!({
+                "type": "blob",
+                "path": format!("repo/pathing/地方特产/枫丹/测试特产_{i:02}/01.json")
+            }));
+        }
+        fake_specs.push(json!({
+            "type": "blob",
+            "path": "repo/pathing/地方特产/枫丹/湖光铃兰/01.json"
+        }));
+        fake_specs.push(json!({
+            "type": "blob",
+            "path": "repo/pathing/敌人与魔物/骗骗花/01.json"
+        }));
+
+        let (base, _hits, handle) = spawn_mock_http(move |target, _| {
+            if target.contains("/git/trees/main") {
+                return (200, json!({ "truncated": false, "tree": fake_specs.clone() }));
+            }
+            if target.contains("/v1/map/label/tree") {
+                let is_vi = target.contains("lang=vi-vn");
+                let is_zh = target.contains("lang=zh-cn");
+                let name_jade = if is_zh { "清水玉" } else if is_vi { "Ngọc Thanh Thủy" } else { "Clearwater Jade" };
+                let name_lily = if is_zh { "湖光铃兰" } else if is_vi { "Lily Ánh Sáng Hồ Nước" } else { "Lakelight Lily" };
+                let name_whop = if is_zh { "骗骗花" } else if is_vi { "Hoa Lừa Dối" } else { "Whopperflower" };
+                return (
+                    200,
+                    json!({
+                        "retcode": 0,
+                        "data": {
+                            "tree": [
+                                { "id": 1, "name": "Items", "children": [
+                                    { "id": 501, "name": name_jade, "icon": "https://upload-os-bbs.hoyolab.com/jade.png" },
+                                    { "id": 502, "name": name_lily, "icon": "https://upload-os-bbs.hoyolab.com/lily.png" },
+                                    { "id": 503, "name": name_whop, "icon": "https://upload-os-bbs.hoyolab.com/whop.png" }
+                                ]}
+                            ]
+                        }
+                    }),
+                );
+            }
+            if target.contains("/v2/map/get_recommend_path") {
+                return (
+                    200,
+                    json!({
+                        "retcode": 0,
+                        "data": {
+                            "list": [
+                                {
+                                    "path_id": "p_jade",
+                                    "path_name": " Tuyến đường Hái",
+                                    "content": "Ngọc Thanh Thủy * 71",
+                                    "point_cnt_without_trans": 67,
+                                    "url": "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=sjade&share_type=path"
+                                }
+                            ]
+                        }
+                    }),
+                );
+            }
+            (404, json!({}))
+        });
+
+        let endpoints = CommunityEndpoints {
+            hoyolab_api_base: format!("{base}/hl"),
+            hoyolab_static_base: format!("{base}/hl"),
+            github_api_base: format!("{base}/gh"),
+            github_raw_base: format!("{base}/raw"),
+            github_web_base: format!("{base}/web"),
+            allow_loopback: true,
+        };
+
+        // 1. Broken HoYoLAB title repaired & icon attached & cross-lang searchable
+        let jade_res = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "hoyolab".to_owned(),
+                query: "Clearwater Jade".to_owned(),
+                lang: "vi".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("jade search");
+        assert_eq!(jade_res.packs.len(), 1);
+        assert!(jade_res.packs[0].title.starts_with("Ngọc Thanh Thủy"), "got {}", jade_res.packs[0].title);
+        assert_eq!(jade_res.packs[0].icon_url, "https://upload-os-bbs.hoyolab.com/jade.png");
+
+        // 2. Character search returns hint & matches specialty + enemy drops
+        let furina_res = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "all".to_owned(),
+                category: "all".to_owned(),
+                query: "furina".to_owned(),
+                lang: "vi".to_owned(),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("furina search");
+        assert!(
+            furina_res.search_hint.as_deref().unwrap_or("").contains("Furina"),
+            "missing hint: {:?}",
+            furina_res.search_hint
+        );
+        assert!(furina_res.packs.iter().any(|p| p.orig_title == "湖光铃兰"));
+        assert!(furina_res.packs.iter().any(|p| p.orig_title == "骗骗花"));
+
+        // 3. Pagination slices cleanly and reports total_count / has_more
+        let page1 = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "bettergi".to_owned(),
+                category: "specialties".to_owned(),
+                lang: "vi".to_owned(),
+                offset: 0,
+                limit: 30,
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("page1");
+        assert_eq!(page1.total_count, 71);
+        assert_eq!(page1.packs.len(), 30);
+        assert!(page1.has_more);
+
+        let page3 = fetch_community_catalog_with_endpoints(
+            tmp.path(),
+            &CommunityCatalogRequest {
+                source: "bettergi".to_owned(),
+                category: "specialties".to_owned(),
+                lang: "vi".to_owned(),
+                offset: 60,
+                limit: 30,
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .expect("page3");
+        assert_eq!(page3.total_count, 71);
+        assert_eq!(page3.packs.len(), 11);
+        assert!(!page3.has_more);
+
+        stop_mock(&base, handle);
     }
 }

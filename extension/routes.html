@@ -220,12 +220,15 @@
       <div class="toolbar-row">
         <select id="comm-category" class="field-select" data-i18n-aria-label="routes.comm.cat_all">
           <option value="all" data-i18n="routes.comm.cat_all">Tất cả danh mục</option>
+          <option value="oculi" data-i18n="routes.comm.cat_oculi">Thần Đồng &amp; Vật phẩm hiến tế (TSP)</option>
           <option value="artifacts" data-i18n="routes.comm.cat_artifacts">Di Vật (Investigation A/B/Extra)</option>
           <option value="mora" data-i18n="routes.comm.cat_mora">Farm Mora (Elite 400 / Mob 2000)</option>
-          <option value="monsters" data-i18n="routes.comm.cat_monsters">Quái &amp; Nguyên Liệu (BetterGI)</option>
-          <option value="hoyolab" data-i18n="routes.comm.cat_hoyolab">HoYoLAB Đề Xuất</option>
           <option value="specialties" data-i18n="routes.comm.cat_specialties">Đặc sản địa phương (BetterGI)</option>
+          <option value="monsters" data-i18n="routes.comm.cat_monsters">Quái &amp; Nguyên Liệu (BetterGI)</option>
           <option value="minerals" data-i18n="routes.comm.cat_minerals">Khoáng thạch (BetterGI)</option>
+          <option value="ingredients" data-i18n="routes.comm.cat_ingredients">Nguyên liệu nấu ăn / Giả kim</option>
+          <option value="other" data-i18n="routes.comm.cat_other">Gỗ / Câu cá / Thành tựu</option>
+          <option value="hoyolab" data-i18n="routes.comm.cat_hoyolab">HoYoLAB Đề Xuất</option>
         </select>
         <select id="comm-map" class="field-select" data-i18n-aria-label="routes.map.all">
           <option value="0" selected data-i18n="routes.map.all">Tất cả bản đồ</option>
@@ -237,20 +240,37 @@
           <option value="37" data-i18n="routes.map.space">Thần Điện Không Gian (Map 37)</option>
           <option value="40" data-i18n="routes.map.nodkrai">Nod-Krai (Map 40)</option>
         </select>
-        <input id="comm-search" type="search" class="field-input field-input--grow" data-i18n-aria-label="routes.comm.search_placeholder" data-i18n-placeholder="routes.comm.search_placeholder" placeholder="Tìm tên tuyến, nguyên liệu, tdv, mora, quái...">
+        <input id="comm-search" type="search" class="field-input field-input--grow" data-i18n-aria-label="routes.comm.search_placeholder" data-i18n-placeholder="routes.comm.search_placeholder" placeholder="Tìm Thần Đồng, tên nhân vật (Furina, Mavuika...), tdv, mora, gỗ, cá...">
         <button id="btn-comm-refresh" type="button" class="btn btn-neutral btn-sm" data-i18n="routes.action.refresh">Làm mới</button>
       </div>
 
       <div id="comm-quick-chips" class="quick-chip-row" role="group" aria-label="Quick Filters">
+        <button type="button" class="quick-chip" data-quick-cat="oculi" data-i18n="routes.comm.chip_oculi">Thần Đồng</button>
         <button type="button" class="quick-chip" data-quick-cat="artifacts" data-i18n="routes.comm.chip_artifacts">Di vật 12h</button>
         <button type="button" class="quick-chip" data-quick-cat="mora" data-i18n="routes.comm.chip_mora">Mora 400</button>
-        <button type="button" class="quick-chip" data-quick-cat="monsters" data-i18n="routes.comm.chip_monsters">Quái / NL</button>
         <button type="button" class="quick-chip" data-quick-cat="specialties" data-i18n="routes.comm.chip_specialties">Đặc sản</button>
+        <button type="button" class="quick-chip" data-quick-cat="monsters" data-i18n="routes.comm.chip_monsters">Quái / NL</button>
         <button type="button" class="quick-chip" data-quick-cat="minerals" data-i18n="routes.comm.chip_minerals">Khoáng thạch</button>
+        <button type="button" class="quick-chip" data-quick-cat="ingredients" data-i18n="routes.comm.chip_ingredients">Nấu ăn</button>
+        <button type="button" class="quick-chip" data-quick-cat="other" data-i18n="routes.comm.chip_other">Gỗ / Cá</button>
         <button type="button" class="quick-chip" data-quick-cat="hoyolab" data-i18n="routes.comm.chip_hoyolab">HoYoLAB</button>
       </div>
 
+      <div id="comm-meta-bar" class="comm-meta-bar">
+        <div class="comm-meta-left">
+          <span id="comm-count-summary" class="muted-meta"></span>
+          <span id="comm-search-hint" class="comm-search-hint" hidden></span>
+        </div>
+        <label id="comm-oculi-skip-wrap" class="chk-label comm-oculi-toggle" hidden>
+          <input id="comm-oculi-skip-marked" type="checkbox" checked>
+          <span data-i18n="routes.comm.oculi_skip_marked">Bỏ qua điểm đã đánh dấu (HoYoLAB)</span>
+        </label>
+      </div>
+
       <div id="comm-list" class="route-list"></div>
+      <div id="comm-load-more-wrap" class="comm-load-more-wrap" hidden>
+        <button id="btn-comm-load-more" type="button" class="btn btn-secondary"></button>
+      </div>
     </section>
   </div>
 

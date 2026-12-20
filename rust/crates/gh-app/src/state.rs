@@ -53,7 +53,7 @@ use gh_net::community_routes::{
     CommunityCatalogRequest, CommunityDownloadProgress, CommunityDownloadRequest,
     CommunityPreviewRequest, DownloadProgressRegistry, download_community_route_detailed,
     enrich_route_doc_guide_pins, enrich_route_doc_guide_pins_cached_only,
-    fetch_community_catalog, preview_community_pack, route_doc_needs_guide_enrichment,
+    fetch_community_catalog, preview_community_pack_with_db, route_doc_needs_guide_enrichment,
 };
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
@@ -2854,6 +2854,8 @@ impl AppState {
                         lang,
                         query: json_str_trimmed(req.get("query")),
                         refresh: json_truthy(req.get("refresh"), false),
+                        offset: req.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        limit: req.get("limit").and_then(Value::as_u64).unwrap_or(0) as usize,
                     },
                 )?;
                 Ok(serde_json::to_value(cat)?)
@@ -2874,7 +2876,8 @@ impl AppState {
                         raw_lang
                     }
                 };
-                let prev = preview_community_pack(
+                let maps_db = self.maps_db();
+                let prev = preview_community_pack_with_db(
                     &self.paths.cache_dir,
                     &CommunityPreviewRequest {
                         source,
@@ -2885,6 +2888,7 @@ impl AppState {
                         lang,
                         refresh: json_truthy(req.get("refresh"), false),
                     },
+                    Some(&maps_db),
                 )?;
                 Ok(serde_json::to_value(prev)?)
             }
@@ -2965,6 +2969,20 @@ impl AppState {
                             .collect()
                     })
                     .unwrap_or_default();
+                let exclude_pin_ids: Vec<i64> = req
+                    .get("exclude_pin_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .take(100_000)
+                            .filter_map(|v| {
+                                v.as_i64()
+                                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                            })
+                            .filter(|&id| id > 0)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let job_id = {
                     let raw_j = json_str_trimmed(req.get("job_id"));
                     (!raw_j.is_empty()).then_some(raw_j)
@@ -2991,6 +3009,7 @@ impl AppState {
                         refresh: json_truthy(req.get("refresh"), false),
                         selected_paths,
                         job_id,
+                        exclude_pin_ids,
                     },
                     Some(&self.maps_db()),
                     Some(&progress_reg),
@@ -3031,6 +3050,8 @@ impl AppState {
                     "downloaded_files": out.downloaded_files,
                     "total_selected_files": out.total_selected_files,
                     "truncated_files": out.truncated_files,
+                    "total_pins_before_exclude": out.total_pins_before_exclude,
+                    "excluded_pin_count": out.excluded_pin_count,
                 }))
             }
             "delete_saved" => {

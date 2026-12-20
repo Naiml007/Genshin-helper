@@ -1408,7 +1408,7 @@
             <li data-i18n="s6.hub_t1"><b>Tab 1 — Thư viện đã lưu:</b> Quản lý mọi tuyến của bạn, xem tiến độ &amp; <b>mốc thời gian hoàn thành</b> từng tuyến (<code>✓ 2h</code> / <code>✓ 2d</code>, tự tô xanh khi tuyến farm lặp lại đã hồi sinh sau 48h), kích hoạt nhanh hoặc chọn riêng chặng để chạy/xuất.</li>
             <li data-i18n="s6.hub_t2"><b>Tab 2 — Nhập &amp; Gộp file:</b> Nạp tuyến từ URL <code>share_id=...</code> của HoYoLAB, file/JSON BetterGI hoặc <code>.ghroute.json</code> và gộp nhiều file thành một lộ trình liên tục.</li>
             <li data-i18n="s6.hub_t3"><b>Tab 3 — Tạo từ Ghim (TSP):</b> Gom các ghim bạn đang lọc/chọn trên bản đồ rồi tự động sắp xếp đường đi ngắn nhất.</li>
-            <li data-i18n="s6.hub_t4"><b>Tab 4 — Kho Tuyến Cộng đồng:</b> Tải theo yêu cầu từ HoYoLAB &amp; kho BetterGI công khai; lọc nhanh theo danh mục (Di vật 12h, Mora 400, Quái / NL, Đặc sản, Khoáng thạch) và tìm kiếm thông minh đa ngôn ngữ (VI / EN / JA / RU / viết tắt).</li>
+            <li data-i18n="s6.hub_t4"><b>Tab 4 — Kho Tuyến Cộng đồng:</b> Tải theo yêu cầu từ HoYoLAB (gồm 16 gói Thần Đồng &amp; vật phẩm hiến tế tự sinh TSP, tự bỏ qua điểm đã nhặt) và kho BetterGI (Di vật, Mora, Đặc sản, Quái, Khoáng thạch, Nấu ăn, Gỗ, Câu cá); hỗ trợ tìm theo tên nhân vật (Furina, Mavuika...) và phân trang đầy đủ.</li>
           </ul>
         </div>
         <div class="grid-2" style="margin-top:14px;">
@@ -1798,7 +1798,7 @@
         's6.hub_t1': '<b>Tab 1 — Saved Library:</b> Manage saved routes, inspect per-section progress &amp; <b>completion timestamps</b> (<code>✓ 2h</code> / <code>✓ 2d</code>, highlighted green when repeatable farm routes respawn after 48h), activate routes cleanly, or select specific sections to run/export.',
         's6.hub_t2': '<b>Tab 2 — Import &amp; Merge Files:</b> Load HoYoLAB <code>share_id=...</code> URLs, BetterGI JSON files, or <code>.ghroute.json</code> bundles and merge multiple files into one continuous path.',
         's6.hub_t3': '<b>Tab 3 — Create from Pins (TSP):</b> Gather your filtered/selected web map pins and auto-order them into a short farming path.',
-        's6.hub_t4': '<b>Tab 4 — Community Packs:</b> Download on demand from HoYoLAB &amp; public BetterGI repositories with quick category chips (12h Artifacts, 400 Elite, Mats, Local Specialties, Ore) and smart VI / EN / JA / RU / shorthand search.',
+        's6.hub_t4': '<b>Tab 4 — Community Packs:</b> Download on demand from HoYoLAB (including 16 auto-TSP Oculi &amp; offering packs that skip marked pins) and BetterGI (Artifacts, Mora, Specialties, Monsters, Ores, Ingredients, Wood, Fishing), with character-name search (Furina, Mavuika...) and full pagination.',
         's6.pick_t': 'Pick on Web Map &amp; #gh-route-drawer',
         's6.pick_l1': 'Click <b>Pick on Web Map</b> from any card or preview dialog to view color-coded polylines per section (S1, S2, S3…) directly on the map.',
         's6.pick_l2': 'Inside the right-side <code>#gh-route-drawer</code>, uncheck individual locked sections independently and export only the selected sections.',
@@ -1989,7 +1989,7 @@
         's6.hub_t1': '<b>Tab 1 — 保存済みライブラリ:</b> 保存ルートや区間ごとの進捗・<b>完了タイムスタンプ</b>（<code>✓ 2h</code> / <code>✓ 2d</code>、周回ルートは48h復活で緑強調）を確認し、ワンクリック有効化や特定区間のみの実行・書き出しが行えます。',
         's6.hub_t2': '<b>Tab 2 — ファイル読込＆結合:</b> HoYoLAB の <code>share_id=...</code> URL、BetterGI JSON、または <code>.ghroute.json</code> を読み込み、複数ファイルを1本のルートへ結合します。',
         's6.hub_t3': '<b>Tab 3 — ピンから作成 (TSP):</b> マップ上の絞り込んだピンをまとめ、最短回収順に自動並び替えします。',
-        's6.hub_t4': '<b>Tab 4 — コミュニティルート庫:</b> HoYoLAB・公開 BetterGI リポジトリからオンデマンド取得。カテゴリチップ（聖遺物12h・精鋭400・素材・特産品・鉱石）と VI / EN / JA / RU / 略称検索に対応。',
+        's6.hub_t4': '<b>Tab 4 — コミュニティルート庫:</b> HoYoLAB（取得済み除外対応の神の瞳・奉納アイテム16種自動TSPパック含む）と公開 BetterGI（聖遺物・モラ・特産品・敵素材・鉱石・食材・木材・釣り）からオンデマンド取得。キャラ名検索（フリーナ等）とページングに対応。',
         's6.pick_t': 'Webマップで選ぶ ＆ #gh-route-drawer ドロワー',
         's6.pick_l1': 'ルートカードやプレビュー画面から<b>Webマップで選ぶ</b>を押すと、マップ上に区間別の色分けルート線（S1・S2・S3…）を描画します。',
         's6.pick_l2': 'マップ右側の <code>#gh-route-drawer</code> ドロワーで未開放エリアの区間を個別にOFFへ切り替えたり、選択区間のみを書き出せます。',
@@ -2180,7 +2180,7 @@
         's6.hub_t1': '<b>Вкладка 1 — Сохранённые:</b> управление своими маршрутами, просмотр прогресса и <b>меток времени завершения</b> (<code>✓ 2h</code> / <code>✓ 2d</code>, зелёная подсветка после респавна 48ч для повторяемых маршрутов), быстрая активация и выборочный экспорт.',
         's6.hub_t2': '<b>Вкладка 2 — Импорт и объединение:</b> загрузка ссылок HoYoLAB <code>share_id=...</code>, JSON BetterGI или <code>.ghroute.json</code> и склейка нескольких файлов.',
         's6.hub_t3': '<b>Вкладка 3 — Создать из меток (TSP):</b> собирает отфильтрованные/выбранные метки карты и выстраивает кратчайший путь.',
-        's6.hub_t4': '<b>Вкладка 4 — База маршрутов сообщества:</b> загрузка паков HoYoLAB и публичных BetterGI по категориям (Артефакты 12ч, Элитки 400, Материалы, Диковинки, Руда) и умный поиск VI / EN / JA / RU / сокращения.',
+        's6.hub_t4': '<b>Вкладка 4 — База маршрутов сообщества:</b> загрузка по запросу из HoYoLAB (16 авто-TSP паков окулов с пропуском отмеченных) и BetterGI (артефакты, мора, диковинки, враги, руда, ингредиенты, дерево, рыбалка), поиск по персонажам (Furina, Mavuika...) и пагинация.',
         's6.pick_t': 'Выбор на веб-карте и панель #gh-route-drawer',
         's6.pick_l1': 'Нажмите <b>Выбрать на веб-карте</b> в карточке маршрута — на карте появятся цветные линии всех сегментов (S1, S2, S3…).',
         's6.pick_l2': 'В боковой панели <code>#gh-route-drawer</code> можно отключать отдельные участки (если регион ещё закрыт) и экспортировать только выбранные.',

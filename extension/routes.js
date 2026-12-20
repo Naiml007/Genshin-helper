@@ -247,6 +247,10 @@
   let loadedPinMapId = 2;
   let loadedPinProvider = 'hoyolab';
   let communityPacks = [];
+  let communityTotalCount = 0;
+  let communityHasMore = false;
+  let communitySearchHint = '';
+  let communityLoadingMore = false;
   let communityFetchedOnce = false;
   let engineOnline = false;
   let activeRouteStatus = null;
@@ -981,7 +985,13 @@
   const commSearch = document.getElementById('comm-search');
   const btnCommRefresh = document.getElementById('btn-comm-refresh');
   const commQuickChips = document.getElementById('comm-quick-chips');
+  const commCountSummary = document.getElementById('comm-count-summary');
+  const commSearchHint = document.getElementById('comm-search-hint');
+  const commOculiSkipWrap = document.getElementById('comm-oculi-skip-wrap');
+  const commOculiSkipMarked = document.getElementById('comm-oculi-skip-marked');
   const commList = document.getElementById('comm-list');
+  const commLoadMoreWrap = document.getElementById('comm-load-more-wrap');
+  const btnCommLoadMore = document.getElementById('btn-comm-load-more');
 
   // Preview Modal elements
   const previewModal = document.getElementById('preview-modal');
@@ -1000,12 +1010,15 @@
 
   function categoryBadgeLabel(cat) {
     switch (cat) {
+      case 'oculi':
       case 'artifacts':
       case 'mora':
       case 'monsters':
       case 'hoyolab':
       case 'specialties':
       case 'minerals':
+      case 'ingredients':
+      case 'other':
         return t(`routes.comm.badge_${cat}`);
       default:
         return String(cat || '');
@@ -1114,6 +1127,17 @@
     }, 350);
 
     try {
+      let excludePinIds = [];
+      let usedFullOculiFallback = false;
+      if (pack.source === 'hoyolab_oculi' && commOculiSkipMarked && commOculiSkipMarked.checked) {
+        const mRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: [pack.map_id] });
+        const mapKey = String(pack.map_id);
+        if (mRes && mRes.ok && mRes.loggedIn && mRes.markedByMap && Array.isArray(mRes.markedByMap[mapKey])) {
+          excludePinIds = mRes.markedByMap[mapKey];
+        } else {
+          usedFullOculiFallback = true;
+        }
+      }
       const res = await apiRequest('/route', 'POST', {
         action: 'community_download',
         source: pack.source,
@@ -1123,6 +1147,7 @@
         title: titleOverride,
         share_url: pack.share_url || '',
         selected_paths: selectedPaths,
+        exclude_pin_ids: excludePinIds,
         job_id: jobId,
         save: !exportOnly,
         activate: !exportOnly
@@ -1148,15 +1173,33 @@
               ? { fit: 'all', openDrawer: true, focusMapTab: true, provider: docProvider }
               : { fit: true }
           }).catch(() => {});
-          const msg = t('routes.msg.downloaded_ready', { title: docTitle, secs: secCount });
+          const excludedCount = Number(res.data.excluded_pin_count || 0);
+          const totalBefore = Number(res.data.total_pins_before_exclude || 0);
+          const msg = (pack.source === 'hoyolab_oculi' && excludedCount > 0 && totalBefore > 0)
+            ? t('routes.comm.oculi_ready_filtered', {
+                title: docTitle,
+                remaining: Math.max(0, totalBefore - excludedCount),
+                total: totalBefore,
+                secs: secCount
+              })
+            : ((pack.source === 'hoyolab_oculi' && usedFullOculiFallback)
+              ? t('routes.comm.oculi_ready_full_hint', { title: docTitle, secs: secCount })
+              : t('routes.msg.downloaded_ready', { title: docTitle, secs: secCount }));
           showBanner(msg, 'ok');
           showToast(msg, 'ok');
           await Promise.all([refreshStatus(), loadSavedLibrary()]);
         }
       } else {
-        const err = formatApiError(res && res.error);
-        showBanner(err, 'err');
-        showToast(err, 'err');
+        const rawErr = res && res.error ? String(res.error) : '';
+        if (rawErr.includes('ALL_OCULI_MARKED')) {
+          const doneMsg = t('routes.comm.oculi_all_marked', { title: pack.title || titleOverride });
+          showBanner(doneMsg, 'ok');
+          showToast(doneMsg, 'ok');
+        } else {
+          const err = formatApiError(rawErr);
+          showBanner(err, 'err');
+          showToast(err, 'err');
+        }
       }
     } finally {
       pollActive = false;
@@ -1353,8 +1396,45 @@
     });
   }
 
+  function syncCommunityMetaBar() {
+    if (commCountSummary) {
+      if (communityTotalCount > 0) {
+        commCountSummary.textContent = t('routes.comm.count_summary', {
+          shown: communityPacks.length,
+          total: communityTotalCount
+        });
+      } else {
+        commCountSummary.textContent = '';
+      }
+    }
+    if (commSearchHint) {
+      if (communitySearchHint) {
+        commSearchHint.textContent = communitySearchHint;
+        commSearchHint.hidden = false;
+      } else {
+        commSearchHint.textContent = '';
+        commSearchHint.hidden = true;
+      }
+    }
+    if (commOculiSkipWrap) {
+      const cat = commCategory ? commCategory.value : 'all';
+      const hasOculi = cat === 'oculi' || communityPacks.some((p) => p && p.source === 'hoyolab_oculi');
+      commOculiSkipWrap.hidden = !hasOculi;
+    }
+    if (commLoadMoreWrap && btnCommLoadMore) {
+      const remaining = Math.max(0, communityTotalCount - communityPacks.length);
+      if (communityHasMore && remaining > 0) {
+        btnCommLoadMore.textContent = t('routes.comm.load_more_btn', { remaining });
+        commLoadMoreWrap.hidden = false;
+      } else {
+        commLoadMoreWrap.hidden = true;
+      }
+    }
+  }
+
   function renderCommunityCatalog() {
     if (!commList) return;
+    syncCommunityMetaBar();
     if (communityPacks.length === 0) {
       const empty = el('div', 'empty-state');
       empty.appendChild(el('p', 'empty-title', t('routes.comm.empty')));
@@ -1388,10 +1468,16 @@
       if (pack.subtitle) head.appendChild(el('div', 'route-item-sub', pack.subtitle));
       const badges = el('div', 'badge-row');
       badges.appendChild(el('span', 'badge badge--brass', mapLabel(pack.map_id)));
-      badges.appendChild(el('span', 'badge', pack.source === 'hoyolab' ? 'HoYoLAB' : 'BetterGI'));
+      const srcBadge = pack.source === 'hoyolab'
+        ? 'HoYoLAB'
+        : (pack.source === 'hoyolab_oculi' ? t('routes.comm.src_oculi') : 'BetterGI');
+      badges.appendChild(el('span', 'badge', srcBadge));
       if (pack.category) badges.appendChild(el('span', 'badge badge--teal', categoryBadgeLabel(pack.category)));
       if (Number(pack.section_hint || 0) > 0) {
-        badges.appendChild(el('span', 'badge', t('routes.badge.sections', { count: Number(pack.section_hint) })));
+        const hintKey = (pack.source === 'hoyolab_oculi' || pack.source === 'hoyolab')
+          ? 'routes.badge.stops'
+          : 'routes.badge.sections';
+        badges.appendChild(el('span', 'badge', t(hintKey, { count: Number(pack.section_hint) })));
       }
       if (pack.lang_badge) badges.appendChild(el('span', 'badge badge--lang', pack.lang_badge));
       if (pack.author) badges.appendChild(el('span', 'badge', pack.author));
@@ -1447,7 +1533,9 @@
     commList.replaceChildren(...cards);
   }
 
-  async function loadCommunityCatalog(forceRefresh) {
+  async function loadCommunityCatalog(forceRefresh, opts = {}) {
+    const append = Boolean(opts && opts.append);
+    if (append && communityLoadingMore) return;
     communityFetchedOnce = true;
     syncQuickChips();
     const category = commCategory ? commCategory.value : 'all';
@@ -1455,8 +1543,18 @@
     const mapId = Number.isFinite(rawMap) ? rawMap : 0;
     const query = commSearch ? commSearch.value.trim() : '';
     const lang = window.GHI18n ? window.GHI18n.getLang() : 'vi';
-    if (btnCommRefresh) btnCommRefresh.disabled = true;
-    renderCommunitySkeletons(6);
+    const offset = append ? communityPacks.length : 0;
+    if (append) {
+      communityLoadingMore = true;
+      if (btnCommLoadMore) btnCommLoadMore.disabled = true;
+    } else {
+      if (btnCommRefresh) btnCommRefresh.disabled = true;
+      communitySearchHint = '';
+      communityTotalCount = 0;
+      communityHasMore = false;
+      syncCommunityMetaBar();
+      renderCommunitySkeletons(6);
+    }
 
     const res = await apiRequest('/route', 'POST', {
       action: 'community_catalog',
@@ -1464,11 +1562,35 @@
       map_id: mapId,
       query,
       lang,
+      offset,
+      limit: 60,
       refresh: Boolean(forceRefresh)
     });
-    if (btnCommRefresh) btnCommRefresh.disabled = false;
+    if (append) {
+      communityLoadingMore = false;
+      if (btnCommLoadMore) btnCommLoadMore.disabled = false;
+    } else if (btnCommRefresh) {
+      btnCommRefresh.disabled = false;
+    }
     if (res && res.ok && res.data) {
-      communityPacks = Array.isArray(res.data.packs) ? res.data.packs : [];
+      const incoming = Array.isArray(res.data.packs) ? res.data.packs : [];
+      if (append) {
+        const seen = new Set(communityPacks.map((p) => `${p.source}:${p.pack_id}:${p.map_id}`));
+        for (const p of incoming) {
+          const key = `${p.source}:${p.pack_id}:${p.map_id}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            communityPacks.push(p);
+          }
+        }
+      } else {
+        communityPacks = incoming;
+      }
+      communityTotalCount = Number.isFinite(Number(res.data.total_count))
+        ? Number(res.data.total_count)
+        : communityPacks.length;
+      communityHasMore = Boolean(res.data.has_more);
+      communitySearchHint = String(res.data.search_hint || '');
       if (res.data.hoyolab_error || res.data.repo_error) {
         const msg = [res.data.hoyolab_error, res.data.repo_error]
           .filter(Boolean)
@@ -1478,11 +1600,20 @@
       } else {
         showBanner('');
       }
-    } else {
+    } else if (!append) {
       communityPacks = [];
+      communityTotalCount = 0;
+      communityHasMore = false;
+      communitySearchHint = '';
       showBanner(formatApiError(res && res.error), 'err');
+    } else {
+      showToast(formatApiError(res && res.error), 'err');
     }
     renderCommunityCatalog();
+  }
+
+  if (btnCommLoadMore) {
+    btnCommLoadMore.addEventListener('click', () => loadCommunityCatalog(false, { append: true }));
   }
 
   if (commCategory) {

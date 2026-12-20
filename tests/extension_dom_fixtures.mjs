@@ -428,6 +428,12 @@ async function main() {
     };
 
     const extVersion = JSON.parse(readFileSync(join(ROOT, 'extension', 'manifest.json'), 'utf8')).version;
+    const hubLocales = {
+      vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
+      en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
+      ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
+      ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8'))
+    };
     const routeHubTabTarget = await http('/json/new?about:blank', 'PUT');
     const hubPage = new Cdp(routeHubTabTarget.webSocketDebuggerUrl);
     sessions.push(hubPage);
@@ -439,6 +445,7 @@ async function main() {
         window.__ghMockErrors = [];
         window.__ghRouteCalls = [];
         window.__ghBgRouteCmds = [];
+        window.__ghHubLocales = ${JSON.stringify(hubLocales)};
         window.addEventListener('error', (e) => window.__ghMockErrors.push(e.message || 'error'));
         window.addEventListener('unhandledrejection', (e) => window.__ghMockErrors.push(String(e.reason || 'rejection')));
         const store = { gh_lang: 'en', gh_ui_lang: 'en' };
@@ -490,9 +497,16 @@ async function main() {
                   }
                   if (act === 'community_catalog') {
                     if (msg.body && msg.body.category === 'hoyolab') {
-                      return reply({ ok: true, status: 200, data: { packs: [{ pack_id: 'hl_1|sid1', source: 'hoyolab', category: 'hoyolab', title: 'HoYoLAB Sample', subtitle: 'Sample', author: 'HoYoLAB Official', map_id: 2, section_hint: 5, web_url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html?utm_source=hoyolab&lang=zh-cn#/map/2?share_id=abc&lang=zh-cn', has_branches: false, cached: false }] } });
+                      return reply({ ok: true, status: 200, data: { total_count: 1, has_more: false, packs: [{ pack_id: 'hl_1|sid1', source: 'hoyolab', category: 'hoyolab', title: 'HoYoLAB Sample', subtitle: 'Sample', author: 'HoYoLAB Official', map_id: 2, section_hint: 5, web_url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html?utm_source=hoyolab&lang=zh-cn#/map/2?share_id=abc&lang=zh-cn', has_branches: false, cached: false }] } });
                     }
-                    return reply({ ok: true, status: 200, data: { packs: [{ pack_id: 'bgi_mora_elite400', source: 'bettergi', category: 'mora', title: 'Mora / Elite 400 Farming Pack', subtitle: 'Test pack', author: 'BetterGI Community', map_id: 2, section_hint: 4, web_url: 'https://github.com/babalae/bettergi-scripts-list/', has_branches: true, cached: false }] } });
+                    if (msg.body && msg.body.category === 'oculi') {
+                      const off = Number(msg.body.offset || 0);
+                      if (off > 0) {
+                        return reply({ ok: true, status: 200, data: { total_count: 2, has_more: false, packs: [{ pack_id: 'oculi_geoculus', source: 'hoyolab_oculi', category: 'oculi', title: 'Geoculus', subtitle: 'Test oculi 2', author: 'HoYoLAB Pins · TSP', map_id: 2, section_hint: 131, web_url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2', has_branches: true, cached: false }] } });
+                      }
+                      return reply({ ok: true, status: 200, data: { total_count: 2, has_more: true, search_hint: 'Furina → Lakelight Lily · Whopperflower', packs: [{ pack_id: 'oculi_anemoculus', source: 'hoyolab_oculi', category: 'oculi', title: 'Anemoculus', subtitle: 'Test oculi', author: 'HoYoLAB Pins · TSP', map_id: 2, section_hint: 66, web_url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2', has_branches: true, cached: false }] } });
+                    }
+                    return reply({ ok: true, status: 200, data: { total_count: 1, has_more: false, packs: [{ pack_id: 'bgi_mora_elite400', source: 'bettergi', category: 'mora', title: 'Mora / Elite 400 Farming Pack', subtitle: 'Test pack', author: 'BetterGI Community', map_id: 2, section_hint: 4, web_url: 'https://github.com/babalae/bettergi-scripts-list/', has_branches: true, cached: false }] } });
                   }
                   if (act === 'community_preview') {
                     return reply({ ok: true, status: 200, data: { pack_id: 'bgi_mora_elite400', source: 'bettergi', title: 'Mora / Elite 400', map_id: 2, web_url: 'https://github.com/babalae/bettergi-scripts-list/', total_segments: 2, default_selected_count: 1, branches: [{ branch_id: '0_legend', label: '0 - Legend', default_selected: true, segment_count: 1, segments: [{ rel_path: '0-legend/a.json', label: 'A', spot_count_hint: 12, is_recovery: false, default_selected: true }] }, { branch_id: '3_low', label: '3 - Low', default_selected: false, segment_count: 1, segments: [{ rel_path: '3-low/b.json', label: 'B', spot_count_hint: 6, is_recovery: false, default_selected: false }] }] } });
@@ -501,7 +515,9 @@ async function main() {
                     return reply({ ok: true, status: 200, data: { job_id: msg.body.job_id || 'job', title: 'Mora / Elite 400', done: 1, total: 1, phase: 'done', finished: true } });
                   }
                   if (act === 'community_download') {
-                    return reply({ ok: true, status: 200, data: { downloaded: true, document: { format_version: 1, title: msg.body.title || 'Mora Custom', map_id: 2, source: { provider: 'bettergi' }, sections: [{ id: 's1', name: 'S1', stops: [] }] }, route: { active: true }, saved_filename: 'mora.ghroute.json' } });
+                    const isOculi = msg.body && msg.body.source === 'hoyolab_oculi';
+                    const excl = isOculi && Array.isArray(msg.body.exclude_pin_ids) ? msg.body.exclude_pin_ids.length : 0;
+                    return reply({ ok: true, status: 200, data: { downloaded: true, total_pins_before_exclude: isOculi ? 66 : 0, excluded_pin_count: excl, document: { format_version: 1, title: msg.body.title || 'Mora Custom', map_id: 2, source: { provider: isOculi ? 'hoyolab' : 'bettergi' }, sections: [{ id: 's1', name: 'S1', stops: [] }] }, route: { active: true }, saved_filename: 'mora.ghroute.json' } });
                   }
                 }
                 if (msg.path === '/minimap_preview') {
@@ -531,6 +547,10 @@ async function main() {
                   game_running: true
                 });
               }
+              if (msg && msg.kind === 'HOYOLAB_GET_MARKED') {
+                window.__ghBgRouteCmds.push(msg);
+                return reply({ ok: true, loggedIn: true, markedByMap: { '2': [111, 222] } });
+              }
               if (msg && msg.kind && msg.kind.startsWith('GH_CMD_')) {
                 window.__ghBgRouteCmds.push(msg);
               }
@@ -554,6 +574,10 @@ async function main() {
       await sleep(250);
       const res = await hubPage.eval(`(async () => {
         const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+        if (window.GHI18n && window.__ghHubLocales) {
+          window.GHI18n.setBundles(window.__ghHubLocales);
+          await window.GHI18n.setLang('en');
+        }
         const cardsBefore = document.querySelectorAll('#lib-list .route-item-card').length;
         const callsBeforeExp = window.__ghRouteCalls.length;
         const libExpBtn = document.querySelector('#lib-list .route-item-actions .btn-secondary');
@@ -619,6 +643,24 @@ async function main() {
         const hlLink = document.querySelector('#comm-list .source-ext-link');
         const hlHref = hlLink ? (hlLink.getAttribute('href') || hlLink.href || '') : '';
 
+        const oculiChip = document.querySelector('#comm-quick-chips .quick-chip[data-quick-cat="oculi"]');
+        if (oculiChip) oculiChip.click();
+        await sleepMs(150);
+        const oculiSkipVisible = !document.getElementById('comm-oculi-skip-wrap').hidden;
+        const countSummaryText = (document.getElementById('comm-count-summary') || {}).textContent || '';
+        const searchHintVisible = !document.getElementById('comm-search-hint').hidden;
+        const loadMoreBtn = document.getElementById('btn-comm-load-more');
+        const loadMoreVisible = !document.getElementById('comm-load-more-wrap').hidden;
+        if (loadMoreBtn && loadMoreVisible) loadMoreBtn.click();
+        await sleepMs(150);
+        const cardsAfterLoadMore = document.querySelectorAll('#comm-list .route-item-card').length;
+        const loadMoreCall = window.__ghRouteCalls.filter((c) => c.body && c.body.action === 'community_catalog').pop();
+        const oculiDlBtn = document.querySelector('#comm-list .route-item-actions .btn-primary');
+        if (oculiDlBtn) oculiDlBtn.click();
+        await sleepMs(180);
+        const oculiDlCall = window.__ghRouteCalls.filter((c) => c.body && c.body.action === 'community_download').pop();
+        const gotMarkedCall = window.__ghBgRouteCmds.some((m) => m && m.kind === 'HOYOLAB_GET_MARKED');
+
         return {
           errors: window.__ghMockErrors,
           cardsBefore,
@@ -643,7 +685,15 @@ async function main() {
           autoPassEnabledSent: autoPassCall && autoPassCall.body ? autoPassCall.body.enabled : null,
           detourInit,
           detourEnabledSent: detourCall && detourCall.body ? detourCall.body.enabled : null,
-          hlHref
+          hlHref,
+          oculiSkipVisible,
+          countSummaryText,
+          searchHintVisible,
+          loadMoreVisible,
+          cardsAfterLoadMore,
+          loadMoreOffset: loadMoreCall && loadMoreCall.body ? loadMoreCall.body.offset : null,
+          oculiExcludePinIds: oculiDlCall && oculiDlCall.body ? oculiDlCall.body.exclude_pin_ids : null,
+          gotMarkedCall
         };
       })()`);
       if (res.errors.length > 0) throw new Error('Uncaught routes.html errors: ' + res.errors.join('; '));
@@ -654,8 +704,17 @@ async function main() {
       if (!res.impVis || !res.bldVis || !res.commVis) throw new Error('Hub tab panels failed to switch');
       if (res.commCards !== 1) throw new Error(`Expected 1 community pack card, got ${res.commCards}`);
       if (res.initialMapId !== 0) throw new Error(`Expected default All Maps map_id=0, got ${res.initialMapId}`);
-      if (res.chipCount !== 6 || res.chipCategory !== 'mora') {
-        throw new Error(`Expected 6 quick chips and mora filter, got chipCount=${res.chipCount} chipCategory=${res.chipCategory}`);
+      if (res.chipCount !== 9 || res.chipCategory !== 'mora') {
+        throw new Error(`Expected 9 quick chips and mora filter, got chipCount=${res.chipCount} chipCategory=${res.chipCategory}`);
+      }
+      if (!res.oculiSkipVisible || !res.searchHintVisible || !res.countSummaryText.includes('1/2')) {
+        throw new Error(`Oculi meta bar check failed: skip=${res.oculiSkipVisible} hint=${res.searchHintVisible} summary=${res.countSummaryText}`);
+      }
+      if (!res.loadMoreVisible || res.cardsAfterLoadMore !== 2 || res.loadMoreOffset !== 1) {
+        throw new Error(`Load More pagination failed: visible=${res.loadMoreVisible} cards=${res.cardsAfterLoadMore} offset=${res.loadMoreOffset}`);
+      }
+      if (!res.gotMarkedCall || !Array.isArray(res.oculiExcludePinIds) || res.oculiExcludePinIds.length !== 2) {
+        throw new Error(`Oculi skip-marked download failed: gotMarked=${res.gotMarkedCall} exclude=${JSON.stringify(res.oculiExcludePinIds)}`);
       }
       if (!res.modalVisible || res.branchGroups !== 2 || !res.modalClosedAfter) {
         throw new Error(`Preview modal check failed: visible=${res.modalVisible} branches=${res.branchGroups} closed=${res.modalClosedAfter}`);

@@ -604,3 +604,48 @@
   border-color: #F4B4BA;
   color: #FFFFFF;
 }
+
+.comm-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 24px;
+}
+
+.comm-meta-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.comm-search-hint {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(211, 188, 142, 0.45);
+  background: rgba(211, 188, 142, 0.14);
+  color: var(--obs-brass-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.comm-oculi-toggle {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--obs-surface-inset);
+  border: 1px solid rgba(82, 196, 160, 0.4);
+}
+
+.comm-load-more-wrap {
+  display: flex;
+  justify-content: center;
+  margin-top: 10px;
+}
+
+.comm-load-more-wrap[hidden] {
+  display: none;
+}
