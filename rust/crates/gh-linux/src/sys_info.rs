@@ -109,10 +109,10 @@ pub fn collect_os_env_info() -> OsEnvInfo {
     }
 }
 
-/// Monitors as XWayland lays them out (see `capture::monitors`); one 1920x1080 monitor without X11.
-pub fn collect_display_topology() -> DisplayTopology {
-    let rect = |(l, t, r, b): (i32, i32, i32, i32)| [l, t, r, b];
-    let mut monitors: Vec<MonitorInfo> = crate::capture::monitors()
+/// `x11::Monitor` rects are `(left, top, right, bottom)`; `MonitorInfo` wants `[left, top, width, height]`.
+fn monitor_infos(monitors: &[crate::x11::Monitor]) -> Vec<MonitorInfo> {
+    let rect = |(l, t, r, b): (i32, i32, i32, i32)| [l, t, (r - l).max(0), (b - t).max(0)];
+    monitors
         .iter()
         .enumerate()
         .map(|(index, m)| MonitorInfo {
@@ -125,7 +125,12 @@ pub fn collect_display_topology() -> DisplayTopology {
             scale_pct: 100,
             refresh_hz: 0,
         })
-        .collect();
+        .collect()
+}
+
+/// Monitors as XWayland lays them out (see `capture::monitors`); one 1920x1080 monitor without X11.
+pub fn collect_display_topology() -> DisplayTopology {
+    let mut monitors = monitor_infos(&crate::capture::monitors());
     if monitors.is_empty() {
         let full = [0, 0, 1920, 1080];
         monitors.push(MonitorInfo {
@@ -185,5 +190,26 @@ mod tests {
         assert!(total > 0 && avail <= total);
         let r = collect_process_resources();
         assert!(r.thread_count >= 1 && r.handle_count >= 3);
+    }
+
+    #[test]
+    fn monitor_rects_become_left_top_width_height() {
+        let m = |name: &str, primary, bounds, work_area| crate::x11::Monitor {
+            name: name.to_owned(),
+            primary,
+            bounds,
+            work_area,
+        };
+        // The user's layout: 1080p, 1080p, then a portrait 1080x1920 right of them.
+        let infos = monitor_infos(&[
+            m("DP-1", true, (0, 0, 1920, 1080), (0, 30, 1920, 1080)),
+            m("HDMI-A-2", false, (1920, 0, 3840, 1080), (1920, 0, 3840, 1080)),
+            m("DP-3", false, (3840, 0, 4920, 1920), (3840, 0, 4920, 1920)),
+        ]);
+        assert_eq!(infos[0].bounds, [0, 0, 1920, 1080]);
+        assert_eq!(infos[0].work_area, [0, 30, 1920, 1050]);
+        assert_eq!(infos[1].bounds, [1920, 0, 1920, 1080]);
+        assert_eq!(infos[2].bounds, [3840, 0, 1080, 1920]);
+        assert_eq!((infos[2].index, infos[2].is_primary), (2, false));
     }
 }
