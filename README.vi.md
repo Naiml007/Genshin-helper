@@ -141,6 +141,8 @@ Chạy thẳng `GenshinHelper.exe` (tự xin quyền Admin; truyền `--no-eleva
 
 </details>
 
+> 🐧 **Linux (thử nghiệm):** Ứng dụng desktop cũng chạy được trên Linux khi game chạy qua Proton/Wine (XWayland) cùng một Wayland compositor hỗ trợ layer-shell (đã thử trên Hyprland với Firefox). Build và cài đặt bằng `scripts/install_linux.sh`; xem [**docs/linux.md**](docs/linux.md) (tiếng Anh) để biết cách thiết lập và các giới hạn hiện tại.
+
 ---
 
 <a id="hotkeys"></a>
@@ -216,7 +218,7 @@ Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực ti�
 | **Tỷ lệ màn / DPI / Tay cầm / Xoay Minimap** | Hỗ trợ đầy đủ | Hỗ trợ `16:9`, `16:10`, `21:9`, `4:3`, DPI `100%–200%`, Phím/Chuột & Tay cầm (XInput + HID), khóa hướng Bắc & xoay theo góc nhìn. |
 
 - **Đổi phím NVIDIA Overlay:** Chỉ thay đổi khi bạn bấm xác nhận trong Popup, luôn sao lưu tự động để hoàn tác 1 chạm.
-- **Phạm vi & Giấy phép:** Chỉ hỗ trợ Genshin Impact PC trên Windows 10/11 64-bit; phát hành theo [Giấy phép MIT](LICENSE) nguyên trạng (**AS IS**).
+- **Phạm vi & Giấy phép:** Hỗ trợ Genshin Impact PC trên Windows 10/11 64-bit (Linux: thử nghiệm, xem [docs/linux.md](docs/linux.md)); phát hành theo [Giấy phép MIT](LICENSE) nguyên trạng (**AS IS**).
 
 ```text
 +----------------------------------+          localhost:8765 (HTTP)         +-----------------------------------------+
