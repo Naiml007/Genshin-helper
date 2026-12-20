@@ -80,10 +80,22 @@ input {
 button:focus-visible,
 select:focus-visible,
 input:focus-visible,
+textarea:focus-visible,
 a:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--obs-brass-soft);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 .popup-shell {
@@ -381,11 +393,15 @@ a:focus-visible,
 }
 
 .lang-opt {
+  appearance: none;
+  border: none;
+  background: transparent;
   padding: 2px 5px;
   border-radius: var(--radius-pill);
   font-size: 11px;
   font-weight: 500;
   color: var(--obs-ink-secondary);
+  cursor: pointer;
   transition: color 140ms ease, background-color 140ms ease;
 }
 
@@ -557,6 +573,13 @@ a:focus-visible,
   color: #FBD3D1;
 }
 
+.uipi-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .uipi-banner-title {
   display: flex;
   align-items: center;
@@ -564,6 +587,37 @@ a:focus-visible,
   font-size: 12px;
   font-weight: 700;
   color: var(--obs-crimson);
+  min-width: 0;
+}
+
+.uipi-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.uipi-dismiss-btn {
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(238, 130, 125, 0.42);
+  background: rgba(238, 130, 125, 0.14);
+  color: #FBD3D1;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.uipi-dismiss-btn:hover {
+  border-color: var(--obs-crimson);
+  background: rgba(238, 130, 125, 0.28);
+  color: #FFFFFF;
 }
 
 .uipi-banner-desc {
@@ -582,6 +636,19 @@ a:focus-visible,
   font-size: 11px;
   color: var(--obs-brass-soft);
   line-height: 1.3;
+}
+
+.banner-with-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.banner-inline-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.2;
 }
 
 /* Session Band (66px-class Architectural 3-State Mode Bar + Capsule CTAs ABOVE Tabs) */
@@ -728,8 +795,8 @@ a:focus-visible,
 }
 
 .power-segmented {
-  display: inline-grid;
-  grid-template-columns: repeat(3, minmax(0, auto));
+  display: inline-flex;
+  align-items: center;
   padding: 3px;
   border-radius: 6px;
   background: var(--obs-surface-inset);
@@ -737,6 +804,75 @@ a:focus-visible,
   box-shadow: inset 0 0 0 1px var(--obs-border-inner);
   gap: 3px;
   width: fit-content;
+}
+
+.power-seg-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--obs-border-strong);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.is-confirm-armed {
+  background: linear-gradient(180deg, #B83B48 0%, #942938 100%) !important;
+  border-color: #F4B4BA !important;
+  color: #FFF6F5 !important;
+  box-shadow: none !important;
+}
+
+.power-seg--quit.is-confirm-armed .power-seg-gem {
+  color: #FFF6F5 !important;
+}
+
+.is-desktop-disabled {
+  opacity: 0.46;
+}
+
+.is-desktop-disabled .switch-track {
+  background: var(--obs-surface-inset) !important;
+  border-color: var(--obs-border) !important;
+}
+
+.is-desktop-disabled .switch input:checked + .switch-track .knob-outer {
+  fill: #7F8594;
+  stroke: #4D5364;
+}
+
+.is-desktop-disabled .switch input:checked + .switch-track .knob-ring {
+  stroke: #4D5364;
+}
+
+.is-desktop-disabled .audio-cue-chip.is-active {
+  background: var(--obs-surface-inset);
+  border-color: var(--obs-border);
+  color: var(--obs-ink-muted);
+}
+
+.is-desktop-disabled .audio-cue-chip.is-active .audio-cue-gem {
+  color: var(--obs-ink-muted);
+}
+
+.popup-shell.is-desktop-offline .power-seg--on:not(.is-busy) {
+  background: var(--obs-brass);
+  border-color: var(--obs-brass-soft);
+  color: #1A1E28;
+  font-weight: 700;
+}
+
+.popup-shell.is-desktop-offline .power-seg--on:not(.is-busy) .power-seg-gem {
+  color: #1A1E28;
+}
+
+.popup-shell.is-desktop-offline .power-seg--on:not(.is-busy):hover {
+  background: #E0CCA3;
+  color: #1A1E28;
+}
+
+.popup-shell.is-desktop-offline .power-seg--quit.is-active {
+  background: transparent;
+  border-color: transparent;
+  color: var(--obs-ink-muted);
 }
 
 .power-seg {
@@ -918,6 +1054,49 @@ a:focus-visible,
   flex-shrink: 0;
 }
 
+.t3-pair-cell--radar {
+  cursor: default;
+}
+
+.t3-cell-left--click {
+  cursor: pointer;
+}
+
+.t3-cell-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.radar-reset-ico-btn {
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid var(--obs-border-strong);
+  background: var(--obs-surface-inset);
+  color: var(--obs-ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.radar-reset-ico-btn:hover:not(:disabled) {
+  border-color: var(--obs-brass-soft);
+  background: var(--obs-surface-hover);
+  color: var(--obs-ink);
+}
+
+.radar-reset-ico-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 .t3-cell-txt {
   display: flex;
   flex-direction: column;
@@ -926,6 +1105,7 @@ a:focus-visible,
 }
 
 .t3-cell-title {
+  margin: 0;
   font-size: 12px;
   font-weight: 500;
   color: var(--obs-ink);
@@ -933,6 +1113,7 @@ a:focus-visible,
 }
 
 .t3-cell-desc {
+  margin: 0;
   font-size: 11px;
   color: var(--obs-ink-muted);
   line-height: 1.25;
@@ -1526,7 +1707,52 @@ a:focus-visible,
   color: #1A1E28;
 }
 
-/* Tab 2: Tools 2-Column Observatory Grid */
+/* Tab 2: Tools Unified 2-Sheet Teyvat Craft v4 Launcher */
+.tools-sheet {
+  overflow: hidden;
+}
+
+.tools-row {
+  cursor: default;
+  padding: 7px 11px;
+}
+
+.tools-row:last-child {
+  border-bottom: none;
+}
+
+.tools-tray {
+  padding: 6px 11px;
+  gap: 5px;
+}
+
+.tools-tray--last {
+  border-bottom: none;
+  border-radius: 0 0 calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px);
+}
+
+.tools-tray .tools-wide-select {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: none;
+  height: 24px;
+}
+
+.tools-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tools-lan-details {
+  padding: 8px 11px;
+  margin-top: 0;
+  border-top: none;
+  border-bottom: 1px solid var(--obs-border);
+  background: var(--obs-surface-inset);
+}
+
 .tools-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -1849,9 +2075,55 @@ a:focus-visible,
 }
 
 .hk-primary-cell.has-conflict {
-  grid-column: 1 / -1;
-  border-left: none;
-  border-top: 1px solid var(--obs-border);
+  /* Keep 2-column grid intact; conflict cards render in #hotkey-conflicts-tray */
+}
+
+.hk-slot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.hk-info-dot {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(211, 188, 142, 0.45);
+  background: rgba(211, 188, 142, 0.14);
+  color: var(--obs-brass-soft);
+  font-family: Georgia, serif;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: help;
+  flex-shrink: 0;
+}
+
+.hk-info-dot:hover {
+  background: rgba(211, 188, 142, 0.28);
+  border-color: var(--obs-brass-soft);
+}
+
+.hk-save-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hotkey-conflicts-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hotkey-conflicts-tray[hidden] {
+  display: none;
 }
 
 .hk-slot-line,
@@ -1906,6 +2178,16 @@ a:focus-visible,
 
 .recorder-box.is-dirty {
   border-color: rgba(82, 196, 160, 0.6);
+}
+
+.recorder-box.is-conflict-warn {
+  border-color: rgba(224, 171, 88, 0.72) !important;
+  background: rgba(224, 171, 88, 0.12);
+}
+
+.recorder-box.is-conflict-err {
+  border-color: rgba(238, 130, 125, 0.78) !important;
+  background: rgba(238, 130, 125, 0.15);
 }
 
 .recorder-value {
@@ -2027,9 +2309,17 @@ a:focus-visible,
   overflow: hidden;
 }
 
+.recorder-group--compact .recorder-box.is-recording {
+  min-width: 72px;
+  max-width: 102px;
+}
+
+.recorder-group--compact .recorder-box.is-recording .recorder-badge {
+  display: none;
+}
+
 .recorder-group--compact.has-conflict {
-  grid-column: 1 / -1;
-  border-left: none !important;
+  /* Keep 2-column grid intact; conflict cards render in #hotkey-conflicts-tray */
 }
 
 /* Hotkey Conflict Advisor Cards */

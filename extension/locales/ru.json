@@ -11,10 +11,8 @@
   "popup.tab.tools": "Утилиты",
   "popup.tab.wish": "Молитвы",
   "popup.tab.settings": "Клавиши",
-
-  "popup.uipi.title": "Предупреждение прав администратора (UIPI)",
-  "popup.uipi.desc": "Genshin Impact запущен от имени администратора — Windows может блокировать горячие клавиши. Запустите Genshin Helper от Admin или снимите права Admin с игры.",
-
+  "popup.uipi.title": "Игра запущена от Admin",
+  "popup.uipi.desc": "Windows может блокировать клавиши, пока игра запущена от администратора. Запустите Genshin Helper от Admin или снимите права Admin с игры.",
   "popup.power.section": "ПИТАНИЕ ДВИЖКА",
   "popup.power.switch_title": "Управление питанием движка",
   "popup.power.active.title": "Движок работает",
@@ -38,7 +36,6 @@
   "popup.power.feedback.start_failed": "Не удалось запустить приложение.",
   "popup.power.feedback.already_offline": "Приложение уже выключено.",
   "popup.power.feedback.standby": "Движок переведён в режим ожидания (0% CPU).",
-
   "popup.telemetry.section": "ПОСЛЕДНЯЯ СИНХР.",
   "popup.telemetry.empty": "Нет данных — откройте карту (M)",
   "popup.telemetry.floor_underground": "Подземелье • {floor}",
@@ -47,7 +44,6 @@
   "popup.time.seconds_ago": "{n}с назад",
   "popup.time.minutes_ago": "{n}м назад",
   "popup.time.hours_ago": "{n}ч назад",
-
   "popup.modes.section": "РЕЖИМЫ СИНХРОНИЗАЦИИ",
   "popup.deck.tracking_hud": "СЛЕЖЕНИЕ И МИНИ-HUD",
   "popup.deck.audio_display": "ЗВУК И ВИД",
@@ -61,20 +57,18 @@
   "popup.nav_hud.desc": "Компас и карточка метки",
   "popup.nav_hud.tooltip": "Показывать плавающий компас мини-HUD к ближайшей метке и карточку-гид со скриншотами",
   "popup.radar.title": "Радар-карта",
-  "popup.radar.desc": "Справа снизу · Alt+` · Выкл = 0%",
+  "popup.radar.desc": "Alt+` · Выкл = 0%",
   "popup.radar.tooltip": "Показывать плавающий радар в стиле HoYoLAB (60 fps, север сверху, скрывает UID, настройка в Alt+F3). Выкл = 0% CPU и ОЗУ.",
   "popup.compact_ui.title": "Компакт. HoYoLAB",
   "popup.compact_ui.desc": "Скрыть шапки и фильтры",
   "popup.compact_ui.tooltip": "Скрывать лишние панели и автосворачивать боковой фильтр HoYoLAB (безопасно для многоуровневой карты)",
   "popup.modes.offline_error": "Ошибка: приложение не запущено.",
-
   "popup.action.open_map": "Карта",
   "popup.action.open_map_provider": "Карта {provider}",
   "popup.action.switch_game": "К игре",
   "popup.action.switch_offline": "Нет связи с приложением (127.0.0.1:8765).",
   "popup.action.switch_no_browser": "Окно карты HoYoLAB не найдено.",
   "popup.action.switch_no_game": "Запущенное окно Genshin Impact не найдено.",
-
   "popup.hotkeys.section": "КЛАВИШИ И МЫШЬ",
   "popup.hotkeys.mini_note": "Нажмите поле для записи или пресет",
   "popup.hotkeys.switch_title": "Переключение Игра ↔ Карта",
@@ -96,7 +90,6 @@
   "popup.hotkeys.offline_error": "Нельзя сохранить: приложение не запущено.",
   "popup.hotkeys.register_failed": "Не удалось назначить клавиши ({actions}). Выберите другую!",
   "popup.hotkeys.saved": "Новые клавиши сохранены и применены!",
-
   "popup.gamepad.section": "КЛАВИШИ ГЕЙМПАДА",
   "popup.gamepad.mode_kb": "Клавиатура / Мышь",
   "popup.gamepad.mode_gp": "Геймпад",
@@ -122,7 +115,6 @@
   "popup.gamepad.saved_slot": "Назначено [{action}]: {display}",
   "popup.gamepad.unbound_slot": "Снята привязка для [{action}].",
   "popup.gamepad.offline_error": "Для захвата кнопок геймпада приложение должно быть запущено.",
-
   "popup.diag.section": "ДИАГНОСТИКА И БАГ-РЕПОРТ",
   "popup.diag.title": "Создать приватный .zip для Discord",
   "popup.diag.drawer_title": "Диагностика и отчёт об ошибке",
@@ -166,14 +158,12 @@
   "popup.diag.footer_btn": "Баг-репорт",
   "popup.diag.offline_error": "Приложение выключено — нажмите ВКЛ или запустите GenshinHelper.",
   "popup.diag.error_status": "Ошибка упаковки — проверьте, запущено ли приложение.",
-
   "popup.quit.hint": "Завершить фоновый процесс и трей",
   "popup.quit.btn": "Выйти из приложения",
   "popup.quit.stopping": "Выход...",
   "popup.quit.done": "Приложение полностью закрыто.",
   "popup.quit.already_off": "Приложение уже выключено.",
   "popup.footer.map_tabs": "Вкладки карты: {count}",
-
   "popup.tools.need_map_tab": "Перед использованием откройте вкладку интерактивной карты HoYoLAB.",
   "popup.tsp.section": "УМНЫЙ МАРШРУТ СБОРА (TSP)",
   "popup.tsp.desc": "Оптимизация маршрута до 60 несобранных меток на карте HoYoLAB (с подсказками телепорта).",
@@ -181,10 +171,9 @@
   "popup.tsp.clear_btn": "Очистить",
   "popup.tsp.sent": "Расчёт маршрута TSP на вкладке карты HoYoLAB...",
   "popup.tsp.cleared": "Маршрут TSP удалён с карты.",
-
-  "popup.export.section": "МЕЖКАРТОЧНАЯ СИНХР. МЕТОК",
+  "popup.export.section": "Межкарточная синхр.",
   "popup.export.desc": "Перенос отметок между HoYoLAB ↔ AppSample ↔ Kongying (предпросмотр и откат в 1 клик).",
-  "popup.export.quick_json_label": "Быстрый экспорт JSON (из HoYoLAB):",
+  "popup.export.quick_json_label": "Быстрый JSON",
   "popup.export.format_aria": "Выберите формат экспорта карты",
   "popup.export.fmt_kongying": "Kongying Tavern (JSON)",
   "popup.export.fmt_appsample": "Appsample / Overlay (JSON)",
@@ -192,8 +181,7 @@
   "popup.export.fmt_canonical": "Полная резервная копия (JSON)",
   "popup.export.btn": "Экспорт JSON",
   "popup.export.started": "Экспорт отмеченных точек в [{format}] на вкладке карты...",
-
-  "popup.lan.section": "LAN-КОМПАНЬОН (ВТОРОЙ ЭКРАН)",
+  "popup.lan.section": "LAN-компаньон (второй экран)",
   "popup.lan.desc": "Живая карта на телефоне или планшете в той же сети Wi-Fi (включается вручную).",
   "popup.lan.status_on": "Работает",
   "popup.lan.status_off": "Остановлен",
@@ -208,14 +196,12 @@
   "popup.lan.copy_btn": "Копир.",
   "popup.lan.copied": "Адрес LAN-компаньона скопирован!",
   "popup.lan.clients": "Подключено устройств: {count}",
-
-  "popup.borderless.section": "ЗАПУСК GENSHIN БЕЗ РАМОК",
-  "popup.borderless.desc": "Запускает игру в окне без рамок (-popupwindow) для плавного отображения мини-HUD и уведомлений.",
+  "popup.borderless.section": "Запуск Genshin без рамок",
+  "popup.borderless.desc": "Открывает игру без рамок для плавного мини-HUD и уведомлений.",
   "popup.borderless.btn": "Запуск без рамок",
   "popup.borderless.launching": "Запуск...",
   "popup.borderless.launched": "Genshin Impact запущен в оконном режиме без рамок!",
   "popup.borderless.failed": "Не удалось запустить игру: {error}",
-
   "page.area.switched": "🗺️ Карта переключена на: [{name}]!",
   "page.area.fallback": "Область {id}",
   "page.layer.exit_surface": "🌤️ Возврат на поверхность!",
@@ -229,7 +215,6 @@
   "page.layer.floor_fallback": "Уровень {idx}",
   "page.layer.layered_label": "Слои",
   "page.marker.title": "Игрок ({lat}, {lng}){floor}",
-
   "page.manual.btn_set": "Указать точку",
   "page.manual.btn_set_title": "Нажмите и выберите точку на карте для задания позиции и уровня (или Shift + ПКМ)",
   "page.manual.btn_cancel": "Отмена",
@@ -243,7 +228,6 @@
   "page.manual.toast_set_locked": "🔒 Позиция задана, уровень закреплён ({layer})",
   "page.manual.toast_unlocked": "🔓 Уровень разблокирован — автоопределение включено",
   "page.manual.toast_failed": "❌ Не удалось задать позицию — проверьте запуск приложения",
-
   "page.unpin.toast": "✋ Автоследование на паузе — нажмите кнопку для центровки",
   "page.unpin.recenter_btn": "К игроку",
   "page.unpin.recenter_title": "Возобновить автоследование за игроком",
@@ -255,7 +239,6 @@
   "page.autosync.off": "⏸️ Авто-карта (M): ВЫКЛ",
   "page.engine.resumed": "⚡ Движок возобновлён!",
   "page.engine.standby": "💤 Движок на паузе (Режим ожидания — 0% CPU)",
-
   "page.diag.captured_ok": "📸 Диагностика сохранена: [{folder}]! Опишите ошибку в окне.",
   "page.diag.captured_warn": "📸 Диагностика сохранена: [{folder}]! {reason}",
   "page.diag.modal.title": "📸 Диагностика сохранена",
@@ -287,7 +270,6 @@
   "page.diag.tag.no_cave_img": "[Нет слоя пещеры]",
   "page.diag.tag.panning_no_arrow": "[Сдвиг карты / Нет стрелки]",
   "page.diag.tag.other": "[Другое]",
-
   "page.sync.switching_map": "🔄 Переключение на карту [{name}]...",
   "page.sync.map_opened": "✅ Открыта карта [{name}]! Переход к позиции...",
   "page.sync.map_not_found": "❌ Карта Leaflet не найдена! Дождитесь полной загрузки страницы.",
@@ -296,21 +278,18 @@
   "page.sync.no_mark_btn": "⚠️ На ближайшей метке не найдена кнопка отметки.",
   "page.sync.error_toast": "❌ Ошибка: {error}",
   "page.sync.default_pin_title": "Метка карты",
-
   "page.tsp.no_pins": "⚠️ На карте нет видимых несобранных меток для маршрута TSP.",
   "page.tsp.planning": "🧭 Оптимизация маршрута сбора (TSP)...",
   "page.tsp.planned": "🧭 Маршрут TSP готов: {count} меток ({teleports} телеп.)!",
   "page.tsp.cleared": "🧹 Маршрут TSP очищен с карты.",
   "page.tsp.error": "❌ Ошибка маршрута TSP: {error}",
-
   "page.export.fetching": "📦 Загрузка полного списка точек и отметок HoYoLAB ({format})...",
   "page.export.login_required": "⚠️ Войдите в аккаунт HoYoLAB на странице карты для экспорта отметок.",
   "page.export.done": "✅ Экспорт [{format}]: {matched} совп. • {unmatched} без пары • {missing} без данных",
   "page.export.error": "❌ Ошибка экспорта: {error}",
-
   "popup.nav_hud.position_label": "Позиция",
-  "popup.nav_hud.pos_under_minimap": "Под мини-картой",
-  "popup.nav_hud.pos_right_of_minimap": "Справа от мини-карты",
+  "popup.nav_hud.pos_under_minimap": "Под миникартой",
+  "popup.nav_hud.pos_right_of_minimap": "Справа",
   "popup.nav_hud.pos_top_center": "Сверху по центру",
   "popup.nav_hud.pos_bottom_center": "Снизу по центру",
   "popup.nav_hud.pos_custom": "Своя (перетащить)",
@@ -323,10 +302,9 @@
   "popup.nav_hud.capture_tooltip": "Если включено, мини-HUD виден на скриншотах, в OBS и демонстрации экрана, но скрывается при Alt+Tab к окну поверх игры. Для записи NVIDIA Alt+F9: Alt+Z → Настройки → Контроль конфиденциальности → Захват рабочего стола.",
   "popup.nav_hud.guide_zoom_label": "Карточка",
   "popup.nav_hud.guide_zoom_tooltip": "Режим клавиши карточки-гида (Alt+H): Цикл открывает компактную → большую → закрывает",
-  "popup.nav_hud.guide_zoom_cycle": "Цикл (Малая → Большая)",
+  "popup.nav_hud.guide_zoom_cycle": "Цикл (Мал.→Бол.)",
   "popup.nav_hud.guide_zoom_compact": "Только малая",
   "popup.nav_hud.guide_zoom_large": "Всегда большая",
-
   "popup.audio.title": "Звуковые сигналы",
   "popup.audio.desc": "Мягкие сигналы для наушников",
   "popup.audio.volume_aria": "Громкость звуковых сигналов (%)",
@@ -341,7 +319,6 @@
   "popup.audio.cue_nav_tooltip": "Звуки шагов маршрута, фиксации цели и переключения HUD / Радара",
   "popup.audio.cue_alerts": "Уведомл.",
   "popup.audio.cue_alerts_tooltip": "Звуки предупреждений, ошибок и снимка диагностики (Alt+F12)",
-
   "popup.hotkeys.nav_section": "НАВИГАЦИЯ В ИГРЕ (БЕЗ ALT+TAB)",
   "popup.hotkeys.nav_mark_title": "Отметить цель",
   "popup.hotkeys.nav_undo_title": "Отменить отметку",
@@ -372,7 +349,6 @@
   "popup.hotkeys.restoring": "Восстановление...",
   "popup.hotkeys.restore_ok": "Клавиша [{old_key}] возвращена для {app}.",
   "popup.hotkeys.restore_err": "Ошибка восстановления клавиши: {error}",
-
   "page.nav.pin_not_found": "Метка «{name}» не найдена на веб-карте — включите её категорию в фильтре.",
   "page.nav.marked": "Отмечено из игры: {name}",
   "page.nav.marked_direct": "Отмечено напрямую в HoYoLAB: {name} (фильтр не нужен)",
@@ -388,7 +364,6 @@
   "page.nav.unlock_title": "Снять фиксацию текущей цели навигации",
   "page.nav.unlocked": "Фиксация цели навигации снята.",
   "page.nav.lock_pill_cancel": "Сброс",
-
   "popup.donate.footer_btn": "Поддержка",
   "popup.donate.footer_title": "Поддержать автора (Ko-fi / MoMo QR — добровольно)",
   "popup.header.guide_btn": "Гид",
@@ -403,8 +378,7 @@
   "popup.donate.momo_sub": "Показать QR",
   "popup.donate.momo_hide": "Скрыть QR",
   "popup.donate.qr_hint": "Сканируйте через MoMo или банковское приложение Вьетнама",
-
-  "popup.route.section": "ВЕБ-МАРШРУТЫ",
+  "popup.route.section": "Веб-маршруты",
   "popup.route.idle": "Откройте маршрут на карте HoYoLAB или импортируйте .ghroute.json / ссылку.",
   "popup.route.active_fmt": "{title} • Э{sec}/{secs} ({done}/{total})",
   "popup.route.export_btn": "Экспорт",
@@ -429,7 +403,6 @@
   "popup.route.saved_empty": "-- Нет маршрутов --",
   "popup.route.reset_tooltip": "Сбросить прогресс активного маршрута до 0%",
   "popup.route.reset_ok": "Прогресс маршрута сброшен до 0%.",
-
   "page.route.captured": "🧭 Маршрут синхронизирован: {title} ({sections} эт.)",
   "page.route.captured_hint": "🧭 Синхр. маршрут: {title} ({sections} эт.) — нажмите M в игре",
   "page.route.reclick_hint": "🧭 Список маршрутов уже открыт — нажмите на маршрут или обновите страницу",
@@ -466,7 +439,6 @@
   "page.route.age_hour": "{n}ч",
   "page.route.age_day": "{n}д",
   "page.route.last_completed_title": "Последнее завершение: {time}",
-
   "popup.update.badge_title": "Проверить обновления приложения и карт",
   "popup.update.badge_new_title": "Доступна v{latest} — нажмите для обновления",
   "popup.update.badge_downloading_title": "Загрузка v{latest} в фоне ({pct}%)...",
@@ -517,14 +489,12 @@
   "popup.update.map_syncing_btn": "Обновление...",
   "popup.update.uninstall_ext_hint": "Удалили приложение?",
   "popup.update.uninstall_ext_btn": "Удалить расширение",
-
   "popup.provider.select_title": "Выбор интерактивной карты (HoYoLAB / Kongying / AppSample)",
   "popup.provider.hoyolab": "HoYoLAB",
   "popup.provider.kongying": "Kongying (OS)",
   "popup.provider.appsample": "AppSample",
   "popup.export.import_btn": "Межкарточная синхр.",
   "popup.export.import_tooltip": "Открыть перенос прогресса между HoYoLAB ↔ AppSample ↔ Kongying с предпросмотром и откатом",
-
   "importer.page_title": "Genshin Helper — Межкарточная синхронизация: HoYoLAB ↔ Appsample ↔ Kongying",
   "importer.title": "Межкарточная синхронизация прогресса",
   "importer.subtitle": "Переносите отмеченные точки между HoYoLAB, Appsample и Kongying Tavern в любом направлении — с предпросмотром и откатом в 1 клик.",
@@ -664,7 +634,6 @@
   "importer.err.invalid_json": "Некорректный файл JSON: {error}",
   "importer.err.target_not_ready": "Цель {target} не готова: {reason}",
   "importer.err.appsample_need_tab_catalog": "Откройте вкладку карты Appsample (и дождитесь загрузки), чтобы получить каталог координат цели.",
-
   "popup.route.hub_btn": "Центр маршр. ↗",
   "routes.page_title": "Genshin Helper — Центр и конструктор маршрутов",
   "routes.title": "Центр и конструктор маршрутов",
@@ -810,7 +779,6 @@
   "routes.err.invalid_json": "Неверный JSON-файл: {file}",
   "routes.err.invalid_url": "Ссылка должна вести на интерактивную карту HoYoLAB.",
   "routes.err.no_map_tab": "Не найдена открытая вкладка карты (HoYoLAB / Appsample / Kongying).",
-
   "popup.wish.title": "Paimon.moe — Импорт молитв",
   "popup.wish.subtitle": "Чтение локального кэша · Без PowerShell",
   "popup.wish.refresh_title": "Перепроверить кэш молитв",
@@ -853,7 +821,6 @@
   "popup.wish.err_rate_limited": "Превышен лимит запросов HoYoverse — подождите пару секунд и повторите.",
   "popup.wish.err_network": "Не удалось связаться с сервером проверки HoYoverse.",
   "popup.wish.err_permission": "Требуется разрешение для paimon.moe, чтобы заполнить импорт в 1 клик.",
-
   "paimon.bar.title": "Genshin Helper · Импорт в 1 клик",
   "paimon.bar.import_btn": "Импорт (1 клик)",
   "paimon.bar.importing_btn": "Импорт...",
@@ -872,5 +839,38 @@
   "page.focus.tooltip": "Отметьте ★ категории для ведения HUD; остальные метки отмечайте через Alt+V",
   "page.focus.star_add": "Отметить ★ для фокуса HUD (остальные через Alt+V)",
   "page.focus.star_remove": "Убрать фокус HUD с этой категории",
-  "page.focus.clear_title": "В фокусе категорий: {count} — нажмите для сброса"
+  "page.focus.clear_title": "В фокусе категорий: {count} — нажмите для сброса",
+  "popup.radar.reset_btn_title": "Сбросить позицию радара по умолчанию (справа снизу, скрывает UID)",
+  "popup.radar.reset_ok": "Позиция радара сброшена по умолчанию.",
+  "popup.power.quit_confirm": "Точно?",
+  "popup.power.native_host_download": "Скачать ↗",
+  "popup.uipi.help_btn": "Как исправить ↗",
+  "popup.uipi.dismiss_aria": "Скрыть предупреждение",
+  "popup.route.reset_confirm": "Точно?",
+  "popup.export.desc_short": "HoYoLAB ↔ AppSample ↔ Kongying (обзор и откат)",
+  "popup.hotkeys.press_key_short": "Клавиша...",
+  "popup.hotkeys.saved_slot": "Сохр. [{action}]: {display}",
+  "popup.hotkeys.autosaved_btn": "Автосохр.",
+  "popup.hotkeys.reset_defaults_btn": "Сброс",
+  "popup.hotkeys.reset_defaults_confirm": "Сбросить?",
+  "popup.hotkeys.reset_defaults_ok": "Клавиши по умолчанию восстановлены.",
+  "popup.hotkeys.reset_defaults_title": "Сбросить все горячие клавиши клавиатуры по умолчанию",
+  "popup.hotkeys.info_badge_prefix": "Авто",
+  "popup.hotkeys.tip.switch": "Быстрое переключение между игрой и вкладкой веб-карты",
+  "popup.hotkeys.tip.debug": "Собрать очищенный отчёт диагностики (.zip) без UID",
+  "popup.hotkeys.tip.nav_mark": "Отметить текущую цель на веб-карте прямо из игры",
+  "popup.hotkeys.tip.nav_undo": "Отменить последнюю поставленную отметку",
+  "popup.hotkeys.tip.nav_next": "Выбрать и зафиксировать следующую ближайшую метку",
+  "popup.hotkeys.tip.nav_unlock": "Снять фиксацию цели — мини-HUD вернётся к ближайшей метке",
+  "popup.hotkeys.tip.nav_guide": "Открыть, увеличить или закрыть карточку-гид цели",
+  "popup.hotkeys.tip.nav_guide_next": "Показать следующую подсказку или фото для цели",
+  "popup.hotkeys.tip.nav_detour": "Временно свернуть к ближайшей метке вне маршрута и вернуться",
+  "popup.hotkeys.tip.nav_floor": "Переключить подземный этаж в многоуровневой пещере",
+  "popup.hotkeys.tip.nav_toggle": "Показать или скрыть оверлей мини-HUD в игре",
+  "popup.hotkeys.tip.radar_toggle": "Включить/выключить живую радар-карту 60 fps справа снизу",
+  "popup.hotkeys.tip.route_prev": "Перейти к предыдущему этапу активного маршрута",
+  "popup.hotkeys.tip.route_next": "Перейти к следующему этапу активного маршрута",
+  "popup.hotkeys.tip.route_stop": "Остановить маршрут на HUD, радаре и веб-карте",
+  "popup.hotkeys.tip.nav_layout": "Режим перемещения и размера HUD/радара (зажмите Alt, Esc — готово)",
+  "popup.gamepad.clear_all_confirm": "Точно?"
 }

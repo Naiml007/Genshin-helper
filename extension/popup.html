@@ -56,12 +56,12 @@
           </svg>
           <span class="btn-label" data-i18n="popup.header.guide_btn">Hướng dẫn</span>
         </button>
-        <button id="btn-lang-toggle" type="button" class="lang-toggle" data-lang="vi" data-i18n-title="popup.lang.toggle_title" data-i18n-aria-label="popup.lang.toggle_title" title="Đổi ngôn ngữ giao diện (Tiếng Việt / English / 日本語 / Русский)">
-          <span class="lang-opt is-active" data-lang-opt="vi">VI</span>
-          <span class="lang-opt" data-lang-opt="en">EN</span>
-          <span class="lang-opt" data-lang-opt="ja">JA</span>
-          <span class="lang-opt" data-lang-opt="ru">RU</span>
-        </button>
+        <div id="btn-lang-toggle" class="lang-toggle" role="radiogroup" data-lang="vi" data-i18n-title="popup.lang.toggle_title" data-i18n-aria-label="popup.lang.toggle_title" title="Đổi ngôn ngữ giao diện (Tiếng Việt / English / 日本語 / Русский)">
+          <button type="button" role="radio" aria-checked="true" class="lang-opt is-active" data-lang-opt="vi">VI</button>
+          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="en">EN</button>
+          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="ja">JA</button>
+          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="ru">RU</button>
+        </div>
       </div>
     </header>
 
@@ -106,6 +106,7 @@
               </span>
               <span class="btn-label" data-i18n="popup.power.standby.label">Nghỉ 0%</span>
             </button>
+            <span class="power-seg-divider" aria-hidden="true"></span>
             <button id="btn-hard-quit" type="button" class="power-seg power-seg--quit" aria-pressed="false" data-i18n-title="popup.power.btn_quit_title" title="Tắt hoàn toàn Desktop App &amp; biểu tượng khay hệ thống">
               <span class="power-seg-gem" aria-hidden="true">
                 <svg class="pwr-gem-hollow" viewBox="0 0 10 10" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.3"><polygon points="5,1 9,5 5,9 1,5"/></svg>
@@ -145,8 +146,9 @@
         </div>
       </div>
 
-      <div id="native-host-banner" class="banner-warn" data-i18n="popup.power.native_host_banner" hidden>
-        Không thể tự mở app (thiếu Native Host). Hãy chạy Bộ cài Setup hoặc mở GenshinHelper trên máy.
+      <div id="native-host-banner" class="banner-warn banner-with-action" hidden>
+        <span data-i18n="popup.power.native_host_banner">Không thể tự mở app (thiếu Native Host). Hãy chạy Bộ cài Setup hoặc mở GenshinHelper trên máy.</span>
+        <button id="btn-native-host-download" type="button" class="preset-btn preset-btn--brass banner-inline-btn" data-i18n="popup.power.native_host_download">Tải Setup ↗</button>
       </div>
     </section>
 
@@ -190,16 +192,22 @@
       </button>
     </nav>
 
-    <!-- Automatic UIPI Admin Warning Banner -->
+    <!-- Automatic Admin Elevation Warning Banner -->
     <div id="uipi-warning-banner" class="banner-danger" role="alert" hidden>
-      <div class="uipi-banner-title">
-        <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M10.3 3.9 1.8 18.1A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.9L13.7 3.9a2 2 0 0 0-3.4 0Z"/>
-          <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
-        </svg>
-        <span data-i18n="popup.uipi.title">Cảnh báo quyền Admin (UIPI)</span>
+      <div class="uipi-banner-head">
+        <div class="uipi-banner-title">
+          <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.3 3.9 1.8 18.1A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.9L13.7 3.9a2 2 0 0 0-3.4 0Z"/>
+            <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+          </svg>
+          <span data-i18n="popup.uipi.title">Game đang chạy quyền Admin</span>
+        </div>
+        <div class="uipi-banner-actions">
+          <button id="btn-uipi-help" type="button" class="preset-btn banner-inline-btn" data-i18n="popup.uipi.help_btn">Cách sửa ↗</button>
+          <button id="btn-uipi-dismiss" type="button" class="uipi-dismiss-btn" data-i18n-aria-label="popup.uipi.dismiss_aria" aria-label="Ẩn cảnh báo này">×</button>
+        </div>
       </div>
-      <div class="uipi-banner-desc" data-i18n="popup.uipi.desc">Genshin đang chạy quyền Administrator — phím tắt toàn cục có thể bị Windows chặn. Hãy chạy Genshin Helper bằng quyền Admin hoặc tắt quyền Admin của game.</div>
+      <div class="uipi-banner-desc" data-i18n="popup.uipi.desc">Windows có thể chặn phím tắt khi game chạy quyền Admin. Hãy mở Genshin Helper bằng quyền Admin hoặc tắt quyền Admin của game.</div>
     </div>
 
     <!-- Main Content Viewport (Zero scroll on Tab 1 & Tab 2) -->
@@ -285,7 +293,7 @@
           <div id="hud-sub-group" class="t3-hud-tray">
             <div class="t3-hud-tray-row">
               <label class="t3-hud-lbl" for="select-hud-position" data-i18n="popup.nav_hud.position_label">Vị trí</label>
-              <select id="select-hud-position" class="select-input" style="flex: 0.95;" data-i18n-aria-label="popup.nav_hud.position_label" aria-label="Vị trí HUD">
+              <select id="select-hud-position" class="select-input" style="flex: 1.05;" data-i18n-aria-label="popup.nav_hud.position_label" aria-label="Vị trí HUD">
                 <option value="under_minimap" data-i18n="popup.nav_hud.pos_under_minimap">Dưới minimap</option>
                 <option value="right_of_minimap" data-i18n="popup.nav_hud.pos_right_of_minimap">Cạnh phải minimap</option>
                 <option value="top_center" data-i18n="popup.nav_hud.pos_top_center">Giữa phía trên</option>
@@ -301,7 +309,7 @@
                 <span class="btn-label" data-i18n="popup.nav_hud.edit_btn">Kéo</span>
               </button>
               <label class="t3-hud-lbl" for="select-hud-guide-zoom" style="margin-left: 2px;" data-i18n="popup.nav_hud.guide_zoom_label" data-i18n-title="popup.nav_hud.guide_zoom_tooltip" title="Cách phím tắt Thẻ hướng dẫn (mặc định Alt+H) hoạt động: Xoay vòng nhấn 1 lần mở nhỏ → lần 2 phóng to rõ → lần 3 đóng">Thẻ ảnh</label>
-              <select id="select-hud-guide-zoom" class="select-input" style="flex: 1.25;" data-i18n-aria-label="popup.nav_hud.guide_zoom_label" data-i18n-title="popup.nav_hud.guide_zoom_tooltip" aria-label="Thẻ ảnh" title="Cách phím tắt Thẻ hướng dẫn (mặc định Alt+H) hoạt động">
+              <select id="select-hud-guide-zoom" class="select-input" style="flex: 1.15;" data-i18n-aria-label="popup.nav_hud.guide_zoom_label" data-i18n-title="popup.nav_hud.guide_zoom_tooltip" aria-label="Thẻ ảnh" title="Cách phím tắt Thẻ hướng dẫn (mặc định Alt+H) hoạt động">
                 <option value="cycle" data-i18n="popup.nav_hud.guide_zoom_cycle">Xoay vòng (Nhỏ → To)</option>
                 <option value="compact" data-i18n="popup.nav_hud.guide_zoom_compact">Chỉ mở gọn</option>
                 <option value="large" data-i18n="popup.nav_hud.guide_zoom_large">Mở to luôn</option>
@@ -328,8 +336,8 @@
           </div>
 
           <div class="t3-pair-row">
-            <label class="t3-pair-cell" for="toggle-radar-enabled" data-i18n-title="popup.radar.tooltip" title="Bản đồ nổi Live 60 fps góc dưới-phải (hướng Bắc như HoYoLAB, tự che UID, kéo/resize trong Alt+F3). Tắt = 0% CPU/RAM.">
-              <div class="t3-cell-left">
+            <div class="t3-pair-cell t3-pair-cell--radar" data-i18n-title="popup.radar.tooltip" title="Bản đồ nổi Live 60 fps góc dưới-phải (hướng Bắc như HoYoLAB, tự che UID, kéo/resize trong Alt+F3). Tắt = 0% CPU/RAM.">
+              <label class="t3-cell-left t3-cell-left--click" for="toggle-radar-enabled">
                 <span class="t3-cell-ico" aria-hidden="true">
                   <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                     <path d="M12 3.2L21 8.0L12 12.8L3 8.0Z"/>
@@ -339,18 +347,25 @@
                 </span>
                 <div class="t3-cell-txt">
                   <span class="t3-cell-title" data-i18n="popup.radar.title">Bản đồ nổi Live (Radar)</span>
-                  <span class="t3-cell-desc" data-i18n="popup.radar.desc">Góc dưới-phải · Alt+` · Tắt = 0%</span>
+                  <span class="t3-cell-desc" data-i18n="popup.radar.desc">Alt+` · Tắt = 0%</span>
                 </div>
-              </div>
-              <span class="switch">
-                <input id="toggle-radar-enabled" type="checkbox">
-                <span class="switch-track">
-                  <svg class="sw-star" viewBox="0 0 12 12" width="8" height="8" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
-                  <svg class="sw-diam" viewBox="0 0 12 12" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
-                  <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+              </label>
+              <div class="t3-cell-controls">
+                <button id="btn-radar-reset" type="button" class="radar-reset-ico-btn" data-i18n-title="popup.radar.reset_btn_title" data-i18n-aria-label="popup.radar.reset_btn_title" title="Đưa vị trí Radar về mặc định (góc dưới-phải, che UID)" hidden>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
+                  </svg>
+                </button>
+                <span class="switch">
+                  <input id="toggle-radar-enabled" type="checkbox">
+                  <span class="switch-track">
+                    <svg class="sw-star" viewBox="0 0 12 12" width="8" height="8" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                    <svg class="sw-diam" viewBox="0 0 12 12" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                    <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                  </span>
                 </span>
-              </span>
-            </label>
+              </div>
+            </div>
 
             <label class="t3-pair-cell" for="toggle-compact-ui" data-i18n-title="popup.compact_ui.tooltip" title="Ẩn thanh tiêu đề/quảng cáo thừa trên HoYoLAB Map và tự thu gọn thanh lọc (giữ an toàn Thám Hiểm Phân Tầng)">
               <div class="t3-cell-left">
@@ -456,43 +471,55 @@
         </section>
       </main>
 
-      <!-- TAB 2: TOOLS (2-Column Teyvat Grid, 0-Scroll) -->
+      <!-- TAB 2: TOOLS (Unified 2-Sheet Teyvat Craft v4 Launcher, 0-Scroll) -->
       <section id="tab-panel-tools" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-tools" hidden>
-        <div class="tools-grid">
-          <!-- 1. Web Route Companion & M-Map Overlay -->
-          <section class="card route-card">
-            <div class="tool-head">
-              <svg class="ui-ico ui-ico--brass" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M6.4 8.0C7.4 4.6 9.6 2.8 12 2.8C14.4 2.8 16.6 4.6 17.6 8.0L15.7 8.9C15 6.6 13.7 5.3 12 5.3C10.3 5.3 9 6.6 8.3 8.9Z"/>
-                <path d="M12 6.6L14.2 10.4L12 13.2L9.8 10.4Z"/>
-                <path d="M8.7 13.0L12 15.0L15.3 13.0L13.1 21.2H10.9Z"/>
-              </svg>
-              <h2 class="tool-title" data-i18n="popup.route.section">TUYẾN ĐƯỜNG WEB MAP</h2>
-              <button id="btn-open-route-hub" type="button" class="preset-btn preset-btn--brass route-hub-open-btn" data-i18n="popup.route.hub_btn">Trung tâm ↗</button>
+        <!-- Sheet 1: Routes & Cross-Map Sync -->
+        <section class="t3-sheet tools-sheet">
+          <!-- Row 1: Web Map Routes -->
+          <div class="t3-full-row tools-row">
+            <div class="t3-full-left">
+              <span class="t3-cell-ico" aria-hidden="true">
+                <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M6.4 8.0C7.4 4.6 9.6 2.8 12 2.8C14.4 2.8 16.6 4.6 17.6 8.0L15.7 8.9C15 6.6 13.7 5.3 12 5.3C10.3 5.3 9 6.6 8.3 8.9Z"/>
+                  <path d="M12 6.6L14.2 10.4L12 13.2L9.8 10.4Z"/>
+                  <path d="M8.7 13.0L12 15.0L15.3 13.0L13.1 21.2H10.9Z"/>
+                </svg>
+              </span>
+              <div class="t3-cell-txt">
+                <h2 class="t3-cell-title" data-i18n="popup.route.section">Tuyến đường Web Map</h2>
+                <p id="route-status-text" class="t3-cell-desc route-status-text" data-i18n="popup.route.idle">Mở tuyến trên HoYoLAB Map hoặc nạp file .ghroute.json / link.</p>
+              </div>
             </div>
-            <p id="route-status-text" class="tool-desc route-status-text" data-i18n="popup.route.idle">Mở tuyến trên HoYoLAB Map hoặc nạp file .ghroute.json / link.</p>
-            <div class="route-overlay-row">
-              <label for="select-mmap-overlay-mode" class="route-overlay-lbl" data-i18n="popup.route.mmap_mode_label">Overlay Map (M)</label>
-              <select id="select-mmap-overlay-mode" class="select-input select-input--compact">
-                <option value="full" data-i18n="popup.route.mmap_full">Thẻ 2 tầng + Mũi tên La bàn</option>
-                <option value="minimal" data-i18n="popup.route.mmap_minimal">Gọn (Cận cảnh + Mũi tên La bàn)</option>
-                <option value="off" data-i18n="popup.route.mmap_off">Tắt</option>
-              </select>
+            <div class="t3-full-right">
+              <button id="btn-open-route-hub" type="button" class="pill-btn pill-btn--primary pill-btn--sm pill-btn--plain route-hub-open-btn">
+                <span class="btn-label" data-i18n="popup.route.hub_btn">Trung tâm tuyến ↗</span>
+              </button>
             </div>
+          </div>
+
+          <div class="t3-hud-tray tools-tray">
             <div class="route-quick-row">
               <select id="select-saved-route" class="select-input select-input--compact route-saved-select" data-i18n-aria-label="popup.route.saved_aria" aria-label="Tuyến đã lưu">
                 <option value="" data-i18n="popup.route.saved_placeholder">-- Tuyến đã lưu --</option>
               </select>
-              <button id="btn-route-reset" type="button" class="preset-btn route-reset-btn" disabled data-i18n-title="popup.route.reset_tooltip" title="Đặt lại tiến độ tuyến hiện tại về 0%">↺</button>
-            </div>
-            <div class="tool-btn-row route-btn-row">
-              <button id="btn-route-export" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain pill-btn--flex">
-                <span class="btn-label" data-i18n="popup.route.export_btn">Xuất file</span>
+              <button id="btn-route-reset" type="button" class="preset-btn route-reset-btn" disabled data-i18n-title="popup.route.reset_tooltip" data-i18n-aria-label="popup.route.reset_tooltip" title="Đặt lại tiến độ tuyến hiện tại về 0%">↺</button>
+              <button id="btn-route-clear" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain" disabled>
+                <span class="btn-label" data-i18n="popup.route.clear_btn">Dừng</span>
               </button>
-              <button id="btn-route-import" type="button" class="pill-btn pill-btn--primary pill-btn--sm pill-btn--plain pill-btn--flex">
+            </div>
+            <div class="route-overlay-row">
+              <label for="select-mmap-overlay-mode" class="route-overlay-lbl" data-i18n="popup.route.mmap_mode_label">Overlay Map (M)</label>
+              <select id="select-mmap-overlay-mode" class="select-input select-input--compact tools-wide-select">
+                <option value="full" data-i18n="popup.route.mmap_full">Thẻ 2 tầng + Mũi tên La bàn</option>
+                <option value="minimal" data-i18n="popup.route.mmap_minimal">Gọn (Cận cảnh + Mũi tên La bàn)</option>
+                <option value="off" data-i18n="popup.route.mmap_off">Tắt</option>
+              </select>
+              <button id="btn-route-import" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain">
                 <span class="btn-label" data-i18n="popup.route.import_btn">Nạp tuyến</span>
               </button>
-              <button id="btn-route-clear" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain" data-i18n="popup.route.clear_btn">Dừng</button>
+              <button id="btn-route-export" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain" disabled>
+                <span class="btn-label" data-i18n="popup.route.export_btn">Xuất file</span>
+              </button>
             </div>
             <div id="route-import-tray" class="route-import-tray" hidden>
               <input id="input-route-file" type="file" accept=".json,.ghroute.json,application/json" hidden>
@@ -502,28 +529,37 @@
                 <button id="btn-route-open-url" type="button" class="preset-btn preset-btn--brass" data-i18n="popup.route.open_url_btn">Mở</button>
               </div>
             </div>
-          </section>
+          </div>
 
-          <!-- 2. Multi-Way Cross-Map Pin Sync & Quick JSON Exporter -->
-          <section class="card crossmap-card">
-            <div class="tool-head">
-              <svg class="ui-ico ui-ico--brass" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M7.5 4.2L3 8.5L7.5 12.8V9.8H16.2V7.2H7.5ZM16.5 11.2V14.2H7.8V16.8H16.5V19.8L21 15.5Z"/>
-              </svg>
-              <h2 class="tool-title" data-i18n="popup.export.section">ĐỒNG BỘ LIÊN BẢN ĐỒ</h2>
-            </div>
-            <p class="tool-desc" data-i18n="popup.export.desc">Chuyển tiến độ đa chiều HoYoLAB ↔ AppSample ↔ Kongying (Xem trước &amp; Undo 1-Click).</p>
-            <button id="btn-open-importer" type="button" class="pill-btn pill-btn--primary pill-btn--sm btn-full" data-i18n-title="popup.export.import_tooltip" title="Mở công cụ đồng bộ tiến độ đa chiều HoYoLAB ↔ AppSample ↔ Kongying kèm Xem trước &amp; Hoàn tác 1-Click">
-              <span class="pill-disc" aria-hidden="true">
-                <svg class="ui-ico" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <!-- Row 2: Multi-Way Cross-Map Pin Sync -->
+          <div class="t3-full-row tools-row">
+            <div class="t3-full-left">
+              <span class="t3-cell-ico" aria-hidden="true">
+                <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                   <path d="M7.5 4.2L3 8.5L7.5 12.8V9.8H16.2V7.2H7.5ZM16.5 11.2V14.2H7.8V16.8H16.5V19.8L21 15.5Z"/>
                 </svg>
               </span>
-              <span class="btn-label" data-i18n="popup.export.import_btn">Mở Đồng bộ đa chiều</span>
-            </button>
-            <div class="export-sub-label" data-i18n="popup.export.quick_json_label">Xuất nhanh file JSON (từ HoYoLAB):</div>
+              <div class="t3-cell-txt">
+                <h2 class="t3-cell-title" data-i18n="popup.export.section">Đồng bộ liên bản đồ</h2>
+                <p class="t3-cell-desc" data-i18n="popup.export.desc_short">HoYoLAB ↔ AppSample ↔ Kongying (Xem trước &amp; Undo)</p>
+              </div>
+            </div>
+            <div class="t3-full-right">
+              <button id="btn-open-importer" type="button" class="pill-btn pill-btn--primary pill-btn--sm" data-i18n-title="popup.export.import_tooltip" title="Mở công cụ đồng bộ tiến độ đa chiều HoYoLAB ↔ AppSample ↔ Kongying kèm Xem trước &amp; Hoàn tác 1-Click">
+                <span class="pill-disc" aria-hidden="true">
+                  <svg class="ui-ico" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M7.5 4.2L3 8.5L7.5 12.8V9.8H16.2V7.2H7.5ZM16.5 11.2V14.2H7.8V16.8H16.5V19.8L21 15.5Z"/>
+                  </svg>
+                </span>
+                <span class="btn-label" data-i18n="popup.export.import_btn">Mở Đồng bộ đa chiều</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="t3-hud-tray tools-tray tools-tray--last">
             <div class="export-row">
-              <select id="select-export-format" class="select-input" data-i18n-aria-label="popup.export.format_aria" aria-label="Chọn định dạng bản đồ đích">
+              <label for="select-export-format" class="route-overlay-lbl" data-i18n="popup.export.quick_json_label">Xuất nhanh JSON</label>
+              <select id="select-export-format" class="select-input select-input--compact tools-wide-select" data-i18n-aria-label="popup.export.format_aria" aria-label="Chọn định dạng bản đồ đích">
                 <option value="kongying" data-i18n="popup.export.fmt_kongying">Kongying Tavern (JSON)</option>
                 <option value="appsample" data-i18n="popup.export.fmt_appsample">Appsample / Overlay (JSON)</option>
                 <option value="genshinmap" data-i18n="popup.export.fmt_genshinmap">genshinmap.github.io (GM_007~)</option>
@@ -533,24 +569,31 @@
                 <span class="btn-label" data-i18n="popup.export.btn">Xuất JSON</span>
               </button>
             </div>
-          </section>
+          </div>
+        </section>
 
-          <!-- 3. LAN Companion QR (Full-Width Card) -->
-          <section class="card tools-span-full lan-card">
-            <div class="card-head-row">
-              <div class="tool-head">
-                <svg class="ui-ico ui-ico--brass" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <!-- Sheet 2: LAN Companion & Borderless Launch -->
+        <section class="t3-sheet tools-sheet">
+          <!-- Row 1: LAN Companion QR -->
+          <div class="t3-full-row tools-row">
+            <div class="t3-full-left">
+              <span class="t3-cell-ico" aria-hidden="true">
+                <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                   <path d="M12 3.6L15.4 10.0L12 16.2L8.6 10.0Z"/>
                   <path d="M9.2 18.0H14.8L16.2 20.4H7.8Z"/>
                   <path d="M6.4 6.1L7.6 7.4A5.2 5.2 0 0 0 7.6 13.4L6.4 14.7A7 7 0 0 1 6.4 6.1Z"/>
                   <path d="M17.6 6.1A7 7 0 0 1 17.6 14.7L16.4 13.4A5.2 5.2 0 0 0 16.4 7.4Z"/>
                 </svg>
-                <h2 class="tool-title" data-i18n="popup.lan.section">LAN COMPANION (MÀN HÌNH PHỤ)</h2>
+              </span>
+              <div class="t3-cell-txt">
+                <div class="tools-title-line">
+                  <h2 class="t3-cell-title" data-i18n="popup.lan.section">LAN Companion (màn hình phụ)</h2>
+                  <span id="lan-status-badge" class="lan-badge is-off" data-i18n="popup.lan.status_off">Đang tắt</span>
+                </div>
+                <p class="t3-cell-desc" data-i18n="popup.lan.desc">Xem bản đồ trực tiếp trên điện thoại / máy tính bảng chung Wi-Fi (chỉ bật khi cần).</p>
               </div>
-              <span id="lan-status-badge" class="lan-badge is-off" data-i18n="popup.lan.status_off">Đang tắt</span>
             </div>
-            <div class="lan-head-row">
-              <p class="tool-desc" data-i18n="popup.lan.desc">Xem bản đồ trực tiếp trên điện thoại / máy tính bảng chung Wi-Fi (chỉ bật khi cần).</p>
+            <div class="t3-full-right">
               <button id="btn-toggle-lan" type="button" class="pill-btn btn-primary pill-btn--sm">
                 <span class="pill-disc" aria-hidden="true">
                   <svg class="ui-ico lan-ico lan-ico--start" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -567,32 +610,36 @@
                 <span class="btn-label" data-i18n="popup.lan.start_btn">Bật LAN</span>
               </button>
             </div>
-            <div id="lan-details" class="lan-details" hidden>
-              <div id="lan-qr-box" class="lan-qr-box"></div>
-              <div class="lan-meta">
-                <div class="lan-pin-row">
-                  <span class="lan-meta-label" data-i18n="popup.lan.pin_label">Mã PIN 6 số</span>
-                  <code id="lan-pin-code" class="lan-pin-code">------</code>
-                </div>
-                <div class="lan-url-row">
-                  <code id="lan-url-text" class="lan-url-text"></code>
-                  <button id="btn-copy-lan-url" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain" data-i18n="popup.lan.copy_btn">Chép</button>
-                </div>
-                <div id="lan-clients-text" class="lan-clients-text"></div>
+          </div>
+          <div id="lan-details" class="lan-details tools-lan-details" hidden>
+            <div id="lan-qr-box" class="lan-qr-box"></div>
+            <div class="lan-meta">
+              <div class="lan-pin-row">
+                <span class="lan-meta-label" data-i18n="popup.lan.pin_label">Mã PIN 6 số</span>
+                <code id="lan-pin-code" class="lan-pin-code">------</code>
+              </div>
+              <div class="lan-url-row">
+                <code id="lan-url-text" class="lan-url-text"></code>
+                <button id="btn-copy-lan-url" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain" data-i18n="popup.lan.copy_btn">Chép</button>
+              </div>
+              <div id="lan-clients-text" class="lan-clients-text"></div>
+            </div>
+          </div>
+
+          <!-- Row 2: Launch Genshin Borderless -->
+          <div class="t3-full-row tools-row">
+            <div class="t3-full-left">
+              <span class="t3-cell-ico" aria-hidden="true">
+                <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path fill-rule="evenodd" d="M3 4.5H21V17.5H13.8V19.2H16.2V21H7.8V19.2H10.2V17.5H3ZM5 8.5V15.5H19V8.5Z"/>
+                </svg>
+              </span>
+              <div class="t3-cell-txt">
+                <h2 class="t3-cell-title" data-i18n="popup.borderless.section">Mở Genshin không viền (Borderless)</h2>
+                <p class="t3-cell-desc" data-i18n="popup.borderless.desc">Tự mở chế độ không viền để Mini-HUD &amp; Toast hiển thị mượt.</p>
               </div>
             </div>
-          </section>
-
-          <!-- 4. Launch Genshin Borderless (Full-Width Compact Row) -->
-          <section class="card tools-span-full">
-            <div class="tool-head">
-              <svg class="ui-ico ui-ico--brass" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path fill-rule="evenodd" d="M3 4.5H21V17.5H13.8V19.2H16.2V21H7.8V19.2H10.2V17.5H3ZM5 8.5V15.5H19V8.5Z"/>
-              </svg>
-              <h2 class="tool-title" data-i18n="popup.borderless.section">KHỞI ĐỘNG GENSHIN BORDERLESS</h2>
-            </div>
-            <div class="borderless-row">
-              <p class="tool-desc" data-i18n="popup.borderless.desc">Mở game Borderless Windowed (-popupwindow) để Mini-HUD &amp; Toast hiển thị mượt.</p>
+            <div class="t3-full-right">
               <button id="btn-launch-borderless" type="button" class="pill-btn pill-btn--secondary pill-btn--sm">
                 <span class="pill-disc" aria-hidden="true">
                   <svg class="ui-ico" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -602,8 +649,8 @@
                 <span class="btn-label" data-i18n="popup.borderless.btn">Mở Borderless</span>
               </button>
             </div>
-          </section>
-        </div>
+          </div>
+        </section>
       </section>
 
       <!-- TAB 3: PAIMON.MOE 1-TAP WISH IMPORT (0-Scroll Teyvat Craft v4 2-Sheet) -->
@@ -795,14 +842,17 @@
         <section class="t3-sheet hk-primary-sheet">
           <div class="hk-primary-pair">
             <!-- Quick Switch -->
-            <div class="recorder-group hk-primary-cell" data-group="switch">
+            <div class="recorder-group hk-primary-cell" data-group="switch" data-i18n-title="popup.hotkeys.tip.switch">
               <div class="hk-slot-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.switch_title">Chuyển nhanh Game ↔ Map</span>
+                <span id="hk-lbl-switch" class="recorder-title" data-i18n="popup.hotkeys.switch_title">Chuyển nhanh Game ↔ Map</span>
                 <span class="recorder-default sr-only" data-i18n="popup.hotkeys.switch_default">Mặc định: Alt + Q</span>
-                <div id="rec-box-switch" class="recorder-box is-emerald" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                  <span id="rec-display-switch" class="recorder-value">Alt + Q</span>
-                  <span id="rec-badge-switch" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-                </div>
+                <span class="hk-slot-right">
+                  <button type="button" class="hk-info-dot" data-hk-info="switch" aria-label="" hidden>i</button>
+                  <div id="rec-box-switch" class="recorder-box is-emerald" tabindex="0" role="button" aria-labelledby="hk-lbl-switch" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                    <span id="rec-display-switch" class="recorder-value">Alt + Q</span>
+                    <span id="rec-badge-switch" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                  </div>
+                </span>
               </div>
               <div class="preset-row">
                 <button type="button" class="preset-btn" data-target="switch" data-key="alt+q" data-label="Alt + Q">Alt + Q</button>
@@ -813,14 +863,17 @@
             </div>
 
             <!-- Diagnostic -->
-            <div class="recorder-group hk-primary-cell" data-group="debug">
+            <div class="recorder-group hk-primary-cell" data-group="debug" data-i18n-title="popup.hotkeys.tip.debug">
               <div class="hk-slot-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.debug_title">Chụp Chẩn Đoán</span>
+                <span id="hk-lbl-debug" class="recorder-title" data-i18n="popup.hotkeys.debug_title">Chụp Chẩn Đoán</span>
                 <span class="recorder-default sr-only" data-i18n="popup.hotkeys.debug_default">Mặc định: Alt + F12</span>
-                <div id="rec-box-debug" class="recorder-box is-brass" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                  <span id="rec-display-debug" class="recorder-value">Alt + F12</span>
-                  <span id="rec-badge-debug" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-                </div>
+                <span class="hk-slot-right">
+                  <button type="button" class="hk-info-dot" data-hk-info="debug" aria-label="" hidden>i</button>
+                  <div id="rec-box-debug" class="recorder-box is-brass" tabindex="0" role="button" aria-labelledby="hk-lbl-debug" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                    <span id="rec-display-debug" class="recorder-value">Alt + F12</span>
+                    <span id="rec-badge-debug" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                  </div>
+                </span>
               </div>
               <div class="preset-row">
                 <button type="button" class="preset-btn" data-target="debug" data-key="alt+f12" data-label="Alt + F12">Alt + F12</button>
@@ -832,147 +885,195 @@
           </div>
         </section>
 
-        <!-- Subheading & Sheet 2: In-game Navigation Hotkeys (2-column matrix; an odd last cell spans both columns) -->
+        <!-- Subheading & Sheet 2: In-game Navigation Hotkeys (7 symmetrical pairs matching Gamepad) -->
         <div class="recorder-subhead" data-i18n="popup.hotkeys.nav_section">ĐIỀU HƯỚNG TRONG GAME (KHÔNG CẦN ALT+TAB)</div>
         <section class="t3-sheet nav-rec-grid">
-          <div class="recorder-group recorder-group--compact" data-group="nav_mark">
+          <div class="recorder-group recorder-group--compact" data-group="nav_mark" data-i18n-title="popup.hotkeys.tip.nav_mark">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_mark_title">Ghim mục tiêu</span>
-              <div id="rec-box-nav_mark" class="recorder-box is-emerald" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_mark" class="recorder-value">Alt + F</span>
-                <span id="rec-badge-nav_mark" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_mark" class="recorder-title" data-i18n="popup.hotkeys.nav_mark_title">Ghim mục tiêu</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_mark" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_mark" class="recorder-box is-emerald" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_mark" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_mark" class="recorder-value">Alt + F</span>
+                  <span id="rec-badge-nav_mark" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_undo">
+          <div class="recorder-group recorder-group--compact" data-group="nav_undo" data-i18n-title="popup.hotkeys.tip.nav_undo">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_undo_title">Hoàn tác ghim</span>
-              <div id="rec-box-nav_undo" class="recorder-box is-brass" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_undo" class="recorder-value">Alt + T</span>
-                <span id="rec-badge-nav_undo" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_undo" class="recorder-title" data-i18n="popup.hotkeys.nav_undo_title">Hoàn tác ghim</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_undo" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_undo" class="recorder-box is-brass" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_undo" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_undo" class="recorder-value">Alt + T</span>
+                  <span id="rec-badge-nav_undo" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_guide">
+          <div class="recorder-group recorder-group--compact" data-group="nav_next" data-i18n-title="popup.hotkeys.tip.nav_next">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_guide_title">Thẻ hướng dẫn</span>
-              <div id="rec-box-nav_guide" class="recorder-box is-sky" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_guide" class="recorder-value">Alt + H</span>
-                <span id="rec-badge-nav_guide" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_next" class="recorder-title" data-i18n="popup.hotkeys.nav_next_title">Khóa mục tiêu</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_next" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_next" class="recorder-box is-sky" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_next" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_next" class="recorder-value">Alt + E</span>
+                  <span id="rec-badge-nav_next" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_guide_next">
+          <div class="recorder-group recorder-group--compact" data-group="nav_unlock" data-i18n-title="popup.hotkeys.tip.nav_unlock">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_guide_next_title">Gợi ý hướng dẫn khác</span>
-              <div id="rec-box-nav_guide_next" class="recorder-box is-sky" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_guide_next" class="recorder-value">Alt + N</span>
-                <span id="rec-badge-nav_guide_next" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_unlock" class="recorder-title" data-i18n="popup.hotkeys.nav_unlock_title">Hủy khóa ghim</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_unlock" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_unlock" class="recorder-box is-brass" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_unlock" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_unlock" class="recorder-value">Alt + F2</span>
+                  <span id="rec-badge-nav_unlock" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_next">
+          <div class="recorder-group recorder-group--compact" data-group="nav_guide" data-i18n-title="popup.hotkeys.tip.nav_guide">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_next_title">Khóa mục tiêu</span>
-              <div id="rec-box-nav_next" class="recorder-box is-sky" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_next" class="recorder-value">Alt + E</span>
-                <span id="rec-badge-nav_next" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_guide" class="recorder-title" data-i18n="popup.hotkeys.nav_guide_title">Thẻ hướng dẫn</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_guide" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_guide" class="recorder-box is-sky" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_guide" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_guide" class="recorder-value">Alt + H</span>
+                  <span id="rec-badge-nav_guide" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_layout">
+          <div class="recorder-group recorder-group--compact" data-group="nav_guide_next" data-i18n-title="popup.hotkeys.tip.nav_guide_next">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_layout_title">Kéo vị trí HUD</span>
-              <div id="rec-box-nav_layout" class="recorder-box is-brass" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_layout" class="recorder-value">Alt + F3</span>
-                <span id="rec-badge-nav_layout" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_guide_next" class="recorder-title" data-i18n="popup.hotkeys.nav_guide_next_title">Gợi ý hướng dẫn khác</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_guide_next" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_guide_next" class="recorder-box is-sky" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_guide_next" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_guide_next" class="recorder-value">Alt + N</span>
+                  <span id="rec-badge-nav_guide_next" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_toggle">
+          <div class="recorder-group recorder-group--compact" data-group="nav_detour" data-i18n-title="popup.hotkeys.tip.nav_detour">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_toggle_title">Ẩn/Hiện HUD</span>
-              <div id="rec-box-nav_toggle" class="recorder-box is-sky" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_toggle" class="recorder-value">Alt + X</span>
-                <span id="rec-badge-nav_toggle" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_detour" class="recorder-title" data-i18n="popup.hotkeys.nav_detour_title">Rẽ bắt ghim gần</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_detour" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_detour" class="recorder-box is-sky" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_detour" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_detour" class="recorder-value">Alt + V</span>
+                  <span id="rec-badge-nav_detour" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="radar_toggle">
+          <div class="recorder-group recorder-group--compact" data-group="nav_floor" data-i18n-title="popup.hotkeys.tip.nav_floor">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.radar_toggle_title">Bật/Tắt Radar Map</span>
-              <div id="rec-box-radar_toggle" class="recorder-box is-brass" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-radar_toggle" class="recorder-value">Alt + `</span>
-                <span id="rec-badge-radar_toggle" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_floor" class="recorder-title" data-i18n="popup.hotkeys.nav_floor_title">Đổi tầng hang</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_floor" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_floor" class="recorder-box is-brass" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_floor" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_floor" class="recorder-value">Alt + B</span>
+                  <span id="rec-badge-nav_floor" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="route_prev">
+          <div class="recorder-group recorder-group--compact" data-group="nav_toggle" data-i18n-title="popup.hotkeys.tip.nav_toggle">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.route_prev_title">Đoạn Route trước</span>
-              <div id="rec-box-route_prev" class="recorder-box is-sky" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-route_prev" class="recorder-value">Alt + F5</span>
-                <span id="rec-badge-route_prev" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_toggle" class="recorder-title" data-i18n="popup.hotkeys.nav_toggle_title">Ẩn/Hiện HUD</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_toggle" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_toggle" class="recorder-box is-sky" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_toggle" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_toggle" class="recorder-value">Alt + X</span>
+                  <span id="rec-badge-nav_toggle" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="route_next">
+          <div class="recorder-group recorder-group--compact" data-group="radar_toggle" data-i18n-title="popup.hotkeys.tip.radar_toggle">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.route_next_title">Đoạn Route sau</span>
-              <div id="rec-box-route_next" class="recorder-box is-sky" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-route_next" class="recorder-value">Alt + F6</span>
-                <span id="rec-badge-route_next" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-radar_toggle" class="recorder-title" data-i18n="popup.hotkeys.radar_toggle_title">Bật/Tắt Radar Map</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="radar_toggle" aria-label="" hidden>i</button>
+                <div id="rec-box-radar_toggle" class="recorder-box is-brass" tabindex="0" role="button" aria-labelledby="hk-lbl-radar_toggle" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-radar_toggle" class="recorder-value">Alt + `</span>
+                  <span id="rec-badge-radar_toggle" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="route_stop">
+          <div class="recorder-group recorder-group--compact" data-group="route_prev" data-i18n-title="popup.hotkeys.tip.route_prev">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.route_stop_title">Tắt tuyến Route</span>
-              <div id="rec-box-route_stop" class="recorder-box is-brass" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-route_stop" class="recorder-value">Alt + F7</span>
-                <span id="rec-badge-route_stop" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-route_prev" class="recorder-title" data-i18n="popup.hotkeys.route_prev_title">Đoạn Route trước</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="route_prev" aria-label="" hidden>i</button>
+                <div id="rec-box-route_prev" class="recorder-box is-sky" tabindex="0" role="button" aria-labelledby="hk-lbl-route_prev" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-route_prev" class="recorder-value">Alt + F5</span>
+                  <span id="rec-badge-route_prev" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_unlock">
+          <div class="recorder-group recorder-group--compact" data-group="route_next" data-i18n-title="popup.hotkeys.tip.route_next">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_unlock_title">Hủy khóa ghim</span>
-              <div id="rec-box-nav_unlock" class="recorder-box is-brass" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_unlock" class="recorder-value">Alt + F2</span>
-                <span id="rec-badge-nav_unlock" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-route_next" class="recorder-title" data-i18n="popup.hotkeys.route_next_title">Đoạn Route sau</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="route_next" aria-label="" hidden>i</button>
+                <div id="rec-box-route_next" class="recorder-box is-sky" tabindex="0" role="button" aria-labelledby="hk-lbl-route_next" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-route_next" class="recorder-value">Alt + F6</span>
+                  <span id="rec-badge-route_next" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_detour">
+          <div class="recorder-group recorder-group--compact" data-group="route_stop" data-i18n-title="popup.hotkeys.tip.route_stop">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_detour_title">Rẽ bắt ghim gần</span>
-              <div id="rec-box-nav_detour" class="recorder-box is-sky" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_detour" class="recorder-value">Alt + V</span>
-                <span id="rec-badge-nav_detour" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-route_stop" class="recorder-title" data-i18n="popup.hotkeys.route_stop_title">Tắt tuyến Route</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="route_stop" aria-label="" hidden>i</button>
+                <div id="rec-box-route_stop" class="recorder-box is-brass" tabindex="0" role="button" aria-labelledby="hk-lbl-route_stop" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-route_stop" class="recorder-value">Alt + F7</span>
+                  <span id="rec-badge-route_stop" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
-          <div class="recorder-group recorder-group--compact" data-group="nav_floor">
+          <div class="recorder-group recorder-group--compact" data-group="nav_layout" data-i18n-title="popup.hotkeys.tip.nav_layout">
             <div class="hk-nav-line">
-              <span class="recorder-title" data-i18n="popup.hotkeys.nav_floor_title">Đổi tầng hang</span>
-              <div id="rec-box-nav_floor" class="recorder-box is-brass" tabindex="0" role="button" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
-                <span id="rec-display-nav_floor" class="recorder-value">Alt + B</span>
-                <span id="rec-badge-nav_floor" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
-              </div>
+              <span id="hk-lbl-nav_layout" class="recorder-title" data-i18n="popup.hotkeys.nav_layout_title">Kéo vị trí HUD</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="nav_layout" aria-label="" hidden>i</button>
+                <div id="rec-box-nav_layout" class="recorder-box is-brass" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_layout" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-nav_layout" class="recorder-value">Alt + F3</span>
+                  <span id="rec-badge-nav_layout" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
             </div>
           </div>
         </section>
 
+        <div id="hotkey-conflicts-tray" class="hotkey-conflicts-tray" hidden></div>
         <div id="hotkey-backups-bar" class="backups-bar" hidden></div>
 
-        <button id="btn-save-hotkeys" type="button" class="pill-btn pill-btn--primary btn-full">
-          <span class="pill-disc" aria-hidden="true">
-            <svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path fill-rule="evenodd" d="M4.5 5.2H19.5L21.5 7.2V16.8L19.5 18.8H4.5L2.5 16.8V7.2ZM6.2 8.7V10.7H8.6V8.7ZM10.8 8.7V10.7H13.2V8.7ZM15.4 8.7V10.7H17.8V8.7ZM7.4 13.3V15.3H16.6V13.3Z"/>
-            </svg>
-          </span>
-          <span class="btn-label" data-i18n="popup.hotkeys.save_btn">Lưu phím tắt</span>
-        </button>
+        <div class="hk-save-row">
+          <button id="btn-save-hotkeys" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--flex">
+            <span class="pill-disc" aria-hidden="true">
+              <svg class="ui-ico" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path fill-rule="evenodd" d="M4.5 5.2H19.5L21.5 7.2V16.8L19.5 18.8H4.5L2.5 16.8V7.2ZM6.2 8.7V10.7H8.6V8.7ZM10.8 8.7V10.7H13.2V8.7ZM15.4 8.7V10.7H17.8V8.7ZM7.4 13.3V15.3H16.6V13.3Z"/>
+              </svg>
+            </span>
+            <span class="btn-label" data-i18n="popup.hotkeys.autosaved_btn">Đã tự động lưu</span>
+          </button>
+          <button id="btn-reset-hotkeys" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain" data-i18n-title="popup.hotkeys.reset_defaults_title" title="Khôi phục tất cả phím tắt bàn phím về mặc định">
+            <span class="btn-label" data-i18n="popup.hotkeys.reset_defaults_btn">Mặc định</span>
+          </button>
+        </div>
         </div>
 
         <div id="hk-gp-view" class="hk-mode-pane" hidden>
@@ -1037,11 +1138,11 @@
 
           <div class="recorder-subhead" data-i18n="popup.gamepad.actions_subhead">BẤM Ô ĐỂ NHẤN TRỰC TIẾP TAY CẦM (CHUỘT PHẢI ĐỂ GỠ)</div>
           <section id="gp-rec-grid" class="t3-sheet nav-rec-grid gp-rec-grid">
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_mark">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_mark" data-i18n-title="popup.hotkeys.tip.nav_mark">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_mark_title">Ghim mục tiêu</span>
+                <span id="gp-lbl-nav_mark" class="recorder-title" data-i18n="popup.hotkeys.nav_mark_title">Ghim mục tiêu</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-nav_mark" class="recorder-box gp-box is-emerald" tabindex="0" role="button" data-gp-action="nav_mark">
+                  <div id="gp-box-nav_mark" class="recorder-box gp-box is-emerald" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_mark" data-gp-action="nav_mark">
                     <span id="gp-display-nav_mark" class="recorder-value">—</span>
                     <span id="gp-badge-nav_mark" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
@@ -1049,11 +1150,11 @@
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_undo">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_undo" data-i18n-title="popup.hotkeys.tip.nav_undo">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_undo_title">Hoàn tác ghim</span>
+                <span id="gp-lbl-nav_undo" class="recorder-title" data-i18n="popup.hotkeys.nav_undo_title">Hoàn tác ghim</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-nav_undo" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="nav_undo">
+                  <div id="gp-box-nav_undo" class="recorder-box gp-box is-brass" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_undo" data-gp-action="nav_undo">
                     <span id="gp-display-nav_undo" class="recorder-value">—</span>
                     <span id="gp-badge-nav_undo" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
@@ -1061,11 +1162,11 @@
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_next">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_next" data-i18n-title="popup.hotkeys.tip.nav_next">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_next_title">Khóa mục tiêu</span>
+                <span id="gp-lbl-nav_next" class="recorder-title" data-i18n="popup.hotkeys.nav_next_title">Khóa mục tiêu</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-nav_next" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_next">
+                  <div id="gp-box-nav_next" class="recorder-box gp-box is-sky" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_next" data-gp-action="nav_next">
                     <span id="gp-display-nav_next" class="recorder-value">—</span>
                     <span id="gp-badge-nav_next" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
@@ -1073,35 +1174,11 @@
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_guide">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_unlock" data-i18n-title="popup.hotkeys.tip.nav_unlock">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_guide_title">Thẻ hướng dẫn</span>
+                <span id="gp-lbl-nav_unlock" class="recorder-title" data-i18n="popup.hotkeys.nav_unlock_title">Hủy khóa ghim</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-nav_guide" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_guide">
-                    <span id="gp-display-nav_guide" class="recorder-value">—</span>
-                    <span id="gp-badge-nav_guide" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
-                  </div>
-                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_guide" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
-                </div>
-              </div>
-            </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_guide_next">
-              <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_guide_next_title">Gợi ý hướng dẫn khác</span>
-                <div class="gp-slot-controls">
-                  <div id="gp-box-nav_guide_next" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_guide_next">
-                    <span id="gp-display-nav_guide_next" class="recorder-value">—</span>
-                    <span id="gp-badge-nav_guide_next" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
-                  </div>
-                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_guide_next" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
-                </div>
-              </div>
-            </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_unlock">
-              <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_unlock_title">Hủy khóa ghim</span>
-                <div class="gp-slot-controls">
-                  <div id="gp-box-nav_unlock" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="nav_unlock">
+                  <div id="gp-box-nav_unlock" class="recorder-box gp-box is-brass" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_unlock" data-gp-action="nav_unlock">
                     <span id="gp-display-nav_unlock" class="recorder-value">—</span>
                     <span id="gp-badge-nav_unlock" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
@@ -1109,71 +1186,35 @@
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_toggle">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_guide" data-i18n-title="popup.hotkeys.tip.nav_guide">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_toggle_title">Ẩn/Hiện HUD</span>
+                <span id="gp-lbl-nav_guide" class="recorder-title" data-i18n="popup.hotkeys.nav_guide_title">Thẻ hướng dẫn</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-nav_toggle" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_toggle">
-                    <span id="gp-display-nav_toggle" class="recorder-value">—</span>
-                    <span id="gp-badge-nav_toggle" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  <div id="gp-box-nav_guide" class="recorder-box gp-box is-sky" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_guide" data-gp-action="nav_guide">
+                    <span id="gp-display-nav_guide" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_guide" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
-                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_toggle" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_guide" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="radar_toggle">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_guide_next" data-i18n-title="popup.hotkeys.tip.nav_guide_next">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.radar_toggle_title">Bật/Tắt Radar Map</span>
+                <span id="gp-lbl-nav_guide_next" class="recorder-title" data-i18n="popup.hotkeys.nav_guide_next_title">Gợi ý hướng dẫn khác</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-radar_toggle" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="radar_toggle">
-                    <span id="gp-display-radar_toggle" class="recorder-value">—</span>
-                    <span id="gp-badge-radar_toggle" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  <div id="gp-box-nav_guide_next" class="recorder-box gp-box is-sky" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_guide_next" data-gp-action="nav_guide_next">
+                    <span id="gp-display-nav_guide_next" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_guide_next" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
-                  <button type="button" class="gp-unbind-btn" data-gp-unbind="radar_toggle" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_guide_next" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="route_prev">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_detour" data-i18n-title="popup.hotkeys.tip.nav_detour">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.route_prev_title">Đoạn Route trước</span>
+                <span id="gp-lbl-nav_detour" class="recorder-title" data-i18n="popup.hotkeys.nav_detour_title">Rẽ bắt ghim gần</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-route_prev" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="route_prev">
-                    <span id="gp-display-route_prev" class="recorder-value">—</span>
-                    <span id="gp-badge-route_prev" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
-                  </div>
-                  <button type="button" class="gp-unbind-btn" data-gp-unbind="route_prev" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
-                </div>
-              </div>
-            </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="route_next">
-              <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.route_next_title">Đoạn Route sau</span>
-                <div class="gp-slot-controls">
-                  <div id="gp-box-route_next" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="route_next">
-                    <span id="gp-display-route_next" class="recorder-value">—</span>
-                    <span id="gp-badge-route_next" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
-                  </div>
-                  <button type="button" class="gp-unbind-btn" data-gp-unbind="route_next" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
-                </div>
-              </div>
-            </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="route_stop">
-              <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.route_stop_title">Tắt tuyến Route</span>
-                <div class="gp-slot-controls">
-                  <div id="gp-box-route_stop" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="route_stop">
-                    <span id="gp-display-route_stop" class="recorder-value">—</span>
-                    <span id="gp-badge-route_stop" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
-                  </div>
-                  <button type="button" class="gp-unbind-btn" data-gp-unbind="route_stop" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
-                </div>
-              </div>
-            </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_detour">
-              <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_detour_title">Rẽ bắt ghim gần</span>
-                <div class="gp-slot-controls">
-                  <div id="gp-box-nav_detour" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_detour">
+                  <div id="gp-box-nav_detour" class="recorder-box gp-box is-sky" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_detour" data-gp-action="nav_detour">
                     <span id="gp-display-nav_detour" class="recorder-value">—</span>
                     <span id="gp-badge-nav_detour" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
@@ -1181,11 +1222,11 @@
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_floor">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_floor" data-i18n-title="popup.hotkeys.tip.nav_floor">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_floor_title">Đổi tầng hang</span>
+                <span id="gp-lbl-nav_floor" class="recorder-title" data-i18n="popup.hotkeys.nav_floor_title">Đổi tầng hang</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-nav_floor" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="nav_floor">
+                  <div id="gp-box-nav_floor" class="recorder-box gp-box is-brass" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_floor" data-gp-action="nav_floor">
                     <span id="gp-display-nav_floor" class="recorder-value">—</span>
                     <span id="gp-badge-nav_floor" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
@@ -1193,23 +1234,71 @@
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="switch">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_toggle" data-i18n-title="popup.hotkeys.tip.nav_toggle">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.switch_title">Chuyển nhanh Game ↔ Map</span>
+                <span id="gp-lbl-nav_toggle" class="recorder-title" data-i18n="popup.hotkeys.nav_toggle_title">Ẩn/Hiện HUD</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-switch" class="recorder-box gp-box is-emerald" tabindex="0" role="button" data-gp-action="switch">
-                    <span id="gp-display-switch" class="recorder-value">—</span>
-                    <span id="gp-badge-switch" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  <div id="gp-box-nav_toggle" class="recorder-box gp-box is-sky" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_toggle" data-gp-action="nav_toggle">
+                    <span id="gp-display-nav_toggle" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_toggle" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
-                  <button type="button" class="gp-unbind-btn" data-gp-unbind="switch" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_toggle" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="nav_layout">
+            <div class="recorder-group recorder-group--compact" data-gp-group="radar_toggle" data-i18n-title="popup.hotkeys.tip.radar_toggle">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.nav_layout_title">Kéo vị trí HUD</span>
+                <span id="gp-lbl-radar_toggle" class="recorder-title" data-i18n="popup.hotkeys.radar_toggle_title">Bật/Tắt Radar Map</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-nav_layout" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="nav_layout">
+                  <div id="gp-box-radar_toggle" class="recorder-box gp-box is-brass" tabindex="0" role="button" aria-labelledby="gp-lbl-radar_toggle" data-gp-action="radar_toggle">
+                    <span id="gp-display-radar_toggle" class="recorder-value">—</span>
+                    <span id="gp-badge-radar_toggle" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="radar_toggle" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="route_prev" data-i18n-title="popup.hotkeys.tip.route_prev">
+              <div class="hk-nav-line">
+                <span id="gp-lbl-route_prev" class="recorder-title" data-i18n="popup.hotkeys.route_prev_title">Đoạn Route trước</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-route_prev" class="recorder-box gp-box is-sky" tabindex="0" role="button" aria-labelledby="gp-lbl-route_prev" data-gp-action="route_prev">
+                    <span id="gp-display-route_prev" class="recorder-value">—</span>
+                    <span id="gp-badge-route_prev" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="route_prev" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="route_next" data-i18n-title="popup.hotkeys.tip.route_next">
+              <div class="hk-nav-line">
+                <span id="gp-lbl-route_next" class="recorder-title" data-i18n="popup.hotkeys.route_next_title">Đoạn Route sau</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-route_next" class="recorder-box gp-box is-sky" tabindex="0" role="button" aria-labelledby="gp-lbl-route_next" data-gp-action="route_next">
+                    <span id="gp-display-route_next" class="recorder-value">—</span>
+                    <span id="gp-badge-route_next" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="route_next" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="route_stop" data-i18n-title="popup.hotkeys.tip.route_stop">
+              <div class="hk-nav-line">
+                <span id="gp-lbl-route_stop" class="recorder-title" data-i18n="popup.hotkeys.route_stop_title">Tắt tuyến Route</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-route_stop" class="recorder-box gp-box is-brass" tabindex="0" role="button" aria-labelledby="gp-lbl-route_stop" data-gp-action="route_stop">
+                    <span id="gp-display-route_stop" class="recorder-value">—</span>
+                    <span id="gp-badge-route_stop" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="route_stop" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_layout" data-i18n-title="popup.hotkeys.tip.nav_layout">
+              <div class="hk-nav-line">
+                <span id="gp-lbl-nav_layout" class="recorder-title" data-i18n="popup.hotkeys.nav_layout_title">Kéo vị trí HUD</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_layout" class="recorder-box gp-box is-brass" tabindex="0" role="button" aria-labelledby="gp-lbl-nav_layout" data-gp-action="nav_layout">
                     <span id="gp-display-nav_layout" class="recorder-value">—</span>
                     <span id="gp-badge-nav_layout" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
@@ -1217,11 +1306,23 @@
                 </div>
               </div>
             </div>
-            <div class="recorder-group recorder-group--compact" data-gp-group="debug">
+            <div class="recorder-group recorder-group--compact" data-gp-group="switch" data-i18n-title="popup.hotkeys.tip.switch">
               <div class="hk-nav-line">
-                <span class="recorder-title" data-i18n="popup.hotkeys.debug_title">Chụp Chẩn Đoán</span>
+                <span id="gp-lbl-switch" class="recorder-title" data-i18n="popup.hotkeys.switch_title">Chuyển nhanh Game ↔ Map</span>
                 <div class="gp-slot-controls">
-                  <div id="gp-box-debug" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="debug">
+                  <div id="gp-box-switch" class="recorder-box gp-box is-emerald" tabindex="0" role="button" aria-labelledby="gp-lbl-switch" data-gp-action="switch">
+                    <span id="gp-display-switch" class="recorder-value">—</span>
+                    <span id="gp-badge-switch" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="switch" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="debug" data-i18n-title="popup.hotkeys.tip.debug">
+              <div class="hk-nav-line">
+                <span id="gp-lbl-debug" class="recorder-title" data-i18n="popup.hotkeys.debug_title">Chụp Chẩn Đoán</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-debug" class="recorder-box gp-box is-brass" tabindex="0" role="button" aria-labelledby="gp-lbl-debug" data-gp-action="debug">
                     <span id="gp-display-debug" class="recorder-value">—</span>
                     <span id="gp-badge-debug" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
                   </div>
@@ -1347,7 +1448,7 @@
             <svg class="ui-ico ui-ico--brass" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path fill-rule="evenodd" d="M5.2 3.4H18.8L17.4 5.6V20.6L12 17.3L6.6 20.6V5.6ZM11.1 7.1V12.2H12.9V7.1ZM11.1 13.7V15.5H12.9V13.7Z"/>
             </svg>
-            <span data-i18n="popup.diag.drawer_title">Chẩn đoán &amp; Báo lỗi Beta</span>
+            <span data-i18n="popup.diag.drawer_title">Chẩn đoán &amp; Báo lỗi</span>
           </div>
           <p class="diag-drawer-sub" data-i18n="popup.diag.drawer_sub">Đóng gói 1 file .zip sạch thông tin cá nhân để gửi nhanh lên Discord.</p>
         </div>
