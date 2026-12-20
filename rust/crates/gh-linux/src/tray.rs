@@ -67,11 +67,23 @@ fn decode_ico(bytes: &[u8]) -> ksni::Icon {
 }
 
 pub type TrayCallback = Arc<dyn Fn() + Send + Sync>;
+pub type TrayLangCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+/// Language submenu entries, in the Windows tray's order.
+const LANGUAGES: [(&str, &str); 4] = [
+    ("vi", "tray.menu.language_vi"),
+    ("en", "tray.menu.language_en"),
+    ("ja", "tray.menu.language_ja"),
+    ("ru", "tray.menu.language_ru"),
+];
 
 #[derive(Default, Clone)]
 pub struct TrayCallbacks {
     pub on_toggle_engine: Option<TrayCallback>,
     pub on_open_map: Option<TrayCallback>,
+    pub on_toggle_mini_hud: Option<TrayCallback>,
+    pub on_toggle_radar: Option<TrayCallback>,
+    pub on_set_language: Option<TrayLangCallback>,
     pub on_open_diagnostics: Option<TrayCallback>,
     pub on_open_config_dir: Option<TrayCallback>,
     pub on_quit: Option<TrayCallback>,
@@ -98,6 +110,8 @@ struct GhTray {
     engine_active: bool,
     lang: Option<String>,
     session_rec: bool,
+    mini_hud: bool,
+    radar: bool,
 }
 
 impl GhTray {
@@ -112,6 +126,36 @@ impl GhTray {
             ..Default::default()
         }
         .into()
+    }
+
+    fn check(&self, key: &str, checked: bool, pick: fn(&TrayCallbacks) -> Option<&TrayCallback>) -> ksni::MenuItem<Self> {
+        ksni::menu::CheckmarkItem {
+            label: self.t(key),
+            checked,
+            activate: Box::new(move |tray: &mut Self| dispatch(pick(&tray.callbacks))),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn language_menu(&self) -> ksni::MenuItem<Self> {
+        let current = self.lang.as_deref().map(str::to_ascii_lowercase).unwrap_or_else(|| "en".to_owned());
+        let selected = LANGUAGES.iter().position(|(code, _)| current.starts_with(code)).unwrap_or(1);
+        let group = ksni::menu::RadioGroup {
+            selected,
+            select: Box::new(|tray: &mut Self, i| {
+                if let (Some(cb), Some((code, _))) = (tray.callbacks.on_set_language.clone(), LANGUAGES.get(i)) {
+                    let code: &'static str = code;
+                    dispatch(Some(&(Arc::new(move || cb(code)) as TrayCallback)));
+                }
+            }),
+            options: LANGUAGES
+                .iter()
+                .map(|(_, key)| ksni::menu::RadioItem { label: self.t(key), ..Default::default() })
+                .collect(),
+        };
+        ksni::menu::SubMenu { label: self.t("tray.menu.language"), submenu: vec![group.into()], ..Default::default() }
+            .into()
     }
 }
 
@@ -140,9 +184,21 @@ impl ksni::Tray for GhTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::MenuItem::Separator;
         let toggle = if self.engine_active { "tray.menu.pause" } else { "tray.menu.resume" };
+        let header = if self.engine_active { "tray.menu.status_active" } else { "tray.menu.status_standby" };
         let mut items = vec![
+            ksni::menu::StandardItem {
+                label: t_lang(header, self.lang.as_deref(), &[("version", env!("CARGO_PKG_VERSION"))]),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            Separator,
             self.item(toggle, |c| c.on_toggle_engine.as_ref()),
             self.item("tray.menu.open_map", |c| c.on_open_map.as_ref()),
+            Separator,
+            self.check("tray.menu.mini_hud", self.mini_hud, |c| c.on_toggle_mini_hud.as_ref()),
+            self.check("tray.menu.radar_map", self.radar, |c| c.on_toggle_radar.as_ref()),
+            self.language_menu(),
             Separator,
             self.item("tray.menu.open_diag", |c| c.on_open_diagnostics.as_ref()),
             self.item("tray.menu.open_config", |c| c.on_open_config_dir.as_ref()),
@@ -179,6 +235,8 @@ impl SystemTrayApp {
             engine_active: initial_active,
             lang,
             session_rec: false,
+            mini_hud: false,
+            radar: false,
         };
         Self { initial: Mutex::new(Some(tray)), sender: Mutex::new(None), thread: Mutex::new(None) }
     }
@@ -246,6 +304,21 @@ impl SystemTrayApp {
     pub fn set_uipi_warning(&self, _mismatch: bool) {}
     pub fn set_available_update(&self, _version: Option<&str>) {}
     pub fn set_update_status(&self, _version: Option<&str>, _ready_to_restart: bool) {}
+    pub fn set_update_progress(
+        &self,
+        _version: Option<&str>,
+        _progress_pct: Option<u8>,
+        _verifying: bool,
+        _ready_to_restart: bool,
+    ) {
+    }
+
+    pub fn set_overlay_toggles(&self, mini_hud: bool, radar: bool) {
+        self.update(move |t| {
+            t.mini_hud = mini_hud;
+            t.radar = radar;
+        });
+    }
 
     pub fn set_session_recording(&self, active: bool) {
         self.update(move |t| t.session_rec = active);
@@ -280,9 +353,32 @@ mod tests {
         let app = SystemTrayApp::new(TrayCallbacks::default(), true, Some("en".into()));
         app.set_session_recording(true);
         app.set_state_str("paused", "", Some(false));
+        app.set_overlay_toggles(true, false);
+        app.set_language(Some("ja"));
         let guard = app.initial.lock().unwrap();
         let tray = guard.as_ref().unwrap();
         assert_eq!(tray.state, TrayState::Paused);
+        let menu = tray.menu();
+        let checks: Vec<bool> = menu
+            .iter()
+            .filter_map(|m| match m {
+                ksni::MenuItem::Checkmark(c) => Some(c.checked),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(checks, [true, false], "Mini-HUD on, Radar off");
+        let lang_selected = menu.iter().find_map(|m| match m {
+            ksni::MenuItem::SubMenu(sm) => sm.submenu.iter().find_map(|i| match i {
+                ksni::MenuItem::RadioGroup(g) => Some(g.selected),
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(lang_selected, Some(2), "ja is the third language");
+        drop(guard);
+        app.set_language(Some("en"));
+        let guard = app.initial.lock().unwrap();
+        let tray = guard.as_ref().unwrap();
         let labels: Vec<String> = tray
             .menu()
             .into_iter()
@@ -291,7 +387,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels.first().map(String::as_str), Some("Resume Sync (Active)"));
+        assert!(labels.first().is_some_and(|l| l.contains("Standby")), "status header first: {labels:?}");
+        assert!(labels.iter().any(|l| l == "Resume Sync (Active)"));
         assert!(labels.iter().any(|l| l.contains("Stop Session Recording")));
         assert_eq!(labels.last().map(String::as_str), Some("Quit Genshin Helper"));
     }
