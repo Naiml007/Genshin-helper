@@ -414,7 +414,8 @@ document.addEventListener('DOMContentLoaded', () => {
       appsample: 'AppSample'
     };
     const name = providerNames[provId] || 'HoYoLAB';
-    setBtnLabel(btnOpenMap, t('popup.action.open_map_provider', { provider: name }));
+    setBtnLabel(btnOpenMap, t('popup.action.open_map'));
+    btnOpenMap.title = t('popup.action.open_map_provider', { provider: name });
   }
 
   function syncHudSubGroupState() {
@@ -2547,8 +2548,25 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  let lastSavedRoutesSig = '';
+
   function renderSavedRoutesSelect() {
     if (!selectSavedRoute) return;
+    if (document.activeElement === selectSavedRoute) return;
+    const langNow = window.GHI18n ? String(window.GHI18n.getLang() || '') : '';
+    const sig = JSON.stringify([
+      Boolean(currentConnected),
+      langNow,
+      cachedSavedRoutes.map((r) => r ? [
+        String(r.filename || ''),
+        String(r.title || ''),
+        Number(r.done_count || 0),
+        Number(r.collectible_count || 0),
+        Boolean(r.is_active)
+      ] : null)
+    ]);
+    if (sig === lastSavedRoutesSig) return;
+    lastSavedRoutesSig = sig;
     const prevVal = selectSavedRoute.value;
     const placeholder = document.createElement('option');
     placeholder.value = '';

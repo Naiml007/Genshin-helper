@@ -400,6 +400,7 @@ async fn async_main() {
     let audio = Arc::new(AudioFeedback::new(cfg.audio_enabled, cfg.audio_volume));
     audio.set_cues(cfg.audio_cues);
     let hud_toast = Arc::new(HudToastOverlay::new());
+    hud_toast.set_capture_visible(cfg.nav_hud_capture_visible && session_rec_spec.is_none());
     if gh_hud::layered::is_hud_offscreen_env() {
         tracing::info!(
             "[Startup] HUD offscreen mode active (offset={:?})",
@@ -644,6 +645,7 @@ async fn async_main() {
     if cfg.radar_enabled {
         state.apply_radar_enabled(true);
     }
+    state.sync_toast_top_clearance();
     let state_for_lan = Arc::clone(&state);
     lan_companion.set_on_client_message(Some(Arc::new(move |msg| {
         state_for_lan.handle_lan_client_message(msg);

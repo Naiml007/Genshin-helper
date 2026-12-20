@@ -435,6 +435,7 @@
         const existing = document.getElementById('gh-recenter-btn');
         if (autoPanEnabled) {
             if (existing) existing.classList.remove('gh-recenter-visible');
+            if (document.body) document.body.classList.remove('gh-recenter-shown');
             return;
         }
         injectThemeStyles();
@@ -462,6 +463,7 @@
         btn.title = tr('page.unpin.recenter_title');
         btn.setAttribute('aria-label', label.textContent);
         btn.classList.add('gh-recenter-visible');
+        if (document.body) document.body.classList.add('gh-recenter-shown');
     }
 
     function setAutoPanPinned(pinned, opts = {}) {
@@ -1734,7 +1736,7 @@
                 bottom: 22px;
                 left: 50%;
                 transform: translateX(-50%);
-                z-index: 999990;
+                z-index: 2147483644;
                 display: inline-flex;
                 align-items: center;
                 gap: 8px;
@@ -1749,6 +1751,10 @@
                 box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
                 backdrop-filter: blur(8px);
                 pointer-events: auto;
+                transition: bottom 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+            }
+            body.gh-recenter-shown #gh-target-lock-pill {
+                bottom: 68px;
             }
             #gh-target-lock-pill .gh-lock-pill-name {
                 overflow: hidden;

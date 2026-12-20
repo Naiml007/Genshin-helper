@@ -269,22 +269,25 @@
             <button id="btn-cancel-sync" type="button" class="btn btn-danger" hidden>
               <span class="btn-label" data-i18n="importer.sync.cancel_btn">Dừng lại</span>
             </button>
-            <button id="btn-reload-map" type="button" class="btn btn-secondary" hidden>
-              <span class="btn-label" data-i18n="importer.sync.reload_map_btn">Tải lại tab đích</span>
-            </button>
           </div>
+        </div>
 
-          <div id="progress-wrap" class="progress-wrap" hidden>
-            <div class="progress-head">
-              <span id="progress-label">0 / 0</span>
-              <span id="progress-pct">0%</span>
-            </div>
-            <div class="progress-track">
-              <div id="progress-bar" class="progress-bar"></div>
-            </div>
+        <div id="progress-wrap" class="progress-wrap" hidden>
+          <div class="progress-head">
+            <span id="progress-label">0 / 0</span>
+            <span id="progress-pct">0%</span>
           </div>
+          <div class="progress-track">
+            <div id="progress-bar" class="progress-bar"></div>
+          </div>
+        </div>
 
-          <div id="sync-banner" class="banner" hidden></div>
+        <div id="sync-banner" class="banner" hidden></div>
+
+        <div class="sync-controls sync-reload-row">
+          <button id="btn-reload-map" type="button" class="btn btn-secondary" hidden>
+            <span class="btn-label" data-i18n="importer.sync.reload_map_btn">Tải lại tab đích</span>
+          </button>
         </div>
       </section>
     </main>

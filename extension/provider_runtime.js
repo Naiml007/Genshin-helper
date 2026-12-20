@@ -1663,7 +1663,7 @@
         background: rgba(238, 130, 125, 0.88); color: #141822; font: 600 11px/1 system-ui, sans-serif;
       }
       #gh-mini-toast {
-        position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 10000;
+        position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 2147483646;
         padding: 8px 14px; border-radius: 10px; border: 1px solid rgba(211,188,142,0.48);
         background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1.35 system-ui, sans-serif;
         box-shadow: inset 0 0 0 1px rgba(211,188,142,0.14), 0 8px 24px rgba(8,10,16,0.55); opacity: 0; pointer-events: none;
@@ -1679,6 +1679,7 @@
       #gh-popup-navigate-btn.is-locked {
         border-color: rgba(238, 130, 125, 0.65); background: rgba(127, 29, 29, 0.85); color: #FDE8E8;
       }
+      body.gh-has-route-bar #gh-mini-toast { top: 62px; }
       body.gh-appsample-native-route #gh-route-bar { top: 56px; }
       body.gh-has-route-bar.gh-appsample-native-route #gh-mini-toast { top: 104px; }
       #gh-manual-loc-dock {

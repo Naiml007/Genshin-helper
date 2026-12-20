@@ -1,15 +1,15 @@
 :root {
   --obs-ground: #1A1E28;
   --obs-surface: #222836;
-  --obs-surface-inset: #141822;
+  --obs-surface-inset: #151923;
   --obs-surface-hover: #2B3244;
   --obs-border: rgba(211, 188, 142, 0.22);
   --obs-border-strong: rgba(211, 188, 142, 0.44);
   --obs-ink: #F2ECE0;
-  --obs-ink-secondary: #B8AF9E;
-  --obs-ink-muted: #8E877B;
+  --obs-ink-secondary: #C2BAAB;
+  --obs-ink-muted: #B0A89A;
   --obs-brass: #D3BC8E;
-  --obs-brass-soft: #DFC48C;
+  --obs-brass-soft: #E4CF9F;
   --obs-sky: #D3BC8E;
   --obs-sky-deep: #B59963;
   --obs-emerald: #52C4A0;
@@ -265,7 +265,7 @@ body {
 }
 
 .src-tab-pill {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
@@ -444,6 +444,14 @@ body {
 
 .btn-full {
   width: 100%;
+}
+
+.sync-reload-row {
+  margin-top: 8px;
+}
+
+.sync-reload-row:not(:has(> :not([hidden]))) {
+  display: none;
 }
 
 .btn-sm {
@@ -809,6 +817,14 @@ body {
   color: var(--obs-ink);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11.5px;
+}
+
+.sync-reload-row {
+  margin-top: 8px;
+}
+
+.sync-reload-row:not(:has(> :not([hidden]))) {
+  display: none;
 }
 
 .btn-sm {

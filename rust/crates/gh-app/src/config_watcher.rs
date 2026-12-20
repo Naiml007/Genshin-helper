@@ -227,6 +227,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         if new_cfg.nav_hud_capture_visible != old_cfg.nav_hud_capture_visible {
             let vis = new_cfg.nav_hud_capture_visible;
             state.nav_hud.set_capture_visible(vis);
+            state.hud_toast.set_capture_visible(vis);
             if state.is_radar_active()
                 && let Ok(guard) = state.radar_map.lock()
                 && let Some(ref ctrl) = *guard
@@ -243,6 +244,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
                 .nav_hud
                 .set_guide_zoom_mode(&new_cfg.nav_hud_guide_zoom_mode);
         }
+        state.sync_toast_top_clearance();
         if !new_cfg.nav_hud_enabled {
             state.nav_hud.hide();
         }

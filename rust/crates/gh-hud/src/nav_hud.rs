@@ -3074,9 +3074,12 @@ impl NavHudRenderer {
                 },
         );
         self.text_shape_calls += 1;
-        let clean_title = self
-            .fonts
-            .truncate_line(title_text, title_style, avail_title_w as f32);
+        let clean_title = truncate_title_preserving_suffix(
+            &mut self.fonts,
+            title_text,
+            title_style,
+            avail_title_w as f32,
+        );
 
         let clean_sub = if expanded && !subtitle_text.is_empty() {
             self.text_shape_calls += 1;
@@ -5937,6 +5940,32 @@ fn _unix_ms() -> u128 {
 // Comprehensive Deterministic Headless & Off-screen Win32 Tests
 // ---------------------------------------------------------------------------
 
+fn truncate_title_preserving_suffix(
+    fonts: &mut HudFonts,
+    title_text: &str,
+    style: TextStyle,
+    max_w: f32,
+) -> String {
+    let full_w = fonts
+        .measure_text(title_text, style, None, Wrap::None, Ellipsize::None)
+        .width;
+    if full_w <= max_w {
+        return title_text.to_owned();
+    }
+    if let Some((head, suffix)) = title_text.rsplit_once(" • ") {
+        let tail = format!(" • {suffix}");
+        let tail_w = fonts
+            .measure_text(&tail, style, None, Wrap::None, Ellipsize::None)
+            .width;
+        if tail_w + 36.0 <= max_w {
+            let head_max = (max_w - tail_w).max(20.0);
+            let trunc_head = fonts.truncate_line(head, style, head_max);
+            return format!("{trunc_head}{tail}");
+        }
+    }
+    fonts.truncate_line(title_text, style, max_w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8568,5 +8597,27 @@ mod tests {
             );
         }
         assert!(r.card_cache.len() < 32);
+    }
+
+    #[test]
+    fn title_truncation_preserves_distance_suffix() {
+        let mut fonts = HudFonts::new();
+        let style = TextStyle::new(13.0, FontWeightRole::Bold, [242, 236, 224, 255]);
+        let long_ru = "[S3 #12/45] Драгоценный сундук под водопадом • 42m";
+        let max_w = 180.0;
+        let truncated = truncate_title_preserving_suffix(&mut fonts, long_ru, style, max_w);
+        assert!(
+            truncated.ends_with(" • 42m"),
+            "expected distance suffix preserved, got {truncated:?}"
+        );
+        let measured = fonts
+            .measure_text(&truncated, style, None, Wrap::None, Ellipsize::None)
+            .width;
+        assert!(
+            measured <= max_w + 1.5,
+            "truncated width {measured} exceeded max_w {max_w}"
+        );
+        let short = "Chest • 9m";
+        assert_eq!(truncate_title_preserving_suffix(&mut fonts, short, style, 220.0), short);
     }
 }

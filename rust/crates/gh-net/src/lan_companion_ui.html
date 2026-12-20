@@ -45,6 +45,7 @@
   .badge{
     display:inline-flex;align-items:center;gap:5px;background:rgba(20,22,30,.88);
     border:1px solid var(--border);border-radius:9px;padding:5px 9px;font-size:11px;font-weight:600;
+    color:var(--fg);appearance:none;-webkit-appearance:none;font-family:inherit;
     backdrop-filter:blur(6px);pointer-events:none
   }
   .badge.click{pointer-events:auto;cursor:pointer}
@@ -126,6 +127,36 @@
     padding:7px 11px;background:var(--panel);border-top:1px solid var(--border);font-size:12px;color:var(--muted);flex-shrink:0
   }
   .target{color:var(--fg);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .btn-unlock{
+    appearance:none;-webkit-appearance:none;flex-shrink:0;
+    display:inline-flex;align-items:center;gap:4px;min-height:30px;padding:4px 10px;
+    border-radius:999px;border:1px solid rgba(238,130,125,.58);
+    background:rgba(238,130,125,.18);color:#FDE2E1;font:600 11.5px/1 inherit;cursor:pointer
+  }
+  .btn-unlock:active{background:rgba(238,130,125,.32)}
+  .floor-sheet{max-height:52%}
+  .floor-list{
+    flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;
+    display:flex;flex-direction:column;gap:6px;padding:2px 0;touch-action:pan-y
+  }
+  .floor-group-lbl{
+    font-size:11px;font-weight:600;color:var(--muted);padding:4px 2px 0
+  }
+  .floor-opt{
+    appearance:none;-webkit-appearance:none;width:100%;text-align:left;
+    display:flex;align-items:center;justify-content:space-between;gap:8px;
+    min-height:38px;padding:8px 12px;border-radius:10px;
+    border:1px solid var(--border);background:var(--panel2);
+    color:var(--fg);font:600 12.5px/1.25 inherit;cursor:pointer
+  }
+  .floor-opt.active{border-color:var(--accent);background:rgba(211,188,142,.18);color:#E4CF9F}
+  .floor-opt-sub{font-size:11px;font-weight:500;color:var(--muted);flex-shrink:0}
+  .floor-opt.active .floor-opt-sub{color:#E4CF9F}
+  .floor-toggle-all{
+    appearance:none;-webkit-appearance:none;align-self:flex-start;
+    padding:6px 10px;border-radius:999px;border:1px solid var(--border);
+    background:rgba(26,30,40,.92);color:var(--muted);font:600 11px/1 inherit;cursor:pointer
+  }
 </style>
 </head>
 <body>
@@ -183,12 +214,22 @@
       </div>
     </div>
 
+    <div id="floorSheet" class="sheet floor-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="floorSheetTitle">
+      <div class="sheet-head">
+        <div class="sheet-meta">
+          <div id="floorSheetTitle" class="sheet-title">Chọn tầng bản đồ</div>
+        </div>
+        <button id="floorSheetClose" class="sheet-close" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="floorSheetList" class="floor-list"></div>
+    </div>
+
     <div id="toast" class="toast"></div>
   </main>
 
   <footer>
     <div class="target" id="targetLabel">Mục tiêu: —</div>
-    <button id="btnUnlockTarget" class="btn" type="button" hidden style="padding:2px 8px;font-size:11px;border-color:rgba(248,113,113,.55);color:#fca5a5;">✕ Hủy</button>
+    <button id="btnUnlockTarget" class="btn-unlock" type="button" hidden>✕ Hủy</button>
     <div id="distLabel">-- m</div>
   </footer>
 </div>
@@ -207,7 +248,7 @@
       routeEmpty:'Chưa có tuyến đang mở', routeSelected:'Đã chọn chặng', routeReset:'↺ Đặt lại tuyến', routeResetOk:'Đã đặt lại tuyến về đầu chặng 1',
       markBtn:'✓ Ghim', unmarkBtn:'✕ Bỏ ghim', targetBtn:'🧭 Dẫn đường', unlockBtn:'✕ Hủy dẫn đường', unlockShort:'✕ Hủy khóa', unlockedToast:'Đã hủy khóa dẫn đường',
       guideLoading:'Đang tải hướng dẫn HoYoLAB...', guideEmpty:'Chưa có ảnh/mô tả cộng đồng cho điểm này.',
-      floorAll:'Tự động', ackOk:'Đã đồng bộ thao tác', ackFail:'Thao tác chưa hoàn tất'
+      floorAuto:'Tự động', floorPickerTitle:'Chọn tầng bản đồ', floorNearby:'Khu vực này', floorAll:'Tất cả tầng', ackOk:'Đã đồng bộ thao tác', ackFail:'Thao tác chưa hoàn tất'
     },
     en: {
       connecting:'Connecting...', live:'LAN Live', offline:'Reconnecting...',
@@ -217,7 +258,7 @@
       routeEmpty:'No active route loaded', routeSelected:'Switched section', routeReset:'↺ Reset', routeResetOk:'Route progress reset to S1',
       markBtn:'✓ Mark', unmarkBtn:'✕ Unmark', targetBtn:'🧭 Navigate', unlockBtn:'✕ Cancel Nav', unlockShort:'✕ Unlock', unlockedToast:'Navigation lock cleared',
       guideLoading:'Loading HoYoLAB guide...', guideEmpty:'No community guide image or notes.',
-      floorAll:'Auto', ackOk:'Action synced', ackFail:'Action did not complete'
+      floorAuto:'Auto', floorPickerTitle:'Select map floor', floorNearby:'Nearby', floorAll:'All floors', ackOk:'Action synced', ackFail:'Action did not complete'
     },
     ja: {
       connecting:'接続中...', live:'LAN Live', offline:'再接続中...',
@@ -227,7 +268,7 @@
       routeEmpty:'読み込み済みのルートがありません', routeSelected:'区間を切り替えました', routeReset:'↺ リセット', routeResetOk:'ルート進捗を区間1へリセットしました',
       markBtn:'✓ 標記する', unmarkBtn:'✕ 標記解除', targetBtn:'🧭 ナビ開始', unlockBtn:'✕ ナビ解除', unlockShort:'✕ 解除', unlockedToast:'ターゲット固定を解除しました',
       guideLoading:'HoYoLAB攻略を読み込み中...', guideEmpty:'このピンの攻略画像やメモがありません。',
-      floorAll:'自動', ackOk:'操作を同期しました', ackFail:'操作を完了できませんでした'
+      floorAuto:'自動', floorPickerTitle:'マップ階層を選択', floorNearby:'周辺', floorAll:'全階層', ackOk:'操作を同期しました', ackFail:'操作を完了できませんでした'
     },
     ru: {
       connecting:'Подключение...', live:'LAN Live', offline:'Переподключение...',
@@ -237,7 +278,7 @@
       routeEmpty:'Нет активного маршрута', routeSelected:'Участок выбран', routeReset:'↺ Сброс', routeResetOk:'Маршрут сброшен к участку 1',
       markBtn:'✓ Метка', unmarkBtn:'✕ Снять', targetBtn:'🧭 Вести', unlockBtn:'✕ Сбросить цель', unlockShort:'✕ Снять', unlockedToast:'Закрепление цели снято',
       guideLoading:'Загрузка гайда HoYoLAB...', guideEmpty:'Нет фото или заметок сообщества.',
-      floorAll:'Авто', ackOk:'Синхронизировано', ackFail:'Действие не выполнено'
+      floorAuto:'Авто', floorPickerTitle:'Выбор этажа', floorNearby:'Рядом', floorAll:'Все этажи', ackOk:'Синхронизировано', ackFail:'Действие не выполнено'
     }
   };
 
@@ -313,6 +354,11 @@
   const targetLabel = document.getElementById('targetLabel');
   const distLabel = document.getElementById('distLabel');
   const pinSheet = document.getElementById('pinSheet');
+  const floorSheet = document.getElementById('floorSheet');
+  const floorSheetTitle = document.getElementById('floorSheetTitle');
+  const floorSheetList = document.getElementById('floorSheetList');
+  const floorSheetClose = document.getElementById('floorSheetClose');
+  let floorShowAll = false;
   const sheetIco = document.getElementById('sheetIco');
   const sheetTitle = document.getElementById('sheetTitle');
   const sheetSub = document.getElementById('sheetSub');
@@ -1619,17 +1665,108 @@
     refreshUI();
   });
   filterToggleBtn.addEventListener('click', () => { filterOpen = !filterOpen; renderCategoryChips(); refreshUI(); });
-  floorBadgeBtn.addEventListener('click', () => {
+  function closeFloorSheet() {
+    if (floorSheet) floorSheet.hidden = true;
+    floorShowAll = false;
+  }
+
+  function renderFloorSheet() {
+    if (!floorSheet || !floorSheetList) return;
+    if (floorSheetTitle) floorSheetTitle.textContent = t('floorPickerTitle');
     const fls = (currentMeta && Array.isArray(currentMeta.floors)) ? currentMeta.floors : [];
-    if (fls.length === 0) return;
-    if (manualFloorOverride === null) manualFloorOverride = 'surface';
-    else if (manualFloorOverride === 'surface') manualFloorOverride = fls[0];
-    else {
-      const idx = fls.findIndex(f => String(f.floor_id) === String(manualFloorOverride.floor_id));
-      manualFloorOverride = (idx >= 0 && idx + 1 < fls.length) ? fls[idx + 1] : null;
+    const items = [];
+
+    const makeOpt = (label, sub, isActive, onPick) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'floor-opt' + (isActive ? ' active' : '');
+      const lbl = document.createElement('span');
+      lbl.textContent = label;
+      btn.appendChild(lbl);
+      if (sub) {
+        const subEl = document.createElement('span');
+        subEl.className = 'floor-opt-sub';
+        subEl.textContent = sub;
+        btn.appendChild(subEl);
+      }
+      btn.addEventListener('click', () => {
+        onPick();
+        closeFloorSheet();
+        refreshUI();
+      });
+      return btn;
+    };
+
+    items.push(makeOpt(t('floorAuto'), manualFloorOverride === null ? '✓' : '', manualFloorOverride === null, () => {
+      manualFloorOverride = null;
+    }));
+    items.push(makeOpt(t('surface'), manualFloorOverride === 'surface' ? '✓' : '', manualFloorOverride === 'surface', () => {
+      manualFloorOverride = 'surface';
+    }));
+
+    const refX = hasFix ? Number(state.lng) : camLng;
+    const refY = hasFix ? Number(state.lat) : camLat;
+    const NEAR_PAD = 1200;
+    const nearby = [];
+    for (const fl of fls) {
+      const b = Array.isArray(fl.bounds) ? fl.bounds : null;
+      if (b && b.length === 4 && Number.isFinite(refX) && Number.isFinite(refY)) {
+        const [x0, y0, x1, y1] = b;
+        const minX = Math.min(x0, x1) - NEAR_PAD;
+        const maxX = Math.max(x0, x1) + NEAR_PAD;
+        const minY = Math.min(y0, y1) - NEAR_PAD;
+        const maxY = Math.max(y0, y1) + NEAR_PAD;
+        if (refX >= minX && refX <= maxX && refY >= minY && refY <= maxY) nearby.push(fl);
+      }
     }
-    refreshUI();
+
+    const useList = (floorShowAll || nearby.length === 0) ? fls : nearby;
+    if (useList.length > 0) {
+      const grp = document.createElement('div');
+      grp.className = 'floor-group-lbl';
+      grp.textContent = (floorShowAll || nearby.length === 0) ? t('floorAll') : t('floorNearby');
+      items.push(grp);
+      const curId = (manualFloorOverride && typeof manualFloorOverride === 'object')
+        ? String(manualFloorOverride.floor_id)
+        : null;
+      for (const fl of useList) {
+        const isAct = curId !== null && String(fl.floor_id) === curId;
+        const nm = fl.floor_name || fl.floor_short || `Floor ${fl.floor_id}`;
+        const sh = (fl.floor_short && fl.floor_short !== nm) ? String(fl.floor_short) : (isAct ? '✓' : '');
+        items.push(makeOpt(nm, sh, isAct, () => {
+          manualFloorOverride = fl;
+        }));
+      }
+    }
+
+    if (!floorShowAll && nearby.length > 0 && fls.length > nearby.length) {
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'floor-toggle-all';
+      moreBtn.textContent = `${t('floorAll')} (${fls.length})`;
+      moreBtn.addEventListener('click', () => {
+        floorShowAll = true;
+        renderFloorSheet();
+      });
+      items.push(moreBtn);
+    }
+
+    floorSheetList.replaceChildren(...items);
+  }
+
+  floorBadgeBtn.addEventListener('click', () => {
+    if (!floorSheet) return;
+    if (!floorSheet.hidden) {
+      closeFloorSheet();
+      return;
+    }
+    pinSheet.hidden = true;
+    selectedPin = null;
+    floorShowAll = false;
+    renderFloorSheet();
+    floorSheet.hidden = false;
   });
+  if (floorSheetClose) floorSheetClose.addEventListener('click', closeFloorSheet);
   document.getElementById('btnZoomIn').addEventListener('click', () => {
     const maxZ = currentMeta && currentMeta.detail_v2 ? currentMeta.detail_v2.max_zoom + 2.8 : 2.8;
     viewZ = Math.min(maxZ, viewZ + 0.65);

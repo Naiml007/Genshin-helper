@@ -31,6 +31,31 @@
     return node;
   }
 
+  function armInlineConfirm(btn, getIdleLabel, getConfirmLabel, onConfirm) {
+    if (!btn) return;
+    let timer = null;
+    const disarm = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      delete btn.dataset.confirmArmed;
+      btn.classList.remove('is-confirm-armed');
+      btn.textContent = getIdleLabel();
+    };
+    btn.addEventListener('click', async () => {
+      if (btn.dataset.confirmArmed !== '1') {
+        btn.dataset.confirmArmed = '1';
+        btn.classList.add('is-confirm-armed');
+        btn.textContent = getConfirmLabel();
+        timer = setTimeout(disarm, 3000);
+        return;
+      }
+      disarm();
+      await onConfirm();
+    });
+  }
+
   function mapLevelToClass(level) {
     if (level === 'ok' || level === 'success') return 'is-success';
     if (level === 'err' || level === 'error') return 'is-error';
@@ -344,20 +369,25 @@
   }
 
   if (btnResetActiveTop) {
-    btnResetActiveTop.addEventListener('click', async () => {
-      btnResetActiveTop.disabled = true;
-      const res = await apiRequest('/route', 'POST', { action: 'reset' });
-      btnResetActiveTop.disabled = false;
-      if (res && res.ok) {
-        showToast(t('routes.msg.reset_ok'), 'ok');
-        showBanner(t('routes.msg.reset_ok'), 'ok');
-        await Promise.all([refreshStatus(), loadSavedLibrary()]);
-      } else {
-        const err = formatApiError(res && res.error);
-        showBanner(err, 'err');
-        showToast(err, 'err');
+    armInlineConfirm(
+      btnResetActiveTop,
+      () => t('routes.lib.reset_btn'),
+      () => t('routes.lib.reset_confirm'),
+      async () => {
+        btnResetActiveTop.disabled = true;
+        const res = await apiRequest('/route', 'POST', { action: 'reset' });
+        btnResetActiveTop.disabled = false;
+        if (res && res.ok) {
+          showToast(t('routes.msg.reset_ok'), 'ok');
+          showBanner(t('routes.msg.reset_ok'), 'ok');
+          await Promise.all([refreshStatus(), loadSavedLibrary()]);
+        } else {
+          const err = formatApiError(res && res.error);
+          showBanner(err, 'err');
+          showToast(err, 'err');
+        }
       }
-    });
+    );
   }
 
   if (btnSaveActiveTop) {
@@ -506,20 +536,25 @@
       if (doneStops > 0 || r.is_active) {
         btnReset = el('button', 'btn btn-neutral btn-sm', t('routes.lib.reset_btn'));
         btnReset.type = 'button';
-        btnReset.addEventListener('click', async () => {
-          btnReset.disabled = true;
-          const res = await apiRequest('/route', 'POST', { action: 'reset_saved', filename: r.filename });
-          btnReset.disabled = false;
-          if (res && res.ok) {
-            showBanner(t('routes.msg.reset_ok'), 'ok');
-            showToast(t('routes.msg.reset_ok'), 'ok');
-            await Promise.all([refreshStatus(), loadSavedLibrary()]);
-          } else {
-            const err = formatApiError(res && res.error);
-            showBanner(err, 'err');
-            showToast(err, 'err');
+        armInlineConfirm(
+          btnReset,
+          () => t('routes.lib.reset_btn'),
+          () => t('routes.lib.reset_confirm'),
+          async () => {
+            btnReset.disabled = true;
+            const res = await apiRequest('/route', 'POST', { action: 'reset_saved', filename: r.filename });
+            btnReset.disabled = false;
+            if (res && res.ok) {
+              showBanner(t('routes.msg.reset_ok'), 'ok');
+              showToast(t('routes.msg.reset_ok'), 'ok');
+              await Promise.all([refreshStatus(), loadSavedLibrary()]);
+            } else {
+              const err = formatApiError(res && res.error);
+              showBanner(err, 'err');
+              showToast(err, 'err');
+            }
           }
-        });
+        );
       }
 
       const btnExp = el('button', 'btn btn-secondary btn-sm', t('routes.lib.export_btn'));
@@ -544,21 +579,26 @@
 
       const btnDel = el('button', 'btn btn-danger btn-sm', t('routes.lib.delete_btn'));
       btnDel.type = 'button';
-      btnDel.addEventListener('click', async () => {
-        btnDel.disabled = true;
-        const res = await apiRequest('/route', 'POST', { action: 'delete_saved', filename: r.filename });
-        btnDel.disabled = false;
-        if (res && res.ok) {
-          const msg = t('routes.msg.deleted', { file: r.filename });
-          showBanner(msg, 'info');
-          showToast(msg, 'info', 2200);
-          await Promise.all([refreshStatus(), loadSavedLibrary()]);
-        } else {
-          const err = formatApiError(res && res.error);
-          showBanner(err, 'err');
-          showToast(err, 'err');
+      armInlineConfirm(
+        btnDel,
+        () => t('routes.lib.delete_btn'),
+        () => t('routes.lib.delete_confirm'),
+        async () => {
+          btnDel.disabled = true;
+          const res = await apiRequest('/route', 'POST', { action: 'delete_saved', filename: r.filename });
+          btnDel.disabled = false;
+          if (res && res.ok) {
+            const msg = t('routes.msg.deleted', { file: r.filename });
+            showBanner(msg, 'info');
+            showToast(msg, 'info', 2200);
+            await Promise.all([refreshStatus(), loadSavedLibrary()]);
+          } else {
+            const err = formatApiError(res && res.error);
+            showBanner(err, 'err');
+            showToast(err, 'err');
+          }
         }
-      });
+      );
 
       actions.appendChild(btnLoad);
       if (btnReset) actions.appendChild(btnReset);

@@ -4780,6 +4780,7 @@ impl AppState {
         }
         if let Some(vis) = plan.capture_visible_set {
             self.nav_hud.set_capture_visible(vis);
+            self.hud_toast.set_capture_visible(vis);
             if self.radar_active.load(Ordering::Acquire)
                 && let Ok(guard) = self.radar_map.lock()
                 && let Some(ref ctrl) = *guard
@@ -4801,6 +4802,7 @@ impl AppState {
         if !cfg_clone.nav_hud_enabled && !edit_mode {
             self.nav_hud.hide();
         }
+        self.sync_toast_top_clearance();
 
         Ok(json!({
             "enabled": cfg_clone.nav_hud_enabled,
@@ -4815,6 +4817,20 @@ impl AppState {
             "nav_hud_guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "mmap_overlay_mode": cfg_clone.mmap_overlay_mode,
         }))
+    }
+
+    /// Keeps top-center toast notifications clear of the Mini-HUD when positioned at `top_center`.
+    pub fn sync_toast_top_clearance(&self) {
+        let (enabled, pos) = {
+            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (g.nav_hud_enabled, g.nav_hud_position.clone())
+        };
+        let clearance = if enabled && pos.eq_ignore_ascii_case("top_center") {
+            108
+        } else {
+            0
+        };
+        self.hud_toast.set_top_clearance_y(clearance);
     }
 
     /// Who owns sync/mark feedback for the event happening now: `true` = in-game HUD toast +

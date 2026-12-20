@@ -2705,6 +2705,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         if session_rec_active {
             // Keep overlays strictly excluded from capture during clean session recording.
             state.mmap_overlay.set_capture_visible(false);
+            state.hud_toast.set_capture_visible(false);
         }
         let full_step_budget_s = step_pacer.target_full_step_s(recorder_active || want_session_frame);
         let heading_fast_ok = should_run_heading_fast(

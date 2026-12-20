@@ -291,8 +291,11 @@ pub trait RadarAssetSource: Send + Sync + 'static {
 pub fn compute_default_radar_rect(game_rect: RectI32) -> RectI32 {
     let gw = game_rect.width.max(640) as f64;
     let gh = game_rect.height.max(480) as f64;
-    let w = (gw * 0.24).round().clamp(340.0, 560.0) as i32;
-    let h = (gh * 0.295).round().clamp(240.0, 395.0) as i32;
+    let s = (gh / 1080.0).clamp(1.0, 2.0);
+    let max_w = (560.0 * s).min(RADAR_MAX_SIZE.0 as f64);
+    let max_h = (395.0 * s).min(RADAR_MAX_SIZE.1 as f64);
+    let w = (gw * 0.24).round().clamp((340.0 * s).min(max_w), max_w) as i32;
+    let h = (gh * 0.295).round().clamp((240.0 * s).min(max_h), max_h) as i32;
     let margin_r = ((gh / 1080.0) * 10.0).round().clamp(6.0, 18.0) as i32;
     let margin_b = ((gh / 1080.0) * 4.0).round().clamp(2.0, 10.0) as i32;
     RectI32 {
@@ -948,6 +951,7 @@ struct RadarUiState {
     cached_map_meta: Option<Arc<CachedMapMeta>>,
     n_badge_cache: Option<(bool, Pixmap)>,
     floor_pill_cache: Option<(String, Pixmap)>,
+    badge_cache_dpi_q: u16,
     // 60 Hz smoother state (C¹ critically-damped position spring + snappy rotation EMA)
     smooth_wx: Option<f64>,
     smooth_wy: Option<f64>,
@@ -1595,7 +1599,7 @@ impl RadarUiState {
 
         let cx = wf * 0.5;
         let cy = hf * 0.5;
-        let scale_px_per_world = 2f64.powf(zoom);
+        let scale_px_per_world = 2f64.powf(zoom) * (dpi_scale as f64);
 
         // 3. Draw North-Up HoYoLAB Color Tiles with zero-blank parent fallback.
         let maps_db = self.assets.maps_db();
@@ -1607,7 +1611,8 @@ impl RadarUiState {
             && let Some(ref d2) = mdata.detail_v2
             && !d2.map_version.trim().is_empty()
         {
-            let tz = (zoom.ceil() as i32).clamp(d2.min_zoom, d2.max_zoom);
+            let eff_zoom = zoom + (dpi_scale as f64).log2();
+            let tz = (eff_zoom.ceil() as i32).clamp(d2.min_zoom, d2.max_zoom);
             let tz_scale = 2f64.powi(tz);
             let tile_world = 256.0 / tz_scale;
             let half_w_world = (wf as f64 * 0.5) / scale_px_per_world;
@@ -1829,20 +1834,20 @@ impl RadarUiState {
                 if let Some(path) = pb.finish() {
                     let [r, g, b, base_a] = leg.color;
                     let (w_line, alpha, casing_alpha, casing_w, line_rgba) = if leg.done {
-                        let w = if leg.emphasized { 2.8 } else { 2.2 };
+                        let w = (if leg.emphasized { 2.8 } else { 2.2 }) * dpi_scale;
                         let a = if leg.emphasized { 210 } else { 175 };
                         let ca = if leg.emphasized { 190 } else { 160 };
-                        let cw = w + if leg.emphasized { 2.8 } else { 2.4 };
+                        let cw = w + (if leg.emphasized { 2.8 } else { 2.4 }) * dpi_scale;
                         (w, a, ca, cw, soften_done_route_color(leg.color, a))
                     } else {
-                        let w = if leg.emphasized { 3.5 } else { 2.6 };
+                        let w = (if leg.emphasized { 3.5 } else { 2.6 }) * dpi_scale;
                         let a = if leg.emphasized {
                             base_a.max(245)
                         } else {
                             base_a.max(215)
                         };
                         let ca = if leg.emphasized { 215 } else { 195 };
-                        let cw = w + if leg.emphasized { 3.2 } else { 2.8 };
+                        let cw = w + (if leg.emphasized { 3.2 } else { 2.8 }) * dpi_scale;
                         (w, a, ca, cw, [r, g, b, a])
                     };
                     let _ = alpha;
@@ -1902,7 +1907,7 @@ impl RadarUiState {
                                 (false, false) => 4.4,
                                 (true, true) => 4.6,
                                 (true, false) => 3.8,
-                            };
+                            } * dpi_scale;
                             let mut cpb = PathBuilder::new();
                             cpb.move_to(mx + ux * sz, my + uy * sz);
                             cpb.line_to(
@@ -1917,7 +1922,7 @@ impl RadarUiState {
                             cpb.close();
                             if let Some(chev) = cpb.finish() {
                                 let st_chev = Stroke {
-                                    width: 1.8,
+                                    width: 1.8 * dpi_scale,
                                     line_cap: LineCap::Round,
                                     line_join: LineJoin::Round,
                                     ..Stroke::default()
@@ -1946,7 +1951,7 @@ impl RadarUiState {
                             continue;
                         }
                         if leg.done {
-                            let r_ring = if leg.emphasized { 3.8 } else { 3.0 };
+                            let r_ring = (if leg.emphasized { 3.8 } else { 3.0 }) * dpi_scale;
                             if let Some(circle) = PathBuilder::from_circle(nx, ny, r_ring) {
                                 let mut p_hole = Paint {
                                     anti_alias: true,
@@ -1961,7 +1966,7 @@ impl RadarUiState {
                                     self.clip_mask.as_ref(),
                                 );
                                 let st_ring = Stroke {
-                                    width: 1.4,
+                                    width: 1.4 * dpi_scale,
                                     line_cap: LineCap::Round,
                                     line_join: LineJoin::Round,
                                     ..Stroke::default()
@@ -1975,8 +1980,8 @@ impl RadarUiState {
                                 );
                             }
                         } else {
-                            let outer_r = if leg.emphasized { 3.6 } else { 2.8 };
-                            let inner_r = if leg.emphasized { 2.2 } else { 1.7 };
+                            let outer_r = (if leg.emphasized { 3.6 } else { 2.8 }) * dpi_scale;
+                            let inner_r = (if leg.emphasized { 2.2 } else { 1.7 }) * dpi_scale;
                             if let Some(outer) = PathBuilder::from_circle(nx, ny, outer_r) {
                                 pm.fill_path(
                                     &outer,
@@ -2114,7 +2119,7 @@ impl RadarUiState {
                     &mut pm,
                     sx,
                     sy,
-                    RADAR_WAYPOINT_SCALE,
+                    RADAR_WAYPOINT_SCALE * dpi_scale,
                     wp_icon.as_deref(),
                     &ui_sprites,
                     false,
@@ -2146,14 +2151,15 @@ impl RadarUiState {
                 } else {
                     0
                 };
-                let hi_scale = RADAR_WAYPOINT_SCALE * 1.24;
+                let hi_scale = RADAR_WAYPOINT_SCALE * 1.24 * dpi_scale;
                 if dw.draw_beacon {
                     draw_target_beacon_ring(
                         &mut pm,
                         dw.sx,
                         dw.sy,
-                        16.5,
+                        16.5 * dpi_scale,
                         dw.accent,
+                        dpi_scale,
                         self.clip_mask.as_ref(),
                     );
                 }
@@ -2249,17 +2255,18 @@ impl RadarUiState {
                 0.26
             };
             let scale = if is_target {
-                RADAR_PIN_SCALE * 1.18
+                RADAR_PIN_SCALE * 1.18 * dpi_scale
             } else {
-                RADAR_PIN_SCALE
+                RADAR_PIN_SCALE * dpi_scale
             };
             if is_route_stop {
                 draw_target_beacon_ring(
                     &mut pm,
                     sx,
                     sy,
-                    17.5,
+                    17.5 * dpi_scale,
                     target_accent,
+                    dpi_scale,
                     self.clip_mask.as_ref(),
                 );
             } else if is_user_locked {
@@ -2267,8 +2274,9 @@ impl RadarUiState {
                     &mut pm,
                     sx,
                     sy,
-                    17.5,
+                    17.5 * dpi_scale,
                     LOCKED_TARGET_GOLD,
+                    dpi_scale,
                     self.clip_mask.as_ref(),
                 );
             }
@@ -2337,12 +2345,12 @@ impl RadarUiState {
                 pb.line_to(x1, y1);
                 if let Some(path) = pb.finish() {
                     let (thread_w, thread_rgba) = if leg.done {
-                        let tw = if leg.emphasized { 1.6 } else { 1.2 };
+                        let tw = (if leg.emphasized { 1.6 } else { 1.2 }) * dpi_scale;
                         let a = if leg.emphasized { 145 } else { 110 };
                         (tw, soften_done_route_color(leg.color, a))
                     } else {
                         let [r, g, b, _] = leg.color;
-                        let tw = if leg.emphasized { 1.8 } else { 1.4 };
+                        let tw = (if leg.emphasized { 1.8 } else { 1.4 }) * dpi_scale;
                         let a = if leg.emphasized { 185 } else { 145 };
                         (tw, [r, g, b, a])
                     };
@@ -2382,8 +2390,16 @@ impl RadarUiState {
             );
             if tx >= 6.0 && tx <= wf - 6.0 && ty >= 6.0 && ty <= hf - 6.0 {
                 let accent = hint.accent.unwrap_or(DEFAULT_RADAR_ROUTE_COLOR);
-                draw_target_beacon_ring(pm, tx, ty, radius, accent, self.clip_mask.as_ref());
-                if let Some(core) = PathBuilder::from_circle(tx, ty, 3.8) {
+                draw_target_beacon_ring(
+                    pm,
+                    tx,
+                    ty,
+                    radius * dpi_scale,
+                    accent,
+                    dpi_scale,
+                    self.clip_mask.as_ref(),
+                );
+                if let Some(core) = PathBuilder::from_circle(tx, ty, 3.8 * dpi_scale) {
                     let mut cp = Paint {
                         anti_alias: true,
                         ..Default::default()
@@ -2437,17 +2453,25 @@ impl RadarUiState {
         if let Some(status) = placeholder_status {
             self.draw_placeholder_status(&mut pm, wf, hf, status);
         } else {
-            draw_player_fov_and_arrow(&mut pm, cx, cy, cam_deg, body_deg, self.clip_mask.as_ref());
+            draw_player_fov_and_arrow(
+                &mut pm,
+                cx,
+                cy,
+                cam_deg,
+                body_deg,
+                dpi_scale,
+                self.clip_mask.as_ref(),
+            );
         }
 
         // 9. Subtle inner edge vignette so map dissolves softly into rounded corners.
         draw_inner_vignette(&mut pm, pad, wf, hf, radius, self.clip_mask.as_ref());
 
         // 10. Ultra-thin Teyvat Celestial Hairline border + 4 delicate corner accents.
-        draw_celestial_frame(&mut pm, pad, wf, hf, radius, edit_mode);
+        draw_celestial_frame(&mut pm, pad, wf, hf, radius, dpi_scale, edit_mode);
 
         // 11. Minimalist contextual micro-badges (`N` pip, underground floor pill, Edit Mode overlay).
-        self.draw_micro_badges(&mut pm, w, wf, hf, pad, scene, zoom, edit_mode);
+        self.draw_micro_badges(&mut pm, w, wf, hf, pad, dpi_scale, scene, zoom, edit_mode);
 
         self.pixmap = Some(pm);
     }
@@ -2460,44 +2484,78 @@ impl RadarUiState {
         wf: f32,
         hf: f32,
         pad: f32,
+        dpi_scale: f32,
         scene: &RadarScene,
         zoom: f64,
         edit_mode: bool,
     ) {
-        // Subtle `N` compass pip at top-center (North-Up orientation cue, cached as tight 26x20 pixmap).
+        let dpi_q = (dpi_scale * 100.0).round() as u16;
+        if self.badge_cache_dpi_q != dpi_q {
+            self.n_badge_cache = None;
+            self.floor_pill_cache = None;
+            self.badge_cache_dpi_q = dpi_q;
+        }
+
+        // `N` compass micro-pill at top-center (North-Up orientation cue; dark pill keeps >=10:1 over snow).
         let w_is_odd = (w & 1) == 1;
         let cache_hit = self
             .n_badge_cache
             .as_ref()
             .is_some_and(|(odd, _)| *odd == w_is_odd);
-        if !cache_hit && let Some(mut n_pm) = Pixmap::new(26, 20) {
-            let n_style = TextStyle::new(10.5, FontWeightRole::Bold, [236, 229, 216, 175])
-                .with_line_height(12.0);
-            let n_fx = TextEffect::Shadow {
-                offset_x: 1,
-                offset_y: 1,
-                color: [6, 9, 16, 210],
-            };
-            let bx = if w_is_odd { 1.5 } else { 1.0 };
-            let _ = self.fonts.draw_text(
-                &mut n_pm.as_mut(),
-                "N",
-                bx,
-                2.0,
-                Some(20.0),
-                TextAlign::Center,
-                Wrap::None,
-                Ellipsize::None,
-                n_style,
-                n_fx,
-            );
-            self.n_badge_cache = Some((w_is_odd, n_pm));
+        if !cache_hit {
+            let n_font_px = (11.0 * dpi_scale).max(11.0);
+            let n_pill_w = (20.0 * dpi_scale).round();
+            let n_pill_h = (17.0 * dpi_scale).round();
+            let n_pad = 2.0f32;
+            let cw = (n_pill_w + n_pad * 2.0).ceil() as u32;
+            let ch = (n_pill_h + n_pad * 2.0).ceil() as u32;
+            if let Some(mut n_pm) = Pixmap::new(cw, ch) {
+                if let Some(bg) =
+                    build_rounded_rect_path(n_pad, n_pad, n_pill_w, n_pill_h, 5.0 * dpi_scale)
+                {
+                    let mut p = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    p.set_color_rgba8(20, 24, 34, 210);
+                    n_pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
+                    let mut rim = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    rim.set_color_rgba8(211, 188, 142, 165);
+                    let st = Stroke {
+                        width: (1.0 * dpi_scale).max(1.0),
+                        ..Stroke::default()
+                    };
+                    n_pm.stroke_path(&bg, &rim, &st, Transform::identity(), None);
+                }
+                let n_style = TextStyle::new(n_font_px, FontWeightRole::Bold, [242, 236, 224, 245])
+                    .with_line_height((13.0 * dpi_scale).max(13.0));
+                let nm = self.fonts.measure_text("N", n_style, None, Wrap::None, Ellipsize::None);
+                let text_y = n_pad + (n_pill_h - nm.visual_height.max(n_font_px * 0.72)) * 0.5
+                    - nm.visual_top_offset;
+                let bx = if w_is_odd { n_pad + 0.5 } else { n_pad };
+                let _ = self.fonts.draw_text(
+                    &mut n_pm.as_mut(),
+                    "N",
+                    bx,
+                    text_y,
+                    Some(n_pill_w),
+                    TextAlign::Center,
+                    Wrap::None,
+                    Ellipsize::None,
+                    n_style,
+                    TextEffect::None,
+                );
+                self.n_badge_cache = Some((w_is_odd, n_pm));
+            }
         }
         if let Some((_, ref n_pm)) = self.n_badge_cache {
             let paint = PixmapPaint::default();
             pm.draw_pixmap(
-                (w as i32) / 2 - 11,
-                pad.round() as i32 + 1,
+                (w as i32) / 2 - (n_pm.width() as i32) / 2,
+                pad.round() as i32 + (3.0 * dpi_scale).round() as i32,
                 n_pm.as_ref(),
                 &paint,
                 Transform::identity(),
@@ -2505,31 +2563,46 @@ impl RadarUiState {
             );
         }
 
-        // Underground floor pill (top-left) ONLY when underground (cached per `floor_short`).
+        // Underground floor pill (top-left) ONLY when underground (cached per `floor_short` & DPI).
         if scene.is_underground && !scene.floor_short.is_empty() {
             let pill_hit = self
                 .floor_pill_cache
                 .as_ref()
                 .is_some_and(|(txt, _)| txt == &scene.floor_short);
             if !pill_hit {
-                let pill_w =
-                    (scene.floor_short.chars().count() as f32 * 7.5 + 14.0).clamp(28.0, 66.0);
-                let pill_h = 18.0;
-                if let Some(mut pill_pm) = Pixmap::new((pill_w.ceil() as u32) + 4, 22) {
-                    if let Some(bg) = build_rounded_rect_path(2.0, 2.0, pill_w, pill_h, 6.0) {
+                let fl_px = (11.0 * dpi_scale).max(11.0);
+                let fl_style = TextStyle::new(fl_px, FontWeightRole::Bold, [211, 188, 142, 245])
+                    .with_line_height((14.0 * dpi_scale).max(14.0));
+                let measured = self.fonts.measure_text(
+                    &scene.floor_short,
+                    fl_style,
+                    None,
+                    Wrap::None,
+                    Ellipsize::None,
+                );
+                let pill_w = (measured.width + 14.0 * dpi_scale)
+                    .clamp(30.0 * dpi_scale, 118.0 * dpi_scale);
+                let pill_h = (19.0 * dpi_scale).round();
+                let p_pad = 2.0f32;
+                let cw = (pill_w.ceil() as u32) + 4;
+                let ch = (pill_h.ceil() as u32) + 4;
+                if let Some(mut pill_pm) = Pixmap::new(cw, ch) {
+                    if let Some(bg) =
+                        build_rounded_rect_path(p_pad, p_pad, pill_w, pill_h, 6.0 * dpi_scale)
+                    {
                         let mut p = Paint {
                             anti_alias: true,
                             ..Default::default()
                         };
-                        p.set_color_rgba8(14, 18, 28, 195);
+                        p.set_color_rgba8(14, 18, 28, 205);
                         pill_pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
                         let mut rim = Paint {
                             anti_alias: true,
                             ..Default::default()
                         };
-                        rim.set_color_rgba8(211, 188, 142, 130);
+                        rim.set_color_rgba8(211, 188, 142, 155);
                         let st = Stroke {
-                            width: 1.0,
+                            width: (1.0 * dpi_scale).max(1.0),
                             ..Stroke::default()
                         };
                         pill_pm.stroke_path(
@@ -2540,19 +2613,25 @@ impl RadarUiState {
                             None,
                         );
                     }
-                    let fl_style =
-                        TextStyle::new(10.5, FontWeightRole::Bold, [211, 188, 142, 245])
-                            .with_line_height(14.0);
                     let fl_line = self.fonts.truncate_line(
                         &scene.floor_short,
                         fl_style,
-                        (pill_w - 4.0).max(12.0),
+                        (pill_w - 8.0 * dpi_scale).max(12.0),
                     );
+                    let lm = self.fonts.measure_text(
+                        &fl_line,
+                        fl_style,
+                        None,
+                        Wrap::None,
+                        Ellipsize::None,
+                    );
+                    let ty = p_pad + (pill_h - lm.visual_height.max(fl_px * 0.72)) * 0.5
+                        - lm.visual_top_offset;
                     let _ = self.fonts.draw_text(
                         &mut pill_pm.as_mut(),
                         &fl_line,
-                        2.0,
-                        4.0,
+                        p_pad,
+                        ty,
                         Some(pill_w),
                         TextAlign::Center,
                         Wrap::None,
@@ -2564,8 +2643,8 @@ impl RadarUiState {
                 }
             }
             if let Some((_, ref pill_pm)) = self.floor_pill_cache {
-                let px = pad + 8.0;
-                let py = pad + 7.0;
+                let px = pad + 8.0 * dpi_scale;
+                let py = pad + 6.0 * dpi_scale;
                 let paint = PixmapPaint::default();
                 pm.draw_pixmap(
                     (px - 2.0).round() as i32,
@@ -2587,27 +2666,34 @@ impl RadarUiState {
                 hf.round() as i32,
                 zoom_mult
             );
-            let pill_w = 148.0f32.min(wf - 20.0);
+            let pill_w = (156.0 * dpi_scale).min(wf - 20.0 * dpi_scale);
+            let pill_h = (22.0 * dpi_scale).round();
             let px = (wf - pill_w) * 0.5;
-            let py = pad + 20.0;
-            if let Some(bg) = build_rounded_rect_path(px, py, pill_w, 22.0, 7.0) {
+            let py = pad + (24.0 * dpi_scale).round();
+            if let Some(bg) = build_rounded_rect_path(px, py, pill_w, pill_h, 7.0 * dpi_scale) {
                 let mut p = Paint {
-                anti_alias: true,
-                ..Default::default()
-            };
-                p.set_color_rgba8(14, 18, 28, 215);
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                p.set_color_rgba8(14, 18, 28, 220);
                 pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
             }
-            let dim_style = TextStyle::new(11.5, FontWeightRole::Bold, [248, 250, 252, 245])
-                .with_line_height(15.0);
+            let dim_px = (11.5 * dpi_scale).max(11.5);
+            let dim_style = TextStyle::new(dim_px, FontWeightRole::Bold, [242, 236, 224, 245])
+                .with_line_height((15.0 * dpi_scale).max(15.0));
             let dim_line = self
                 .fonts
-                .truncate_line(&dim_text, dim_style, (pill_w - 6.0).max(20.0));
+                .truncate_line(&dim_text, dim_style, (pill_w - 8.0 * dpi_scale).max(20.0));
+            let dm = self
+                .fonts
+                .measure_text(&dim_line, dim_style, None, Wrap::None, Ellipsize::None);
+            let dim_y = py + (pill_h - dm.visual_height.max(dim_px * 0.72)) * 0.5
+                - dm.visual_top_offset;
             let _ = self.fonts.draw_text(
                 &mut pm.as_mut(),
                 &dim_line,
                 px,
-                py + 3.0,
+                dim_y,
                 Some(pill_w),
                 TextAlign::Center,
                 Wrap::None,
@@ -2616,31 +2702,45 @@ impl RadarUiState {
                 TextEffect::None,
             );
 
-            if !scene.edit_hint.is_empty() && hf >= 140.0 {
-                let hint_w = (wf - 16.0).max(40.0);
-                let hy = hf - 26.0;
-                if let Some(bg) = build_rounded_rect_path(8.0, hy, hint_w, 19.0, 6.0) {
+            if !scene.edit_hint.is_empty() && hf >= 140.0 * dpi_scale {
+                let side = 8.0 * dpi_scale;
+                let hint_w = (wf - side * 2.0).max(40.0);
+                let hint_h = (21.0 * dpi_scale).round();
+                let hy = hf - hint_h - (7.0 * dpi_scale).round();
+                if let Some(bg) =
+                    build_rounded_rect_path(side, hy, hint_w, hint_h, 6.0 * dpi_scale)
+                {
                     let mut p = Paint {
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                    p.set_color_rgba8(14, 18, 28, 210);
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    p.set_color_rgba8(14, 18, 28, 215);
                     pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
                 }
+                let hint_px = (11.0 * dpi_scale).max(11.0);
                 let hint_style =
-                    TextStyle::new(10.0, FontWeightRole::Regular, [236, 229, 216, 235])
-                        .with_line_height(13.0);
+                    TextStyle::new(hint_px, FontWeightRole::Regular, [236, 229, 216, 240])
+                        .with_line_height((14.0 * dpi_scale).max(14.0));
                 let hint_line = self.fonts.truncate_line(
                     &scene.edit_hint,
                     hint_style,
-                    (hint_w - 8.0).max(24.0),
+                    (hint_w - 10.0 * dpi_scale).max(24.0),
                 );
+                let hm = self.fonts.measure_text(
+                    &hint_line,
+                    hint_style,
+                    None,
+                    Wrap::None,
+                    Ellipsize::None,
+                );
+                let hint_y = hy + (hint_h - hm.visual_height.max(hint_px * 0.72)) * 0.5
+                    - hm.visual_top_offset;
                 let _ = self.fonts.draw_text(
                     &mut pm.as_mut(),
                     &hint_line,
-                    12.0,
-                    hy + 3.0,
-                    Some(hint_w - 8.0),
+                    side + 5.0 * dpi_scale,
+                    hint_y,
+                    Some((hint_w - 10.0 * dpi_scale).max(20.0)),
                     TextAlign::Center,
                     Wrap::None,
                     Ellipsize::None,
@@ -2975,6 +3075,7 @@ impl RadarMapController {
             cached_map_meta: None,
             n_badge_cache: None,
             floor_pill_cache: None,
+            badge_cache_dpi_q: 0,
             smooth_wx: None,
             smooth_wy: None,
             smooth_vx: 0.0,
@@ -3321,6 +3422,7 @@ impl HeadlessRadarRenderer {
             cached_map_meta: None,
             n_badge_cache: None,
             floor_pill_cache: None,
+            badge_cache_dpi_q: 0,
             smooth_wx: None,
             smooth_wy: None,
             smooth_vx: 0.0,
@@ -4034,14 +4136,15 @@ fn draw_target_beacon_ring(
     cy: f32,
     radius: f32,
     accent: [u8; 4],
+    dpi_scale: f32,
     mask: Option<&Mask>,
 ) {
     let [r, g, b, _] = accent;
     for (rad, col, width) in [
-        (radius + 3.0, [r, g, b, 85], 6.0),
-        (radius, [2, 6, 23, 165], 3.4),
-        (radius, [255, 255, 255, 240], 1.8),
-        (radius + 3.8, [r, g, b, 235], 1.8),
+        (radius + 3.0 * dpi_scale, [r, g, b, 85], 6.0 * dpi_scale),
+        (radius, [2, 6, 23, 165], 3.4 * dpi_scale),
+        (radius, [255, 255, 255, 240], 1.8 * dpi_scale),
+        (radius + 3.8 * dpi_scale, [r, g, b, 235], 1.8 * dpi_scale),
     ] {
         if let Some(circle) = PathBuilder::from_circle(cx, cy, rad) {
             let mut p = Paint {
@@ -4109,12 +4212,15 @@ fn draw_player_fov_and_arrow(
     cy: f32,
     cam_deg: f64,
     body_deg: f64,
+    dpi_scale: f32,
     mask: Option<&Mask>,
 ) {
-    // 1. Translucent cyan camera FOV cone (`0° = North`, clockwise, ~84° FOV) with antique-gold outer rim.
+    // 1. Translucent cyan camera FOV cone (`0° = North`, clockwise, ~84° FOV) with dark-cased gold rim.
     let cam_rad = (cam_deg - 90.0).to_radians() as f32;
     let spread = 42.0f32.to_radians();
-    for (cone_r, alpha) in [(50.0f32, 34u8), (32.0f32, 36u8)] {
+    let outer_r = 50.0 * dpi_scale;
+    let inner_r = 32.0 * dpi_scale;
+    for (cone_r, alpha) in [(outer_r, 44u8), (inner_r, 46u8)] {
         let mut cone_pb = PathBuilder::new();
         cone_pb.move_to(cx, cy);
         let steps = 12;
@@ -4135,8 +4241,8 @@ fn draw_player_fov_and_arrow(
     let mut arc_pb = PathBuilder::new();
     for i in 0..=16 {
         let a = cam_rad - spread + (2.0 * spread) * (i as f32 / 16.0);
-        let px = cx + a.cos() * 50.0;
-        let py = cy + a.sin() * 50.0;
+        let px = cx + a.cos() * outer_r;
+        let py = cy + a.sin() * outer_r;
         if i == 0 {
             arc_pb.move_to(px, py);
         } else {
@@ -4144,13 +4250,26 @@ fn draw_player_fov_and_arrow(
         }
     }
     if let Some(arc_path) = arc_pb.finish() {
+        let mut cp = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        cp.set_color_rgba8(10, 14, 22, 185);
+        let cs = Stroke {
+            width: 2.6 * dpi_scale,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&arc_path, &cp, &cs, Transform::identity(), mask);
+
         let mut gp = Paint {
             anti_alias: true,
             ..Default::default()
         };
-        gp.set_color_rgba8(211, 188, 142, 175);
+        gp.set_color_rgba8(211, 188, 142, 220);
         let gs = Stroke {
-            width: 1.2,
+            width: 1.3 * dpi_scale,
+            line_cap: LineCap::Round,
             ..Stroke::default()
         };
         pm.stroke_path(&arc_path, &gp, &gs, Transform::identity(), mask);
@@ -4161,7 +4280,7 @@ fn draw_player_fov_and_arrow(
         pm,
         cx,
         cy,
-        11.5,
+        11.5 * dpi_scale,
         (body_deg as f32).to_radians(),
         crate::star_dart::StarDartStyle::PLAYER,
         Transform::identity(),
@@ -4186,47 +4305,67 @@ fn draw_inner_vignette(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32,
     }
 }
 
-fn draw_celestial_frame(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32, edit_mode: bool) {
+fn draw_celestial_frame(
+    pm: &mut Pixmap,
+    pad: f32,
+    wf: f32,
+    hf: f32,
+    radius: f32,
+    dpi_scale: f32,
+    edit_mode: bool,
+) {
     // Inner subtle dark liner
+    let liner_off = 0.8 * dpi_scale;
     if let Some(inner_path) = build_rounded_rect_path(
-        pad + 0.8,
-        pad + 0.8,
-        (wf - (pad + 0.8) * 2.0).max(4.0),
-        (hf - (pad + 0.8) * 2.0).max(4.0),
-        (radius - 0.5).max(1.0),
+        pad + liner_off,
+        pad + liner_off,
+        (wf - (pad + liner_off) * 2.0).max(4.0),
+        (hf - (pad + liner_off) * 2.0).max(4.0),
+        (radius - 0.5 * dpi_scale).max(1.0),
     ) {
         let mut p = Paint {
             anti_alias: true,
             ..Default::default()
         };
-        p.set_color_rgba8(10, 14, 22, 145);
+        p.set_color_rgba8(10, 14, 22, 175);
         let st = Stroke {
-            width: 0.9,
+            width: 1.1 * dpi_scale,
             ..Stroke::default()
         };
         pm.stroke_path(&inner_path, &p, &st, Transform::identity(), None);
     }
 
-    // Outer ultra-thin warm champagne-gold Genshin hairline (#D3BC8E)
+    // Outer dark halo + warm champagne-gold Genshin hairline (#D3BC8E) for snow/cave contrast
     if let Some(border_path) =
         build_rounded_rect_path(pad, pad, (wf - pad * 2.0).max(4.0), (hf - pad * 2.0).max(4.0), radius)
     {
+        let mut hp = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        hp.set_color_rgba8(6, 9, 16, 155);
+        let hs = Stroke {
+            width: (if edit_mode { 3.2 } else { 2.3 }) * dpi_scale,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&border_path, &hp, &hs, Transform::identity(), None);
+
         let mut p = Paint {
             anti_alias: true,
             ..Default::default()
         };
         if edit_mode {
-            p.set_color_rgba8(245, 208, 128, 225);
+            p.set_color_rgba8(245, 208, 128, 235);
             let st = Stroke {
-                width: 1.8,
-                dash: tiny_skia::StrokeDash::new(vec![7.0, 4.0], 0.0),
+                width: 1.8 * dpi_scale,
+                dash: tiny_skia::StrokeDash::new(vec![7.0 * dpi_scale, 4.0 * dpi_scale], 0.0),
                 ..Stroke::default()
             };
             pm.stroke_path(&border_path, &p, &st, Transform::identity(), None);
         } else {
-            p.set_color_rgba8(211, 188, 142, 102);
+            p.set_color_rgba8(211, 188, 142, 172);
             let st = Stroke {
-                width: 1.1,
+                width: 1.15 * dpi_scale,
                 ..Stroke::default()
             };
             pm.stroke_path(&border_path, &p, &st, Transform::identity(), None);
@@ -4234,8 +4373,8 @@ fn draw_celestial_frame(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32
     }
 
     // 4 delicate corner accent ticks (or prominent resize handles in Edit Mode).
-    let tick = if edit_mode { 11.0 } else { 6.0 };
-    let inset = pad + 4.5;
+    let tick = (if edit_mode { 11.0 } else { 6.0 }) * dpi_scale;
+    let inset = pad + 4.5 * dpi_scale;
     let corners = [
         (inset, inset, 1.0f32, 1.0f32),
         (wf - inset, inset, -1.0, 1.0),
@@ -4249,10 +4388,10 @@ fn draw_celestial_frame(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32
     if edit_mode {
         p.set_color_rgba8(251, 191, 36, 235);
     } else {
-        p.set_color_rgba8(236, 229, 216, 118);
+        p.set_color_rgba8(236, 229, 216, 155);
     }
     let st = Stroke {
-        width: if edit_mode { 2.2 } else { 1.1 },
+        width: (if edit_mode { 2.2 } else { 1.15 }) * dpi_scale,
         line_cap: LineCap::Round,
         ..Stroke::default()
     };
@@ -4538,7 +4677,7 @@ mod tests {
 
     #[test]
     fn default_bottom_right_rect_covers_uid_and_avoids_cv_zones() {
-        for (gw, gh) in [(1920, 1080), (2560, 1440), (3440, 1440)] {
+        for (gw, gh) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
             let game = RectI32 {
                 x: 0,
                 y: 0,
@@ -6514,5 +6653,76 @@ mod tests {
             .render_scene_rgba(&base_scene(focus), 320, 240, 0.0, false)
             .expect("render focused");
         assert_ne!(rgba_all, rgba_foc, "focus_keys must visibly dim unfocused pins");
+    }
+
+    #[test]
+    fn radar_badges_scale_at_4k_and_measure_wide_floor_labels() {
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut r = HeadlessRadarRenderer::new(assets);
+        let mk_scene = |gw: i32, gh: i32, floor: &str| RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: gw,
+                height: gh,
+            },
+            map_id: 2,
+            world_x: 0.0,
+            world_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(0.0),
+            camera_heading: Some(0.0),
+            is_underground: true,
+            group_id: Some(1),
+            floor_id: Some(10),
+            floor_short: floor.to_owned(),
+            pins: Arc::new(Vec::new()),
+            excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            capture_visible: false,
+            edit_hint: "Hold Alt + drag to move".to_owned(),
+        };
+
+        let _ = r
+            .render_scene(&mk_scene(1920, 1080, "B1"), 420, 300, DEFAULT_RADAR_ZOOM, true)
+            .expect("1080p render");
+        let n_1080_w = r.ui.n_badge_cache.as_ref().expect("n badge").1.width();
+        let pill_1080_w = r.ui.floor_pill_cache.as_ref().expect("floor pill").1.width();
+
+        let _ = r
+            .render_scene(&mk_scene(3840, 2160, "B1"), 840, 600, DEFAULT_RADAR_ZOOM, true)
+            .expect("4k render");
+        let n_4k_w = r.ui.n_badge_cache.as_ref().expect("n badge 4k").1.width();
+        let pill_4k_w = r.ui.floor_pill_cache.as_ref().expect("floor pill 4k").1.width();
+        assert!(
+            n_4k_w > n_1080_w * 3 / 2,
+            "expected 4K N badge wider than 1080p ({n_4k_w} vs {n_1080_w})"
+        );
+        assert!(
+            pill_4k_w > pill_1080_w * 3 / 2,
+            "expected 4K floor pill wider than 1080p ({pill_4k_w} vs {pill_1080_w})"
+        );
+
+        let _ = r
+            .render_scene(&mk_scene(1920, 1080, "Подз. B2"), 420, 300, DEFAULT_RADAR_ZOOM, false)
+            .expect("wide cyrillic floor render");
+        let pill_ru_w = r.ui.floor_pill_cache.as_ref().expect("ru pill").1.width();
+        assert!(
+            pill_ru_w > pill_1080_w + 16,
+            "expected measured floor pill to widen for Cyrillic label ({pill_ru_w} vs {pill_1080_w})"
+        );
+
+        let _ = r
+            .render_scene(&mk_scene(1920, 1080, "地下2階"), 420, 300, DEFAULT_RADAR_ZOOM, false)
+            .expect("cjk floor render");
+        let pill_ja_w = r.ui.floor_pill_cache.as_ref().expect("ja pill").1.width();
+        assert!(
+            pill_ja_w > pill_1080_w + 10,
+            "expected measured floor pill to widen for Japanese label ({pill_ja_w} vs {pill_1080_w})"
+        );
     }
 }
