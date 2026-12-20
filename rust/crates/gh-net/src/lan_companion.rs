@@ -836,18 +836,22 @@ fn render_pin_login_html() -> &'static str {
 <html lang="vi">
 <head>
 <meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
 <title>Genshin Helper LAN Companion</title>
 <style>
-  :root{--bg:#121318;--card:#1b1d26;--fg:#edf0f7;--muted:#9aa3b2;--accent:#bb86fc;--err:#ff6b6b;--border:#2b2f3d}
-  *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-  body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);padding:20px}
-  .card{width:100%;max-width:360px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:24px;box-shadow:0 12px 36px rgba(0,0,0,.45)}
-  h1{margin:0 0 6px;font-size:19px}
-  p{margin:0 0 18px;color:var(--muted);font-size:13px;line-height:1.45}
-  input{width:100%;padding:14px;font-size:24px;letter-spacing:8px;text-align:center;border-radius:10px;border:1px solid var(--border);background:#101218;color:var(--fg);outline:none}
+  :root{--bg:#151923;--card:#1A1E28;--inset:#222836;--fg:#F2ECE0;--muted:#C2BAAB;--accent:#D3BC8E;--accent-soft:#E4CF9F;--err:#EE827D;--border:rgba(211,188,142,0.28)}
+  *{box-sizing:border-box;font-family:'Be Vietnam Pro',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
+  :focus-visible{outline:2px solid var(--accent-soft);outline-offset:2px}
+  @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important}}
+  body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at top right,rgba(211,188,142,0.12),transparent 48%),var(--bg);color:var(--fg);padding:20px}
+  .card{width:100%;max-width:360px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:24px;box-shadow:0 14px 38px rgba(8,10,16,.55),inset 0 0 0 1px rgba(211,188,142,0.12)}
+  h1{margin:0 0 6px;font-size:19px;color:var(--fg)}
+  p{margin:0 0 16px;color:var(--muted);font-size:13px;line-height:1.45}
+  label{display:block;font-size:12px;font-weight:600;color:var(--accent-soft);margin-bottom:6px}
+  input{width:100%;min-height:52px;padding:12px;font-size:24px;letter-spacing:8px;text-align:center;border-radius:10px;border:1px solid var(--border);background:var(--inset);color:var(--fg);outline:none;font-variant-numeric:tabular-nums}
   input:focus{border-color:var(--accent)}
-  button{width:100%;margin-top:14px;padding:12px;border:0;border-radius:10px;background:var(--accent);color:#121318;font-weight:700;font-size:15px;cursor:pointer}
+  button{width:100%;min-height:46px;margin-top:14px;padding:12px;border:1px solid rgba(228,207,159,0.55);border-radius:10px;background:linear-gradient(135deg,#D3BC8E,#B59963);color:#141822;font-weight:700;font-size:15px;cursor:pointer}
+  button:disabled{opacity:0.55;cursor:wait}
   .err{margin-top:10px;color:var(--err);font-size:13px;min-height:18px;text-align:center}
 </style>
 </head>
@@ -855,29 +859,50 @@ fn render_pin_login_html() -> &'static str {
   <div class="card">
     <h1>Genshin Helper LAN</h1>
     <p>Nhập mã PIN 6 số hiển thị trên PC / Enter the 6-digit PIN shown on your PC.</p>
+    <label for="pin">PIN (6 digits)</label>
     <input id="pin" type="tel" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code"/>
-    <button id="go">Kết nối / Connect</button>
-    <div class="err" id="err"></div>
+    <button id="go" type="button">Kết nối / Connect</button>
+    <div class="err" id="err" aria-live="polite"></div>
   </div>
 <script>
 const pinEl = document.getElementById('pin');
+const goEl = document.getElementById('go');
 const errEl = document.getElementById('err');
+let inFlight = false;
 async function submitPin(){
+  if (inFlight) return;
   errEl.textContent = '';
-  const pin = (pinEl.value || '').replace(/\D/g, '');
+  const pin = (pinEl.value || '').replace(/\D/g, '').slice(0, 6);
+  if (pinEl.value !== pin) pinEl.value = pin;
   if (pin.length !== 6) { errEl.textContent = 'Cần đủ 6 chữ số / Need 6 digits'; return; }
+  inFlight = true;
+  goEl.disabled = true;
   try {
     const res = await fetch('/auth/pin', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({pin})
     });
-    const data = await res.json();
-    if (res.ok && data.companion_path) { location.href = data.companion_path; }
-    else { errEl.textContent = data.error || 'Sai mã PIN / Invalid PIN'; }
-  } catch (e) { errEl.textContent = 'Lỗi kết nối / Network error'; }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.companion_path) { location.href = data.companion_path; return; }
+    if (res.status === 429) {
+      errEl.textContent = data.error || 'Thử sai quá nhiều — vui lòng đợi / Too many attempts, please wait';
+    } else {
+      errEl.textContent = data.error || 'Sai mã PIN / Invalid PIN';
+    }
+  } catch (e) {
+    errEl.textContent = 'Lỗi kết nối / Network error';
+  } finally {
+    inFlight = false;
+    goEl.disabled = false;
+  }
 }
-document.getElementById('go').addEventListener('click', submitPin);
+pinEl.addEventListener('input', () => {
+  const digits = (pinEl.value || '').replace(/\D/g, '').slice(0, 6);
+  if (pinEl.value !== digits) pinEl.value = digits;
+  if (digits.length === 6) submitPin();
+});
+goEl.addEventListener('click', submitPin);
 pinEl.addEventListener('keydown', e => { if (e.key === 'Enter') submitPin(); });
 </script>
 </body>

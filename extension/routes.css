@@ -381,15 +381,42 @@
 }
 
 .btn-map {
-  background: rgba(82, 196, 160, 0.14);
-  border: 1px solid rgba(82, 196, 160, 0.55);
-  color: #A7F3D0;
+  background: rgba(126, 232, 255, 0.12);
+  border: 1px solid rgba(126, 232, 255, 0.45);
+  color: #C4F3FF;
 }
 
 .btn-map:hover:not(:disabled) {
-  background: rgba(82, 196, 160, 0.24);
-  border-color: rgba(82, 196, 160, 0.88);
-  color: #D1FAE5;
+  background: rgba(126, 232, 255, 0.22);
+  border-color: rgba(126, 232, 255, 0.78);
+  color: #E2FAFF;
+}
+
+.offline-state-card {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 18px;
+  border-radius: 12px;
+  border: 1px dashed rgba(224, 171, 88, 0.48);
+  background: rgba(21, 25, 35, 0.72);
+  text-align: center;
+}
+
+.offline-state-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--obs-ink);
+}
+
+.offline-state-desc {
+  margin: 0;
+  max-width: 460px;
+  font-size: 12.5px;
+  color: var(--obs-ink-secondary);
 }
 
 .btn.is-loading {

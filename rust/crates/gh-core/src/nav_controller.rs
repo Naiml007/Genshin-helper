@@ -2,7 +2,9 @@
 //!
 //! Ported from `src/nav_controller.py` plus pure-data normalization helpers from `main.py`.
 
-use crate::route_doc::{RouteDocument, RouteStopKind, is_repeatable_farm_doc};
+use crate::route_doc::{
+    RouteDocument, RouteStopKind, infer_respawn_hours, is_repeatable_farm_doc,
+};
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -3810,6 +3812,11 @@ impl NavigationController {
             "auto_pass_farm": self.auto_pass_farm_collectibles,
             "auto_detour_nearby": self.auto_detour_nearby,
             "is_repeatable_farm": Self::is_repeatable_farm_route(doc),
+            "respawn_hours": infer_respawn_hours(
+                doc.source.path_id.as_deref().unwrap_or(""),
+                &doc.title,
+                Self::is_repeatable_farm_route(doc),
+            ),
             "anchor_teleport": cur_sec.and_then(|s| s.anchor_teleport.as_ref()),
             "next_section_start": next_section_start,
             "active_edges": cur_sec.map(|s| &s.edges),

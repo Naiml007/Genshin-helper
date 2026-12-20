@@ -63,7 +63,7 @@
     return '';
   }
 
-  function showBanner(msg, level = 'info') {
+  function showBanner(msg, level = 'info', progress = null) {
     const box = document.getElementById('global-banner');
     if (!box) return;
     if (!msg) {
@@ -74,8 +74,36 @@
     }
     const cls = mapLevelToClass(level);
     box.className = cls ? `banner ${cls}` : 'banner';
-    box.textContent = msg;
+    const textNode = el('span', 'banner-msg', msg);
+    if (progress && typeof progress.total === 'number' && progress.total > 0) {
+      const pct = Math.max(0, Math.min(100, Math.round((Number(progress.done || 0) / progress.total) * 100)));
+      const track = el('div', 'banner-progress');
+      track.setAttribute('role', 'progressbar');
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', '100');
+      track.setAttribute('aria-valuenow', String(pct));
+      const fill = el('div', 'banner-progress-fill');
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+      box.replaceChildren(textNode, track);
+    } else {
+      box.replaceChildren(textNode);
+    }
     box.hidden = false;
+  }
+
+  function inferRespawnHoursClient(title, filename) {
+    const hay = `${title || ''} ${filename || ''}`.toLowerCase();
+    if (/artifact|investigation|dogfood|fodder|di vat|di vật|tdv|圣遗物|狗粮|聖遺物|артефакт/.test(hay)) return 12;
+    if (/mora|elite|monster|mob|quai|quái|锄地|精英|摩拉|モラ|精鋭|мора|элит/.test(hay)) return 24;
+    if (/mineral|crystal|ore|mining|quang|quặng|khoang|khoáng|矿|水晶|鉱石|руда|кристалл/.test(hay)) return 72;
+    return 48;
+  }
+
+  function resolveRespawnHours(r) {
+    const n = Number(r && r.respawn_hours);
+    if (Number.isFinite(n) && n > 0) return n;
+    return inferRespawnHoursClient(r && r.title, r && r.filename);
   }
 
   function showToast(msg, level = 'info', durationMs = 3600) {
@@ -220,9 +248,11 @@
   let loadedPinProvider = 'hoyolab';
   let communityPacks = [];
   let communityFetchedOnce = false;
+  let engineOnline = false;
   let activeRouteStatus = null;
   let activePreviewPack = null;
   let activePreviewData = null;
+  let previewReturnFocusEl = null;
 
   // Header & Status elements
   const btnLangToggle = document.getElementById('btn-lang-toggle');
@@ -241,8 +271,11 @@
   function syncLangTogglePill() {
     if (!btnLangToggle || !window.GHI18n) return;
     const lang = window.GHI18n.getLang();
+    btnLangToggle.dataset.lang = lang;
     for (const opt of btnLangToggle.querySelectorAll('.lang-opt')) {
-      opt.classList.toggle('is-active', opt.getAttribute('data-lang-opt') === lang);
+      const act = opt.getAttribute('data-lang-opt') === lang;
+      opt.classList.toggle('is-active', act);
+      opt.setAttribute('aria-checked', act ? 'true' : 'false');
     }
   }
 
@@ -252,6 +285,7 @@
       apiRequest('/route', 'GET')
     ]);
     const online = Boolean(stRes && stRes.ok);
+    engineOnline = online;
     if (dotEngine) {
       dotEngine.className = `dot ${online ? 'is-ok' : 'is-err'}`;
     }
@@ -455,6 +489,21 @@
       return false;
     });
     if (filtered.length === 0) {
+      if (!engineOnline && savedRoutes.length === 0 && !q) {
+        const offCard = el('div', 'offline-state-card');
+        offCard.appendChild(el('p', 'offline-state-title', t('routes.lib.offline_title')));
+        offCard.appendChild(el('p', 'offline-state-desc', t('routes.lib.offline_desc')));
+        const retryBtn = el('button', 'btn btn-primary btn-sm', t('routes.lib.retry_btn'));
+        retryBtn.type = 'button';
+        retryBtn.addEventListener('click', async () => {
+          retryBtn.disabled = true;
+          await Promise.all([refreshStatus(), loadSavedLibrary()]);
+          retryBtn.disabled = false;
+        });
+        offCard.appendChild(retryBtn);
+        libList.replaceChildren(offCard);
+        return;
+      }
       const empty = el('div', 'empty-state');
       empty.appendChild(el('p', 'empty-title', t('routes.lib.empty')));
       libList.replaceChildren(empty);
@@ -480,9 +529,10 @@
           : (ageMs < 72 * 3600000
             ? t('page.route.age_hour', { n: Math.max(1, Math.floor(ageMs / 3600000)) })
             : t('page.route.age_day', { n: Math.max(1, Math.floor(ageMs / 86400000)) }));
+        const respawnMs = resolveRespawnHours(r) * 3600000;
         const doneBadge = el(
           'span',
-          (r.repeatable && ageMs >= 48 * 3600000) ? 'badge badge--teal' : 'badge',
+          (r.repeatable && ageMs >= respawnMs) ? 'badge badge--teal' : 'badge',
           `✓ ${ageLabel}`
         );
         try {
@@ -722,6 +772,13 @@
     importDropzone.addEventListener('click', () => {
       importFilesInput.value = '';
       importFilesInput.click();
+    });
+    importDropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        importFilesInput.value = '';
+        importFilesInput.click();
+      }
     });
     importDropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -978,6 +1035,10 @@
     if (previewModal) previewModal.hidden = true;
     activePreviewPack = null;
     activePreviewData = null;
+    if (previewReturnFocusEl && typeof previewReturnFocusEl.focus === 'function' && previewReturnFocusEl.isConnected) {
+      try { previewReturnFocusEl.focus(); } catch (_) {}
+    }
+    previewReturnFocusEl = null;
   }
 
   function syncPreviewSelectionCount() {
@@ -1042,8 +1103,12 @@
       if (pRes && pRes.ok && pRes.data) {
         const total = Number(pRes.data.total || 0);
         const done = Number(pRes.data.done || 0);
-        if (total > 0 && triggerBtn) {
-          triggerBtn.textContent = t('routes.comm.downloading_progress', { done, total });
+        if (total > 0) {
+          const progText = t('routes.comm.downloading_progress', { done, total });
+          showBanner(`${titleOverride} — ${progText}`, 'info', { done, total });
+          if (triggerBtn && triggerBtn.isConnected) {
+            triggerBtn.textContent = progText;
+          }
         }
       }
     }, 350);
@@ -1135,7 +1200,11 @@
       skNodes.push(sk);
     }
     previewBranchList.replaceChildren(...skNodes);
+    previewReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     previewModal.hidden = false;
+    if (btnPreviewClose && typeof btnPreviewClose.focus === 'function') {
+      try { btnPreviewClose.focus(); } catch (_) {}
+    }
 
     const res = await apiRequest('/route', 'POST', {
       action: 'community_preview',
@@ -1472,7 +1541,7 @@
     syncLangTogglePill();
     syncQuickChips();
     await Promise.all([refreshStatus(), loadSavedLibrary()]);
-    if (savedRoutes.length === 0) {
+    if (engineOnline && savedRoutes.length === 0) {
       activateTab('community');
     }
   }

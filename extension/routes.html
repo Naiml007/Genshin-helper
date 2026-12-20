@@ -13,11 +13,7 @@
     <header class="imp-header">
       <div class="imp-brand">
         <div class="imp-brand-icon" aria-hidden="true">
-          <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
-            <path d="M5 17.5C6.2 12 9 8.5 12 4.5C15 8.5 17.8 12 19 17.5" stroke="#D4AF6A" stroke-width="1.8" stroke-linecap="round"/>
-            <circle cx="12" cy="12" r="2.6" fill="#5BC0BE"/>
-            <path d="M4 19.5H20" stroke="#D4AF6A" stroke-width="1.4" stroke-linecap="round"/>
-          </svg>
+          <img src="icons/icon48.png" alt="Genshin Helper" width="28" height="28">
         </div>
         <div>
           <h1 data-i18n="routes.title">Trung Tâm Tuyến Đường</h1>
@@ -25,15 +21,15 @@
         </div>
       </div>
 
-      <button id="btn-lang-toggle" type="button" class="lang-toggle" aria-label="Language toggle" data-i18n-title="popup.lang.toggle_title">
-        <span class="lang-opt" data-lang-opt="vi">VI</span>
-        <span aria-hidden="true">|</span>
-        <span class="lang-opt" data-lang-opt="en">EN</span>
-        <span aria-hidden="true">|</span>
-        <span class="lang-opt" data-lang-opt="ja">JA</span>
-        <span aria-hidden="true">|</span>
-        <span class="lang-opt" data-lang-opt="ru">RU</span>
-      </button>
+      <div class="imp-header-actions">
+        <a class="header-guide-link" href="https://minmories.github.io/Genshin-Helper/#sec-route-center" target="_blank" rel="noopener noreferrer" data-i18n="routes.header.guide_link">Hướng dẫn ↗</a>
+        <div id="btn-lang-toggle" class="lang-toggle" role="radiogroup" data-lang="vi" aria-label="Language" data-i18n-title="popup.lang.toggle_title">
+          <button type="button" role="radio" class="lang-opt is-active" data-lang-opt="vi" aria-checked="true">VI</button>
+          <button type="button" role="radio" class="lang-opt" data-lang-opt="en" aria-checked="false">EN</button>
+          <button type="button" role="radio" class="lang-opt" data-lang-opt="ja" aria-checked="false">JA</button>
+          <button type="button" role="radio" class="lang-opt" data-lang-opt="ru" aria-checked="false">RU</button>
+        </div>
+      </div>
     </header>
 
     <!-- Status Strip -->
@@ -83,7 +79,7 @@
         <h2 data-i18n="routes.lib.heading">Thư viện tuyến đã lưu trên máy</h2>
       </div>
       <div class="toolbar-row">
-        <input id="lib-search" type="search" class="field-input field-input--grow" data-i18n-placeholder="routes.lib.search_placeholder" placeholder="Tìm theo tên tuyến, file hoặc nguồn...">
+        <input id="lib-search" type="search" class="field-input field-input--grow" data-i18n-aria-label="routes.lib.search_placeholder" data-i18n-placeholder="routes.lib.search_placeholder" placeholder="Tìm theo tên tuyến, file hoặc nguồn...">
         <button id="btn-lib-open-folder" type="button" class="btn btn-secondary btn-sm" data-i18n="routes.lib.open_folder_btn">Mở thư mục lưu</button>
         <button id="btn-lib-refresh" type="button" class="btn btn-neutral btn-sm" data-i18n="routes.action.refresh">Làm mới</button>
       </div>
@@ -97,8 +93,8 @@
       </div>
       <p class="panel-desc" data-i18n="routes.imp.desc">Hỗ trợ chọn cùng lúc nhiều file đường đi BetterGI (.json), tuyến HoYoLAB đã xuất hoặc file .ghroute.json để gộp thành 1 tuyến nhiều đoạn hoàn chỉnh.</p>
 
-      <div id="import-dropzone" class="dropzone" tabindex="0">
-        <input id="import-files" type="file" multiple accept=".json,.ghroute.json,application/json" hidden>
+      <div id="import-dropzone" class="dropzone" tabindex="0" role="button" data-i18n-aria-label="routes.imp.drop_title">
+        <input id="import-files" type="file" multiple accept=".json,.ghroute.json,application/json" class="sr-only">
         <p class="dropzone-title" data-i18n="routes.imp.drop_title">Kéo thả 1 hoặc nhiều file .json / .ghroute.json vào đây</p>
         <p class="dropzone-hint" data-i18n="routes.imp.drop_hint">hoặc bấm để chọn từ máy tính</p>
       </div>
@@ -144,7 +140,7 @@
 
       <div class="divider-or" data-i18n="routes.imp.url_divider">Hoặc mở link tuyến HoYoLAB trực tiếp</div>
       <div class="toolbar-row">
-        <input id="import-share-url" type="url" class="field-input field-input--grow" data-i18n-placeholder="routes.imp.url_placeholder" placeholder="Dán URL HoYoLAB Interactive Map (có chứa share_id=...)...">
+        <input id="import-share-url" type="url" class="field-input field-input--grow" data-i18n-aria-label="routes.imp.url_placeholder" data-i18n-placeholder="routes.imp.url_placeholder" placeholder="Dán URL HoYoLAB Interactive Map (có chứa share_id=...)...">
         <button id="btn-import-open-url" type="button" class="btn btn-secondary" data-i18n="routes.imp.open_url_btn">Mở & Nạp tuyến</button>
       </div>
     </section>
@@ -222,7 +218,7 @@
       <div class="notice-bar" data-i18n="routes.comm.notice">Tất cả tuyến đường dưới đây KHÔNG đóng gói sẵn trong ứng dụng. Khi bạn bấm tải, app sẽ tải trực tiếp từ HoYoLAB hoặc repository BetterGI công khai qua HTTPS và quy đổi tọa độ chuẩn.</div>
 
       <div class="toolbar-row">
-        <select id="comm-category" class="field-select">
+        <select id="comm-category" class="field-select" data-i18n-aria-label="routes.comm.cat_all">
           <option value="all" data-i18n="routes.comm.cat_all">Tất cả danh mục</option>
           <option value="artifacts" data-i18n="routes.comm.cat_artifacts">Di Vật (Investigation A/B/Extra)</option>
           <option value="mora" data-i18n="routes.comm.cat_mora">Farm Mora (Elite 400 / Mob 2000)</option>
@@ -231,7 +227,7 @@
           <option value="specialties" data-i18n="routes.comm.cat_specialties">Đặc sản địa phương (BetterGI)</option>
           <option value="minerals" data-i18n="routes.comm.cat_minerals">Khoáng thạch (BetterGI)</option>
         </select>
-        <select id="comm-map" class="field-select">
+        <select id="comm-map" class="field-select" data-i18n-aria-label="routes.map.all">
           <option value="0" selected data-i18n="routes.map.all">Tất cả bản đồ</option>
           <option value="2" data-i18n="routes.map.teyvat">Teyvat (Map 2)</option>
           <option value="7" data-i18n="routes.map.enkanomiya">Enkanomiya (Map 7)</option>
@@ -241,7 +237,7 @@
           <option value="37" data-i18n="routes.map.space">Thần Điện Không Gian (Map 37)</option>
           <option value="40" data-i18n="routes.map.nodkrai">Nod-Krai (Map 40)</option>
         </select>
-        <input id="comm-search" type="search" class="field-input field-input--grow" data-i18n-placeholder="routes.comm.search_placeholder" placeholder="Tìm tên tuyến, nguyên liệu, tdv, mora, quái...">
+        <input id="comm-search" type="search" class="field-input field-input--grow" data-i18n-aria-label="routes.comm.search_placeholder" data-i18n-placeholder="routes.comm.search_placeholder" placeholder="Tìm tên tuyến, nguyên liệu, tdv, mora, quái...">
         <button id="btn-comm-refresh" type="button" class="btn btn-neutral btn-sm" data-i18n="routes.action.refresh">Làm mới</button>
       </div>
 

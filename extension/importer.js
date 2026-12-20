@@ -36,6 +36,7 @@
   const panelKongying = $('panel-kongying');
   const btnReadHoyolab = $('btn-read-hoyolab');
   const btnReadAppsample = $('btn-read-appsample');
+  const btnJumpTravelGuide = $('btn-jump-travel-guide');
   const inputTravelGuideFiles = $('input-travel-guide-files');
   const btnCopyTgPath = $('btn-copy-tg-path');
   const tgLevelDbPathEl = $('tg-leveldb-path');
@@ -86,6 +87,75 @@
   let enabledMaps = new Set();
   let syncRunning = false;
   let cancelRequested = false;
+  let pendingTravelGuideFiles = null;
+  let startSyncConfirmTimer = null;
+  let undoConfirmStates = new WeakMap();
+
+  function disarmStartSyncConfirm() {
+    if (startSyncConfirmTimer) {
+      clearTimeout(startSyncConfirmTimer);
+      startSyncConfirmTimer = null;
+    }
+    if (btnStartSync) {
+      delete btnStartSync.dataset.confirmArmed;
+      btnStartSync.classList.remove('is-confirm-armed');
+    }
+  }
+
+  function armInlineActionConfirm(btn, getIdleLabel, getConfirmLabel, onConfirm, timeoutMs = 4000) {
+    if (!btn) return;
+    let st = undoConfirmStates.get(btn);
+    if (!st) {
+      st = { timer: null };
+      undoConfirmStates.set(btn, st);
+    }
+    if (btn.dataset.confirmArmed !== '1') {
+      btn.dataset.confirmArmed = '1';
+      btn.classList.add('is-confirm-armed');
+      setBtnLabel(btn, getConfirmLabel());
+      if (st.timer) clearTimeout(st.timer);
+      st.timer = setTimeout(() => {
+        st.timer = null;
+        delete btn.dataset.confirmArmed;
+        btn.classList.remove('is-confirm-armed');
+        setBtnLabel(btn, getIdleLabel());
+      }, timeoutMs);
+      return;
+    }
+    if (st.timer) {
+      clearTimeout(st.timer);
+      st.timer = null;
+    }
+    delete btn.dataset.confirmArmed;
+    btn.classList.remove('is-confirm-armed');
+    setBtnLabel(btn, getIdleLabel());
+    void onConfirm();
+  }
+
+  function showPermissionRetryBanner(files) {
+    pendingTravelGuideFiles = files;
+    setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+    if (
+      !sourceBanner ||
+      typeof document === 'undefined' ||
+      typeof document.createElement !== 'function' ||
+      typeof sourceBanner.appendChild !== 'function'
+    ) {
+      return;
+    }
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'btn btn-secondary btn-sm banner-action-btn';
+    retryBtn.textContent = t('importer.err.permission_retry_btn');
+    if (typeof retryBtn.addEventListener === 'function') {
+      retryBtn.addEventListener('click', () => {
+        const queued = pendingTravelGuideFiles;
+        pendingTravelGuideFiles = null;
+        if (queued && queued.length > 0) void handleTravelGuideFiles(queued);
+      });
+    }
+    sourceBanner.appendChild(retryBtn);
+  }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -128,7 +198,11 @@
     const lang = window.GHI18n.getLang();
     btnLangToggle.dataset.lang = lang;
     for (const opt of btnLangToggle.querySelectorAll('.lang-opt')) {
-      opt.classList.toggle('is-active', opt.dataset.langOpt === lang);
+      const act = opt.dataset.langOpt === lang;
+      opt.classList.toggle('is-active', act);
+      if (typeof opt.setAttribute === 'function') {
+        opt.setAttribute('aria-checked', String(act));
+      }
     }
   }
 
@@ -431,6 +505,7 @@
   }
 
   function updateSelectionTotals() {
+    disarmStartSyncConfirm();
     const tgt = (currentPreview && currentPreview.target) || activeTarget;
     const isKyTarget = tgt === 'kongying';
     if (btnDownloadKongying) {
@@ -544,33 +619,6 @@
     btnReloadMap.hidden = true;
     showPreviewState('ready');
     updateSelectionTotals();
-  }
-
-  async function ensureBrowserInstanceId() {
-    if (browserInstanceId) return browserInstanceId;
-    const res = await sendBg({ kind: 'GET_BROWSER_INSTANCE_ID' });
-    if (res && res.ok && typeof res.browserInstanceId === 'string' && res.browserInstanceId.trim()) {
-      browserInstanceId = res.browserInstanceId.trim();
-    }
-    return browserInstanceId;
-  }
-
-  function isSnapshotAccountMismatch(snap) {
-    const tgt = (snap && snap.target) || 'hoyolab';
-    if (snap && snap.target_account_id) {
-      if (tgt === 'hoyolab' && hoyolabState.loggedIn && hoyolabState.accountId) {
-        return snap.target_account_id !== hoyolabState.accountId;
-      }
-      if (tgt === 'appsample' && appsampleState.loggedIn && appsampleState.accountId) {
-        return snap.target_account_id !== appsampleState.accountId;
-      }
-    }
-    if (snap && snap.browser_instance_id && browserInstanceId) {
-      if (tgt === 'kongying' || !snap.target_account_id) {
-        return snap.browser_instance_id !== browserInstanceId;
-      }
-    }
-    return false;
   }
 
   async function runPreviewRequest(payload, loadingMsg) {
@@ -727,7 +775,10 @@
 
     setBanner(
       sourceBanner,
-      t('importer.appsample.tab_read_ok', { count: res.foundIds.length }),
+      t('importer.appsample.tab_read_ok', {
+        count: res.foundIds.length,
+        target: providerName(activeTarget)
+      }),
       'success'
     );
     await runPreviewRequest(
@@ -736,7 +787,10 @@
         found_ids: res.foundIds,
         markers: res.markers
       },
-      t('importer.preview.matching_appsample', { count: res.foundIds.length })
+      t('importer.preview.matching_appsample', {
+        count: res.foundIds.length,
+        target: providerName(activeTarget)
+      })
     );
   }
 
@@ -799,7 +853,10 @@
         found_ids: tgIds,
         markers: res.markers
       },
-      t('importer.preview.matching_appsample', { count: resolvedCount })
+      t('importer.preview.matching_appsample', {
+        count: resolvedCount,
+        target: providerName(activeTarget)
+      })
     );
     if (ok) {
       const msg = missingCount > 0
@@ -822,7 +879,7 @@
     ]);
     try {
       if (!(await permPromise)) {
-        setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+        showPermissionRetryBanner(files);
         return;
       }
       const lowerName = (f) => String((f && f.name) || '').toLowerCase();
@@ -907,7 +964,7 @@
     try {
       const text = await file.text();
       if (!(await permPromise)) {
-        setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+        showPermissionRetryBanner(files);
         return;
       }
       const parsed = JSON.parse(text);
@@ -945,7 +1002,7 @@
     try {
       const text = await file.text();
       if (!(await permPromise)) {
-        setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+        showPermissionRetryBanner(files);
         return;
       }
       const parsed = JSON.parse(text);
@@ -954,7 +1011,7 @@
           source: 'kongying',
           kongying_payload: parsed
         },
-        t('importer.preview.matching_kongying')
+        t('importer.preview.matching_kongying', { target: providerName(activeTarget) })
       );
     } catch (err) {
       setBanner(sourceBanner, t('importer.err.invalid_json', { error: err.message }), 'error');
@@ -987,13 +1044,20 @@
       return;
     }
 
-    setBanner(sourceBanner, t('importer.kongying.tab_read_ok', { count: res.ids.length }), 'success');
+    setBanner(
+      sourceBanner,
+      t('importer.kongying.tab_read_ok', {
+        count: res.ids.length,
+        target: providerName(activeTarget)
+      }),
+      'success'
+    );
     await runPreviewRequest(
       {
         source: 'kongying',
         kongying_ids: res.ids
       },
-      t('importer.preview.matching_kongying')
+      t('importer.preview.matching_kongying', { target: providerName(activeTarget) })
     );
   }
 
@@ -1116,7 +1180,14 @@
           undoBtn.disabled = true;
           undoBtn.title = t('importer.history.undo_error', { error: 'account_mismatch' });
         }
-        undoBtn.addEventListener('click', () => handleUndoSnapshot(snap, undoBtn));
+        undoBtn.addEventListener('click', () => {
+          armInlineActionConfirm(
+            undoBtn,
+            () => t('importer.history.undo_btn', { count: snap.total_applied || 0 }),
+            () => t('importer.history.undo_confirm_btn', { count: snap.total_applied || 0, target: tgtLabel }),
+            () => handleUndoSnapshot(snap, undoBtn)
+          );
+        });
         row.appendChild(undoBtn);
       }
       historyList.appendChild(row);
@@ -1193,6 +1264,9 @@
     }
     if (flatIds.length === 0) {
       return { cancelled: false, error: null, donePins: 0, totalPins: 0, appliedByMap: {} };
+    }
+    if (cancelRequested) {
+      return { cancelled: true, error: null, donePins: 0, totalPins: flatIds.length, appliedByMap: {} };
     }
 
     const kind = target === 'appsample' ? 'APPSAMPLE_BATCH_MARK' : 'KONGYING_BATCH_MARK';
@@ -1346,6 +1420,7 @@
     syncRunning = true;
     cancelRequested = false;
     btnEl.disabled = true;
+    btnCancelSync.hidden = tgt !== 'hoyolab';
     progressWrap.hidden = false;
     setBanner(syncBanner, '');
 
@@ -1366,9 +1441,17 @@
     );
 
     syncRunning = false;
+    btnCancelSync.hidden = true;
     if (res.error) {
       btnEl.disabled = false;
       setBanner(syncBanner, t('importer.history.undo_error', { error: res.error }), 'error');
+    } else if (res.cancelled) {
+      btnEl.disabled = false;
+      setBanner(
+        syncBanner,
+        t('importer.history.undo_cancelled', { done: res.donePins, total: res.totalPins }),
+        'warn'
+      );
     } else {
       await markSnapshotReverted(snap.id);
       if (tgt === 'hoyolab') {
@@ -1428,6 +1511,12 @@
       inputEl.value = '';
       if (f) onFile(f);
     });
+    labelEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (typeof inputEl.click === 'function') inputEl.click();
+      }
+    });
     labelEl.addEventListener('dragover', (e) => {
       e.preventDefault();
       labelEl.classList.add('is-dragover');
@@ -1447,6 +1536,12 @@
       const files = inputEl.files ? Array.from(inputEl.files) : [];
       inputEl.value = '';
       if (files.length > 0) onFiles(files);
+    });
+    labelEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (typeof inputEl.click === 'function') inputEl.click();
+      }
     });
     labelEl.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -1525,7 +1620,21 @@
   }
 
   if (btnReadHoyolab) btnReadHoyolab.addEventListener('click', handleReadHoyolabTab);
-  btnReadAppsample.addEventListener('click', handleReadAppsampleTab);
+  if (btnReadAppsample) btnReadAppsample.addEventListener('click', handleReadAppsampleTab);
+  if (btnJumpTravelGuide) {
+    btnJumpTravelGuide.addEventListener('click', () => {
+      if (activeSource !== 'appsample') switchDirection('appsample', null);
+      const tgLabel = inputTravelGuideFiles && inputTravelGuideFiles.closest('label');
+      const tgDetails = panelAppsample && panelAppsample.querySelector('details.tg-guide');
+      if (tgDetails) tgDetails.open = true;
+      if (tgLabel && typeof tgLabel.scrollIntoView === 'function') {
+        tgLabel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      if (tgLabel && typeof tgLabel.focus === 'function') {
+        try { tgLabel.focus({ preventScroll: true }); } catch (_) { tgLabel.focus(); }
+      }
+    });
+  }
   if (btnCopyTgPath) btnCopyTgPath.addEventListener('click', handleCopyTravelGuidePath);
   btnReadKongying.addEventListener('click', handleReadKongyingTab);
   bindDropzone(inputAppsampleFile.closest('label'), inputAppsampleFile, handleAppsampleFile);
@@ -1538,7 +1647,31 @@
   chkTierMedium.addEventListener('change', updateSelectionTotals);
   chkTierAmbig.addEventListener('change', updateSelectionTotals);
 
-  btnStartSync.addEventListener('click', handleStartSync);
+  btnStartSync.addEventListener('click', () => {
+    if (syncRunning || !currentPreview || !targetReady) return;
+    const tgt = currentPreview.target || activeTarget;
+    const { total } = computeSelectedMapIds();
+    if (total === 0) return;
+    if (btnStartSync.dataset.confirmArmed !== '1') {
+      btnStartSync.dataset.confirmArmed = '1';
+      btnStartSync.classList.add('is-confirm-armed');
+      setBtnLabel(btnStartSync, t('importer.sync.confirm_btn', { count: total, target: providerName(tgt) }));
+      if (startSyncConfirmTimer) clearTimeout(startSyncConfirmTimer);
+      startSyncConfirmTimer = setTimeout(() => {
+        disarmStartSyncConfirm();
+        if (currentPreview) {
+          const cur = computeSelectedMapIds().total;
+          setBtnLabel(
+            btnStartSync,
+            t('importer.sync.start_btn_count', { count: cur, target: providerName(currentPreview.target || activeTarget) })
+          );
+        }
+      }, 4000);
+      return;
+    }
+    disarmStartSyncConfirm();
+    void handleStartSync();
+  });
   if (btnDownloadKongying) {
     btnDownloadKongying.addEventListener('click', handleDownloadKongyingJson);
   }

@@ -2,16 +2,19 @@
 <html lang="vi">
 <head>
 <meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
 <title>Genshin Helper — LAN Companion</title>
 <style>
   :root{
     --bg:#151923;--panel:#1A1E28;--panel2:#242A39;--border:rgba(211,188,142,0.24);
-    --fg:#F2ECE0;--muted:#B8AF9E;--accent:#D3BC8E;--ok:#52C4A0;--warn:#E0AB58;--err:#EE827D;--tp:#7EE8FF
+    --fg:#F2ECE0;--muted:#B8AF9E;--accent:#D3BC8E;--accent-soft:#E4CF9F;--ok:#52C4A0;--warn:#E0AB58;--err:#EE827D;--tp:#7EE8FF
   }
-  *{box-sizing:border-box;font-family:system-ui,-apple-system,'Yu Gothic UI','Hiragino Sans','Meiryo',Segoe UI,Roboto,sans-serif;-webkit-tap-highlight-color:transparent;user-select:none}
+  *{box-sizing:border-box;font-family:'Be Vietnam Pro',system-ui,-apple-system,'Yu Gothic UI','Hiragino Sans','Meiryo',Segoe UI,Roboto,sans-serif;-webkit-tap-highlight-color:transparent;user-select:none}
+  [hidden]{display:none!important}
+  :focus-visible{outline:2px solid var(--accent-soft);outline-offset:2px}
+  @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important}}
   html,body{margin:0;padding:0;width:100%;max-width:100vw;height:100%;overflow:hidden;position:fixed;inset:0;overscroll-behavior:none;touch-action:none;background:var(--bg);color:var(--fg)}
-  #app{display:flex;flex-direction:column;width:100%;max-width:100vw;height:100dvh;overflow:hidden;position:relative;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+  #app{display:flex;flex-direction:column;width:100%;max-width:100vw;height:100dvh;overflow:hidden;position:relative;padding-top:env(safe-area-inset-top)}
   header{
     display:flex;align-items:center;justify-content:space-between;gap:4px;min-width:0;width:100%;overflow:hidden;
     padding:6px 8px;background:var(--panel);border-bottom:1px solid var(--border);z-index:20;flex-shrink:0
@@ -27,12 +30,24 @@
     max-width:140px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis
   }
   .controls{display:flex;align-items:center;gap:4px;flex-shrink:0}
-  .pill{background:#242A39;border:1px solid var(--border);color:var(--fg);border-radius:8px;padding:5px 8px;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}
-  .pill.active{border-color:var(--accent);color:#DFC48C;background:rgba(211,188,142,.15)}
+  .pill{background:#242A39;border:1px solid var(--border);color:var(--fg);border-radius:8px;min-height:36px;padding:5px 9px;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+  .pill.active{border-color:var(--accent);color:#E4CF9F;background:rgba(211,188,142,.16)}
+  .conn-banner{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;
+    padding:7px 10px;background:rgba(58,42,16,.96);border-bottom:1px solid rgba(224,171,88,.48);
+    color:#F5DEC0;font-size:12px;font-weight:600;z-index:25;flex-shrink:0
+  }
+  .conn-banner.is-err{background:rgba(76,26,30,.96);border-bottom-color:rgba(238,130,125,.55);color:#FDE2E1}
+  .conn-banner[hidden]{display:none!important}
+  .conn-banner a,.conn-banner button{
+    appearance:none;text-decoration:none;flex-shrink:0;min-height:36px;display:inline-flex;align-items:center;
+    padding:4px 11px;border-radius:8px;border:1px solid rgba(228,207,159,.55);background:var(--accent);
+    color:#141822;font-size:12px;font-weight:700;cursor:pointer
+  }
   @media (max-width:440px){
-    .status-txt{display:none}
-    .map-pill{font-size:11px;padding:4px 8px;max-width:120px}
-    .pill{font-size:11px;padding:5px 7px}
+    .status-txt{max-width:88px;font-size:11px}
+    .map-pill{font-size:11px;padding:4px 8px;max-width:104px}
+    .pill{font-size:11px;padding:5px 8px}
   }
 
   main{position:relative;flex:1;overflow:hidden;background:var(--bg)}
@@ -40,8 +55,7 @@
   .view-pane[hidden]{display:none!important}
   canvas{display:block;width:100%;height:100%;touch-action:none}
 
-  .hud-top{position:absolute;left:10px;top:10px;display:flex;flex-direction:column;gap:5px;pointer-events:none;z-index:10;max-width:74%}
-  .badge-row{display:flex;flex-wrap:wrap;gap:5px;pointer-events:auto}
+  .hud-top{position:absolute;left:10px;top:10px;display:flex;flex-direction:column;gap:5px;pointer-events:none;z-index:10;max-width:78%}
   .badge{
     display:inline-flex;align-items:center;gap:5px;background:rgba(20,22,30,.88);
     border:1px solid var(--border);border-radius:9px;padding:5px 9px;font-size:11px;font-weight:600;
@@ -50,32 +64,51 @@
   }
   .badge.click{pointer-events:auto;cursor:pointer}
   .chips-bar{
-    position:absolute;left:10px;right:60px;top:74px;display:flex;gap:6px;overflow-x:auto;
-    padding:2px 0;z-index:10;scrollbar-width:none
+    position:absolute;left:10px;right:10px;bottom:62px;display:flex;gap:6px;overflow-x:auto;
+    padding:2px 0;z-index:12;scrollbar-width:none
   }
   .chips-bar::-webkit-scrollbar{display:none}
   .chips-bar[hidden]{display:none!important}
   .chip{
-    display:inline-flex;align-items:center;gap:5px;flex-shrink:0;
-    background:rgba(24,26,36,.92);border:1px solid var(--border);border-radius:999px;
-    padding:4px 9px;font-size:11px;font-weight:600;color:var(--fg);cursor:pointer
+    display:inline-flex;align-items:center;gap:5px;flex-shrink:0;min-height:36px;
+    background:rgba(24,26,36,.94);border:1px solid var(--border);border-radius:999px;
+    padding:4px 11px;font-size:11.5px;font-weight:600;color:var(--fg);cursor:pointer
   }
-  .chip.active{border-color:var(--accent);background:rgba(211,188,142,.18);color:#DFC48C}
+  .chip.active{border-color:var(--accent);background:rgba(211,188,142,.2);color:#E4CF9F}
   .chip img{width:14px;height:14px;border-radius:50%;object-fit:contain}
 
-  .fab-col{position:absolute;right:10px;bottom:14px;display:flex;flex-direction:column;gap:7px;z-index:11}
+  .fab-col{position:absolute;right:10px;bottom:68px;display:flex;flex-direction:column;gap:8px;z-index:11}
   .fab{
-    width:40px;height:40px;border-radius:11px;border:1px solid var(--border);
-    background:rgba(26,30,40,.92);color:var(--fg);font-size:17px;font-weight:700;cursor:pointer;
+    width:44px;height:44px;border-radius:12px;border:1px solid var(--border);
+    background:rgba(26,30,40,.92);color:var(--fg);font-size:19px;font-weight:700;cursor:pointer;
     display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px)
   }
-  .fab.accent{border-color:rgba(211,188,142,.5);color:#DFC48C}
+  .fab.accent{border-color:rgba(211,188,142,.5);color:#E4CF9F}
+
+  .thumb-dock{
+    position:absolute;left:8px;right:8px;bottom:8px;z-index:14;
+    display:flex;align-items:center;gap:6px;padding:4px;
+    border-radius:14px;background:rgba(21,25,35,.92);border:1px solid var(--border);
+    box-shadow:0 8px 24px rgba(0,0,0,.45);backdrop-filter:blur(8px);
+    overflow-x:auto;scrollbar-width:none
+  }
+  .thumb-dock::-webkit-scrollbar{display:none}
+  .dock-btn{
+    appearance:none;-webkit-appearance:none;flex:1 1 auto;min-width:44px;min-height:44px;
+    display:inline-flex;align-items:center;justify-content:center;gap:4px;
+    padding:0 10px;border-radius:10px;border:1px solid var(--border);
+    background:var(--panel2);color:var(--fg);font:600 11.5px/1.1 inherit;
+    white-space:nowrap;cursor:pointer
+  }
+  .dock-btn.icon-only{flex:0 0 44px;padding:0;font-size:17px}
+  .dock-btn.active,.dock-btn.accent{border-color:var(--accent);color:#E4CF9F;background:rgba(211,188,142,.16)}
+  .dock-btn[hidden]{display:none!important}
 
   .sheet{
     position:absolute;left:10px;right:10px;bottom:10px;z-index:30;
-    background:rgba(21,24,34,.96);border:1px solid var(--border);border-radius:14px;
+    background:rgba(21,24,34,.97);border:1px solid var(--border);border-radius:14px;
     padding:12px;box-shadow:0 12px 34px rgba(0,0,0,.62);backdrop-filter:blur(10px);
-    display:flex;flex-direction:column;gap:9px;max-height:56%;overflow:hidden
+    display:flex;flex-direction:column;gap:9px;max-height:60%;overflow:hidden
   }
   .sheet[hidden]{display:none!important}
   .sheet-head{display:flex;align-items:center;gap:10px;min-width:0}
@@ -88,8 +121,8 @@
   .sheet-title{font-size:14px;font-weight:700;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .sheet-sub{font-size:11px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .sheet-close{
-    width:30px;height:30px;border-radius:9px;border:1px solid var(--border);background:var(--panel2);
-    color:var(--muted);font-size:14px;font-weight:700;cursor:pointer;flex-shrink:0;
+    width:44px;height:44px;border-radius:10px;border:1px solid var(--border);background:var(--panel2);
+    color:var(--fg);font-size:16px;font-weight:700;cursor:pointer;flex-shrink:0;
     display:flex;align-items:center;justify-content:center
   }
   .sheet-body{
@@ -104,12 +137,12 @@
   .sheet-guide-img[hidden]{display:none!important}
   .sheet-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:2px;flex-shrink:0}
   .sbtn{
-    padding:9px 6px;border-radius:10px;border:1px solid var(--border);background:var(--panel2);
-    color:var(--fg);font-size:12px;font-weight:700;cursor:pointer;text-align:center
+    min-height:44px;padding:9px 8px;border-radius:10px;border:1px solid var(--border);background:var(--panel2);
+    color:var(--fg);font-size:12.5px;font-weight:700;cursor:pointer;text-align:center
   }
-  .sbtn.mark{background:rgba(74,222,128,.18);border-color:rgba(74,222,128,.55);color:#bbf7d0}
-  .sbtn.unmark{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.5);color:#fecaca}
-  .sbtn.target{background:rgba(211,188,142,.18);border-color:rgba(211,188,142,.55);color:#DFC48C}
+  .sbtn.mark{background:rgba(82,196,160,.18);border-color:rgba(82,196,160,.55);color:#CBEFE3}
+  .sbtn.unmark{background:rgba(238,130,125,.18);border-color:rgba(238,130,125,.55);color:#FDE2E1}
+  .sbtn.target{background:rgba(211,188,142,.18);border-color:rgba(211,188,142,.55);color:#E4CF9F}
 
   .toast{
     position:absolute;left:50%;top:56px;transform:translateX(-50%);background:rgba(20,22,30,.95);
@@ -124,17 +157,18 @@
 
   footer{
     display:flex;align-items:center;justify-content:space-between;gap:8px;
-    padding:7px 11px;background:var(--panel);border-top:1px solid var(--border);font-size:12px;color:var(--muted);flex-shrink:0
+    padding:7px 11px calc(7px + env(safe-area-inset-bottom));
+    background:var(--panel);border-top:1px solid var(--border);font-size:12px;color:var(--muted);flex-shrink:0
   }
   .target{color:var(--fg);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .btn-unlock{
     appearance:none;-webkit-appearance:none;flex-shrink:0;
-    display:inline-flex;align-items:center;gap:4px;min-height:30px;padding:4px 10px;
+    display:inline-flex;align-items:center;gap:4px;min-height:44px;padding:4px 12px;
     border-radius:999px;border:1px solid rgba(238,130,125,.58);
-    background:rgba(238,130,125,.18);color:#FDE2E1;font:600 11.5px/1 inherit;cursor:pointer
+    background:rgba(238,130,125,.18);color:#FDE2E1;font:600 12px/1 inherit;cursor:pointer
   }
   .btn-unlock:active{background:rgba(238,130,125,.32)}
-  .floor-sheet{max-height:52%}
+  .floor-sheet{max-height:58%}
   .floor-list{
     flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;
     display:flex;flex-direction:column;gap:6px;padding:2px 0;touch-action:pan-y
@@ -145,7 +179,7 @@
   .floor-opt{
     appearance:none;-webkit-appearance:none;width:100%;text-align:left;
     display:flex;align-items:center;justify-content:space-between;gap:8px;
-    min-height:38px;padding:8px 12px;border-radius:10px;
+    min-height:44px;padding:8px 12px;border-radius:10px;
     border:1px solid var(--border);background:var(--panel2);
     color:var(--fg);font:600 12.5px/1.25 inherit;cursor:pointer
   }
@@ -153,9 +187,9 @@
   .floor-opt-sub{font-size:11px;font-weight:500;color:var(--muted);flex-shrink:0}
   .floor-opt.active .floor-opt-sub{color:#E4CF9F}
   .floor-toggle-all{
-    appearance:none;-webkit-appearance:none;align-self:flex-start;
-    padding:6px 10px;border-radius:999px;border:1px solid var(--border);
-    background:rgba(26,30,40,.92);color:var(--muted);font:600 11px/1 inherit;cursor:pointer
+    appearance:none;-webkit-appearance:none;align-self:flex-start;min-height:40px;
+    padding:6px 12px;border-radius:999px;border:1px solid var(--border);
+    background:rgba(26,30,40,.92);color:var(--fg);font:600 11.5px/1 inherit;cursor:pointer
   }
 </style>
 </head>
@@ -169,9 +203,15 @@
     </div>
     <div class="controls">
       <button id="btnFollow" class="pill active" type="button">Theo dõi</button>
-      <button id="btnLang" class="pill" type="button">VI</button>
+      <button id="btnLang" class="pill" type="button" aria-label="Language">VI</button>
     </div>
   </header>
+
+  <div id="connBanner" class="conn-banner" hidden role="status" aria-live="polite">
+    <span id="connBannerText"></span>
+    <a id="connBannerPinLink" href="/" hidden>Nhập lại PIN</a>
+    <button id="connBannerRetry" type="button" hidden>Thử lại</button>
+  </div>
 
   <main>
     <!-- 60 FPS Native HD Interactive Map -->
@@ -179,30 +219,32 @@
       <canvas id="hdCanvas"></canvas>
       <div class="hud-top">
         <div class="badge" id="coordBadge">Lat: -- | Lng: --</div>
-        <div class="badge-row">
-          <button class="badge click" id="floorBadgeBtn" type="button">Tầng: Mặt đất</button>
-          <button class="badge click" id="filterToggleBtn" type="button">Bộ lọc</button>
-        </div>
       </div>
       <div id="chipsBar" class="chips-bar" hidden></div>
-      <div id="routeChipsBar" class="chips-bar" style="top:110px" hidden></div>
+      <div id="routeChipsBar" class="chips-bar" style="bottom:108px" hidden></div>
       <div class="fab-col">
-        <button class="fab" id="btnZoomIn" type="button">+</button>
-        <button class="fab" id="btnZoomOut" type="button">−</button>
-        <button class="fab" id="btnCenter" type="button">◎</button>
-        <button class="fab accent" id="btnUndoHd" type="button" title="Undo">↩</button>
-        <button class="fab accent" id="btnRouteHd" type="button" title="Route" hidden>🧭</button>
+        <button class="fab" id="btnZoomIn" type="button" aria-label="Zoom in">+</button>
+        <button class="fab" id="btnZoomOut" type="button" aria-label="Zoom out">−</button>
       </div>
+      <nav id="thumbDock" class="thumb-dock" aria-label="Map controls">
+        <button class="dock-btn" id="floorBadgeBtn" type="button">Tầng: Mặt đất</button>
+        <button class="dock-btn" id="filterToggleBtn" type="button">Bộ lọc</button>
+        <button class="dock-btn icon-only" id="btnRouteHd" type="button" aria-label="Route" title="Route" hidden>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H12a3 3 0 0 0 3-3V9a3 3 0 0 1 3-3"/></svg>
+        </button>
+        <button class="dock-btn icon-only accent" id="btnUndoHd" type="button" aria-label="Undo" title="Undo">↩</button>
+        <button class="dock-btn icon-only" id="btnCenter" type="button" aria-label="Center on player" title="Center">◎</button>
+      </nav>
     </section>
 
-    <div id="pinSheet" class="sheet" hidden>
+    <div id="pinSheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
       <div class="sheet-head">
         <img id="sheetIco" class="sheet-ico" alt=""/>
         <div class="sheet-meta">
           <div id="sheetTitle" class="sheet-title">Pin</div>
           <div id="sheetSub" class="sheet-sub">--</div>
         </div>
-        <button id="sheetClose" class="sheet-close" type="button">✕</button>
+        <button id="sheetClose" class="sheet-close" type="button" aria-label="Close">✕</button>
       </div>
       <div class="sheet-body">
         <img id="sheetImg" class="sheet-guide-img" hidden alt=""/>
@@ -234,7 +276,7 @@
   </footer>
 </div>
 
-<div id="lightbox" class="lightbox" hidden><img id="lightboxImg" alt=""/></div>
+<div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="Guide image"><img id="lightboxImg" alt=""/></div>
 
 <script>
 (() => {
@@ -246,9 +288,10 @@
       floor:'Tầng', surface:'Mặt đất', target:'Mục tiêu', none:'Không có',
       filter:'Bộ lọc', allCats:'Tất cả', undo:'Hoàn tác', route:'Tuyến',
       routeEmpty:'Chưa có tuyến đang mở', routeSelected:'Đã chọn chặng', routeReset:'↺ Đặt lại tuyến', routeResetOk:'Đã đặt lại tuyến về đầu chặng 1',
-      markBtn:'✓ Ghim', unmarkBtn:'✕ Bỏ ghim', targetBtn:'🧭 Dẫn đường', unlockBtn:'✕ Hủy dẫn đường', unlockShort:'✕ Hủy khóa', unlockedToast:'Đã hủy khóa dẫn đường',
+      markBtn:'✓ Ghim', unmarkBtn:'✕ Bỏ ghim', targetBtn:'◎ Dẫn đường', unlockBtn:'✕ Hủy dẫn đường', unlockShort:'✕ Hủy khóa', unlockedToast:'Đã hủy khóa dẫn đường',
       guideLoading:'Đang tải hướng dẫn HoYoLAB...', guideEmpty:'Chưa có ảnh/mô tả cộng đồng cho điểm này.',
-      floorAuto:'Tự động', floorPickerTitle:'Chọn tầng bản đồ', floorNearby:'Khu vực này', floorAll:'Tất cả tầng', ackOk:'Đã đồng bộ thao tác', ackFail:'Thao tác chưa hoàn tất'
+      floorAuto:'Tự động', floorPickerTitle:'Chọn tầng bản đồ', floorNearby:'Khu vực này', floorAll:'Tất cả tầng', ackOk:'Đã đồng bộ thao tác', ackFail:'Thao tác chưa hoàn tất',
+      authExpired:'Phiên LAN đã hết hạn — hãy nhập lại mã PIN', retryBtn:'Thử lại', reenterPin:'Nhập lại PIN'
     },
     en: {
       connecting:'Connecting...', live:'LAN Live', offline:'Reconnecting...',
@@ -256,9 +299,10 @@
       floor:'Floor', surface:'Surface', target:'Target', none:'None',
       filter:'Filter', allCats:'All', undo:'Undo', route:'Route',
       routeEmpty:'No active route loaded', routeSelected:'Switched section', routeReset:'↺ Reset', routeResetOk:'Route progress reset to S1',
-      markBtn:'✓ Mark', unmarkBtn:'✕ Unmark', targetBtn:'🧭 Navigate', unlockBtn:'✕ Cancel Nav', unlockShort:'✕ Unlock', unlockedToast:'Navigation lock cleared',
+      markBtn:'✓ Mark', unmarkBtn:'✕ Unmark', targetBtn:'◎ Navigate', unlockBtn:'✕ Cancel Nav', unlockShort:'✕ Unlock', unlockedToast:'Navigation lock cleared',
       guideLoading:'Loading HoYoLAB guide...', guideEmpty:'No community guide image or notes.',
-      floorAuto:'Auto', floorPickerTitle:'Select map floor', floorNearby:'Nearby', floorAll:'All floors', ackOk:'Action synced', ackFail:'Action did not complete'
+      floorAuto:'Auto', floorPickerTitle:'Select map floor', floorNearby:'Nearby', floorAll:'All floors', ackOk:'Action synced', ackFail:'Action did not complete',
+      authExpired:'LAN session expired — enter PIN again', retryBtn:'Retry', reenterPin:'Enter PIN'
     },
     ja: {
       connecting:'接続中...', live:'LAN Live', offline:'再接続中...',
@@ -266,9 +310,10 @@
       floor:'階層', surface:'地上', target:'ターゲット', none:'なし',
       filter:'フィルター', allCats:'すべて', undo:'元に戻す', route:'ルート',
       routeEmpty:'読み込み済みのルートがありません', routeSelected:'区間を切り替えました', routeReset:'↺ リセット', routeResetOk:'ルート進捗を区間1へリセットしました',
-      markBtn:'✓ 標記する', unmarkBtn:'✕ 標記解除', targetBtn:'🧭 ナビ開始', unlockBtn:'✕ ナビ解除', unlockShort:'✕ 解除', unlockedToast:'ターゲット固定を解除しました',
+      markBtn:'✓ 標記する', unmarkBtn:'✕ 標記解除', targetBtn:'◎ ナビ開始', unlockBtn:'✕ ナビ解除', unlockShort:'✕ 解除', unlockedToast:'ターゲット固定を解除しました',
       guideLoading:'HoYoLAB攻略を読み込み中...', guideEmpty:'このピンの攻略画像やメモがありません。',
-      floorAuto:'自動', floorPickerTitle:'マップ階層を選択', floorNearby:'周辺', floorAll:'全階層', ackOk:'操作を同期しました', ackFail:'操作を完了できませんでした'
+      floorAuto:'自動', floorPickerTitle:'マップ階層を選択', floorNearby:'周辺', floorAll:'全階層', ackOk:'操作を同期しました', ackFail:'操作を完了できませんでした',
+      authExpired:'LANセッションが期限切れです — PINを再入力してください', retryBtn:'再接続', reenterPin:'PIN再入力'
     },
     ru: {
       connecting:'Подключение...', live:'LAN Live', offline:'Переподключение...',
@@ -276,9 +321,10 @@
       floor:'Уровень', surface:'Поверхность', target:'Цель', none:'Нет',
       filter:'Фильтр', allCats:'Все', undo:'Отмена', route:'Маршрут',
       routeEmpty:'Нет активного маршрута', routeSelected:'Участок выбран', routeReset:'↺ Сброс', routeResetOk:'Маршрут сброшен к участку 1',
-      markBtn:'✓ Метка', unmarkBtn:'✕ Снять', targetBtn:'🧭 Вести', unlockBtn:'✕ Сбросить цель', unlockShort:'✕ Снять', unlockedToast:'Закрепление цели снято',
+      markBtn:'✓ Метка', unmarkBtn:'✕ Снять', targetBtn:'◎ Вести', unlockBtn:'✕ Сбросить цель', unlockShort:'✕ Снять', unlockedToast:'Закрепление цели снято',
       guideLoading:'Загрузка гайда HoYoLAB...', guideEmpty:'Нет фото или заметок сообщества.',
-      floorAuto:'Авто', floorPickerTitle:'Выбор этажа', floorNearby:'Рядом', floorAll:'Все этажи', ackOk:'Синхронизировано', ackFail:'Действие не выполнено'
+      floorAuto:'Авто', floorPickerTitle:'Выбор этажа', floorNearby:'Рядом', floorAll:'Все этажи', ackOk:'Синхронизировано', ackFail:'Действие не выполнено',
+      authExpired:'Сессия LAN истекла — введите PIN снова', retryBtn:'Повторить', reenterPin:'Ввести PIN'
     }
   };
 
@@ -397,6 +443,9 @@
     document.documentElement.lang = lang;
     statusText.textContent = t(wsStatus);
     statusDot.className = 'dot ' + (wsStatus === 'live' ? 'ok' : (wsStatus === 'offline' ? 'err' : ''));
+    if (typeof connBanner !== 'undefined' && connBanner && !connBanner.hidden) {
+      setConnBanner(authExpired ? 'auth' : 'offline');
+    }
 
     filterToggleBtn.textContent = filterCats.size > 0 ? `${t('filter')} (${filterCats.size})` : t('filter');
     filterToggleBtn.classList.toggle('active', filterOpen || filterCats.size > 0);
@@ -1231,10 +1280,10 @@
         hdCtx.beginPath();
         if (leg.is_teleport) {
           hdCtx.setLineDash([6, 6]);
-          hdCtx.strokeStyle = '#38bdf8';
+          hdCtx.strokeStyle = '#7EE8FF';
           hdCtx.lineWidth = 2.2;
         } else {
-          hdCtx.strokeStyle = '#bb86fc';
+          hdCtx.strokeStyle = '#D3BC8E';
           hdCtx.lineWidth = 3;
         }
         hdCtx.moveTo(x1, y1);
@@ -1243,7 +1292,7 @@
         const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
         hdCtx.translate(mx, my);
         hdCtx.rotate(Math.atan2(y2 - y1, x2 - x1));
-        hdCtx.fillStyle = leg.is_teleport ? '#38bdf8' : '#e9d5ff';
+        hdCtx.fillStyle = leg.is_teleport ? '#7EE8FF' : '#F2ECE0';
         hdCtx.beginPath();
         hdCtx.moveTo(6, 0); hdCtx.lineTo(-4, -4); hdCtx.lineTo(-4, 4); hdCtx.closePath();
         hdCtx.fill();
@@ -1636,8 +1685,14 @@
       }
     }
   };
+  const onHdCancel = e => {
+    hdPtrs.delete(e.pointerId);
+    draggingHd = false;
+    hdMoved = true;
+  };
   hdCanvas.addEventListener('pointerup', onHdUp);
-  hdCanvas.addEventListener('pointercancel', onHdUp);
+  hdCanvas.addEventListener('pointercancel', onHdCancel);
+  hdCanvas.addEventListener('lostpointercapture', onHdCancel);
   hdCanvas.addEventListener('wheel', e => {
     e.preventDefault();
     const rect = hdCanvas.getBoundingClientRect();
@@ -1795,6 +1850,12 @@
     lightbox.hidden = false;
   });
   lightbox.addEventListener('click', () => { lightbox.hidden = true; });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (!lightbox.hidden) { lightbox.hidden = true; return; }
+    if (floorSheet && !floorSheet.hidden) { closeFloorSheet(); return; }
+    if (!pinSheet.hidden) { pinSheet.hidden = true; selectedPin = null; }
+  });
 
   btnSheetMark.addEventListener('click', () => {
     if (!selectedPin) return;
@@ -1848,13 +1909,46 @@
       lng: selectedPin.lng,
       name: selectedPin.name || `#${selectedPin.id}`
     };
-    showToast(`🧭 ${selectedPin.name || t('ackOk')}`);
+    showToast(`◎ ${selectedPin.name || t('ackOk')}`);
     refreshUI();
   });
 
   // ---------------- WebSocket Client ----------------
   let retryMs = 1000;
   let reconnectTimer = null;
+  let authExpired = false;
+  const connBanner = document.getElementById('connBanner');
+  const connBannerText = document.getElementById('connBannerText');
+  const connBannerPinLink = document.getElementById('connBannerPinLink');
+  const connBannerRetry = document.getElementById('connBannerRetry');
+
+  function setConnBanner(mode) {
+    if (!connBanner || !connBannerText) return;
+    if (!mode) {
+      connBanner.hidden = true;
+      connBanner.classList.remove('is-err');
+      return;
+    }
+    connBanner.hidden = false;
+    if (mode === 'auth') {
+      connBanner.classList.add('is-err');
+      connBannerText.textContent = t('authExpired');
+      if (connBannerPinLink) { connBannerPinLink.textContent = t('reenterPin'); connBannerPinLink.hidden = false; }
+      if (connBannerRetry) connBannerRetry.hidden = true;
+    } else {
+      connBanner.classList.remove('is-err');
+      connBannerText.textContent = t('offline');
+      if (connBannerPinLink) connBannerPinLink.hidden = true;
+      if (connBannerRetry) { connBannerRetry.textContent = t('retryBtn'); connBannerRetry.hidden = false; }
+    }
+  }
+  if (connBannerRetry) {
+    connBannerRetry.addEventListener('click', () => {
+      authExpired = false;
+      retryMs = 600;
+      connectWs();
+    });
+  }
 
   function applyPinsSnapshot(msg) {
     if (msg.map_id && Number(msg.map_id) !== currentMapId) {
@@ -1925,8 +2019,10 @@
     sock.onopen = () => {
       if (ws !== sock) return;
       retryMs = 1000;
+      authExpired = false;
       lastWsMsgTs = performance.now();
       wsStatus = 'live';
+      setConnBanner(null);
       refreshUI();
       sendWs({ type: 'HELLO' });
     };
@@ -2002,10 +2098,20 @@
         }
       } catch (_) {}
     };
-    sock.onclose = () => {
+    sock.onclose = async () => {
       if (ws !== sock) return;
       wsStatus = 'offline';
       refreshUI();
+      try {
+        const probe = await fetch(`/api/map_meta/${currentMapId}?token=${tokQ}`, { cache: 'no-store' });
+        if (probe.status === 401 || probe.status === 403) {
+          authExpired = true;
+          setConnBanner('auth');
+          return;
+        }
+      } catch (_) {}
+      if (ws !== sock || authExpired) return;
+      setConnBanner('offline');
       reconnectTimer = setTimeout(connectWs, retryMs);
       retryMs = Math.min(8000, Math.round(retryMs * 1.5));
     };
@@ -2023,6 +2129,7 @@
 
   function handlePageResume() {
     if (document.visibilityState && document.visibilityState !== 'visible') return;
+    if (authExpired) return;
     if (!ws || ws.readyState !== 1) {
       retryMs = 600;
       connectWs();

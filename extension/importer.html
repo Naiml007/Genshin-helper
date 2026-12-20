@@ -21,12 +21,13 @@
       </div>
 
       <div class="imp-header-actions">
-        <button id="btn-lang-toggle" type="button" class="lang-toggle" data-lang="vi" data-i18n-title="popup.lang.toggle_title">
-          <span class="lang-opt is-active" data-lang-opt="vi">VI</span>
-          <span class="lang-opt" data-lang-opt="en">EN</span>
-          <span class="lang-opt" data-lang-opt="ja">JA</span>
-          <span class="lang-opt" data-lang-opt="ru">RU</span>
-        </button>
+        <a class="header-guide-link" href="https://minmories.github.io/Genshin-Helper/#sec-crossmap" target="_blank" rel="noopener noreferrer" data-i18n="importer.header.guide_link">Hướng dẫn ↗</a>
+        <div id="btn-lang-toggle" class="lang-toggle" role="radiogroup" data-lang="vi" aria-label="Language" data-i18n-title="popup.lang.toggle_title">
+          <button type="button" role="radio" class="lang-opt is-active" data-lang-opt="vi" aria-checked="true">VI</button>
+          <button type="button" role="radio" class="lang-opt" data-lang-opt="en" aria-checked="false">EN</button>
+          <button type="button" role="radio" class="lang-opt" data-lang-opt="ja" aria-checked="false">JA</button>
+          <button type="button" role="radio" class="lang-opt" data-lang-opt="ru" aria-checked="false">RU</button>
+        </div>
       </div>
     </header>
 
@@ -80,7 +81,7 @@
         <div class="direction-box">
           <div class="dir-row">
             <span class="dir-label" data-i18n="importer.direction.from">Từ (Nguồn)</span>
-            <div class="dir-pills" role="group">
+            <div class="dir-pills" role="group" data-i18n-aria-label="importer.direction.from_aria">
               <button id="src-tab-hoyolab" type="button" class="dir-pill" data-src="hoyolab" data-i18n="importer.provider.hoyolab">HoYoLAB</button>
               <button id="src-tab-appsample" type="button" class="dir-pill is-active" data-src="appsample" data-i18n="importer.provider.appsample">Appsample</button>
               <button id="src-tab-kongying" type="button" class="dir-pill" data-src="kongying" data-i18n="importer.provider.kongying_short">Kongying</button>
@@ -93,12 +94,16 @@
 
           <div class="dir-row">
             <span class="dir-label" data-i18n="importer.direction.to">Sang (Đích)</span>
-            <div class="dir-pills" role="group">
+            <div class="dir-pills" role="group" data-i18n-aria-label="importer.direction.to_aria">
               <button id="tgt-tab-hoyolab" type="button" class="dir-pill is-active" data-tgt="hoyolab" data-i18n="importer.provider.hoyolab">HoYoLAB</button>
               <button id="tgt-tab-appsample" type="button" class="dir-pill" data-tgt="appsample" data-i18n="importer.provider.appsample">Appsample</button>
               <button id="tgt-tab-kongying" type="button" class="dir-pill" data-tgt="kongying" data-i18n="importer.provider.kongying_short">Kongying</button>
             </div>
           </div>
+        </div>
+
+        <div class="tg-quick-row">
+          <button id="btn-jump-travel-guide" type="button" class="tg-quick-btn" data-i18n="importer.travel_guide.quick_jump">Overwolf Travel Guide (.ldb / .log / .json)</button>
         </div>
 
         <!-- HoYoLAB Source Panel -->
@@ -124,14 +129,14 @@
             </button>
           </div>
           <div class="divider-or"><span data-i18n="importer.or_upload">hoặc tải file JSON thủ công</span></div>
-          <label class="dropzone" for="input-appsample-file">
-            <input id="input-appsample-file" type="file" accept=".json,application/json" hidden>
+          <label class="dropzone" for="input-appsample-file" tabindex="0" role="button">
+            <input id="input-appsample-file" type="file" accept=".json,application/json" class="sr-only">
             <span class="dropzone-title" data-i18n="importer.appsample.pick_file">Chọn file JSON Appsample (.json)</span>
             <span class="dropzone-hint" data-i18n="importer.appsample.pick_hint">Hỗ trợ { found_ids, markers }, bản sao lưu tiến độ hoặc Travel Guide (.json)</span>
           </label>
           <div class="divider-or"><span data-i18n="importer.travel_guide.divider">hoặc nhập từ Overwolf Travel Guide</span></div>
-          <label class="dropzone" for="input-travel-guide-files">
-            <input id="input-travel-guide-files" type="file" accept=".ldb,.log,.json,application/json" multiple hidden>
+          <label class="dropzone" for="input-travel-guide-files" tabindex="0" role="button">
+            <input id="input-travel-guide-files" type="file" accept=".ldb,.log,.json,application/json" multiple class="sr-only">
             <span class="dropzone-title" data-i18n="importer.travel_guide.pick_file">Chọn hoặc kéo thả file dữ liệu Travel Guide (.ldb, .log, .json)</span>
             <span class="dropzone-hint" data-i18n="importer.travel_guide.pick_hint">Đọc trực tiếp trên trình duyệt — chỉ lấy khóa genshin-collected, không tải dữ liệu đi nơi khác</span>
           </label>
@@ -159,8 +164,8 @@
           <p class="panel-desc" data-i18n="importer.kongying.desc">
             Chọn file backup JSON xuất từ Kongying Tavern (Desktop App hoặc Web — chứa Data_KYJG), hoặc đọc trực tiếp từ tab yuanshen.site đang mở.
           </p>
-          <label class="dropzone" for="input-kongying-file">
-            <input id="input-kongying-file" type="file" accept=".json,application/json" hidden>
+          <label class="dropzone" for="input-kongying-file" tabindex="0" role="button">
+            <input id="input-kongying-file" type="file" accept=".json,application/json" class="sr-only">
             <span class="dropzone-title" data-i18n="importer.kongying.pick_file">Chọn file backup Kongying (.json — Data_KYJG)</span>
             <span class="dropzone-hint" data-i18n="importer.kongying.pick_hint">Trong Kongying: Lưu trữ / Archive → Xuất file JSON cục bộ</span>
           </label>
@@ -184,7 +189,7 @@
 
         <div id="preview-empty" class="empty-state">
           <div class="empty-title" data-i18n="importer.preview.empty_title">Chưa có bản xem trước</div>
-          <p class="empty-desc" data-i18n="importer.preview.empty_desc">Hãy chọn dữ liệu Appsample hoặc Kongying ở bên trái để đối chiếu tọa độ trên cả 7 bản đồ trước khi ghi vào HoYoLAB.</p>
+          <p class="empty-desc" data-i18n="importer.preview.empty_desc">Hãy chọn hướng đồng bộ và dữ liệu nguồn ở bên trái để đối chiếu tọa độ trên cả 7 bản đồ trước khi ghi sang đích.</p>
         </div>
 
         <div id="preview-loading" class="empty-state" hidden>
@@ -236,7 +241,7 @@
               <input id="chk-tier-ambig" type="checkbox">
               <span class="tier-pill is-amber" data-i18n="importer.tiers.ambig">Mơ hồ (mặc định tắt)</span>
               <span id="cnt-tier-ambig" class="tier-cnt">0</span>
-              <span class="tier-hint" data-i18n="importer.tiers.ambig_hint">Có &gt;=2 ghim HoYoLAB nằm rất sát nhau — nên bỏ qua để tránh tick nhầm</span>
+              <span class="tier-hint" data-i18n="importer.tiers.ambig_hint">Có &gt;=2 ghim đích nằm rất sát nhau — nên bỏ qua để tránh tick nhầm</span>
             </label>
           </div>
 

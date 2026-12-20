@@ -30,6 +30,7 @@
   let shadowRoot = null;
   let uiRefs = null;
   let busy = false;
+  let engineOffline = false;
   let watcherTerminal = false;
   let lastPath = window.location.pathname;
   let routeDebounce = null;
@@ -131,12 +132,36 @@
     uiRefs.status.textContent = text || '';
   }
 
+  function serverLabel(val) {
+    switch (String(val || 'auto').toLowerCase()) {
+      case 'asia': return 'Asia';
+      case 'na':
+      case 'america': return 'NA';
+      case 'eu':
+      case 'europe': return 'EU';
+      case 'tw':
+      case 'hk':
+      case 'mo': return 'TW/HK/MO';
+      case 'cn': return 'CN';
+      default: return 'Auto';
+    }
+  }
+
   function applyLocalization() {
     if (!uiRefs) return;
     uiRefs.title.textContent = t('paimon.bar.title');
     uiRefs.btnLabel.textContent = busy ? t('paimon.bar.importing_btn') : t('paimon.bar.import_btn');
+    uiRefs.btn.disabled = busy || engineOffline;
+    uiRefs.btn.classList.toggle('is-offline', engineOffline && !busy);
     uiRefs.closeBtn.setAttribute('aria-label', t('paimon.bar.close_aria'));
     uiRefs.closeBtn.setAttribute('title', t('paimon.bar.close_aria'));
+    uiRefs.recheckBtn.setAttribute('aria-label', t('importer.status.recheck_btn'));
+    uiRefs.recheckBtn.setAttribute('title', t('importer.status.recheck_btn'));
+    uiRefs.chipServer.textContent = serverLabel(prefs.server);
+    uiRefs.chipAutoSave.textContent = prefs.autoSave
+      ? `${t('popup.wish.auto_save_label')}: ON`
+      : `${t('popup.wish.auto_save_label')}: OFF`;
+    uiRefs.chipAutoSave.classList.toggle('is-on', Boolean(prefs.autoSave));
   }
 
   function buildBannerDom(root) {
@@ -255,6 +280,62 @@
         opacity: 0.6;
         cursor: wait;
       }
+      .gh-btn.is-offline,
+      .gh-btn.is-offline:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .gh-btn:focus-visible,
+      .gh-close:focus-visible,
+      .gh-recheck:focus-visible {
+        outline: 2px solid #E4CF9F;
+        outline-offset: 2px;
+      }
+      .gh-chips {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-wrap: wrap;
+      }
+      .gh-chip {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        border-radius: 999px;
+        border: 1px solid rgba(211, 188, 142, 0.28);
+        background: rgba(21, 25, 35, 0.85);
+        color: #C2BAAB;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.4;
+      }
+      .gh-chip.is-on {
+        border-color: rgba(82, 196, 160, 0.48);
+        color: #A7F3D0;
+      }
+      .gh-recheck {
+        appearance: none;
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        border: 1px solid rgba(211, 188, 142, 0.3);
+        background: #151923;
+        color: #C2BAAB;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+      }
+      .gh-recheck:hover {
+        border-color: rgba(211, 188, 142, 0.65);
+        color: #F2ECE0;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .gh-btn, .gh-close, .gh-recheck {
+          transition: none !important;
+        }
+      }
       .gh-btn-disc {
         width: 22px;
         height: 22px;
@@ -310,7 +391,15 @@
     const title = document.createElement('span');
     title.className = 'gh-title';
 
-    titleRow.append(dot, title);
+    const chips = document.createElement('span');
+    chips.className = 'gh-chips';
+    const chipServer = document.createElement('span');
+    chipServer.className = 'gh-chip';
+    const chipAutoSave = document.createElement('span');
+    chipAutoSave.className = 'gh-chip';
+    chips.append(chipServer, chipAutoSave);
+
+    titleRow.append(dot, title, chips);
 
     const status = document.createElement('div');
     status.className = 'gh-status';
@@ -331,14 +420,24 @@
     const btnLabel = document.createElement('span');
     btn.append(disc, btnLabel);
 
+    const recheckBtn = document.createElement('button');
+    recheckBtn.type = 'button';
+    recheckBtn.className = 'gh-recheck';
+    recheckBtn.appendChild(createRefreshSvg(13));
+
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'gh-close';
     closeBtn.textContent = '×';
 
     btn.addEventListener('click', (e) => {
-      if (!e.isTrusted || busy) return;
+      if (!e.isTrusted || busy || engineOffline) return;
       void handleOneTapClick();
+    });
+
+    recheckBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted || busy) return;
+      void refreshCacheProbe();
     });
 
     closeBtn.addEventListener('click', (e) => {
@@ -347,12 +446,30 @@
       unmountBanner();
     });
 
-    actions.append(btn, closeBtn);
+    actions.append(btn, recheckBtn, closeBtn);
     bar.append(left, actions);
     root.append(style, bar);
 
-    uiRefs = { bar, dot, title, status, btn, btnLabel, closeBtn };
+    uiRefs = { bar, dot, title, status, btn, btnLabel, recheckBtn, closeBtn, chipServer, chipAutoSave };
     applyLocalization();
+  }
+
+  function createRefreshSvg(size) {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNs, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.1');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(svgNs, 'path');
+    path.setAttribute('d', 'M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6');
+    svg.appendChild(path);
+    return svg;
   }
 
   function createFourPointStarSvg(size) {
@@ -378,9 +495,13 @@
     });
     if (!uiRefs) return;
     if (!res || res.engineOffline) {
+      engineOffline = true;
+      applyLocalization();
       applyStatus('err', t('popup.wish.err_engine_offline'));
       return;
     }
+    engineOffline = false;
+    applyLocalization();
     if (res.cache_found) {
       const ageLabel = formatAge(res.cache_age_secs);
       applyStatus('ok', ageLabel ? t('paimon.bar.ready_age', { age: ageLabel }) : t('paimon.bar.ready'));
@@ -546,6 +667,7 @@
         }
         if (changes[STORAGE_KEY_PREFS] && changes[STORAGE_KEY_PREFS].newValue) {
           prefs = { ...prefs, ...changes[STORAGE_KEY_PREFS].newValue };
+          applyLocalization();
           syncMountToRoute();
         }
       });

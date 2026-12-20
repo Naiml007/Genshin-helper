@@ -1640,28 +1640,40 @@
         50% { transform: scale(1.08); }
       }
       @media (prefers-reduced-motion: reduce) {
-        .gh-target-reticle-svg { animation: none; }
+        .gh-target-reticle-svg,
+        .gh-player-pulse { animation: none !important; }
+      }
+      #gh-recenter-btn:focus-visible,
+      #gh-target-lock-pill :focus-visible,
+      #gh-popup-navigate-btn:focus-visible,
+      #gh-manual-loc-dock :focus-visible,
+      .gh-filter-star-btn:focus-visible {
+        outline: 2px solid #E4CF9F !important;
+        outline-offset: 2px !important;
       }
       #gh-recenter-btn {
-        position: fixed; right: 20px; bottom: 88px; z-index: 9998;
+        position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2147483645;
         display: none; align-items: center; gap: 6px;
         padding: 8px 14px; border-radius: 999px; border: 1px solid rgba(211,188,142,0.52);
-        background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1 system-ui, sans-serif;
+        background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1 'Be Vietnam Pro', system-ui, sans-serif;
         cursor: pointer; box-shadow: inset 0 0 0 1px rgba(211,188,142,0.14), 0 6px 20px rgba(8,10,16,0.52);
       }
       #gh-recenter-btn.is-visible { display: inline-flex; }
       #gh-target-lock-pill {
-        position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 9998;
+        position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 2147483644;
         display: none; align-items: center; gap: 8px; padding: 7px 12px;
         border-radius: 999px; border: 1px solid rgba(211,188,142,0.55);
-        background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1.2 system-ui, sans-serif;
+        background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1.2 'Be Vietnam Pro', system-ui, sans-serif;
         box-shadow: inset 0 0 0 1px rgba(211,188,142,0.14), 0 6px 22px rgba(8,10,16,0.55);
+        transition: bottom 0.2s cubic-bezier(0.16, 1, 0.3, 1);
       }
+      body.gh-recenter-shown #gh-target-lock-pill { bottom: 68px; }
       #gh-target-lock-pill.is-visible { display: inline-flex; }
       #gh-target-lock-pill button {
-        border: 0; border-radius: 999px; padding: 3px 8px; cursor: pointer;
-        background: rgba(238, 130, 125, 0.88); color: #141822; font: 600 11px/1 system-ui, sans-serif;
+        border: 1px solid rgba(238, 130, 125, 0.62); border-radius: 999px; padding: 3px 9px; cursor: pointer;
+        background: rgba(238, 130, 125, 0.2); color: #FDE2E1; font: 600 11px/1 'Be Vietnam Pro', system-ui, sans-serif;
       }
+      #gh-target-lock-pill button:hover { background: rgba(238, 130, 125, 0.38); color: #FFFFFF; }
       #gh-mini-toast {
         position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 2147483646;
         padding: 8px 14px; border-radius: 10px; border: 1px solid rgba(211,188,142,0.48);
@@ -1689,39 +1701,44 @@
       .gh-filter-star-host { position: relative !important; }
       .gh-filter-star-btn {
         position: absolute; top: 2px; left: 2px; z-index: 4;
-        width: 18px; height: 18px; padding: 0; border-radius: 50%;
-        border: 1px solid rgba(211, 188, 142, 0.45);
-        background: rgba(16, 20, 30, 0.80); color: #D8D1C2;
-        font: 600 11px/1 system-ui, sans-serif;
+        width: 22px; height: 22px; padding: 0; border-radius: 50%;
+        border: 1px solid rgba(211, 188, 142, 0.48);
+        background: rgba(21, 25, 35, 0.86); color: #F2ECE0;
+        font: 600 12px/1 'Be Vietnam Pro', system-ui, sans-serif;
         display: inline-flex; align-items: center; justify-content: center;
-        cursor: pointer; opacity: 0.84;
+        cursor: pointer; opacity: 0.88;
         box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
         transition: transform 0.12s ease, opacity 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
       }
+      .gh-filter-star-btn::after {
+        content: '';
+        position: absolute;
+        inset: -3px;
+      }
       .gh-filter-star-btn:hover {
-        opacity: 1; transform: scale(1.1);
-        border-color: #FBBF24; color: #FDE68A; background: rgba(48, 38, 18, 0.94);
+        opacity: 1; transform: scale(1.08);
+        border-color: #E4CF9F; color: #E4CF9F; background: rgba(43, 50, 68, 0.96);
       }
       .gh-filter-star-btn.is-active {
-        opacity: 1; border-color: #FBBF24;
-        background: rgba(92, 66, 20, 0.96); color: #FBBF24;
-        box-shadow: 0 0 6px rgba(251, 191, 36, 0.45);
+        opacity: 1; border-color: #E0AB58;
+        background: rgba(68, 52, 24, 0.96); color: #E4CF9F;
+        box-shadow: 0 0 6px rgba(224, 171, 88, 0.42);
       }
       .gh-filter-star-btn--compact {
-        top: 1px; left: 1px; width: 15px; height: 15px; font-size: 9.5px;
+        top: 1px; left: 1px; width: 18px; height: 18px; font-size: 11px;
       }
       .gh-filter-item-focused {
-        box-shadow: inset 0 0 0 1.5px rgba(251, 191, 36, 0.85) !important;
+        box-shadow: inset 0 0 0 1.5px rgba(224, 171, 88, 0.85) !important;
       }
       #gh-focus-clear-btn {
         display: none; align-items: center; gap: 4px; height: 30px; padding: 0 10px;
-        border-radius: 999px; border: 1px solid #FBBF24;
-        background: rgba(92, 66, 20, 0.94); color: #FDE68A;
-        font: 600 12px/1 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+        border-radius: 999px; border: 1px solid #E0AB58;
+        background: rgba(58, 42, 16, 0.94); color: #E4CF9F;
+        font: 600 12px/1 'Be Vietnam Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
         cursor: pointer; white-space: nowrap;
-        box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.18), 0 8px 20px rgba(8, 10, 16, 0.55);
+        box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.2), 0 8px 20px rgba(8, 10, 16, 0.55);
       }
-      #gh-focus-clear-btn:hover { background: rgba(118, 84, 24, 0.96); color: #FFFBEB; }
+      #gh-focus-clear-btn:hover { background: rgba(82, 60, 22, 0.96); color: #F2ECE0; }
       #gh-manual-loc-btn, #gh-manual-lock-badge {
         display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
         border-radius: 999px; border: 1px solid rgba(211, 188, 142, 0.48);
@@ -2008,6 +2025,7 @@
         routeInspecting = false;
         autoPanPinned = true;
         btn.classList.remove('is-visible');
+        if (document.body) document.body.classList.remove('gh-recenter-shown');
         if (activeWebRoute && activeWebRoute.active) {
           renderRouteBar(activeWebRoute);
         }
@@ -2025,7 +2043,9 @@
       btn.textContent = `⌖ ${labelText}`;
       btn.title = tr('page.unpin.recenter_title', null, 'Resume auto-following player position');
       btn.setAttribute('aria-label', labelText);
-      btn.classList.toggle('is-visible', !autoPanPinned && Boolean(lastCanonicalPos));
+      const showRecenter = !autoPanPinned && Boolean(lastCanonicalPos);
+      btn.classList.toggle('is-visible', showRecenter);
+      if (document.body) document.body.classList.toggle('gh-recenter-shown', showRecenter);
     }
   }
 
@@ -2191,6 +2211,17 @@
         lockBadge.style.display = 'none';
       }
     }
+    try {
+      let leftPx = 20;
+      const sideEl = document.querySelector('aside, [class*="sidebar"], [class*="drawer-left"]');
+      if (sideEl && typeof sideEl.getBoundingClientRect === 'function' && window.innerWidth > 560) {
+        const r = sideEl.getBoundingClientRect();
+        if (r.width >= 180 && r.width <= 460 && r.left <= 24 && r.right > 20 && r.bottom >= window.innerHeight - 200) {
+          leftPx = Math.min(Math.round(r.right) + 12, Math.max(20, window.innerWidth - 260));
+        }
+      }
+      manualLocDockEl.style.left = `${leftPx}px`;
+    } catch (_) {}
   }
 
   function renderManualLocBanner() {
@@ -4697,8 +4728,13 @@
             ? tr('page.route.age_hour', { n: Math.max(1, Math.floor(ageMs / 3600000)) }, '{n}h')
             : tr('page.route.age_day', { n: Math.max(1, Math.floor(ageMs / 86400000)) }, '{n}d'));
         ageEl = document.createElement('span');
+        const respawnHrs = Number(routeStatus.respawn_hours) > 0
+          ? Number(routeStatus.respawn_hours)
+          : (/artifact|investigation|di vật|tdv|圣遗物|狗粮|聖遺物|артефакт/i.test(String(routeStatus.title || '')) ? 12
+            : (/mora|elite|monster|quái|锄地|精英|摩拉|モラ|мора/i.test(String(routeStatus.title || '')) ? 24
+              : (/mineral|crystal|ore|quặng|khoáng|矿|水晶|鉱石|руда/i.test(String(routeStatus.title || '')) ? 72 : 48)));
         ageEl.className = 'gh-drawer-age'
-          + (routeStatus.is_repeatable_farm && ageMs >= 48 * 3600000 ? ' is-respawned' : '');
+          + (routeStatus.is_repeatable_farm && ageMs >= respawnHrs * 3600000 ? ' is-respawned' : '');
         ageEl.textContent = label;
         try {
           ageEl.title = tr(

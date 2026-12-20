@@ -723,6 +723,66 @@ pub fn is_repeatable_farm_doc(doc: &RouteDocument) -> bool {
     has_collectible
 }
 
+pub fn infer_respawn_hours(path_id: &str, title: &str, repeatable: bool) -> Option<u32> {
+    if !repeatable {
+        return None;
+    }
+    let hay = format!("{} {}", path_id, title).to_lowercase();
+    const ARTIFACT_KEYS: &[&str] = &[
+        "artifact",
+        "investigation",
+        "dogfood",
+        "fodder",
+        "di vat",
+        "di vật",
+        "tdv",
+        "圣遗物",
+        "狗粮",
+        "聖遺物",
+        "артефакт",
+    ];
+    if ARTIFACT_KEYS.iter().any(|k| hay.contains(k)) {
+        return Some(12);
+    }
+    const MORA_KEYS: &[&str] = &[
+        "mora",
+        "elite",
+        "monster",
+        "mob",
+        "quai",
+        "quái",
+        "锄地",
+        "精英",
+        "摩拉",
+        "モラ",
+        "精鋭",
+        "мора",
+        "элит",
+    ];
+    if MORA_KEYS.iter().any(|k| hay.contains(k)) {
+        return Some(24);
+    }
+    const MINERAL_KEYS: &[&str] = &[
+        "mineral",
+        "crystal",
+        "ore",
+        "mining",
+        "quang",
+        "quặng",
+        "khoang",
+        "khoáng",
+        "矿",
+        "水晶",
+        "鉱石",
+        "руда",
+        "кристалл",
+    ];
+    if MINERAL_KEYS.iter().any(|k| hay.contains(k)) {
+        return Some(72);
+    }
+    Some(48)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedRouteMeta {
     pub filename: String,
@@ -742,6 +802,8 @@ pub struct SavedRouteMeta {
     pub is_active: bool,
     #[serde(default)]
     pub repeatable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub respawn_hours: Option<u32>,
     #[serde(default)]
     pub last_completed_at_ms: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -954,6 +1016,7 @@ pub fn list_saved_routes(dir: &Path) -> CoreResult<Vec<SavedRouteMeta>> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let repeatable = is_repeatable_farm_doc(&doc);
         out.push(SavedRouteMeta {
             filename: fname.to_owned(),
             title: doc.title.clone(),
@@ -966,7 +1029,12 @@ pub fn list_saved_routes(dir: &Path) -> CoreResult<Vec<SavedRouteMeta>> {
             active_section_idx: 0,
             last_used_ms: 0,
             is_active: false,
-            repeatable: is_repeatable_farm_doc(&doc),
+            repeatable,
+            respawn_hours: infer_respawn_hours(
+                doc.source.path_id.as_deref().unwrap_or(""),
+                &doc.title,
+                repeatable,
+            ),
             last_completed_at_ms: 0,
             section_completed_at_ms: BTreeMap::new(),
         });
@@ -3780,5 +3848,16 @@ mod tests {
         let doc_hoyo = GhRouteJsonAdapter.parse(&raw_hoyolab, None).unwrap();
         assert_eq!(doc_hoyo.sections[0].collectible_count(), 2);
         assert_eq!(doc_hoyo.sections[0].edges, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn infer_respawn_hours_matches_category_keywords() {
+        assert_eq!(infer_respawn_hours("artifacts/route_a", "Di Vật A", true), Some(12));
+        assert_eq!(infer_respawn_hours("狗粮/A", "Artifact Investigation", true), Some(12));
+        assert_eq!(infer_respawn_hours("mora/elite_400", "Farm Mora", true), Some(24));
+        assert_eq!(infer_respawn_hours("monsters/fatui", "Quái Tinh Anh", true), Some(24));
+        assert_eq!(infer_respawn_hours("minerals/crystal", "Quặng Thủy Tinh", true), Some(72));
+        assert_eq!(infer_respawn_hours("specialties/valberry", "Valberry", true), Some(48));
+        assert_eq!(infer_respawn_hours("artifacts/route_a", "One-time chests", false), None);
     }
 }

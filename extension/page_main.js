@@ -762,7 +762,22 @@
             #gh-focus-clear-btn, .gh-filter-star-btn,
             #gh-manual-loc-banner, #gh-manual-loc-banner *,
             #gh-manual-loc-ctx, #gh-manual-loc-ctx * {
-                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif !important;
+                font-family: 'Be Vietnam Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif !important;
+            }
+            .gh-root :focus-visible,
+            #gh-route-bar :focus-visible,
+            #gh-route-drawer :focus-visible,
+            #gh-manual-loc-dock :focus-visible,
+            #gh-target-lock-pill :focus-visible,
+            #gh-popup-navigate-btn:focus-visible,
+            .gh-filter-star-btn:focus-visible {
+                outline: 2px solid #E4CF9F !important;
+                outline-offset: 2px !important;
+            }
+            body.gh-has-route-drawer #underground-elevator,
+            body.gh-has-route-drawer .underground-elevator {
+                right: 334px !important;
+                transition: right 160ms ease;
             }
             .gh-root, .gh-root * {
                 box-sizing: border-box;
@@ -896,46 +911,51 @@
                 top: 2px;
                 left: 2px;
                 z-index: 4;
-                width: 18px;
-                height: 18px;
+                width: 22px;
+                height: 22px;
                 padding: 0;
                 border-radius: 50%;
-                border: 1px solid rgba(211, 188, 142, 0.45);
-                background: rgba(16, 20, 30, 0.78);
-                color: #D8D1C2;
-                font-size: 11px;
+                border: 1px solid rgba(211, 188, 142, 0.48);
+                background: rgba(21, 25, 35, 0.86);
+                color: #F2ECE0;
+                font-size: 12px;
                 line-height: 1;
                 display: inline-flex;
                 align-items: center;
                 justify-content: center;
                 cursor: pointer;
-                opacity: 0.82;
+                opacity: 0.88;
                 box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
                 transition: transform 0.12s ease, opacity 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
             }
+            .gh-filter-star-btn::after {
+                content: '';
+                position: absolute;
+                inset: -3px;
+            }
             .gh-filter-star-btn:hover {
                 opacity: 1;
-                transform: scale(1.1);
-                border-color: #FBBF24;
-                color: #FDE68A;
-                background: rgba(48, 38, 18, 0.94);
+                transform: scale(1.08);
+                border-color: #E4CF9F;
+                color: #E4CF9F;
+                background: rgba(43, 50, 68, 0.96);
             }
             .gh-filter-star-btn.is-active {
                 opacity: 1;
-                border-color: #FBBF24;
-                background: rgba(92, 66, 20, 0.96);
-                color: #FBBF24;
-                box-shadow: 0 0 6px rgba(251, 191, 36, 0.45);
+                border-color: #E0AB58;
+                background: rgba(68, 52, 24, 0.96);
+                color: #E4CF9F;
+                box-shadow: 0 0 6px rgba(224, 171, 88, 0.42);
             }
             .gh-filter-star-btn--rail {
                 top: -2px;
                 left: -2px;
-                width: 15px;
-                height: 15px;
-                font-size: 9.5px;
+                width: 18px;
+                height: 18px;
+                font-size: 11px;
             }
             .gh-filter-item-focused {
-                box-shadow: inset 0 0 0 1.5px rgba(251, 191, 36, 0.85) !important;
+                box-shadow: inset 0 0 0 1.5px rgba(224, 171, 88, 0.85) !important;
             }
             #gh-focus-clear-btn {
                 display: none;
@@ -944,19 +964,19 @@
                 height: 30px;
                 padding: 0 10px;
                 border-radius: 999px;
-                border: 1px solid #FBBF24;
-                background: rgba(92, 66, 20, 0.94);
-                color: #FDE68A;
+                border: 1px solid #E0AB58;
+                background: rgba(58, 42, 16, 0.94);
+                color: #E4CF9F;
                 font-size: 12px;
                 font-weight: 600;
                 line-height: 1;
                 cursor: pointer;
                 white-space: nowrap;
-                box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.18), 0 8px 20px rgba(8, 10, 16, 0.55);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.2), 0 8px 20px rgba(8, 10, 16, 0.55);
             }
             #gh-focus-clear-btn:hover {
-                background: rgba(118, 84, 24, 0.96);
-                color: #FFFBEB;
+                background: rgba(82, 60, 22, 0.96);
+                color: #F2ECE0;
             }
             #gh-manual-loc-btn,
             #gh-manual-lock-badge {
@@ -1171,20 +1191,20 @@
                 z-index: 450;
             }
             .gh-tsp-chevron-text {
-                font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+                font-family: 'Be Vietnam Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
                 font-size: 11px;
                 font-weight: 700;
-                fill: #e0f2fe;
-                stroke: #0f172a;
+                fill: #F2ECE0;
+                stroke: #141822;
                 stroke-width: 2.2px;
                 paint-order: stroke;
                 letter-spacing: 2px;
             }
             .gh-tsp-stop-label {
                 font-family: 'JetBrains Mono', 'SF Mono', Consolas, Monaco, monospace;
-                font-size: 10px;
+                font-size: 11px;
                 font-weight: 700;
-                fill: #f8fafc;
+                fill: #F2ECE0;
             }
 
             /* --- Floating Web Route Companion Pill --- */
@@ -1706,19 +1726,21 @@
                 margin-left: 8px;
                 padding: 5px 11px;
                 border-radius: 999px;
-                border: 1px solid rgba(251, 191, 36, 0.65);
-                background: linear-gradient(135deg, rgba(217, 119, 6, 0.92), rgba(180, 83, 9, 0.92));
-                color: #fffbeb;
+                border: 1px solid rgba(211, 188, 142, 0.58);
+                background: rgba(43, 50, 68, 0.94);
+                color: #E4CF9F;
                 font-size: 12px;
                 font-weight: 600;
                 line-height: 1.2;
                 cursor: pointer;
                 white-space: nowrap;
-                box-shadow: 0 2px 10px rgba(217, 119, 6, 0.35);
-                transition: transform 0.12s ease, filter 0.15s ease;
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.14), 0 2px 10px rgba(8, 10, 16, 0.45);
+                transition: transform 0.12s ease, background-color 0.15s ease, border-color 0.15s ease;
             }
             #gh-popup-navigate-btn:hover:not(:disabled) {
-                filter: brightness(1.12);
+                background: rgba(51, 59, 80, 0.98);
+                border-color: #E4CF9F;
+                color: #F2ECE0;
                 transform: translateY(-1px);
             }
             #gh-popup-navigate-btn:disabled {
@@ -1726,10 +1748,10 @@
                 cursor: wait;
             }
             #gh-popup-navigate-btn.is-locked {
-                border-color: rgba(248, 113, 113, 0.72);
-                background: linear-gradient(135deg, rgba(185, 28, 28, 0.92), rgba(153, 27, 27, 0.92));
-                color: #fef2f2;
-                box-shadow: 0 2px 10px rgba(220, 38, 38, 0.35);
+                border-color: rgba(238, 130, 125, 0.68);
+                background: rgba(127, 29, 29, 0.88);
+                color: #FDE8E8;
+                box-shadow: 0 2px 10px rgba(127, 29, 29, 0.35);
             }
             #gh-target-lock-pill {
                 position: fixed;
@@ -1743,12 +1765,12 @@
                 max-width: min(440px, 88vw);
                 padding: 6px 10px 6px 12px;
                 border-radius: 999px;
-                border: 1px solid rgba(251, 191, 36, 0.65);
-                background: rgba(15, 23, 42, 0.92);
-                color: #fef3c7;
+                border: 1px solid rgba(211, 188, 142, 0.56);
+                background: rgba(26, 30, 40, 0.95);
+                color: #F2ECE0;
                 font-size: 12px;
                 font-weight: 600;
-                box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.14), 0 6px 24px rgba(8, 10, 16, 0.52);
                 backdrop-filter: blur(8px);
                 pointer-events: auto;
                 transition: bottom 0.2s cubic-bezier(0.16, 1, 0.3, 1);
@@ -1766,17 +1788,17 @@
                 flex-shrink: 0;
                 padding: 3px 9px;
                 border-radius: 999px;
-                border: 1px solid rgba(248, 113, 113, 0.65);
-                background: rgba(220, 38, 38, 0.22);
-                color: #fecaca;
+                border: 1px solid rgba(238, 130, 125, 0.62);
+                background: rgba(238, 130, 125, 0.2);
+                color: #FDE2E1;
                 font-size: 11px;
                 font-weight: 600;
                 cursor: pointer;
                 transition: background 0.15s ease;
             }
             #gh-target-lock-pill .gh-lock-pill-cancel:hover {
-                background: rgba(220, 38, 38, 0.45);
-                color: #ffffff;
+                background: rgba(238, 130, 125, 0.38);
+                color: #FFFFFF;
             }
 
             /* --- 4-Corner Target Pin Reticle (mirrors Radar SelectedFrame) --- */
@@ -1869,8 +1891,9 @@
                 50% { transform: scale(1.08); }
             }
             @media (prefers-reduced-motion: reduce) {
-                .gh-target-reticle-svg {
-                    animation: none;
+                .gh-target-reticle-svg,
+                .gh-player-pulse-ring {
+                    animation: none !important;
                 }
             }
 
@@ -4040,9 +4063,9 @@
                 z-index: 2147483647; display: flex; align-items: center; justify-content: center;
             `;
 
-            const badgeBg = hasWorldCoords ? 'rgba(34, 197, 94, 0.16)' : 'rgba(245, 158, 11, 0.16)';
-            const badgeBorder = hasWorldCoords ? 'rgba(34, 197, 94, 0.45)' : 'rgba(245, 158, 11, 0.45)';
-            const badgeColor = hasWorldCoords ? '#4ade80' : '#fbbf24';
+            const badgeBg = hasWorldCoords ? 'rgba(82, 196, 160, 0.16)' : 'rgba(224, 171, 88, 0.16)';
+            const badgeBorder = hasWorldCoords ? 'rgba(82, 196, 160, 0.45)' : 'rgba(224, 171, 88, 0.45)';
+            const badgeColor = hasWorldCoords ? '#52C4A0' : '#E0AB58';
             let noteSavedOnce = false;
 
             const mkEl = (tag, styleText, props, children) => {
@@ -4059,37 +4082,37 @@
 
             const modalCard = mkEl(
                 'div',
-                'background: rgba(15, 23, 42, 0.98); border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 16px; padding: 20px 24px; max-width: 540px; width: 92%; color: #fff; box-shadow: 0 24px 60px rgba(0,0,0,0.85); display: flex; flex-direction: column; gap: 11px;',
+                'background: rgba(26, 30, 40, 0.98); border: 1px solid rgba(211, 188, 142, 0.55); border-radius: 14px; padding: 20px 24px; max-width: 540px; width: 92%; color: #F2ECE0; box-shadow: 0 24px 60px rgba(0,0,0,0.85); display: flex; flex-direction: column; gap: 11px;',
                 null,
                 [
-                    mkEl('div', 'display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid rgba(51, 65, 85, 0.6); padding-bottom: 10px;', null, [
+                    mkEl('div', 'display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid rgba(211, 188, 142, 0.22); padding-bottom: 10px;', null, [
                         mkEl('div', '', null, [
-                            mkEl('strong', 'color: #fbbf24; font-size: 15px; font-weight: 700;', { id: 'gh-note-title' }),
-                            mkEl('div', 'font-size: 11.5px; color: #7dd3fc; margin-top: 2px;', { id: 'gh-note-folder', className: 'gh-mono' }),
+                            mkEl('strong', 'color: #E4CF9F; font-size: 15px; font-weight: 700;', { id: 'gh-note-title' }),
+                            mkEl('div', "font-family: 'JetBrains Mono', Consolas, monospace; font-size: 11.5px; color: #7EE8FF; margin-top: 2px;", { id: 'gh-note-folder', className: 'gh-mono' }),
                         ]),
                         mkEl('span', `background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor}; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px; white-space: nowrap;`, { id: 'gh-note-badge' }),
                     ]),
-                    mkEl('div', 'font-size: 11.5px; color: #cbd5e1; display: none;', { id: 'gh-note-reason' }),
-                    mkEl('div', 'font-size: 11.5px; line-height: 1.45; color: #a7f3d0; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.32); border-radius: 9px; padding: 8px 10px;', { id: 'gh-note-discord-hint' }),
+                    mkEl('div', 'font-size: 11.5px; color: #C2BAAB; display: none;', { id: 'gh-note-reason' }),
+                    mkEl('div', 'font-size: 11.5px; line-height: 1.45; color: #A7F3D0; background: rgba(82, 196, 160, 0.1); border: 1px solid rgba(82, 196, 160, 0.32); border-radius: 9px; padding: 8px 10px;', { id: 'gh-note-discord-hint' }),
                     mkEl('div', 'display: flex; flex-wrap: wrap; gap: 6px;', { id: 'gh-note-tags' }),
-                    mkEl('textarea', 'width: 100%; box-sizing: border-box; background: rgba(2, 6, 23, 0.8); border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 10px; padding: 10px 12px; color: #f8fafc; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; font-family: inherit;', { id: 'gh-diag-note-input', rows: 3 }),
+                    mkEl('textarea', 'width: 100%; box-sizing: border-box; background: #151923; border: 1px solid rgba(211, 188, 142, 0.4); border-radius: 10px; padding: 10px 12px; color: #F2ECE0; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; font-family: inherit;', { id: 'gh-diag-note-input', rows: 3 }),
                     mkEl('div', 'display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;', null, [
                         mkEl('div', 'display: flex; gap: 6px; flex-wrap: wrap;', null, [
-                            mkEl('button', 'background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.38); color: #7dd3fc; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-open-folder', type: 'button' }),
-                            mkEl('button', 'background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.38); color: #fcd34d; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-copy-discord', type: 'button' }),
+                            mkEl('button', 'background: rgba(126, 232, 255, 0.12); border: 1px solid rgba(126, 232, 255, 0.35); color: #7EE8FF; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-open-folder', type: 'button' }),
+                            mkEl('button', 'background: rgba(211, 188, 142, 0.14); border: 1px solid rgba(211, 188, 142, 0.38); color: #E4CF9F; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-copy-discord', type: 'button' }),
                             mkEl('button', 'background: rgba(114, 137, 218, 0.16); border: 1px solid rgba(142, 161, 225, 0.45); color: #c7d2fe; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-open-discord', type: 'button' }),
                         ]),
                         mkEl('div', 'display: flex; gap: 8px; flex-wrap: wrap;', null, [
-                            mkEl('button', 'background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16); color: #94a3b8; border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;', { id: 'gh-note-skip', type: 'button' }),
-                            mkEl('button', 'background: rgba(56, 189, 248, 0.18); border: 1px solid rgba(56, 189, 248, 0.55); color: #e0f2fe; font-weight: 600; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save-only', type: 'button' }),
-                            mkEl('button', 'background: #d97706; border: none; color: #fff; font-weight: 600; border-radius: 8px; padding: 6px 14px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save', type: 'button' }),
+                            mkEl('button', 'background: #2B3244; border: 1px solid rgba(211, 188, 142, 0.25); color: #C2BAAB; border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;', { id: 'gh-note-skip', type: 'button' }),
+                            mkEl('button', 'background: rgba(126, 232, 255, 0.18); border: 1px solid rgba(126, 232, 255, 0.5); color: #F2ECE0; font-weight: 600; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save-only', type: 'button' }),
+                            mkEl('button', 'background: #D3BC8E; border: none; color: #1A1E28; font-weight: 700; border-radius: 8px; padding: 6px 14px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save', type: 'button' }),
                         ]),
                     ]),
                     mkEl('div', 'display: flex; justify-content: space-between; align-items: center; gap: 10px;', null, [
-                        mkEl('span', 'font-size: 11px; color: #64748b;', { id: 'gh-note-shortcut' }),
-                        mkEl('span', 'font-size: 11.5px; color: #4ade80; text-align: right;', { id: 'gh-note-status' }),
+                        mkEl('span', 'font-size: 11px; color: #B0A89A;', { id: 'gh-note-shortcut' }),
+                        mkEl('span', 'font-size: 11.5px; color: #52C4A0; text-align: right;', { id: 'gh-note-status' }),
                     ]),
-                    mkEl('div', 'color: #ef4444; font-size: 11.5px; min-height: 14px;', { id: 'gh-note-error' }),
+                    mkEl('div', 'color: #EE827D; font-size: 11.5px; min-height: 14px;', { id: 'gh-note-error' }),
                 ]
             );
             overlay.appendChild(modalCard);
@@ -5727,6 +5750,17 @@
                 lockBadge.style.display = 'none';
             }
         }
+        try {
+            let leftPx = 20;
+            const fp = document.querySelector('.filter-panel');
+            if (fp && typeof fp.getBoundingClientRect === 'function' && window.innerWidth > 560) {
+                const r = fp.getBoundingClientRect();
+                if (r.width >= 180 && r.width <= 460 && r.left <= 24 && r.right > 20 && r.bottom >= window.innerHeight - 200) {
+                    leftPx = Math.min(Math.round(r.right) + 12, Math.max(20, window.innerWidth - 260));
+                }
+            }
+            manualLocDockEl.style.left = `${leftPx}px`;
+        } catch (_) {}
     }
 
     function renderManualLocBanner() {
@@ -9355,8 +9389,13 @@
                         ? tr('page.route.age_hour', { n: Math.max(1, Math.floor(ageMs / 3600000)) })
                         : tr('page.route.age_day', { n: Math.max(1, Math.floor(ageMs / 86400000)) }));
                 ageEl = document.createElement('span');
+                const respawnHrs = Number(routeStatus.respawn_hours) > 0
+                    ? Number(routeStatus.respawn_hours)
+                    : (/artifact|investigation|di vật|tdv|圣遗物|狗粮|聖遺物|артефакт/i.test(String(routeStatus.title || '')) ? 12
+                        : (/mora|elite|monster|quái|锄地|精英|摩拉|モラ|мора/i.test(String(routeStatus.title || '')) ? 24
+                            : (/mineral|crystal|ore|quặng|khoáng|矿|水晶|鉱石|руда/i.test(String(routeStatus.title || '')) ? 72 : 48)));
                 ageEl.className = 'gh-drawer-age'
-                    + (routeStatus.is_repeatable_farm && ageMs >= 48 * 3600000 ? ' is-respawned' : '');
+                    + (routeStatus.is_repeatable_farm && ageMs >= respawnHrs * 3600000 ? ' is-respawned' : '');
                 ageEl.textContent = label;
                 try {
                     ageEl.title = tr('page.route.last_completed_title', {
