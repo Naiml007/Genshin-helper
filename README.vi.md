@@ -6,21 +6,21 @@
     <a href="README.md">English</a> | <strong>Tiếng Việt</strong> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.12.0-38bdf8?style=flat-square" alt="Phiên bản v5.12.0"></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.13.0-38bdf8?style=flat-square" alt="Phiên bản v5.13.0"></a>
     <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="Giấy phép MIT"></a>
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/T%E1%BA%A3i%20App-B%E1%BB%99%20c%C3%A0i%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Tải Bộ cài v5.12.0 (~9.2 MB)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/T%E1%BA%A3i%20App-B%E1%BB%99%20c%C3%A0i%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Tải Bộ cài v5.13.0 (~9.3 MB)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=vi"><img src="https://img.shields.io/badge/B%C3%A1ch%20Khoa%20To%C3%A0n%20Th%C6%B0-13%20Video%20H%C6%B0%E1%BB%9Bng%20D%E1%BA%ABn-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Bách khoa Toàn thư — 13 Video Hướng dẫn" /></a>
     &nbsp;
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-C%E1%BB%99ng%20%C4%91%E1%BB%93ng-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Cộng đồng Discord" /></a>
   </p>
   <p>
-    <img src="docs/media/demo-v57-vi.gif" alt="Demo Genshin-Helper v5.12.0: Đồng bộ Web Map 60 Hz, Tuyến đường trên Map M, Live Radar + Thẻ Hướng Dẫn, LAN Companion điện thoại và bằng chứng 100% CV" width="800" />
+    <img src="docs/media/demo-v57-vi.gif" alt="Demo Genshin-Helper v5.13.0: Đồng bộ Web Map 60 Hz, Tuyến đường trên Map M, Live Radar + Thẻ Hướng Dẫn, LAN Companion điện thoại và bằng chứng 100% CV" width="800" />
     <br/>
     <sub><em>Đồng bộ Web Map 60 Hz · Phủ tuyến lên Map (M) · Live Radar &amp; Thẻ Hướng Dẫn · LAN Companion Điện thoại · Chứng minh 100% CV (~2% CPU)</em></sub>
   </p>
@@ -70,15 +70,15 @@
 
 ---
 
-## Tính năng nổi bật (`v5.12.0`)
+## Tính năng nổi bật (`v5.13.0`)
 
 **Genshin-Helper** là công cụ đồng bộ bản đồ chạy cục bộ hoàn toàn bằng **Thị giác Máy tính (Computer Vision) thụ động 100%** cho **Genshin Impact (Windows 10/11 64-bit)** — viết thuần Rust (`0` DLL ngoài, `~2%` CPU, `0%` khi Standby), không đọc RAM, không inject DLL và không gửi phím giả vào game.
 
-- **Đa bản đồ 60 Hz (`VI / EN / JA / RU`) & Khóa tầng:** Đồng bộ HoYoLAB, AppSample & Kongying kèm tên ghim đủ 4 ngôn ngữ, bám Minimap 360° + hỗ trợ HDR, và **`Alt + B`** / **`Shift + Chuột phải`** để đặt vị trí / khóa tầng hang ngầm.
-- **Live Radar (``Alt + ` ``) & Phủ Tuyến Map (`M`):** Radar 60 fps mặc định TẮT (`0%` CPU/RAM) hiển thị icon chính chủ, badge tầng `▲`/`▼`/`↕`, nón camera 360°, và vẽ trực tiếp tuyến farm lên bản đồ `M`.
-- **Trung tâm Route, Đồng bộ 6 chiều & Paimon.moe:** Kho tuyến cộng đồng + bảng chọn chặng `#gh-route-drawer` kèm mốc thời gian hoàn thành/hồi sinh 48h, rẽ ngang `Alt + V` / dừng `Alt + F7`, chuyển tiến độ 6 chiều kèm Hoàn tác 1-click và nhập Wish không cần PowerShell.
-- **Mini-HUD, Thẻ Hướng Dẫn (`Alt + H` / `Alt + N`) & Tay cầm:** Tự ưu tiên ảnh/mô tả đúng ngôn ngữ, công tắc hiện khi quay OBS / `Alt + F9`, xem trước vùng cắt Minimap trong mục Báo lỗi, và hỗ trợ `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
-- **LAN Companion (`:8766`), Firefox `.xpi` đã ký & Tự cập nhật SHA-256:** Quét QR xem bản đồ trên điện thoại, gói `.xpi` ký bởi Mozilla, xác thực `SHA256SUMS.txt` + GitHub provenance, khôi phục cập nhật ngầm và chạy nền không hiện UAC.
+- **Đa bản đồ 60 Hz (`VI / EN / JA / RU`), Thần Điện Không Gian & Khóa tầng:** Đồng bộ HoYoLAB, AppSample & Kongying (gồm cả Thần Điện Không Gian / Map 37) kèm tên ghim đủ 4 ngôn ngữ, bám 60 fps mượt + HDR, tự khôi phục dữ liệu bản đồ và **`Alt + B`** / **`Shift + Chuột phải`** để khóa tầng hang ngầm.
+- **Chế độ Tập trung động (`★` gắn sao) & Live Radar 4K (``Alt + ` ``):** Gắn sao `★` cạnh loại ghim ngay trong bảng lọc web để Mini-HUD & Radar chỉ dẫn tới mục tiêu đã chọn (ghim khác vẫn rẽ nhanh bằng `Alt + V`); Radar 60 fps mặc định TẮT (`0%` tải), scale sắc nét 4K/HiDPI, viền tương phản tuyết, icon chính chủ và phủ tuyến lên bản đồ `M`.
+- **Trung tâm Route (16 gói Thần Đồng & Tìm theo nhân vật), Đồng bộ 6 chiều & Paimon.moe:** 16 gói Thần Đồng & vật phẩm hiến tế tự sắp đường ngắn nhất (tự bỏ qua ghim đã nhặt, xem trước Mặt đất/Hang ngầm), kho BetterGI mở rộng (Nấu ăn, Gỗ, Câu cá + 6 gói tuyển chọn), tìm theo tên nhân vật (`Furina`, `Mavuika`, `Neuvillette`…), phân trang, mốc hồi sinh thông minh (`12h`/`24h`/`48h`/`72h`), đồng bộ 6 chiều (+ Overwolf Travel Guide `.ldb`/`.log`/`.json`) và nhập Wish không cần PowerShell.
+- **Control Center, Khay hệ thống tối (Dark Tray), Toast bảo mật OBS & Tay cầm:** Popup không cuộn mới (4 nút `VI/EN/JA/RU`, tự động lưu cả phím bàn phím & tay cầm), menu chuột trái Khay hệ thống tối (bật/tắt HUD/Radar, đổi ngôn ngữ, tiến độ tải update), Toast tuân theo công tắc OBS + `Esc` thoát chỉnh bố cục `Alt + F3`, xem trước vùng cắt Minimap trong Báo lỗi và hỗ trợ `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
+- **LAN Companion (`:8766`), Firefox `.xpi` đã ký & Tự cập nhật SHA-256:** Bản đồ điện thoại qua QR với tự gửi PIN 6 số, chọn tầng bottom-sheet & thanh thao tác ngón cái, gói `.xpi` ký bởi Mozilla, xác thực `SHA256SUMS.txt` + GitHub provenance và chạy nền không hiện UAC.
 
 > Chi tiết & hình minh họa từng tính năng: xem **[Bách khoa Toàn thư](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-popup)**.
 
@@ -109,10 +109,10 @@
 
 > ▶ **Muốn xem thao tác trực quan?** Mở ngay **[Video hướng dẫn cài đặt từ A–Z](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-install)** (có sẵn nút copy 1-click `chrome://extensions` / `about:addons`).
 
-1. **Cài Desktop App:** Tải **`GenshinHelper-Setup-v5.12.0.exe`** (`~9.2 MB`) từ [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) và chạy quyền **Administrator** *(app chạy ngầm ở Khay hệ thống `^`, không có cửa sổ chính, lần đầu tự tải ~15 MB dữ liệu bản đồ công khai)*.
+1. **Cài Desktop App:** Tải **`GenshinHelper-Setup-v5.13.0.exe`** (`~9.3 MB`) từ [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) và chạy quyền **Administrator** *(app chạy ngầm ở Khay hệ thống `^`, không có cửa sổ chính, lần đầu tự tải ~15 MB dữ liệu bản đồ công khai)*.
 2. **Nạp Extension (Chỉ làm 1 lần):** Bộ cài tự mở trang hướng dẫn sau khi xong:
    - **Chrome / Edge / Brave:** Mở `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn đúng **thư mục `extension`** trong thư mục cài (`C:\Program Files\Genshin Helper\extension`, KHÔNG chọn `manifest.json`) → ghim icon lên thanh trình duyệt.
-   - **Firefox 140+:** Kéo thả file **`GenshinHelper-Firefox-v5.12.0.xpi`** đã được Mozilla ký từ Releases vào Firefox / `about:addons`.
+   - **Firefox 140+:** Kéo thả file **`GenshinHelper-Firefox-v5.13.0.xpi`** đã được Mozilla ký từ Releases vào Firefox / `about:addons`.
 3. **Mở Map & kiểm tra `ON`:** Mở **HoYoLAB**, **AppSample** hoặc **Kongying v3** (`F5` nếu mở sẵn) và kiểm tra Popup hiện **`ON`** xanh lá.
 4. **Không viền + bấm `M`:** Đặt game ở **Không viền (Borderless)** *(hoặc bấm **Mở Borderless** trong Tab Công cụ)* → nhấn **`M`** một lần (~1s) → bắt đầu thám hiểm! *(Cập nhật bản mới: chạy đè Setup EXE rồi bấm **Tải lại ↻** trên `chrome://extensions`.)*
 
@@ -134,7 +134,7 @@ cargo run --manifest-path rust/Cargo.toml --release -p gh-app -- --sync-data
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.ps1
 ```
 
-Chạy thẳng `GenshinHelper.exe` (tự xin quyền Admin; truyền `--no-elevate` hoặc `GH_NO_ELEVATE=1` nếu không muốn; dùng `installer/build_release.ps1` cùng Inno Setup 6 để đóng gói `dist/installer/GenshinHelper-Setup-v5.12.0.exe`).
+Chạy thẳng `GenshinHelper.exe` (tự xin quyền Admin; truyền `--no-elevate` hoặc `GH_NO_ELEVATE=1` nếu không muốn; dùng `installer/build_release.ps1` cùng Inno Setup 6 để đóng gói `dist/installer/GenshinHelper-Setup-v5.13.0.exe`).
 
 - **Cờ CLI:** `--sync-data`, `--no-tray`, `--standby`, `--minimized`, `--record-minimap <GIÂY>`, `--port <PORT>`, `--lan-port <LAN_PORT>`, `--config <PATH>`, `--no-mutex`, `--no-elevate`.
 - **`hoyolab_sync` (`config.json`):** Tự kiểm tra `map_version` khi khởi động (`"auto_check_on_startup": true`, `"auto_update_mode": "notify_only"` | `"auto_download"` | `"off"`).
@@ -145,7 +145,7 @@ Chạy thẳng `GenshinHelper.exe` (tự xin quyền Admin; truyền `--no-eleva
 
 <a id="hotkeys"></a>
 
-## Bảng phím tắt mặc định (`v5.12.0`)
+## Bảng phím tắt mặc định (`v5.13.0`)
 
 Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực tiếp (kèm tổ hợp **Tay cầm / Gamepad**) trong **Extension Popup → Tab 4 (Phím tắt)**:
 

@@ -16,7 +16,7 @@ body:
     attributes:
       label: "Phiên bản Genshin-Helper"
       description: "Phiên bản hiển thị trong Extension Popup hoặc bộ cài Setup (ghi rõ bản cài Setup EXE hay build từ mã nguồn)."
-      placeholder: "VD: v5.12.0 (Setup EXE)"
+      placeholder: "VD: v5.13.0 (Setup EXE)"
     validations:
       required: true
 

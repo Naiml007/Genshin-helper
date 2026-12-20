@@ -1,4 +1,4 @@
-# Genshin Helper — Browser Extension Control Center (MV3, v5.12.0)
+# Genshin Helper — Browser Extension Control Center (MV3, v5.13.0)
 
 *Bilingual Guide: **English** below · **Tiếng Việt** further down.*
 
@@ -8,7 +8,7 @@
 
 Manifest V3 extension (`VI | EN | JA | RU`) for **Google Chrome**, **Microsoft Edge**, **Brave**, and **Firefox** (`140+` signed `.xpi`). Acts as the Control Center, **Route Center**, **1-Tap Paimon.moe Wish Importer**, **6-Way Cross-Map Progress Importer** (`HoYoLAB ↔ AppSample ↔ Kongying`), and live bridge across **HoYoLAB Interactive Map**, **AppSample Genshin Map**, and **Kongying Tavern v3**:
 
-- **Zero-Clutter Map Surface:** All controls, toggles, keyboard + controller hotkey customization, Route Center, 1-tap Paimon.moe wish import, cross-map importer, and diagnostics live inside the **Extension Popup**. Only the dual-rotation player arrow, 4-corner target reticle, manual location controls, auto-fading mini-toasts, and diagnostic modal render over the map.
+- **Zero-Clutter Map Surface:** All controls, 4-button `VI | EN | JA | RU` switcher, auto-saving keyboard + controller hotkey customization, Route Center (16 auto-TSP Oculi/Offering packs, expanded BetterGI catalogs, character-name search, pagination, smart `12h/24h/48h/72h` respawn), 1-tap Paimon.moe wish import, 6-way cross-map importer (plus browser-local Overwolf Travel Guide `.ldb`/`.log`/`.json` import), and diagnostics live inside the **Extension Popup**. Only the dual-rotation player arrow, 4-corner target reticle, in-panel Focus Mode stars (`★`), manual location controls, auto-fading mini-toasts, and diagnostic modal render over the map.
 - **Zero-Throttle Background Sync:** `/poll?since=<seq>` runs inside the MV3 background context (`background.js`; a Service Worker in Chromium and a non-persistent event page in Firefox), keeping position sync and Mini-HUD updates responsive even when the browser tab is hidden behind the game.
 - **Power Badge States:**
   - `ON` (Green): Desktop engine active.
@@ -21,7 +21,7 @@ Manifest V3 extension (`VI | EN | JA | RU`) for **Google Chrome**, **Microsoft E
 
 ### Firefox (`140+`)
 
-1. **Recommended (Permanent Signed `.xpi`):** Download `GenshinHelper-Firefox-v5.12.0.xpi` from [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and drag it onto Firefox (or open `about:addons` → gear icon → **Install Add-on From File...**). The Windows Setup Installer already registers `com.genshinhelper.host` for Firefox (`genshin-helper@tuanminh26596.github.io`), so the Popup **ON/OFF** button works out of the box.
+1. **Recommended (Permanent Signed `.xpi`):** Download `GenshinHelper-Firefox-v5.13.0.xpi` from [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and drag it onto Firefox (or open `about:addons` → gear icon → **Install Add-on From File...**). The Windows Setup Installer already registers `com.genshinhelper.host` for Firefox (`genshin-helper@tuanminh26596.github.io`), so the Popup **ON/OFF** button works out of the box.
 2. **Temporary Dev Fallback (`128+`):** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `extension/manifest.json`.
 3. Open HoYoLAB, AppSample, or Kongying Tavern and pin the extension to your toolbar.
 
@@ -35,7 +35,7 @@ The Firefox add-on ID is `genshin-helper@tuanminh26596.github.io` (declared in `
 
 Tiện ích mở rộng Manifest V3 (`VI | EN | JA | RU`) cho **Google Chrome**, **Microsoft Edge**, **Brave** và **Firefox** (`140+` bản `.xpi` đã ký), đóng vai trò trung tâm điều khiển (**Control Center**), **Trung tâm Tuyến đường**, **Nhập Cầu Nguyện Paimon.moe 1 chạm**, **Đồng bộ tiến độ 6 chiều** (`HoYoLAB ↔ AppSample ↔ Kongying`) và cầu nối trực tiếp cho **HoYoLAB Interactive Map**, **AppSample Genshin Map** & **Kongying Tavern v3**:
 
-- **Bề mặt bản đồ sạch 100%:** Toàn bộ công tắc, phím tắt bàn phím + tay cầm chống xung đột, Trung tâm Tuyến, nhập Cầu Nguyện Paimon.moe, công cụ đồng bộ đa bản đồ và chẩn đoán đều nằm gọn trong **Extension Popup**.
+- **Bề mặt bản đồ sạch 100%:** Toàn bộ công tắc, bộ chọn ngôn ngữ 4 nút `VI | EN | JA | RU`, phím tắt bàn phím + tay cầm tự động lưu, Trung tâm Tuyến (16 gói Thần Đồng/hiến tế tự sắp đường ngắn nhất, kho BetterGI mở rộng, tìm theo tên nhân vật, phân trang, hồi sinh thông minh `12h/24h/48h/72h`), nhập Cầu Nguyện Paimon.moe, công cụ đồng bộ 6 chiều (gồm nhập Overwolf Travel Guide `.ldb`/`.log`/`.json` ngay trên trình duyệt) và chẩn đoán đều nằm gọn trong **Extension Popup**. Trên mặt bản đồ chỉ hiện mũi tên nhân vật, khung tâm, nút sao **Focus Mode (`★`)** trong bảng lọc, công cụ đặt vị trí thủ công và thông báo nhỏ tự ẩn.
 - **Chạy ngầm không giảm nhịp:** Vòng lặp `/poll?since=<seq>` chạy trong background MV3 (`background.js`; Service Worker trên Chromium và event page trên Firefox), nên vẫn đồng bộ tức thời ngay cả khi tab bản đồ bị cửa sổ game che khuất trên 1 màn hình.
 - **Các trạng thái nguồn trên thanh công cụ:**
   - `ON` (Xanh lá): Desktop Engine đang chạy bình thường.
@@ -48,7 +48,7 @@ Tiện ích mở rộng Manifest V3 (`VI | EN | JA | RU`) cho **Google Chrome**,
 
 ### Firefox (`140+`)
 
-1. **Khuyên dùng (Bản `.xpi` đã ký cài cố định):** Tải `GenshinHelper-Firefox-v5.12.0.xpi` từ [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) rồi kéo thả vào Firefox (hoặc mở `about:addons` → biểu tượng bánh răng → **Install Add-on From File...**). Bộ cài Windows đã đăng ký sẵn Native Messaging (`com.genshinhelper.host`) cho Firefox (`genshin-helper@tuanminh26596.github.io`), nên nút **BẬT/TẮT** trong Popup hoạt động ngay.
+1. **Khuyên dùng (Bản `.xpi` đã ký cài cố định):** Tải `GenshinHelper-Firefox-v5.13.0.xpi` từ [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) rồi kéo thả vào Firefox (hoặc mở `about:addons` → biểu tượng bánh răng → **Install Add-on From File...**). Bộ cài Windows đã đăng ký sẵn Native Messaging (`com.genshinhelper.host`) cho Firefox (`genshin-helper@tuanminh26596.github.io`), nên nút **BẬT/TẮT** trong Popup hoạt động ngay.
 2. **Nạp tạm để test/dev (`128+`):** Mở `about:debugging#/runtime/this-firefox`, chọn **Load Temporary Add-on** và trỏ tới `extension/manifest.json`.
 3. Mở HoYoLAB, AppSample hoặc Kongying Tavern và ghim extension lên thanh công cụ.
 
