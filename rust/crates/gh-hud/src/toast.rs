@@ -50,6 +50,14 @@ impl ToastKind {
         }
     }
 
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Error => 3,
+            Self::Warning => 2,
+            Self::Success | Self::Info => 1,
+        }
+    }
+
     pub const fn palette(self) -> ToastPalette {
         match self {
             Self::Success => ToastPalette {
@@ -137,11 +145,13 @@ impl ToastTimeline {
     }
 }
 
-/// Latest-wins single-slot toast queue and timeline state machine.
+/// Priority-aware single-slot toast queue and timeline state machine.
+/// Higher or equal priority replaces the active toast immediately; lower priority queues behind it.
 #[derive(Debug, Default)]
 pub struct ToastStateMachine {
     seq: u64,
     active: Option<(ToastRequest, ToastTimeline)>,
+    queued: Option<(ToastRequest, ToastTimeline)>,
 }
 
 impl ToastStateMachine {
@@ -149,7 +159,8 @@ impl ToastStateMachine {
         Self::default()
     }
 
-    /// Replaces any currently active/pending toast (latest-wins) and returns the new sequence ID.
+    /// Pushes a toast: higher/equal priority replaces active immediately; strictly lower priority
+    /// waits in the 1-slot queue until the active toast finishes fading out.
     pub fn push(
         &mut self,
         title: impl Into<String>,
@@ -168,8 +179,26 @@ impl ToastStateMachine {
             anchor_rect,
         };
         let timeline = ToastTimeline::new(duration_ms);
+        if let Some((cur, _)) = self.active.as_ref()
+            && cur.kind.priority() > kind.priority()
+        {
+            self.queued = Some((req, timeline));
+            return self.seq;
+        }
         self.active = Some((req, timeline));
+        self.queued = None;
         self.seq
+    }
+
+    /// Promotes the queued lower-priority toast into `active` once the current toast finishes.
+    pub fn promote_queued(&mut self) -> Option<&ToastRequest> {
+        let next = self.queued.take()?;
+        self.active = Some(next);
+        self.active_request()
+    }
+
+    pub fn queued_request(&self) -> Option<&ToastRequest> {
+        self.queued.as_ref().map(|(req, _)| req)
     }
 
     pub const fn seq(&self) -> u64 {
@@ -192,6 +221,7 @@ impl ToastStateMachine {
 
     pub fn clear(&mut self) {
         self.active = None;
+        self.queued = None;
     }
 }
 
@@ -201,7 +231,7 @@ pub fn compute_toast_scale(anchor_rect: Option<RectI32>, screen_h: i32) -> f32 {
         Some(r) if r.width > 200 && r.height > 200 => r.height,
         _ => screen_h.max(1),
     };
-    (anchor_h as f32 / 1080.0).clamp(0.9, 1.6)
+    crate::layered::compute_dpi_scale(anchor_h, 1080.0, 0.9, 1.6)
 }
 
 /// Places the toast top-center inside the anchor window (or primary screen),
@@ -636,9 +666,19 @@ impl LayeredHandler for ToastHandler {
                 }
                 None => {
                     ctx.kill_timer(TIMER_FADE);
-                    ctx.hide();
-                    self.active_timeline = None;
-                    self.show_start = None;
+                    let has_queued = self
+                        .pending
+                        .lock()
+                        .expect("toast state lock poisoned")
+                        .promote_queued()
+                        .is_some();
+                    if has_queued {
+                        self.handle_show(ctx);
+                    } else {
+                        ctx.hide();
+                        self.active_timeline = None;
+                        self.show_start = None;
+                    }
                 }
             }
         }
@@ -878,6 +918,20 @@ mod tests {
         assert_eq!(s2, 2);
         assert_eq!(sm.active_request().expect("active").title, "Second");
         assert_eq!(sm.active_timeline().expect("tl").total_ms, 800);
+
+        // Lower-priority Info queues behind active Warning instead of replacing it.
+        let s3 = sm.push("QueuedInfo", "Sub3", ToastKind::Info, 900, None);
+        assert_eq!(s3, 3);
+        assert_eq!(sm.active_request().expect("active stays warning").title, "Second");
+        assert_eq!(sm.queued_request().expect("queued").title, "QueuedInfo");
+        let promoted = sm.promote_queued().expect("promoted");
+        assert_eq!(promoted.title, "QueuedInfo");
+        assert!(sm.queued_request().is_none());
+
+        // Error overrides active Warning immediately.
+        let _ = sm.push("Warn", "", ToastKind::Warning, 1000, None);
+        let _ = sm.push("Err", "", ToastKind::Error, 1200, None);
+        assert_eq!(sm.active_request().expect("err active").title, "Err");
     }
 
     #[test]

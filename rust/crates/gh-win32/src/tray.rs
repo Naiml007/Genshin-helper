@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -16,14 +16,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, IDI_APPLICATION,
-    LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NCCREATE,
-    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCSTR, PCWSTR, w};
 
 pub const WM_TRAYICON: u32 = WM_USER + 20;
 pub const WM_APP_UPDATE_STATE: u32 = WM_APP + 10;
@@ -38,6 +39,38 @@ pub const ID_LAUNCH_BORDERLESS: u32 = 1006;
 pub const ID_SUPPORT: u32 = 1007;
 pub const ID_CHECK_UPDATE: u32 = 1008;
 pub const ID_STOP_SESSION_REC: u32 = 1009;
+pub const ID_STATUS_HEADER: u32 = 1010;
+pub const ID_TOGGLE_MINI_HUD: u32 = 1011;
+pub const ID_TOGGLE_RADAR: u32 = 1012;
+pub const ID_LANG_VI: u32 = 1020;
+pub const ID_LANG_EN: u32 = 1021;
+pub const ID_LANG_JA: u32 = 1022;
+pub const ID_LANG_RU: u32 = 1023;
+
+/// Enables Win32 dark context menus via undocumented `uxtheme.dll` ordinals 135/136 when present.
+/// Fails silently on older Windows builds.
+fn enable_dark_menus_if_supported() {
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemesFn = unsafe extern "system" fn();
+    // SAFETY: Optional dynamic lookup of standard Windows 10 1903+/11 `uxtheme.dll` ordinals.
+    unsafe {
+        let hmod = match GetModuleHandleW(w!("uxtheme.dll")) {
+            Ok(h) => h,
+            Err(_) => match LoadLibraryW(w!("uxtheme.dll")) {
+                Ok(h) => h,
+                Err(_) => return,
+            },
+        };
+        if let Some(p) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
+            let f: SetPreferredAppModeFn = std::mem::transmute(p);
+            let _ = f(1); // AllowDark
+        }
+        if let Some(p) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
+            let f: FlushMenuThemesFn = std::mem::transmute(p);
+            f();
+        }
+    }
+}
 
 const ICON_CONNECTED_BYTES: &[u8] = include_bytes!("../../../../assets/icons/tray_connected.ico");
 const ICON_IDLE_BYTES: &[u8] = include_bytes!("../../../../assets/icons/tray_default.ico");
@@ -114,11 +147,43 @@ impl TrayState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TrayMenuItem {
     pub cmd_id: u32,
     pub label: String,
     pub is_separator: bool,
+    pub is_disabled: bool,
+    pub is_checked: bool,
+    pub submenu: Vec<TrayMenuItem>,
+}
+
+impl TrayMenuItem {
+    fn item(cmd_id: u32, label: String) -> Self {
+        Self {
+            cmd_id,
+            label,
+            ..Default::default()
+        }
+    }
+    fn sep() -> Self {
+        Self {
+            is_separator: true,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrayMenuState<'a> {
+    pub engine_active: bool,
+    pub lang: Option<&'a str>,
+    pub app_version: &'a str,
+    pub mini_hud_enabled: bool,
+    pub radar_enabled: bool,
+    pub available_update: Option<&'a str>,
+    pub update_progress_pct: Option<u8>,
+    pub update_verifying: bool,
+    pub ready_to_restart: bool,
 }
 
 /// Returns localized tooltip string for `state`, optionally appending UIPI Admin warning.
@@ -171,80 +236,127 @@ pub fn build_menu_items_with_update_state(
     available_update: Option<&str>,
     ready_to_restart: bool,
 ) -> Vec<TrayMenuItem> {
-    let toggle_label = if engine_active {
-        t_lang("tray.menu.pause", lang, &[])
-    } else {
-        t_lang("tray.menu.resume", lang, &[])
-    };
-    let update_label = match available_update.map(str::trim).filter(|s| !s.is_empty()) {
+    build_menu_items_full(&TrayMenuState {
+        engine_active,
+        lang,
+        app_version: env!("CARGO_PKG_VERSION"),
+        mini_hud_enabled: true,
+        radar_enabled: false,
+        available_update,
+        update_progress_pct: None,
+        update_verifying: false,
+        ready_to_restart,
+    })
+}
+
+fn format_update_label(st: &TrayMenuState<'_>) -> String {
+    match st.available_update.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ver) => {
             let clean = ver.trim_start_matches(['v', 'V']);
-            let key = if ready_to_restart {
-                "tray.menu.update_ready"
+            if st.ready_to_restart {
+                t_lang("tray.menu.update_ready", st.lang, &[("latest", clean)])
+            } else if st.update_verifying {
+                t_lang("tray.menu.update_verifying", st.lang, &[("latest", clean)])
+            } else if let Some(pct) = st.update_progress_pct {
+                t_lang(
+                    "tray.menu.update_downloading",
+                    st.lang,
+                    &[("latest", clean), ("pct", &pct.min(100).to_string())],
+                )
             } else {
-                "tray.menu.update_available"
-            };
-            t_lang(key, lang, &[("latest", clean)])
+                t_lang("tray.menu.update_available", st.lang, &[("latest", clean)])
+            }
         }
-        None => t_lang("tray.menu.check_update", lang, &[]),
+        None => t_lang("tray.menu.check_update", st.lang, &[]),
+    }
+}
+
+/// Builds the full v5.12+ dark tray menu including status header, HUD/Radar checkmarks,
+/// 4-language popup submenu, and live update download/verify status.
+pub fn build_menu_items_full(st: &TrayMenuState<'_>) -> Vec<TrayMenuItem> {
+    let ver = st.app_version.trim().trim_start_matches(['v', 'V']);
+    let header_key = if st.engine_active {
+        "tray.menu.status_active"
+    } else {
+        "tray.menu.status_standby"
     };
+    let toggle_label = if st.engine_active {
+        t_lang("tray.menu.pause", st.lang, &[])
+    } else {
+        t_lang("tray.menu.resume", st.lang, &[])
+    };
+    let cur_lang = st
+        .lang
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "en".to_owned());
+    let lang_sub = vec![
+        TrayMenuItem {
+            cmd_id: ID_LANG_VI,
+            label: t_lang("tray.menu.language_vi", st.lang, &[]),
+            is_checked: cur_lang.starts_with("vi"),
+            ..Default::default()
+        },
+        TrayMenuItem {
+            cmd_id: ID_LANG_EN,
+            label: t_lang("tray.menu.language_en", st.lang, &[]),
+            is_checked: cur_lang.starts_with("en"),
+            ..Default::default()
+        },
+        TrayMenuItem {
+            cmd_id: ID_LANG_JA,
+            label: t_lang("tray.menu.language_ja", st.lang, &[]),
+            is_checked: cur_lang.starts_with("ja"),
+            ..Default::default()
+        },
+        TrayMenuItem {
+            cmd_id: ID_LANG_RU,
+            label: t_lang("tray.menu.language_ru", st.lang, &[]),
+            is_checked: cur_lang.starts_with("ru"),
+            ..Default::default()
+        },
+    ];
 
     vec![
         TrayMenuItem {
-            cmd_id: ID_TOGGLE_ENGINE,
-            label: toggle_label,
-            is_separator: false,
+            cmd_id: ID_STATUS_HEADER,
+            label: t_lang(header_key, st.lang, &[("version", ver)]),
+            is_disabled: true,
+            ..Default::default()
+        },
+        TrayMenuItem::sep(),
+        TrayMenuItem::item(ID_TOGGLE_ENGINE, toggle_label),
+        TrayMenuItem::item(ID_OPEN_MAP, t_lang("tray.menu.open_map", st.lang, &[])),
+        TrayMenuItem::item(
+            ID_LAUNCH_BORDERLESS,
+            t_lang("tray.menu.launch_borderless", st.lang, &[]),
+        ),
+        TrayMenuItem::sep(),
+        TrayMenuItem {
+            cmd_id: ID_TOGGLE_MINI_HUD,
+            label: t_lang("tray.menu.mini_hud", st.lang, &[]),
+            is_checked: st.mini_hud_enabled,
+            ..Default::default()
         },
         TrayMenuItem {
-            cmd_id: ID_OPEN_MAP,
-            label: t_lang("tray.menu.open_map", lang, &[]),
-            is_separator: false,
-        },
-        TrayMenuItem {
-            cmd_id: ID_LAUNCH_BORDERLESS,
-            label: t_lang("tray.menu.launch_borderless", lang, &[]),
-            is_separator: false,
-        },
-        TrayMenuItem {
-            cmd_id: 0,
-            label: String::new(),
-            is_separator: true,
-        },
-        TrayMenuItem {
-            cmd_id: ID_OPEN_DIAG,
-            label: t_lang("tray.menu.open_diag", lang, &[]),
-            is_separator: false,
-        },
-        TrayMenuItem {
-            cmd_id: ID_OPEN_CONFIG,
-            label: t_lang("tray.menu.open_config", lang, &[]),
-            is_separator: false,
+            cmd_id: ID_TOGGLE_RADAR,
+            label: t_lang("tray.menu.radar_map", st.lang, &[]),
+            is_checked: st.radar_enabled,
+            ..Default::default()
         },
         TrayMenuItem {
             cmd_id: 0,
-            label: String::new(),
-            is_separator: true,
+            label: t_lang("tray.menu.language", st.lang, &[]),
+            submenu: lang_sub,
+            ..Default::default()
         },
-        TrayMenuItem {
-            cmd_id: ID_CHECK_UPDATE,
-            label: update_label,
-            is_separator: false,
-        },
-        TrayMenuItem {
-            cmd_id: ID_SUPPORT,
-            label: t_lang("tray.menu.support", lang, &[]),
-            is_separator: false,
-        },
-        TrayMenuItem {
-            cmd_id: 0,
-            label: String::new(),
-            is_separator: true,
-        },
-        TrayMenuItem {
-            cmd_id: ID_QUIT,
-            label: t_lang("tray.menu.quit", lang, &[]),
-            is_separator: false,
-        },
+        TrayMenuItem::sep(),
+        TrayMenuItem::item(ID_OPEN_DIAG, t_lang("tray.menu.open_diag", st.lang, &[])),
+        TrayMenuItem::item(ID_OPEN_CONFIG, t_lang("tray.menu.open_config", st.lang, &[])),
+        TrayMenuItem::sep(),
+        TrayMenuItem::item(ID_CHECK_UPDATE, format_update_label(st)),
+        TrayMenuItem::item(ID_SUPPORT, t_lang("tray.menu.support", st.lang, &[])),
+        TrayMenuItem::sep(),
+        TrayMenuItem::item(ID_QUIT, t_lang("tray.menu.quit", st.lang, &[])),
     ]
 }
 
@@ -344,11 +456,15 @@ pub fn create_icon_from_ico_bytes(ico: &[u8], cx: i32, cy: i32) -> Option<HICON>
 }
 
 pub type TrayCallback = Arc<dyn Fn() + Send + Sync>;
+pub type TrayLangCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 #[derive(Default, Clone)]
 pub struct TrayCallbacks {
     pub on_toggle_engine: Option<TrayCallback>,
     pub on_open_map: Option<TrayCallback>,
+    pub on_toggle_mini_hud: Option<TrayCallback>,
+    pub on_toggle_radar: Option<TrayCallback>,
+    pub on_set_language: Option<TrayLangCallback>,
     pub on_open_diagnostics: Option<TrayCallback>,
     pub on_open_config_dir: Option<TrayCallback>,
     pub on_quit: Option<TrayCallback>,
@@ -365,9 +481,13 @@ struct TrayMutableState {
     state: TrayState,
     last_applied_state: Option<TrayState>,
     engine_active: bool,
+    mini_hud_enabled: bool,
+    radar_enabled: bool,
     session_rec_active: bool,
     lang: Option<String>,
     available_update: Option<String>,
+    update_progress_pct: Option<u8>,
+    update_verifying: bool,
     update_ready: bool,
     uipi_warning: bool,
     custom_tooltip: String,
@@ -379,14 +499,34 @@ struct TrayMutableState {
 
 impl TrayMutableState {
     fn compose_tooltip(&self) -> String {
-        if !self.custom_tooltip.is_empty() {
-            return append_uipi_warning(
-                self.custom_tooltip.clone(),
-                self.lang.as_deref(),
-                self.uipi_warning,
-            );
+        let mut base = if !self.custom_tooltip.is_empty() {
+            self.custom_tooltip.clone()
+        } else {
+            get_tooltip(self.state, self.lang.as_deref(), false)
+        };
+        if let Some(ref ver) = self.available_update
+            && (self.update_verifying || self.update_progress_pct.is_some())
+        {
+            let clean = ver.trim_start_matches(['v', 'V']);
+            let upd = if self.update_verifying {
+                t_lang(
+                    "tray.menu.update_verifying",
+                    self.lang.as_deref(),
+                    &[("latest", clean)],
+                )
+            } else {
+                t_lang(
+                    "tray.menu.update_downloading",
+                    self.lang.as_deref(),
+                    &[
+                        ("latest", clean),
+                        ("pct", &self.update_progress_pct.unwrap_or(0).min(100).to_string()),
+                    ],
+                )
+            };
+            base = format!("{base}\n{upd}");
         }
-        get_tooltip(self.state, self.lang.as_deref(), self.uipi_warning)
+        append_uipi_warning(base, self.lang.as_deref(), self.uipi_warning)
     }
 }
 
@@ -485,13 +625,27 @@ impl TrayShared {
     }
 
     fn show_context_menu(&self, hwnd: HWND) {
-        let (active, session_rec_active, lang, available_update, update_ready) = {
+        let (
+            active,
+            mini_hud_enabled,
+            radar_enabled,
+            session_rec_active,
+            lang,
+            available_update,
+            update_progress_pct,
+            update_verifying,
+            update_ready,
+        ) = {
             let guard = self.inner.lock().expect("tray state lock poisoned");
             (
                 guard.engine_active,
+                guard.mini_hud_enabled,
+                guard.radar_enabled,
                 guard.session_rec_active,
                 guard.lang.clone(),
                 guard.available_update.clone(),
+                guard.update_progress_pct,
+                guard.update_verifying,
                 guard.update_ready,
             )
         };
@@ -504,32 +658,55 @@ impl TrayShared {
         let mut items = Vec::new();
         if session_rec_active {
             let stop_label = t_lang("tray.menu.stop_session_rec", lang.as_deref(), &[]);
-            items.push(TrayMenuItem {
-                cmd_id: ID_STOP_SESSION_REC,
-                label: stop_label,
-                is_separator: false,
-            });
-            items.push(TrayMenuItem {
-                cmd_id: 0,
-                label: String::new(),
-                is_separator: true,
-            });
+            items.push(TrayMenuItem::item(ID_STOP_SESSION_REC, stop_label));
+            items.push(TrayMenuItem::sep());
         }
-        items.extend(build_menu_items_with_update_state(
-            active,
-            lang.as_deref(),
-            available_update.as_deref(),
-            update_ready,
-        ));
+        items.extend(build_menu_items_full(&TrayMenuState {
+            engine_active: active,
+            lang: lang.as_deref(),
+            app_version: env!("CARGO_PKG_VERSION"),
+            mini_hud_enabled,
+            radar_enabled,
+            available_update: available_update.as_deref(),
+            update_progress_pct,
+            update_verifying,
+            ready_to_restart: update_ready,
+        }));
 
         for item in items {
             if item.is_separator {
                 let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+            } else if !item.submenu.is_empty() {
+                if let Ok(sub) = unsafe { CreatePopupMenu() } {
+                    for sub_it in item.submenu {
+                        let mut flags = MF_STRING;
+                        if sub_it.is_checked {
+                            flags |= MF_CHECKED;
+                        }
+                        let mut swide: Vec<u16> = sub_it.label.encode_utf16().collect();
+                        swide.push(0);
+                        let _ = unsafe {
+                            AppendMenuW(sub, flags, sub_it.cmd_id as usize, PCWSTR(swide.as_ptr()))
+                        };
+                    }
+                    let mut wide: Vec<u16> = item.label.encode_utf16().collect();
+                    wide.push(0);
+                    let _ = unsafe {
+                        AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(wide.as_ptr()))
+                    };
+                }
             } else {
+                let mut flags = MF_STRING;
+                if item.is_disabled {
+                    flags |= MF_GRAYED | MF_DISABLED;
+                }
+                if item.is_checked {
+                    flags |= MF_CHECKED;
+                }
                 let mut wide: Vec<u16> = item.label.encode_utf16().collect();
                 wide.push(0);
                 let _ = unsafe {
-                    AppendMenuW(menu, MF_STRING, item.cmd_id as usize, PCWSTR(wide.as_ptr()))
+                    AppendMenuW(menu, flags, item.cmd_id as usize, PCWSTR(wide.as_ptr()))
                 };
             }
         }
@@ -602,7 +779,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_TRAYICON => {
             let event = lparam.0 as u32;
-            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP || event == WM_CONTEXTMENU {
                 shared.show_context_menu(hwnd);
             } else if event == WM_LBUTTONDBLCLK {
                 TrayShared::dispatch_cb(shared.callbacks.on_open_map.as_ref());
@@ -617,6 +794,27 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 ID_OPEN_MAP => {
                     TrayShared::dispatch_cb(shared.callbacks.on_open_map.as_ref());
+                }
+                ID_TOGGLE_MINI_HUD => {
+                    TrayShared::dispatch_cb(shared.callbacks.on_toggle_mini_hud.as_ref());
+                }
+                ID_TOGGLE_RADAR => {
+                    TrayShared::dispatch_cb(shared.callbacks.on_toggle_radar.as_ref());
+                }
+                ID_LANG_VI | ID_LANG_EN | ID_LANG_JA | ID_LANG_RU => {
+                    let lang_code = match cmd_id {
+                        ID_LANG_VI => "vi",
+                        ID_LANG_JA => "ja",
+                        ID_LANG_RU => "ru",
+                        _ => "en",
+                    };
+                    if let Some(cb) = shared.callbacks.on_set_language.as_ref().cloned() {
+                        let _ = std::thread::Builder::new()
+                            .name("GH_TrayLangCb".to_owned())
+                            .spawn(move || {
+                                let _ = catch_unwind(AssertUnwindSafe(|| cb(lang_code)));
+                            });
+                    }
                 }
                 ID_LAUNCH_BORDERLESS => {
                     TrayShared::dispatch_cb(shared.callbacks.on_launch_borderless.as_ref());
@@ -714,9 +912,13 @@ impl SystemTrayApp {
                     state,
                     last_applied_state: None,
                     engine_active: initial_active,
+                    mini_hud_enabled: true,
+                    radar_enabled: false,
                     session_rec_active: false,
                     lang,
                     available_update: None,
+                    update_progress_pct: None,
+                    update_verifying: false,
                     update_ready: false,
                     uipi_warning: false,
                     custom_tooltip: String::new(),
@@ -734,6 +936,7 @@ impl SystemTrayApp {
     }
 
     fn ui_thread_main(shared: Arc<TrayShared>) {
+        enable_dark_menus_if_supported();
         // SAFETY: Registering Explorer's `TaskbarCreated` broadcast message for tray icon recovery.
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         {
@@ -941,12 +1144,44 @@ impl SystemTrayApp {
     }
 
     pub fn set_update_status(&self, version: Option<&str>, ready_to_restart: bool) {
+        self.set_update_progress(version, None, false, ready_to_restart);
+    }
+
+    pub fn set_update_progress(
+        &self,
+        version: Option<&str>,
+        progress_pct: Option<u8>,
+        verifying: bool,
+        ready_to_restart: bool,
+    ) {
+        let hwnd = {
+            let mut guard = self.shared.inner.lock().expect("tray state lock poisoned");
+            guard.available_update = version
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_start_matches(['v', 'V']).to_owned());
+            guard.update_progress_pct = progress_pct.map(|p| p.min(100));
+            guard.update_verifying = verifying && guard.available_update.is_some();
+            guard.update_ready = ready_to_restart && guard.available_update.is_some();
+            let tip = guard.compose_tooltip();
+            if guard.tooltip == tip {
+                0
+            } else {
+                guard.tooltip = tip;
+                guard.hwnd
+            }
+        };
+        if hwnd != 0 {
+            let hw = HWND(hwnd as *mut std::ffi::c_void);
+            // SAFETY: Posting custom `WM_APP_UPDATE_STATE` to our hidden tray window.
+            let _ = unsafe { PostMessageW(Some(hw), WM_APP_UPDATE_STATE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    pub fn set_overlay_toggles(&self, mini_hud: bool, radar: bool) {
         let mut guard = self.shared.inner.lock().expect("tray state lock poisoned");
-        guard.available_update = version
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.trim_start_matches(['v', 'V']).to_owned());
-        guard.update_ready = ready_to_restart && guard.available_update.is_some();
+        guard.mini_hud_enabled = mini_hud;
+        guard.radar_enabled = radar;
     }
 
     pub fn set_session_recording(&self, active: bool) {
@@ -1014,23 +1249,38 @@ mod tests {
 
     #[test]
     fn menu_items_match_contract_in_vi_and_en() {
-        for lang in [Some("vi"), Some("en")] {
+        for lang in [Some("vi"), Some("en"), Some("ja"), Some("ru")] {
             let active_items = build_menu_items(true, lang);
             let paused_items = build_menu_items(false, lang);
 
-            assert_eq!(active_items.len(), 11);
-            assert_eq!(paused_items.len(), 11);
+            assert_eq!(active_items.len(), 17);
+            assert_eq!(paused_items.len(), 17);
 
-            assert_eq!(active_items[0].cmd_id, ID_TOGGLE_ENGINE);
+            assert_eq!(active_items[0].cmd_id, ID_STATUS_HEADER);
+            assert!(active_items[0].is_disabled);
+            assert!(active_items[0].label.contains(env!("CARGO_PKG_VERSION")));
             assert_ne!(active_items[0].label, paused_items[0].label);
-            assert!(!active_items[0].label.is_empty());
+
+            let eng_a = active_items.iter().find(|i| i.cmd_id == ID_TOGGLE_ENGINE).unwrap();
+            let eng_p = paused_items.iter().find(|i| i.cmd_id == ID_TOGGLE_ENGINE).unwrap();
+            assert_ne!(eng_a.label, eng_p.label);
+            assert!(!eng_a.label.is_empty());
 
             let seps: Vec<usize> = active_items
                 .iter()
                 .enumerate()
                 .filter_map(|(i, it)| it.is_separator.then_some(i))
                 .collect();
-            assert_eq!(seps, vec![3, 6, 9]);
+            assert_eq!(seps, vec![1, 5, 9, 12, 15]);
+
+            let hud_it = active_items.iter().find(|i| i.cmd_id == ID_TOGGLE_MINI_HUD).unwrap();
+            assert!(hud_it.is_checked);
+            let rad_it = active_items.iter().find(|i| i.cmd_id == ID_TOGGLE_RADAR).unwrap();
+            assert!(!rad_it.is_checked);
+
+            let lang_menu = active_items.iter().find(|i| !i.submenu.is_empty()).unwrap();
+            assert_eq!(lang_menu.submenu.len(), 4);
+            assert_eq!(lang_menu.submenu.iter().filter(|s| s.is_checked).count(), 1);
 
             assert!(active_items.iter().any(|i| i.cmd_id == ID_CHECK_UPDATE));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_SUPPORT));
@@ -1046,14 +1296,22 @@ mod tests {
                 .find(|i| i.cmd_id == ID_CHECK_UPDATE)
                 .expect("update item");
             assert!(upd_entry.label.contains("v5.8.0"));
-            assert_ne!(
-                upd_entry.label,
-                active_items
-                    .iter()
-                    .find(|i| i.cmd_id == ID_CHECK_UPDATE)
-                    .unwrap()
-                    .label
-            );
+
+            let dl_items = build_menu_items_full(&TrayMenuState {
+                engine_active: true,
+                lang,
+                app_version: env!("CARGO_PKG_VERSION"),
+                mini_hud_enabled: false,
+                radar_enabled: true,
+                available_update: Some("v5.8.0"),
+                update_progress_pct: Some(42),
+                update_verifying: false,
+                ready_to_restart: false,
+            });
+            let dl_entry = dl_items.iter().find(|i| i.cmd_id == ID_CHECK_UPDATE).unwrap();
+            assert!(dl_entry.label.contains("42%"), "missing pct in {}", dl_entry.label);
+            assert!(!dl_items.iter().find(|i| i.cmd_id == ID_TOGGLE_MINI_HUD).unwrap().is_checked);
+            assert!(dl_items.iter().find(|i| i.cmd_id == ID_TOGGLE_RADAR).unwrap().is_checked);
 
             let ready_items =
                 build_menu_items_with_update_state(true, lang, Some("v5.8.0"), true);

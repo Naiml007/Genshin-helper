@@ -141,7 +141,7 @@ pub fn parse_hex_rgba(hex: &str, alpha: u8) -> [u8; 4] {
 
 /// UI scale relative to a 1440p client.
 fn ui_scale(game_rect: RectI32) -> f32 {
-    (game_rect.height as f32 / 1440.0).clamp(0.65, 1.8)
+    crate::layered::compute_dpi_scale(game_rect.height, 1440.0, 0.65, 1.8)
 }
 
 const PILL_BG: [u8; 4] = [26, 30, 40, 236];

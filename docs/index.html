@@ -244,17 +244,31 @@
     }
 
     .btn-pill--support {
-      background: linear-gradient(180deg, #E86F6A 0%, #CC4B4B 100%);
-      border-color: #F5A39E;
-      color: #FFF8F6;
+      background: linear-gradient(180deg, #B83B48 0%, #942938 100%);
+      border-color: #F4B4BA;
+      color: #FFFFFF;
       font-weight: 700;
-      box-shadow: inset 0 1px 0 rgba(255, 240, 238, 0.36), 0 2px 10px rgba(204, 75, 75, 0.28);
+      box-shadow: inset 0 1px 0 rgba(255, 240, 238, 0.28), 0 2px 10px rgba(148, 41, 56, 0.35);
     }
 
     .btn-pill--support:hover {
-      background: linear-gradient(180deg, #F07D77 0%, #D95656 100%);
-      border-color: #FFC4C0;
+      background: linear-gradient(180deg, #C74452 0%, #A33140 100%);
+      border-color: #FFD1D5;
       color: #FFFFFF;
+    }
+
+    :focus-visible {
+      outline: 2px solid #E4CF9F;
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
     }
 
     .btn-pill--discord:hover {
@@ -1021,9 +1035,38 @@
       margin: 0 auto 7px;
     }
 
+    .table-scroll {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border-radius: 10px;
+    }
+
+    .lightbox-frame {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      max-width: 94vw;
+    }
+
+    .lightbox-close {
+      position: absolute;
+      top: -12px;
+      right: -12px;
+      z-index: 2;
+      width: 34px;
+      height: 34px;
+      background: #1A1E28;
+      border-color: var(--gold);
+      color: #F2ECE0;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.65);
+    }
+
     .lightbox-video {
       width: min(92vw, 1180px);
-      max-height: 86vh;
+      max-height: 82vh;
       border-radius: 12px;
       border: 1.5px solid var(--border-strong);
       background: #0d1018;
@@ -1032,19 +1075,20 @@
 
     @media (max-width: 960px) {
       .layout { grid-template-columns: 1fr; }
-      .sidebar { position: static; height: auto; }
-      .toc-panel { max-height: 260px; }
+      .content { order: 1; }
+      .sidebar { order: 2; position: static; height: auto; }
+      .toc-panel { max-height: none; }
       .live-pill { display: none; }
     }
 
     @media (max-width: 720px) {
       .grid-2, .grid-3, .support-options { grid-template-columns: 1fr; }
       .topbar { height: auto; }
-      .topbar-inner { flex-wrap: wrap; height: auto; padding: 10px 14px; gap: 10px; }
-      .brand { flex: 1; min-width: 0; overflow: hidden; }
-      .brand-title { font-size: 14px; overflow: hidden; text-overflow: ellipsis; }
+      .topbar-inner { flex-wrap: wrap; height: auto; padding: 10px 14px; gap: 8px; }
+      .brand { flex: 0 1 auto; min-width: max-content; overflow: visible; }
+      .brand-title { font-size: 15px; white-space: nowrap; overflow: visible; text-overflow: clip; }
       .brand-sub { display: none; }
-      .topbar-actions { gap: 6px; }
+      .topbar-actions { gap: 6px; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
       .topbar-actions .btn-pill { padding: 0 9px; height: 28px; font-size: 12px; }
       .topbar-search { order: 3; flex: 1 0 100%; max-width: 100%; }
       .chapter { padding: 18px 16px; }
@@ -1054,8 +1098,10 @@
     }
 
     @media (max-width: 460px) {
-      .topbar-actions .btn-pill--discord span { display: none; }
-      .topbar-actions .btn-pill--discord { padding: 0 8px; }
+      .topbar-actions { width: 100%; justify-content: space-between; margin-left: 0; }
+      .topbar-actions .btn-pill--discord span { display: inline; }
+      .topbar-actions .btn-pill--discord { padding: 0 9px; }
+      .lightbox-close { top: 8px; right: 8px; }
     }
   </style>
 </head>
@@ -1149,8 +1195,8 @@
       <section id="sec-install" class="chapter" data-search="cài đặt setup install chrome edge brave firefox xpi borderless admin uipi đường dẫn thư mục extension genshinhelper.exe bật on active khay hệ thống tray khởi chạy vào game установка расширение папка без рамок администратор трей запустить">
         <div class="chapter-head"><span class="chapter-badge">1</span><h2 data-i18n="s1.title">Cài đặt &amp; Kết nối lần đầu (A–Z)</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-install" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
         <p class="chapter-lead" data-i18n="s1.lead">Genshin Helper gồm 2 thành phần chạy đồng bộ: <b>Desktop App</b> khay hệ thống (~9.2 MB, thuần Rust, không cần Python) và <b>Browser Extension</b> gắn lên trình duyệt.</p>
-        <div class="where-bar" data-i18n="s1.flow"><span class="where-label">🚀 Lộ trình từ cài → vào game:</span> <span class="where-step">1. Cài Setup (.exe)</span> → <span class="where-step">2. Nạp &amp; ghim Extension</span> → <span class="where-step where-step--cta">3. Mở GenshinHelper.exe &amp; Bật ON (Active)</span> → <span class="where-step">4. Mở Web Map &amp; vào game nhấn M</span></div>
-        <div class="callout" data-i18n="s1.install_path_note"><b>💡 Nhắc quan trọng khi cài Desktop App:</b> Tải <code>GenshinHelper-Setup-*.exe</code> từ GitHub Releases và chạy bằng quyền <b>Administrator</b> (tránh Windows UIPI chặn phím tắt &amp; HUD). Trong lúc bấm Next hãy <b>nhớ đường dẫn thư mục cài</b> (mặc định <code>C:\Program Files\Genshin Helper</code>) — vì <b>thư mục <code>extension</code> nằm SẴN ngay bên trong đó</b>, bạn <u>không</u> cần tải thêm file Chrome nào khác! Lần mở đầu app tự tải ~15 MB dữ liệu bản đồ công khai.</div>
+        <div class="where-bar" data-i18n="s1.flow"><span class="where-label">Lộ trình từ cài → vào game:</span> <span class="where-step">1. Cài Setup (.exe)</span> → <span class="where-step">2. Nạp &amp; ghim Extension</span> → <span class="where-step where-step--cta">3. Mở GenshinHelper.exe &amp; Bật ON (Active)</span> → <span class="where-step">4. Mở Web Map &amp; vào game nhấn M</span></div>
+        <div class="callout" data-i18n="s1.install_path_note"><b>Nhắc quan trọng khi cài Desktop App:</b> Tải <code>GenshinHelper-Setup-*.exe</code> từ GitHub Releases và chạy bằng quyền <b>Administrator</b> (tránh Windows UIPI chặn phím tắt &amp; HUD). Trong lúc bấm Next hãy <b>nhớ đường dẫn thư mục cài</b> (mặc định <code>C:\Program Files\Genshin Helper</code>) — vì <b>thư mục <code>extension</code> nằm SẴN ngay bên trong đó</b>, bạn <u>không</u> cần tải thêm file Chrome nào khác! Lần mở đầu app tự tải ~15 MB dữ liệu bản đồ công khai.</div>
         <div class="grid-2">
           <div class="info-box">
             <h3 data-i18n="s1.b1_t">Bước 1 — Cài Desktop App</h3>
@@ -1176,11 +1222,11 @@
           </div>
           <p data-i18n="s1.tools_hint">Vì lý do bảo mật, mọi trình duyệt web đều chặn bấm thẳng link nội bộ như <code>chrome://extensions</code> từ một trang web. Bấm nút bên dưới để <b>Copy 1-click</b> → mở tab mới (<kbd>Ctrl+T</kbd>) → dán (<kbd>Ctrl+V</kbd>) → <kbd>Enter</kbd>:</p>
           <div class="chip-row">
-            <button type="button" class="copy-chip" data-copy="chrome://extensions"><span>📋</span> chrome://extensions</button>
-            <button type="button" class="copy-chip" data-copy="edge://extensions"><span>📋</span> edge://extensions</button>
-            <button type="button" class="copy-chip" data-copy="brave://extensions"><span>📋</span> brave://extensions</button>
-            <button type="button" class="copy-chip" data-copy="about:addons"><span>📋</span> about:addons (Firefox)</button>
-            <button type="button" class="copy-chip" data-copy="about:debugging#/runtime/this-firefox"><span>📋</span> about:debugging (Firefox)</button>
+            <button type="button" class="copy-chip" data-copy="chrome://extensions"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> chrome://extensions</button>
+            <button type="button" class="copy-chip" data-copy="edge://extensions"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> edge://extensions</button>
+            <button type="button" class="copy-chip" data-copy="brave://extensions"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> brave://extensions</button>
+            <button type="button" class="copy-chip" data-copy="about:addons"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> about:addons (Firefox)</button>
+            <button type="button" class="copy-chip" data-copy="about:debugging#/runtime/this-firefox"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> about:debugging (Firefox)</button>
           </div>
           <div class="chip-row" style="margin-top:10px;">
             <a class="btn-pill btn-pill--gold" href="https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer" data-i18n="s1.open_hoyolab">Mở HoYoLAB Map ↗</a>
@@ -1190,7 +1236,7 @@
         </div>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="setup-install" autoplay loop muted playsinline preload="metadata" poster="media/guide/setup-install.webp">
+            <video class="guide-video" data-video-base="setup-install" loop muted playsinline preload="metadata" poster="media/guide/setup-install.webp">
               <source src="media/guide/setup-install.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1214,7 +1260,7 @@
         <p class="chapter-lead" data-i18n="s2.lead">Popup 520×580px là bảng điều khiển hằng ngày cho mọi tính năng (đổi ngôn ngữ VI / EN / JA / RU, Trung tâm Route, Xuất Cầu Nguyện Paimon.moe 1 chạm, Đồng bộ liên Map) và mở nhanh Web Map không cần Alt+Tab.</p>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="popup-deck" autoplay loop muted playsinline preload="metadata" poster="media/guide/popup-deck.webp">
+            <video class="guide-video" data-video-base="popup-deck" loop muted playsinline preload="metadata" poster="media/guide/popup-deck.webp">
               <source src="media/guide/popup-deck.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1251,7 +1297,7 @@
         <p class="chapter-lead" data-i18n="s3.lead">Công nghệ Computer Vision thuần đọc pixel màn hình — không can thiệp bộ nhớ game, không SendInput giả lập phím, an toàn tuyệt đối.</p>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="ingame-sync-mark" autoplay loop muted playsinline preload="metadata" poster="media/guide/ingame-sync-mark.webp">
+            <video class="guide-video" data-video-base="ingame-sync-mark" loop muted playsinline preload="metadata" poster="media/guide/ingame-sync-mark.webp">
               <source src="media/guide/ingame-sync-mark.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1278,11 +1324,11 @@
       <!-- 4. MINI HUD + RADAR -->
       <section id="sec-hud-radar" class="chapter" data-search="mini hud thẻ điểm ảnh hướng dẫn live radar zoom 2.8 cuộn chuột obs quay màn hình alt+f3 mũi tên tầng ngầm ja en vi ru auto target tự động đổi mục tiêu không cần mini hud huy hiệu tròn căn tâm khóa ghim радар оверлей подсказка захват">
         <div class="chapter-head"><span class="chapter-badge">4</span><h2 data-i18n="s4.title">Mini-HUD, Thẻ ảnh hướng dẫn &amp; Live Radar 60 fps</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-hud-radar" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
-        <div class="where-bar" data-i18n="s4.where"><span class="where-label">📍 Vị trí bật:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab Điều khiển</span> → <span class="where-step--cta where-step">Mini-HUD / Live Radar</span> <span>(hoặc phím <kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span></div>
+        <div class="where-bar" data-i18n="s4.where"><span class="where-label">Vị trí bật:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab Điều khiển</span> → <span class="where-step--cta where-step">Mini-HUD / Live Radar</span> <span>(hoặc phím <kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span></div>
         <p class="chapter-lead" data-i18n="s4.lead">Chơi game trên 1 màn hình duy nhất: không cần liếc trình duyệt mà vẫn thấy hướng đi, khoảng cách, ảnh chụp điểm giấu rương và bản đồ Live Radar nổi góc dưới phải.</p>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="ingame-hud-radar" autoplay loop muted playsinline preload="metadata" poster="media/guide/ingame-hud-radar.webp">
+            <video class="guide-video" data-video-base="ingame-hud-radar" loop muted playsinline preload="metadata" poster="media/guide/ingame-hud-radar.webp">
               <source src="media/guide/ingame-hud-radar.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1317,11 +1363,11 @@
       <!-- 5. UNDERGROUND -->
       <section id="sec-underground" class="chapter" data-search="tầng ngầm underground alt+b alt + b đổi tầng hang shift chuột phải khóa tầng manual location b1 b2 chasm enkanomiya подземелье пещера уровень этаж блокировка">
         <div class="chapter-head"><span class="chapter-badge">5</span><h2 data-i18n="s5.title">Hang động đa tầng &amp; Đặt vị trí thủ công</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-underground" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
-        <div class="where-bar" data-i18n="s5.where"><span class="where-label">📍 Thao tác nhanh:</span> <span class="where-step--cta where-step">Nhấn <kbd>Alt + B</kbd> ngay trong game</span> <span>(hoặc</span> <span class="where-step">Web Map → Shift + Chuột phải</span> → <span class="where-step">Đặt vị trí / Khóa tầng B1–B2</span><span>)</span></div>
+        <div class="where-bar" data-i18n="s5.where"><span class="where-label">Thao tác nhanh:</span> <span class="where-step--cta where-step">Nhấn <kbd>Alt + B</kbd> ngay trong game</span> <span>(hoặc</span> <span class="where-step">Web Map → Shift + Chuột phải</span> → <span class="where-step">Đặt vị trí / Khóa tầng B1–B2</span><span>)</span></div>
         <p class="chapter-lead" data-i18n="s5.lead">App đối chiếu ảnh ghép nhiều tầng hang động để tự chuyển giữa Mặt đất (G) và các tầng ngầm B1/B2/B3. Khi cần ép thủ công, nhấn <kbd>Alt + B</kbd> ngay trong game để xoay tầng hoặc dùng Web Map:</p>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="ingame-underground" autoplay loop muted playsinline preload="metadata" poster="media/guide/ingame-underground.webp">
+            <video class="guide-video" data-video-base="ingame-underground" loop muted playsinline preload="metadata" poster="media/guide/ingame-underground.webp">
               <source src="media/guide/ingame-underground.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1338,11 +1384,11 @@
       <!-- 6. ROUTES -->
       <section id="sec-routes" class="chapter" data-search="tuyến đường route center trung tâm route mmap alt+f alt+v alt+f7 tắt route rẽ ngang tách tuyến filter alt+f5 alt+f6 đoạn route trước sau auto pass share_id ghroute xem trên web map pick on web map ảnh hướng dẫn tự động đặt lại chặng auto pass mặc định tắt ngăn kéo gh-route-drawer kho cộng đồng bettergi tsp chọn chặng đặt lại 1 chặng tự bắt ghim gần 15m xuất file route cá nhân export personal route route-export Tạo từ ghim thời gian hoàn thành hồi sinh 48h timestamp respawn маршруты фарм сегмент фильтр сброс центр маршрутов экспорт время">
         <div class="chapter-head"><span class="chapter-badge">6</span><h2 data-i18n="s6.title">Chạy Tuyến đường (Route) &amp; Đánh dấu khi tắt Filter</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-routes" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
-        <div class="where-bar" data-i18n="s6.where"><span class="where-label">📍 Vị trí mở:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab Công cụ</span> → <span class="where-step where-step--cta">Tuyến đường Web Map (Trung tâm ↗ / Nạp tuyến)</span></div>
+        <div class="where-bar" data-i18n="s6.where"><span class="where-label">Vị trí mở:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab Công cụ</span> → <span class="where-step where-step--cta">Tuyến đường Web Map (Trung tâm ↗ / Nạp tuyến)</span></div>
         <p class="chapter-lead" data-i18n="s6.lead">Chế độ Route vẽ thẳng đường đi nối tiếp giữa các điểm thu thập, cổng dịch chuyển và hang động lên cả Live Radar lẫn bản đồ Map (M).</p>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="route-center" autoplay loop muted playsinline preload="metadata" poster="media/guide/route-center.webp">
+            <video class="guide-video" data-video-base="route-center" loop muted playsinline preload="metadata" poster="media/guide/route-center.webp">
               <source src="media/guide/route-center.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1391,7 +1437,7 @@
           <p class="chapter-lead" style="margin:6px 0 12px;" data-i18n="s6.exp_lead">Muốn tự tạo tuyến farm từ ghim cá nhân của bạn, gộp nhiều tuyến thành 1 hoặc chia sẻ file <code>.ghroute.json</code> cho bạn bè / máy khác? App hỗ trợ xuất file trực tiếp ở cả 4 nơi:</p>
           <figure class="figure" style="margin:0 0 14px;">
             <div class="media-player">
-              <video class="guide-video" data-video-base="route-export" autoplay loop muted playsinline preload="metadata" poster="media/guide/route-export.webp">
+              <video class="guide-video" data-video-base="route-export" loop muted playsinline preload="metadata" poster="media/guide/route-export.webp">
                 <source src="media/guide/route-export.mp4" type="video/mp4">
               </video>
               <div class="media-toolbar">
@@ -1412,7 +1458,7 @@
         </div>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="ingame-mmap-route" autoplay loop muted playsinline preload="metadata" poster="media/guide/ingame-mmap-route.webp">
+            <video class="guide-video" data-video-base="ingame-mmap-route" loop muted playsinline preload="metadata" poster="media/guide/ingame-mmap-route.webp">
               <source src="media/guide/ingame-mmap-route.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1433,12 +1479,12 @@
       <!-- 7. CROSS-MAP -->
       <section id="sec-crossmap" class="chapter" data-search="đồng bộ liên bản đồ cross map appsample kongying hoyolab 6 chiều undo rollback batch mark paimon moe wish xuất nhanh json data_kyjg kongying offline quick export перенос меток откат импорт между картами">
         <div class="chapter-head"><span class="chapter-badge">7</span><h2 data-i18n="s7.title">Đồng bộ tiến trình từ Map này sang Map khác</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-crossmap" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
-        <div class="where-bar" data-i18n="s7.where"><span class="where-label">📍 Nút mở nằm ở đâu?</span> <span class="where-step">Icon Extension (Popup)</span> → <span class="where-step">Tab 2: Công cụ</span> → <span class="where-step">Ô bên phải: Đồng bộ liên bản đồ</span> → <span class="where-step where-step--cta">Nút vàng “Mở Đồng bộ đa chiều”</span></div>
+        <div class="where-bar" data-i18n="s7.where"><span class="where-label">Nút mở nằm ở đâu?</span> <span class="where-step">Icon Extension (Popup)</span> → <span class="where-step">Tab 2: Công cụ</span> → <span class="where-step">Ô bên phải: Đồng bộ liên bản đồ</span> → <span class="where-step where-step--cta">Nút vàng “Mở Đồng bộ đa chiều”</span></div>
         <p class="chapter-lead" data-i18n="s7.lead">Đang farm dở trên AppSample hoặc Kongying Tavern và muốn chuyển sang HoYoLAB (hoặc ngược lại) không cần đánh dấu lại hàng nghìn ghim? Công cụ <b>Đồng bộ liên bản đồ</b> hỗ trợ cả 6 chiều linh hoạt trong vài giây.</p>
         <div class="callout callout--cyan" data-i18n="s7.prereq"><b>✓ Kiểm tra trước khi bấm Đồng bộ:</b> (1) Đảm bảo <b>Desktop App đang bật</b> (chấm xanh <code>Active</code> ở Popup / thanh trạng thái trên cùng); (2) <b>Mở sẵn tab cả Web Map Nguồn lẫn Web Map Đích</b> (đã đăng nhập) trong trình duyệt để Extension đọc &amp; ghi trực tiếp.</div>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="crossmap-sync" autoplay loop muted playsinline preload="metadata" poster="media/guide/crossmap-sync.webp">
+            <video class="guide-video" data-video-base="crossmap-sync" loop muted playsinline preload="metadata" poster="media/guide/crossmap-sync.webp">
               <source src="media/guide/crossmap-sync.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1479,11 +1525,11 @@
       <!-- 8. WISH IMPORT (PAIMON.MOE) -->
       <section id="sec-wish" class="chapter" data-search="cầu nguyện wish paimon.moe lịch sử gacha authkey 1 chạm one tap cache không powershell server asia america europe china молитвы история импорт кэш">
         <div class="chapter-head"><span class="chapter-badge">8</span><h2 data-i18n="sw.title">Nhập Lịch sử Cầu nguyện Paimon.moe 1 Chạm (Không cần PowerShell)</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-wish" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
-        <div class="where-bar" data-i18n="sw.where"><span class="where-label">📍 Vị trí mở:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 3: Cầu nguyện</span> → <span class="where-step where-step--cta">Nhập 1 chạm lên Paimon.moe</span></div>
+        <div class="where-bar" data-i18n="sw.where"><span class="where-label">Vị trí mở:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 3: Cầu nguyện</span> → <span class="where-step where-step--cta">Nhập 1 chạm lên Paimon.moe</span></div>
         <p class="chapter-lead" data-i18n="sw.lead">Lấy link lịch sử Cầu nguyện trực tiếp từ bộ nhớ đệm (cache) của game trên máy chỉ với 1 bấm — không cần mở PowerShell hay chạy lệnh bên ngoài.</p>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="wish-import" autoplay loop muted playsinline preload="metadata" poster="media/guide/wish-import.webp">
+            <video class="guide-video" data-video-base="wish-import" loop muted playsinline preload="metadata" poster="media/guide/wish-import.webp">
               <source src="media/guide/wish-import.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1518,11 +1564,11 @@
       <!-- 9. HOTKEYS & GAMEPAD -->
       <section id="sec-hotkeys" class="chapter" data-search="phím tắt hotkey tay cầm gamepad xbox playstation nvidia amd xung đột r3 l3 dpad alt+e alt+v alt+b alt+f2 alt+f3 alt+f7 đổi tầng hang rẽ ngang tắt route dualsense bluetooth thiên tinh kỳ vực miliastra wonderland mouse 4 mouse 5 chuột phải hud safe-area bộ an toàn switch 1-click remap астральный предел горячие клавиши геймпад конфликт этаж">
         <div class="chapter-head"><span class="chapter-badge">9</span><h2 data-i18n="s8.title">Bảng 16 Phím tắt, Tay cầm &amp; Chống xung đột NVIDIA</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-hotkeys" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
-        <div class="where-bar" data-i18n="s8.where"><span class="where-label">📍 Vị trí đổi phím:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 4: Phím tắt</span> → <span class="where-step where-step--cta">Chọn Bàn phím / Tay cầm</span></div>
+        <div class="where-bar" data-i18n="s8.where"><span class="where-label">Vị trí đổi phím:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 4: Phím tắt</span> → <span class="where-step where-step--cta">Chọn Bàn phím / Tay cầm</span></div>
         <p class="chapter-lead" data-i18n="s8.lead">Bộ phím mặc định dùng phím Alt tay trái (không dùng Shift; đang giữ Shift chạy nhanh vẫn bấm được). <kbd>Alt + F2</kbd> / <kbd>Alt + F3</kbd> / <kbd>Alt + F5</kbd> / <kbd>Alt + F6</kbd> trùng phím F2 (Co-op), F3 (Cầu Nguyện), F5 (Sự kiện) và F6 (Thiên Tinh Kỳ Vực) của Genshin, nhưng khi game đang ở trước app tự chặn phím nên menu không mở. Nếu trùng phím tắt của phần mềm khác (NVIDIA, AMD, Discord, Steam…), tab Phím tắt cảnh báo và gợi ý phím trống; khi cập nhật, phím bạn tự đặt được giữ nguyên. Các bộ gõ tiếng Việt (Telex/VNI), Nhật (MS-IME/JIS) và Nga (Cyrillic) đều ghi chuẩn phím vật lý.</p>
         <figure class="figure">
           <div class="media-player">
-            <video class="guide-video" data-video-base="hotkeys-gamepad" autoplay loop muted playsinline preload="metadata" poster="media/guide/hotkeys-gamepad.webp">
+            <video class="guide-video" data-video-base="hotkeys-gamepad" loop muted playsinline preload="metadata" poster="media/guide/hotkeys-gamepad.webp">
               <source src="media/guide/hotkeys-gamepad.mp4" type="video/mp4">
             </video>
             <div class="media-toolbar">
@@ -1533,6 +1579,7 @@
           <div class="video-steps" data-steps-for="hotkeys-gamepad"></div>
           <figcaption><span data-i18n="s8.fig_cap">Video thao tác thực tế: Bấm ô đổi phím (Alt+F → Alt+G) → bấm Lưu → chuyển sang Tab Tay cầm (Xbox / PS / Switch).</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
         </figure>
+        <div class="table-scroll">
         <table class="hk-table">
           <thead>
             <tr><th data-i18n="s8.th1">Chức năng</th><th data-i18n="s8.th2">Bàn phím mặc định</th><th data-i18n="s8.th3">Tay cầm (Bộ an toàn)</th><th data-i18n="s8.th4">Mô tả ngắn</th></tr>
@@ -1556,19 +1603,20 @@
             <tr><td data-i18n="hk.dbg_n">Chụp báo lỗi (.zip)</td><td><kbd>Alt + F12</kbd></td><td>—</td><td data-i18n="hk.dbg_d">Lưu ảnh tự che UID + log sạch để gửi hỗ trợ Discord</td></tr>
           </tbody>
         </table>
+        </div>
         <div class="callout callout--cyan" style="margin-top:14px;" data-i18n="s8.extra_tip"><b>Mẹo gán phím nâng cao &amp; Tay cầm:</b> (1) Hỗ trợ cả <b>Chuột hông (Mouse 4 / Mouse 5)</b>, <b>Chuột giữa</b>, <b>Chuột phải</b>; bấm <b>Chuột phải</b> trực tiếp lên bất kỳ ô phím tắt nào để gỡ nhanh. (2) Nếu xung đột với <b>NVIDIA Overlay</b>, tab Phím tắt cho phép đổi phím NVIDIA sang tổ hợp trống chỉ với <b>1 bấm</b> (và khôi phục lại bất cứ lúc nào). (3) Ở chế độ <b>Tay cầm</b>, có nút bật/tắt <b>HUD Safe-Area</b> (dịch vùng nhận diện minimap theo lề tay cầm trong Genshin), nút nạp <b>Bộ an toàn</b> (<code>R3+</code> / <code>L3+</code>) và đổi hiển thị nút <b>Xbox / PlayStation / Switch</b>.</div>
       </section>
 
       <!-- 10. LAN & DIAGNOSTICS -->
       <section id="sec-lan-diag" class="chapter" data-search="lan companion điện thoại mobile qr báo lỗi diagnostic zip bảo mật uid discord alt+f12 lệch vị trí xem trước minimap vùng cắt vòng vàng crop preview телефон мобильный диагностика ошибка миникарта">
         <div class="chapter-head"><span class="chapter-badge">10</span><h2 data-i18n="s9.title">LAN Companion (Điện thoại) &amp; Báo lỗi chuẩn (Alt+F12 vs Báo lỗi)</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-lan-diag" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
-        <div class="where-bar" data-i18n="s9.where"><span class="where-label">📍 Vị trí mở:</span> <span class="where-step">Popup → Tab Công cụ → LAN Companion (Quét QR)</span> &amp; <span class="where-step where-step--cta"><kbd>Alt+F12</kbd> trong game / Nút Báo lỗi thanh đáy</span></div>
+        <div class="where-bar" data-i18n="s9.where"><span class="where-label">Vị trí mở:</span> <span class="where-step">Popup → Tab Công cụ → LAN Companion (Quét QR)</span> &amp; <span class="where-step where-step--cta"><kbd>Alt+F12</kbd> trong game / Nút Báo lỗi thanh đáy</span></div>
         <p class="chapter-lead" data-i18n="s9.lead">Muốn màn hình game sạch 100% và xem bản đồ trên điện thoại đặt cạnh bàn phím? Bật LAN Companion ngay trong Tab Công cụ. Khi gặp lỗi tracking, hãy làm đúng quy trình 1-Click sạch UID bên dưới:</p>
         <div class="grid-2">
           <div id="sec-lan-mobile" data-anchor-box>
             <figure class="figure" style="margin-top:0;">
               <div class="media-player">
-                <video class="guide-video" data-video-base="lan-companion" autoplay loop muted playsinline preload="metadata" poster="media/guide/lan-companion.webp">
+                <video class="guide-video" data-video-base="lan-companion" loop muted playsinline preload="metadata" poster="media/guide/lan-companion.webp">
                   <source src="media/guide/lan-companion.mp4" type="video/mp4">
                 </video>
                 <div class="media-toolbar">
@@ -1584,7 +1632,7 @@
           <div id="sec-bug-report" data-anchor-box>
             <figure class="figure" style="margin-top:0;">
               <div class="media-player">
-                <video class="guide-video" data-video-base="bug-report" autoplay loop muted playsinline preload="metadata" poster="media/guide/bug-report.webp">
+                <video class="guide-video" data-video-base="bug-report" loop muted playsinline preload="metadata" poster="media/guide/bug-report.webp">
                   <source src="media/guide/bug-report.mp4" type="video/mp4">
                 </video>
                 <div class="media-toolbar">
@@ -1623,7 +1671,7 @@
         <div style="display:flex;flex-direction:column;gap:10px;">
           <a class="btn-pill btn-pill--support" style="justify-content:center;height:38px;" href="https://ko-fi.com/minmories" target="_blank" rel="noopener noreferrer" data-i18n="sup.kofi">Mời cà phê qua Ko-fi (Quốc tế)</a>
           <a class="btn-pill btn-pill--discord" style="justify-content:center;height:36px;" href="https://discord.gg/DdA4qyvqH3" target="_blank" rel="noopener noreferrer" data-i18n="sup.discord">Tham gia Discord Cộng đồng</a>
-          <div style="font-size:12px;color:var(--ink-muted);line-height:1.45;" data-i18n="sup.note">Hoặc ủng hộ hoàn toàn miễn phí bằng cách bấm Star ⭐ kho GitHub và giới thiệu bạn bè cùng dùng!</div>
+          <div style="font-size:12px;color:var(--ink-muted);line-height:1.45;" data-i18n="sup.note">Hoặc ủng hộ hoàn toàn miễn phí bằng cách bấm Star kho GitHub và giới thiệu bạn bè cùng dùng!</div>
         </div>
         <div class="momo-panel">
           <img src="media/guide/momo_qr.jpg" alt="MoMo VietQR">
@@ -1635,8 +1683,9 @@
   </div>
 
   <!-- Video Lightbox Modal -->
-  <div id="video-lightbox" class="modal-backdrop" hidden>
+  <div id="video-lightbox" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-label="Video preview">
     <div class="lightbox-frame">
+      <button id="btn-lightbox-close" type="button" class="modal-close lightbox-close" aria-label="Close">×</button>
       <video id="lightbox-video" class="lightbox-video" controls autoplay loop muted playsinline></video>
       <div id="lightbox-steps" class="video-steps video-steps--lightbox"></div>
     </div>
@@ -1683,8 +1732,8 @@
         'common.copy_link': 'Copy link',
         's1.title': 'Install & First Connection (A–Z)',
         's1.lead': 'Genshin Helper pairs a lightweight pure-Rust Windows tray app (~9.2 MB, no Python required) with a Chromium/Firefox browser extension.',
-        's1.flow': '<span class="where-label">🚀 Start-to-Game Flow:</span> <span class="where-step">1. Install Setup (.exe)</span> → <span class="where-step">2. Load &amp; Pin Extension</span> → <span class="where-step where-step--cta">3. Launch GenshinHelper.exe &amp; Turn ON (Active)</span> → <span class="where-step">4. Open Web Map &amp; Press M In-Game</span>',
-        's1.install_path_note': '<b>💡 Important Install Path Tip:</b> Download <code>GenshinHelper-Setup-*.exe</code> from GitHub Releases and run as <b>Administrator</b> (prevents Windows UIPI from blocking hotkeys &amp; overlays). During Setup, <b>remember your install folder</b> (default: <code>C:\\Program Files\\Genshin Helper</code>) — the Chromium <code>extension</code> folder is <u>already inside it</u> (nothing extra to download)! First launch auto-downloads ~15 MB public map metadata.',
+        's1.flow': '<span class="where-label">Start-to-Game Flow:</span> <span class="where-step">1. Install Setup (.exe)</span> → <span class="where-step">2. Load &amp; Pin Extension</span> → <span class="where-step where-step--cta">3. Launch GenshinHelper.exe &amp; Turn ON (Active)</span> → <span class="where-step">4. Open Web Map &amp; Press M In-Game</span>',
+        's1.install_path_note': '<b>Important Install Path Tip:</b> Download <code>GenshinHelper-Setup-*.exe</code> from GitHub Releases and run as <b>Administrator</b> (prevents Windows UIPI from blocking hotkeys &amp; overlays). During Setup, <b>remember your install folder</b> (default: <code>C:\\Program Files\\Genshin Helper</code>) — the Chromium <code>extension</code> folder is <u>already inside it</u> (nothing extra to download)! First launch auto-downloads ~15 MB public map metadata.',
         's1.b1_t': 'Step 1 — Install Desktop App',
         's1.b1_p': 'Run <code>GenshinHelper-Setup-*.exe</code> as <b>Administrator</b> → remember your chosen install directory (default: <code>C:\\Program Files\\Genshin Helper</code>) which contains the <code>extension</code> folder.',
         's1.b_ext_t': 'Step 2 — Load &amp; Pin Extension',
@@ -1723,7 +1772,7 @@
         's3.c2_p': 'Continuous SIFT + phase correlation tracks your position and camera facing angle, automatically relocating after teleports on Sub-Maps (Enkanomiya, The Chasm, Sea of Bygone Eras, Ancient Sacred Mountain, etc.) without pressing <code>M</code>, keeps tracking even when the Paimon icon is hidden, and supports Windows 11 HDR 10-bit displays via WGC tonemapping.',
         's3.mark_clarity': '<b>Sync (<kbd>M</kbd>) vs Mark (<kbd>Alt+F</kbd>):</b> Pressing <kbd>M</kbd> only aligns your character position &amp; underground floor on the Web Map — it never marks pins. When standing next to a chest or Oculus you want checked off, press <kbd>Alt+F</kbd> (and use <kbd>Alt+T</kbd> to undo a mis-mark). On <b>AppSample</b>, non-collectible markers (Merchant / NPC / Waypoints / Domains) cannot be marked natively and are automatically skipped by <code>Alt+F</code> to prevent stuck marks.',
         's4.title': 'Mini-HUD, Photo Guide Cards & Live Radar (60 fps)',
-        's4.where': '<span class="where-label">📍 Where to enable:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Control Tab</span> → <span class="where-step where-step--cta">Mini-HUD / Live Radar</span> <span>(or <kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span>',
+        's4.where': '<span class="where-label">Where to enable:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Control Tab</span> → <span class="where-step where-step--cta">Mini-HUD / Live Radar</span> <span>(or <kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span>',
         's4.lead': 'Play cleanly on a single monitor: see target direction, distance, community screenshots, and a 60 fps Live Radar right inside the game.',
         's4.fig_cap': 'Real gameplay clip: Live Radar scrolling zoom up to +2.8, Alt+F3 drag positioning, and Alt+H / Alt+N community guide tips.',
         's4.c1_t': 'Mini-HUD & Guide Cards',
@@ -1736,12 +1785,12 @@
         's4.r2': 'Hover over Radar and scroll the <b>mouse wheel</b> to zoom smoothly up to <b>+2.8</b> for dense pin clusters.',
         's4.r3': 'Enable <b>Show in capture &amp; video</b> in Popup to include overlays in OBS / screenshots while auto-hiding when Alt+Tabbing (for NVIDIA <kbd>Alt+F9</kbd> recording, also enable <kbd>Alt+Z</kbd> → <i>Settings</i> → <i>Privacy Control</i> → <b>Desktop Capture</b>). If overlays do not appear over the game, keep Genshin in <b>Borderless Windowed</b> mode and run <code>GenshinHelper.exe</code> as <b>Administrator</b>.',
         's5.title': 'Multi-Floor Underground Caves & Manual Lock',
-        's5.where': '<span class="where-label">📍 Quick Action:</span> <span class="where-step where-step--cta">Press <kbd>Alt + B</kbd> in-game</span> <span>(or</span> <span class="where-step">Web Map → Shift + Right-Click</span> → <span class="where-step">Set Position / Lock B1–B2</span><span>)</span>',
+        's5.where': '<span class="where-label">Quick Action:</span> <span class="where-step where-step--cta">Press <kbd>Alt + B</kbd> in-game</span> <span>(or</span> <span class="where-step">Web Map → Shift + Right-Click</span> → <span class="where-step">Set Position / Lock B1–B2</span><span>)</span>',
         's5.lead': 'Layered cave matching automatically transitions between Surface (G) and underground B1/B2/B3 floors. Need instant manual override? Press <kbd>Alt + B</kbd> in-game to cycle floors or use the Web Map:',
         's5.fig_cap': 'Motion walkthrough of Shift + Right-Click on Web Map to teleport position & lock underground B1/B2 floor.',
         's5.tip': '<b>Pro Tip:</b> Press <b><kbd>Alt + B</kbd></b> in-game to cycle overlapping underground cave floors (<code>B1/B2 → Surface G → Auto</code>) without Alt-Tabbing! You can also hold <kbd>Shift</kbd> + <b>Right-Click</b> anywhere on HoYoLAB, AppSample, or Kongying Web Map to snap your character immediately or lock a floor; click <b>Resume Auto</b> anytime.',
         's6.title': 'Farming Routes & Filter-Off Smart Marking',
-        's6.where': '<span class="where-label">📍 Where to open:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tools Tab</span> → <span class="where-step where-step--cta">Web Map Routes (Route Center ↗ / Load Route)</span>',
+        's6.where': '<span class="where-label">Where to open:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tools Tab</span> → <span class="where-step where-step--cta">Web Map Routes (Route Center ↗ / Load Route)</span>',
         's6.lead': 'Route mode draws continuous farming paths across collectibles, teleports, and cave entrances directly onto M-Map and Live Radar.',
         's6.fig_cap': 'Real gameplay clip: Fullscreen M-Map route lines, Alt+F5 / Alt+F6 section switching, and Alt+F marking with filters turned OFF.',
         's6.fig_hub_cap': '4-Tab Route Center & Pick on Web Map: search keywords → click Download & Activate → Pick on Web Map → #gh-route-drawer section toggle & 0% per-section reset.',
@@ -1773,7 +1822,7 @@
         's6.c3_t': 'Sections &amp; Stop Route (<kbd>Alt+F5</kbd>/<kbd>F6</kbd>/<kbd>F7</kbd>)',
         's6.c3_p': 'Press <kbd>Alt+F5</kbd>/<kbd>F6</kbd> to switch sections, <kbd>Alt+E</kbd> to cycle &amp; wrap collectibles, reset a single section or the whole route on Web Map, and press <kbd>Alt+F7</kbd> anytime to clear the route.',
         's7.title': 'Cross-Map Progress Sync (6-Way Importer)',
-        's7.where': '<span class="where-label">📍 Where is the button?</span> <span class="where-step">Extension Icon (Popup)</span> → <span class="where-step">Tab 2: Tools</span> → <span class="where-step">Right Card: Cross-Map Sync</span> → <span class="where-step where-step--cta">Gold Button “Open Cross-Map Sync”</span>',
+        's7.where': '<span class="where-label">Where is the button?</span> <span class="where-step">Extension Icon (Popup)</span> → <span class="where-step">Tab 2: Tools</span> → <span class="where-step">Right Card: Cross-Map Sync</span> → <span class="where-step where-step--cta">Gold Button “Open Cross-Map Sync”</span>',
         's7.lead': 'Switching between AppSample, Kongying Tavern, and HoYoLAB without losing thousands of marked pins? Migrate flexibly across all 6 directions in seconds.',
         's7.prereq': '<b>✓ Prerequisites before syncing:</b> (1) Make sure the <b>Desktop App is running</b> (green <code>Active</code> dot in Popup / top bar); (2) Keep <b>both Source &amp; Target web map tabs open</b> (and signed in) inside your browser.',
         's7.fig_cap': 'Full walkthrough: Verify open Map tabs &amp; active Desktop App → pick any Source ↔ Target direction (or ⇄ Swap) → Preview &amp; 1-Click Undo.',
@@ -1787,7 +1836,7 @@
         's7.quick_export': '<b>Quick JSON Export &amp; Offline Kongying Backup:</b> Under <b>Popup → Tools Tab → Quick JSON export (from HoYoLAB)</b> you can download a HoYoLAB progress backup anytime. Inside Cross-Map Sync, even without a live Kongying Web tab open, click <b>Download Data_KYJG (.json)</b> to export an importable file for Kongying Tavern.',
         's7.nudge': 'Just migrated hundreds of pins in seconds? Buying the dev a coffee helps keep every provider synced!',
         'sw.title': '1-Tap Paimon.moe Wish Import (No PowerShell Needed)',
-        'sw.where': '<span class="where-label">📍 Where to open:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 3: Wish</span> → <span class="where-step where-step--cta">1-Tap Import to Paimon.moe</span>',
+        'sw.where': '<span class="where-label">Where to open:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 3: Wish</span> → <span class="where-step where-step--cta">1-Tap Import to Paimon.moe</span>',
         'sw.lead': 'Extract your Genshin Impact Wish History URL directly from your local game cache in one click — no PowerShell scripts or external tools required.',
         'sw.fig_cap': '1-Tap walkthrough: Open Wish → History in-game (F3) → Popup Tab 3 → 1-Tap Import to Paimon.moe (auto-detects server, keeps Auto-Save OFF).',
         'sw.c1_t': 'How to Import in 2 Steps',
@@ -1800,7 +1849,7 @@
         'sw.c2_p': 'The Desktop App reads only your local game browser cache in-process, validates safely, and hands the URL straight to your browser’s <code>paimon.moe</code> tab — <b>your <code>authkey</code> is never stored on disk, logged, included in diagnostics, or sent anywhere else</b>.',
         'sw.tip': '<b>Quick Tip:</b> If your link expires or isn’t cached yet, simply open <b>Wish → History</b> in-game for 2 seconds and click Refresh (<code>↻</code>) at the top of Tab 3.',
         's8.title': 'All 16 Hotkeys, Controller & Conflict Advisor',
-        's8.where': '<span class="where-label">📍 Where to customize:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 4: Hotkeys</span> → <span class="where-step where-step--cta">Keyboard / Controller Toggle</span>',
+        's8.where': '<span class="where-label">Where to customize:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 4: Hotkeys</span> → <span class="where-step where-step--cta">Keyboard / Controller Toggle</span>',
         's8.lead': 'Defaults use left-hand Alt combos (no Shift; they still work while you hold Shift to sprint). <kbd>Alt + F2</kbd> / <kbd>Alt + F3</kbd> / <kbd>Alt + F5</kbd> / <kbd>Alt + F6</kbd> share F2 (Co-op), F3 (Wish), F5 (Events), and F6 (Miliastra Wonderland) with Genshin, but while the game is in front the app swallows the key, so no menu opens. If another program (NVIDIA, AMD, Discord, Steam…) uses one of your hotkeys, the Hotkeys tab warns you and suggests a free one; updating keeps the hotkeys you set yourself. Physical keys capture cleanly across Vietnamese Telex/VNI, Japanese JIS/IME, and Russian Cyrillic layouts.',
         's8.fig_cap': 'Live key rebinding (Alt+F → Alt+G) → click Save Hotkeys → switch to Xbox / PlayStation / Switch Gamepad preset.',
         's8.th1': 'Action', 's8.th2': 'Keyboard Default', 's8.th3': 'Gamepad Safe Preset', 's8.th4': 'Description',
@@ -1822,7 +1871,7 @@
         'hk.dbg_n': 'Save Diagnostic (.zip)', 'hk.dbg_d': 'Captures UID-redacted bundle for Discord support',
         's8.extra_tip': '<b>Advanced Binding &amp; Controller Tools:</b> (1) Supports <b>Mouse 4 / Mouse 5</b>, <b>Middle Click</b>, and <b>Right Click</b> bindings; <b>Right-Click</b> any hotkey box to unbind quickly. (2) If a binding clashes with <b>NVIDIA Overlay</b>, use the <b>1-Click Remap</b> button (and restore anytime). (3) On the <b>Controller</b> sub-tab, toggle <b>HUD Safe-Area</b> margins, load the non-conflicting <b>Safe Preset</b> (<code>R3+</code> / <code>L3+</code>), and switch <b>Xbox / PlayStation / Switch</b> button glyphs.',
         's9.title': 'LAN Companion (Mobile Map) & Bug Reporting (Alt+F12 vs Report Button)',
-        's9.where': '<span class="where-label">📍 Where to open:</span> <span class="where-step">Popup → Tools → LAN Companion (QR)</span> &amp; <span class="where-step where-step--cta"><kbd>Alt+F12</kbd> In-Game / Footer Report Bug</span>',
+        's9.where': '<span class="where-label">Where to open:</span> <span class="where-step">Popup → Tools → LAN Companion (QR)</span> &amp; <span class="where-step where-step--cta"><kbd>Alt+F12</kbd> In-Game / Footer Report Bug</span>',
         's9.lead': 'Keep your monitor completely overlay-free while viewing the 60 fps map on your phone. If you ever hit a tracking glitch, use the 1-Click UID-safe workflow below:',
         's9.fig_cap': 'LAN Companion: Scan QR → view 60 fps HD map &amp; tap pins right from your phone.',
         's9.fig_bug_cap': 'Bug Reporting Flow: Stand still and press Alt+F12 on drift → check the yellow-ring Minimap Crop Preview in Report Bug → export clean .zip for Discord.',
@@ -1836,7 +1885,7 @@
         'sup.m_sub': '100% free, open-source, and ad-free. Thank you for keeping this project alive!',
         'sup.kofi': 'Buy me a coffee on Ko-fi',
         'sup.discord': 'Join Discord Community',
-        'sup.note': 'You can also support for free by starring ⭐ our GitHub repository and sharing with friends!',
+        'sup.note': 'You can also support for free by starring our GitHub repository and sharing with friends!',
         'sup.qr_hint': 'Scan with MoMo or any VN banking app',
       },
       ja: {
@@ -1874,8 +1923,8 @@
         'common.copy_link': 'リンクをコピー',
         's1.title': 'インストール＆初回接続 (A–Z)',
         's1.lead': '軽量 Pure Rust 製タスクトレイ常駐アプリ (~9.2 MB、Python不要) と Chromium/Firefox 用ブラウザ拡張機能を組み合わせて動作します。',
-        's1.flow': '<span class="where-label">🚀 導入〜ゲーム開始までの流れ:</span> <span class="where-step">1. Setup (.exe) 導入</span> → <span class="where-step">2. 拡張を追加＆ピン留め</span> → <span class="where-step where-step--cta">3. GenshinHelper.exe 起動＆ON (Active)</span> → <span class="where-step">4. マップを開いてゲーム内で M</span>',
-        's1.install_path_note': '<b>💡 インストール先の重要ヒント:</b> GitHub Releases から <code>GenshinHelper-Setup-*.exe</code> を落とし <b>管理者として実行</b>してください (Windows UIPIによるホットキー/HUD遮断を防ぐため)。セットアップ中に <b>インストール先フォルダ</b> (既定: <code>C:\\Program Files\\Genshin Helper</code>) を確認しておくと便利です — Chromium 用の <code>extension</code> フォルダは <u>すでにその中に含まれており</u>、Storeからの追加DLは不要です！初回起動時は公開マップデータ (~15 MB) を自動保存します。',
+        's1.flow': '<span class="where-label">導入〜ゲーム開始までの流れ:</span> <span class="where-step">1. Setup (.exe) 導入</span> → <span class="where-step">2. 拡張を追加＆ピン留め</span> → <span class="where-step where-step--cta">3. GenshinHelper.exe 起動＆ON (Active)</span> → <span class="where-step">4. マップを開いてゲーム内で M</span>',
+        's1.install_path_note': '<b>インストール先の重要ヒント:</b> GitHub Releases から <code>GenshinHelper-Setup-*.exe</code> を落とし <b>管理者として実行</b>してください (Windows UIPIによるホットキー/HUD遮断を防ぐため)。セットアップ中に <b>インストール先フォルダ</b> (既定: <code>C:\\Program Files\\Genshin Helper</code>) を確認しておくと便利です — Chromium 用の <code>extension</code> フォルダは <u>すでにその中に含まれており</u>、Storeからの追加DLは不要です！初回起動時は公開マップデータ (~15 MB) を自動保存します。',
         's1.b1_t': '手順 1 — デスクトップアプリ導入',
         's1.b1_p': '<code>GenshinHelper-Setup-*.exe</code> を<b>管理者として実行</b> → <code>extension</code> が入ったインストール先（既定: <code>C:\\Program Files\\Genshin Helper</code>）を確認します。',
         's1.b_ext_t': '手順 2 — 拡張機能を追加＆ピン留め',
@@ -1914,7 +1963,7 @@
         's3.c2_p': 'SIFT＋位相相関で現在地とカメラ向きを連続追跡し、サブマップ（淵下宮・層岩巨淵・往日の海・古の聖山など）へのワープ後も <code>M</code> を押さずに自動再測位。左上パイモンアイコン非表示時や Windows 11 HDR 10-bit (WGCトーンマッピング) にも対応。',
         's3.mark_clarity': '<b>位置同期 (<kbd>M</kbd>) と標記 (<kbd>Alt+F</kbd>) の違い:</b> <kbd>M</kbd> はWebマップ上の現在地・地下階層を合わせるだけで、ピンを標記しません。宝箱や瞳の近くで取得済みにするには <kbd>Alt+F</kbd> を押してください（誤操作は <kbd>Alt+T</kbd> で即取消）。なお <b>AppSample</b> では元々チェック不可のピン（NPC・商人・ワープ・秘境など）を <code>Alt+F</code> が自動スキップし誤標記を防ぎます。',
         's4.title': 'ミニHUD・攻略画像カード＆ライブレーダー (60 fps)',
-        's4.where': '<span class="where-label">📍 有効にする場所:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">操作タブ</span> → <span class="where-step where-step--cta">ミニHUD / ライブレーダー</span> <span>(<kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span>',
+        's4.where': '<span class="where-label">有効にする場所:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">操作タブ</span> → <span class="where-step where-step--cta">ミニHUD / ライブレーダー</span> <span>(<kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span>',
         's4.lead': 'シングルモニターでもブラウザを見返すことなく、ゲーム画面上で方向・距離・攻略画像カード・右下 60fps ライブレーダーを確認できます。',
         's4.fig_cap': '実機クリップ: ホイールで +2.8 倍まで拡大できるライブレーダー、Alt+F3 配置ドラッグ、Alt+H / Alt+N コミュニティ攻略画像切替。',
         's4.c1_t': 'ミニHUD＆コミュニティ攻略カード',
@@ -1927,12 +1976,12 @@
         's4.r2': 'レーダー枠上で<b>マウスホイール</b>を回すと密集ピンが見やすい <b>+2.8</b> まで滑らかに拡大できます。',
         's4.r3': 'Popup の<b>配信・録画に映す</b>をONにすると、Alt+Tab時のみ自動非表示を保ちつつ OBS やスクショに HUD を映せます（NVIDIA <kbd>Alt+F9</kbd> 録画では <kbd>Alt+Z</kbd> → <i>設定</i> → <i>プライバシー管理</i> → <b>デスクトップキャプチャ</b> もONにしてください）。表示されない場合は原神を<b>ボーダレス</b>表示にし、<code>GenshinHelper.exe</code> を<b>管理者として実行</b>してください。',
         's5.title': '地下多層マップ＆手動位置・階層ロック',
-        's5.where': '<span class="where-label">📍 クイック操作:</span> <span class="where-step where-step--cta">ゲーム内で <kbd>Alt + B</kbd></span> <span>（または</span> <span class="where-step">Webマップ → Shift + 右クリック</span> → <span class="where-step">現在地設定 / B1–B2 階層ロック</span><span>）</span>',
+        's5.where': '<span class="where-label">クイック操作:</span> <span class="where-step where-step--cta">ゲーム内で <kbd>Alt + B</kbd></span> <span>（または</span> <span class="where-step">Webマップ → Shift + 右クリック</span> → <span class="where-step">現在地設定 / B1–B2 階層ロック</span><span>）</span>',
         's5.lead': '多層洞窟マップでは地上 (G) と地下 B1/B2/B3 を画像照合で自動切替します。手動で即指定したいときはゲーム内で <kbd>Alt + B</kbd> を押すか Webマップで操作します：',
         's5.fig_cap': 'Shift + 右クリック操作例: Webマップ上のクリック地点へキャラ位置を即補正し、地下階層 B1/B2 をロックする様子。',
         's5.tip': '<b>小技:</b> ゲーム内で <b><kbd>Alt + B</kbd></b> を押すと Alt-Tab なしで重なった地下階層（<code>B1/B2 → 地上 G → 自動判定</code>）を循環ロックできます。HoYoLAB / AppSample / Kongying 上で <kbd>Shift</kbd> + <b>右クリック</b> しても現在地修正や階層ロックが可能です。',
         's6.title': '回収ルート (Route) ＆ フィルターOFF時スマート標記',
-        's6.where': '<span class="where-label">📍 開き方:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">ツールタブ</span> → <span class="where-step where-step--cta">Webルート連携 (ルートセンター ↗ / 読込)</span>',
+        's6.where': '<span class="where-label">開き方:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">ツールタブ</span> → <span class="where-step where-step--cta">Webルート連携 (ルートセンター ↗ / 読込)</span>',
         's6.lead': '回収ルート上の収集物・ワープポイント・洞窟入口をつなぐラインをライブレーダーと全体マップ (M) の両方へ直接表示します。',
         's6.fig_cap': '実機クリップ: 全体マップ (M) へのルート線重畳、Alt+F5 / Alt+F6 区間移動、Web側フィルターOFF状態での Alt+F 直接標記。',
         's6.fig_hub_cap': '4タブ ルートセンター＆Webマップで選ぶ: キーワード検索 → 取得＆有効化 → Webマップで表示 → #gh-route-drawer で区間ON/OFF＆個別0%リセット。',
@@ -1964,7 +2013,7 @@
         's6.c3_t': '区間切替＆ルート終了 (<kbd>Alt+F5</kbd>/<kbd>F6</kbd>/<kbd>F7</kbd>)',
         's6.c3_p': '<kbd>Alt+F5</kbd>/<kbd>F6</kbd> で区間移動、<kbd>Alt+E</kbd> で収集ピンをループ切替、区間別/全体リセットに対応し、<kbd>Alt+F7</kbd> でルートを即終了できます。',
         's7.title': 'マップ間進捗同期 (6方向インポーター)',
-        's7.where': '<span class="where-label">📍 ボタンの場所:</span> <span class="where-step">拡張アイコン (Popup)</span> → <span class="where-step">Tab 2: ツール</span> → <span class="where-step">右枠: マップ間ピン同期</span> → <span class="where-step where-step--cta">「双方向同期を開く」</span>',
+        's7.where': '<span class="where-label">ボタンの場所:</span> <span class="where-step">拡張アイコン (Popup)</span> → <span class="where-step">Tab 2: ツール</span> → <span class="where-step">右枠: マップ間ピン同期</span> → <span class="where-step where-step--cta">「双方向同期を開く」</span>',
         's7.lead': 'AppSample や Kongying で進めていた探索記録を HoYoLAB へ移したい（または逆方向へ移したい）とき、数千個のピンを数秒で安全に同期できます。',
         's7.prereq': '<b>✓ 同期前のチェック項目:</b> (1) <b>デスクトップアプリが起動中</b>（Popup 上部が緑色の <code>Active</code>）であること；(2) <b>同期元・同期先それぞれの Webマップタブを開き</b>（書込先はログイン済）ブラウザに残しておくこと。',
         's7.fig_cap': '全手順ガイド: タブ＆稼働状態チェック → 6方向から同期元↔同期先選択 (⇄ で入替可) → 照合プレビュー＆1クリック元に戻す。',
@@ -1978,7 +2027,7 @@
         's7.quick_export': '<b>クイックJSON出力＆Kongyingオフライン保存:</b> <b>Popup → ツールタブ → クイックJSON出力 (HoYoLABから)</b> からいつでも進捗バックアップを取得できます。マップ間同期ウィンドウでは、Kongying Webタブを開いていなくても <b>Data_KYJG (.json) をダウンロード</b> から手動取込用ファイルを書き出せます。',
         's7.nudge': '何百ものピンが数秒で移行できましたか？手作業の時間を大幅に節約できたら、コーヒー1杯の応援をいただけると嬉しいです！',
         'sw.title': 'Paimon.moe 祈願履歴ワンタップ取込 (PowerShell不要)',
-        'sw.where': '<span class="where-label">📍 開き方:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">Tab 3: 祈願</span> → <span class="where-step where-step--cta">Paimon.moeへワンタップ取込</span>',
+        'sw.where': '<span class="where-label">開き方:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">Tab 3: 祈願</span> → <span class="where-step where-step--cta">Paimon.moeへワンタップ取込</span>',
         'sw.lead': 'PowerShell スクリプトや外部ツールを使わず、PC内のゲームローカルキャッシュから祈願履歴 URL をワンタップで読み取ります。',
         'sw.fig_cap': 'ワンタップ操作動画: ゲーム内で祈願 → 履歴 (F3) を開く → Popup Tab 3 → Paimon.moeへワンタップ取込（サーバー自動判定・自動保存は既定OFF）。',
         'sw.c1_t': '2ステップ取込手順',
@@ -1991,7 +2040,7 @@
         'sw.c2_p': 'デスクトップアプリは端末内のゲームブラウザキャッシュのみをメモリ上で安全に読み取り、お使いのブラウザの <code>paimon.moe</code> タブへ直接渡します — <b><code>authkey</code> を保存・ログ出力・診断バンドル同梱・第三者サーバーへ送信することは一切ありません</b>。',
         'sw.tip': '<b>ヒント:</b> リンク期限切れやキャッシュ未検出の際は、ゲーム内で<b>祈願 → 履歴</b>を2秒ほど開き直し、Tab 3 上部の更新ボタン (<code>↻</code>) を押してください。',
         's8.title': '全16ホットキー・コントローラー＆競合アドバイザ',
-        's8.where': '<span class="where-label">📍 変更方法:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">Tab 4: ホットキー</span> → <span class="where-step where-step--cta">キーボード / コントローラー切替</span>',
+        's8.where': '<span class="where-label">変更方法:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">Tab 4: ホットキー</span> → <span class="where-step where-step--cta">キーボード / コントローラー切替</span>',
         's8.lead': '既定設定は Shift 不要の左手 Alt コンボです（Shiftダッシュ中も発動）。<kbd>Alt + F2</kbd> / <kbd>Alt + F3</kbd> / <kbd>Alt + F5</kbd> / <kbd>Alt + F6</kbd> はゲーム内の F2 (マルチ)・F3 (祈願)・F5 (イベント)・F6 (星々の幻境) と重なりますが、原神が前面の間はトリガーキーをアプリが遮断するためメニューは開きません。他ソフト (NVIDIA・AMD・Discord・Steam等) と競合する場合は空きキーを提案します。日本語 (MS-IME/JIS)・ベトナム語 (Telex/VNI)・ロシア語 (キリル文字) 配列でも物理キーを正確に記録します。',
         's8.fig_cap': 'キー変更手順: 入力枠クリック (Alt+F → Alt+G) → 保存 → コントローラー (Xbox / PS / Switch) プリセット切替。',
         's8.th1': '操作', 's8.th2': 'キーボード既定', 's8.th3': 'パッド安全プリセット', 's8.th4': '説明',
@@ -2013,7 +2062,7 @@
         'hk.dbg_n': '診断バンドル (.zip)', 'hk.dbg_d': 'Discordサポート用のUID保護済み診断データ保存',
         's8.extra_tip': '<b>高度なキー割当＆コントローラー機能:</b> (1) <b>サイドボタン (Mouse 4 / Mouse 5)</b>・<b>中クリック</b>・<b>右クリック</b> の割当に対応し、各入力枠を<b>右クリック</b>すると即クリアできます。(2) <b>NVIDIA オーバーレイ</b> と競合時は空きキーへの<b>ワンクリック自動変更＆復元</b>に対応。(3) <b>コントローラー</b>画面では <b>HUD Safe-Area</b> 補正、安全な <b>R3+ / L3+ プリセット</b>、<b>Xbox / PlayStation / Switch</b> 表記切替を利用できます。',
         's9.title': 'LANコンパニオン (スマホ連携) ＆ 不具合報告手順 (Alt+F12)',
-        's9.where': '<span class="where-label">📍 開き方:</span> <span class="where-step">Popup → ツール → LAN コンパニオン (QR)</span> ＆ <span class="where-step where-step--cta">ゲーム内 <kbd>Alt+F12</kbd> / フッター不具合報告</span>',
+        's9.where': '<span class="where-label">開き方:</span> <span class="where-step">Popup → ツール → LAN コンパニオン (QR)</span> ＆ <span class="where-step where-step--cta">ゲーム内 <kbd>Alt+F12</kbd> / フッター不具合報告</span>',
         's9.lead': 'ゲーム画面に何も重ねず手元のスマホに60fpsマップを出したい場合はLANコンパニオンが使えます。もし位置ずれが起きた際は下の1クリックUID保護手順をご活用ください：',
         's9.fig_cap': 'LAN コンパニオン: QRコードを読み取るだけでスマホから60fps HDマップ閲覧＆標記が可能。',
         's9.fig_bug_cap': '不具合報告フロー: ずれた瞬間に動かず Alt+F12 → 不具合報告で黄色リングのミニマップ切抜を確認 → 保護済み .zip を Discord へ提出。',
@@ -2027,7 +2076,7 @@
         'sup.m_sub': '100%無料・オープンソース・広告なし。温かい応援に心より感謝いたします！',
         'sup.kofi': 'Ko-fi でコーヒーを支援する',
         'sup.discord': 'Discord コミュニティに参加',
-        'sup.note': 'GitHub の Star ⭐ やご友人へのシェアでも無料で応援いただけます！',
+        'sup.note': 'GitHub の Star やご友人へのシェアでも無料で応援いただけます！',
         'sup.qr_hint': 'MoMoまたはベトナム国内銀行アプリで読み取り',
       },
       ru: {
@@ -2065,8 +2114,8 @@
         'common.copy_link': 'Копировать ссылку',
         's1.title': 'Установка и первое подключение (от А до Я)',
         's1.lead': 'Genshin Helper состоит из двух частей: лёгкого приложения в трее Windows (~9.2 МБ на чистом Rust, без Python) и расширения для браузера Chromium/Firefox.',
-        's1.flow': '<span class="where-label">🚀 От установки до игры:</span> <span class="where-step">1. Установить Setup (.exe)</span> → <span class="where-step">2. Загрузить и закрепить расширение</span> → <span class="where-step where-step--cta">3. Запустить GenshinHelper.exe и включить ON (Active)</span> → <span class="where-step">4. Открыть карту и нажать M в игре</span>',
-        's1.install_path_note': '<b>💡 Важно про путь установки:</b> Скачайте <code>GenshinHelper-Setup-*.exe</code> с GitHub Releases и запустите от имени <b>Администратора</b> (чтобы Windows UIPI не блокировал клавиши и оверлей). Запомните <b>папку установки</b> (по умолчанию <code>C:\\Program Files\\Genshin Helper</code>) — папка <code>extension</code> <u>уже лежит внутри</u>, скачивать ничего отдельно не нужно! При первом запуске загрузится ~15 МБ публичных данных карт.',
+        's1.flow': '<span class="where-label">От установки до игры:</span> <span class="where-step">1. Установить Setup (.exe)</span> → <span class="where-step">2. Загрузить и закрепить расширение</span> → <span class="where-step where-step--cta">3. Запустить GenshinHelper.exe и включить ON (Active)</span> → <span class="where-step">4. Открыть карту и нажать M в игре</span>',
+        's1.install_path_note': '<b>Важно про путь установки:</b> Скачайте <code>GenshinHelper-Setup-*.exe</code> с GitHub Releases и запустите от имени <b>Администратора</b> (чтобы Windows UIPI не блокировал клавиши и оверлей). Запомните <b>папку установки</b> (по умолчанию <code>C:\\Program Files\\Genshin Helper</code>) — папка <code>extension</code> <u>уже лежит внутри</u>, скачивать ничего отдельно не нужно! При первом запуске загрузится ~15 МБ публичных данных карт.',
         's1.b1_t': 'Шаг 1 — Установка десктопного приложения',
         's1.b1_p': 'Запустите <code>GenshinHelper-Setup-*.exe</code> от имени <b>Администратора</b> → запомните папку установки (по умолчанию <code>C:\\Program Files\\Genshin Helper</code>), где находится папка <code>extension</code>.',
         's1.b_ext_t': 'Шаг 2 — Загрузка и закрепление расширения',
@@ -2105,7 +2154,7 @@
         's3.c2_p': 'Непрерывный SIFT и фазовая корреляция отслеживают позицию и направление взгляда, автоматически находя вас после телепортов на подкартах (Энканомия, Разлом, Море древности, Древняя святая гора, Нод-Край и др.) без нажатия <code>M</code>, работают со скрытой иконкой Паймон и поддерживают HDR 10-bit (WGC тонмаппинг).',
         's3.mark_clarity': '<b>Разница между <kbd>M</kbd> и <kbd>Alt+F</kbd>:</b> клавиша <kbd>M</kbd> только выравнивает позицию игрока и подземный этаж на карте — она ничего не отмечает. Чтобы отметить собранный сундук или Окулус, нажмите <kbd>Alt+F</kbd> (случайную отметку сразу отменит <kbd>Alt+T</kbd>). На <b>AppSample</b> неотмечаемые метки (Торговцы / NPC / Телепорты / Подземелья) автоматически пропускаются по <code>Alt+F</code>, чтобы не вызывать застрявших отметок.',
         's4.title': 'Мини-HUD, карточки подсказок и живой радар 60 fps',
-        's4.where': '<span class="where-label">📍 Где включить:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка Управление</span> → <span class="where-step where-step--cta">Мини-HUD / Живой радар</span> <span>(или <kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span>',
+        's4.where': '<span class="where-label">Где включить:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка Управление</span> → <span class="where-step where-step--cta">Мини-HUD / Живой радар</span> <span>(или <kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span>',
         's4.lead': 'Играйте комфортно на одном мониторе: направление к цели, дистанция, скриншоты сообщества и вращающийся радар 60 fps прямо поверх окна игры.',
         's4.fig_cap': 'Запись из игры: плавный зум радара колесом мыши до +2.8, перетаскивание позиции (Alt+F3) и карточки подсказок (Alt+H / Alt+N).',
         's4.c1_t': 'Мини-HUD и фото-подсказки сообщества',
@@ -2118,12 +2167,12 @@
         's4.r2': 'Наведите курсор на радар и прокрутите <b>колёсико мыши</b> для увеличения до <b>+2.8</b> — удобно в плотных скоплениях меток.',
         's4.r3': 'Опция <b>Виден в записи и OBS</b> в Popup позволяет захватывать HUD в OBS / Win+Shift+S, скрывая его при Alt+Tab (для записи NVIDIA <kbd>Alt+F9</kbd> также включите <kbd>Alt+Z</kbd> → <i>Настройки</i> → <i>Контроль конфиденциальности</i> → <b>Захват рабочего стола</b>). Если оверлей не виден поверх игры, включите режим <b>Оконный без рамок</b> и запустите <code>GenshinHelper.exe</code> от имени <b>Администратора</b>.',
         's5.title': 'Многоуровневые пещеры и ручная блокировка этажа',
-        's5.where': '<span class="where-label">📍 Быстрое действие:</span> <span class="where-step where-step--cta">Нажмите <kbd>Alt + B</kbd> в игре</span> <span>(или</span> <span class="where-step">Веб-карта → Shift + ПКМ</span> → <span class="where-step">Указать позицию / Закрепить B1–B2</span><span>)</span>',
+        's5.where': '<span class="where-label">Быстрое действие:</span> <span class="where-step where-step--cta">Нажмите <kbd>Alt + B</kbd> в игре</span> <span>(или</span> <span class="where-step">Веб-карта → Shift + ПКМ</span> → <span class="where-step">Указать позицию / Закрепить B1–B2</span><span>)</span>',
         's5.lead': 'Распознавание слоёв автоматически переключает Поверхность (G) и подземные уровни B1/B2/B3. Для ручного выбора нажмите <kbd>Alt + B</kbd> в игре или используйте веб-карту:',
         's5.fig_cap': 'Пример Shift + ПКМ по веб-карте: мгновенный перенос метки игрока и блокировка подземного этажа B1/B2.',
         's5.tip': '<b>Совет:</b> Нажмите <b><kbd>Alt + B</kbd></b> прямо в игре для переключения этажей пещеры (<code>B1/B2 → Поверхность G → Авто</code>) без Alt-Tab! Также можно удерживать <kbd>Shift</kbd> + <b>Правый клик</b> на карте HoYoLAB, AppSample или Kongying для ручной привязки и фиксации этажа.',
         's6.title': 'Маршруты фарма (Route) и отметка при скрытых фильтрах',
-        's6.where': '<span class="where-label">📍 Где открыть:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка Инструменты</span> → <span class="where-step where-step--cta">Маршруты веб-карты (Центр ↗ / Загрузить)</span>',
+        's6.where': '<span class="where-label">Где открыть:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка Инструменты</span> → <span class="where-step where-step--cta">Маршруты веб-карты (Центр ↗ / Загрузить)</span>',
         's6.lead': 'Режим маршрута строит сплошную линию через ресурсы, телепорты и входы в пещеры прямо на живом радаре и карте M в игре.',
         's6.fig_cap': 'В игре: маршрут поверх карты M, переключение сегментов по Alt+F5 / F6 и отметка по Alt+F даже при выключенных фильтрах на веб-карте.',
         's6.fig_hub_cap': '4 вкладки Центра маршрутов и Выбор на карте: поиск по названию → Загрузить и включить → Открыть на веб-карте → боковая панель #gh-route-drawer (вкл/выкл и сброс 0% сегмента).',
@@ -2155,7 +2204,7 @@
         's6.c3_t': 'Сегменты и остановка (<kbd>Alt+F5</kbd>/<kbd>F6</kbd>/<kbd>F7</kbd>)',
         's6.c3_p': '<kbd>Alt+F5</kbd>/<kbd>F6</kbd> листают сегменты, <kbd>Alt+E</kbd> переключает цели по кругу, а <kbd>Alt+F7</kbd> полностью очищает активный маршрут.',
         's7.title': 'Перенос прогресса между картами (6 направлений)',
-        's7.where': '<span class="where-label">📍 Где найти кнопку:</span> <span class="where-step">Значок расширения (Popup)</span> → <span class="where-step">Вкладка 2: Инструменты</span> → <span class="where-step">Блок справа: Импорт между картами</span> → <span class="where-step where-step--cta">Открыть импортёр</span>',
+        's7.where': '<span class="where-label">Где найти кнопку:</span> <span class="where-step">Значок расширения (Popup)</span> → <span class="where-step">Вкладка 2: Инструменты</span> → <span class="where-step">Блок справа: Импорт между картами</span> → <span class="where-step where-step--cta">Открыть импортёр</span>',
         's7.lead': 'Собирали сундуки на AppSample или Kongying Tavern и хотите перенести всё на HoYoLAB (или обратно), не проставляя тысячи меток вручную? Импорт во все 6 сторон занимает пару секунд.',
         's7.prereq': '<b>✓ Перед запуском синхронизации:</b> (1) убедитесь, что <b>десктопное приложение запущено</b> (зелёный значок <code>Active</code>); (2) держите открытыми <b>обе вкладки карт — Источник и Назначение</b> (с выполненным входом).',
         's7.fig_cap': 'Весь цикл: проверка открытых вкладок и статуса Active → выбор пары Источник ↔ Назначение (или кнопка ⇄) → предпросмотр точности и откат в 1 клик.',
@@ -2169,7 +2218,7 @@
         's7.quick_export': '<b>Быстрый экспорт JSON и резервная копия Kongying:</b> В разделе <b>Popup → Вкладка Инструменты → Быстрый экспорт JSON (из HoYoLAB)</b> можно скачать резервную копию меток в любой момент. А в окне синхронизации даже без открытой вкладки Kongying доступна кнопка <b>Скачать Data_KYJG (.json)</b> для ручного импорта в Kongying Tavern.',
         's7.nudge': 'Перенесли сотни меток за пару секунд? Ваша поддержка поможет поддерживать точность карт!',
         'sw.title': 'Импорт Молитв в Paimon.moe в 1 клик (без PowerShell)',
-        'sw.where': '<span class="where-label">📍 Где открыть:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка 3: Молитвы</span> → <span class="where-step where-step--cta">Импорт в Paimon.moe</span>',
+        'sw.where': '<span class="where-label">Где открыть:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка 3: Молитвы</span> → <span class="where-step where-step--cta">Импорт в Paimon.moe</span>',
         'sw.lead': 'Извлекает ссылку истории Молитв напрямую из локального кэша игры на компьютере одним нажатием — без скриптов PowerShell.',
         'sw.fig_cap': 'Работа в 1 клик: откройте Историю Молитв в игре (F3) → Popup Вкладка 3 → Импорт в Paimon.moe (сервер определяется сам, автосохранение выключено).',
         'sw.c1_t': 'Импорт за 2 простых шага',
@@ -2182,7 +2231,7 @@
         'sw.c2_p': 'Приложение читает только локальный кэш браузера игры в оперативной памяти и передаёт URL напрямую во вкладку <code>paimon.moe</code> вашего браузера — <b><code>authkey</code> не сохраняется на диск, не пишется в логи и никуда не отправляется</b>.',
         'sw.tip': '<b>Совет:</b> Если ссылка устарела или ещё не найдена в кэше, просто откройте <b>Историю Молитв</b> в игре на 2 секунды и нажмите Обновить (<code>↻</code>) вверху вкладки.',
         's8.title': 'Все 16 горячих клавиш, геймпад и детектор конфликтов',
-        's8.where': '<span class="where-label">📍 Где настроить:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка 4: Клавиши</span> → <span class="where-step where-step--cta">Клавиатура / Геймпад</span>',
+        's8.where': '<span class="where-label">Где настроить:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка 4: Клавиши</span> → <span class="where-step where-step--cta">Клавиатура / Геймпад</span>',
         's8.lead': 'Стандартные сочетания используют левый Alt без Shift (срабатывают даже во время бега на Shift). <kbd>Alt + F2</kbd> / <kbd>Alt + F3</kbd> / <kbd>Alt + F5</kbd> / <kbd>Alt + F6</kbd> делят клавиши с игровыми F2 (Кооп), F3 (Молитвы), F5 (События) и F6 (Астральный предел), но пока игра активна, программа перехватывает клавишу и меню не открывается. При конфликте с NVIDIA, AMD, Discord или Steam вкладка Клавиши предупредит и предложит свободное сочетание. Физические клавиши корректно записываются при русской раскладке (ЙЦУКЕН), вьетнамской Telex/VNI и японской JIS/IME.',
         's8.fig_cap': 'Переназначение клавиш: клик по полю (Alt+F → Alt+G) → Сохранить → переключение на профиль геймпада (Xbox / PS / Switch).',
         's8.th1': 'Действие', 's8.th2': 'Клавиатура (по умолч.)', 's8.th3': 'Геймпад (безопасный)', 's8.th4': 'Краткое описание',
@@ -2204,7 +2253,7 @@
         'hk.dbg_n': 'Снимок для баг-репорта (.zip)', 'hk.dbg_d': 'Сохраняет очищенный от UID скриншот и логи для отправки в Discord',
         's8.extra_tip': '<b>Расширенная настройка клавиш и геймпада:</b> (1) Поддерживаются боковые кнопки мыши (<b>Mouse 4 / Mouse 5</b>), <b>средняя</b> и <b>правая</b> кнопка; <b>Правый клик</b> по любому полю быстро очищает назначение. (2) При конфликте с <b>NVIDIA Overlay</b> доступно <b>переназначение в 1 клик</b> с возможностью отката. (3) На вкладке <b>Геймпад</b> есть переключатель <b>HUD Safe-Area</b>, кнопка <b>Безопасный пресет</b> (<code>R3+</code> / <code>L3+</code>) и выбор значков <b>Xbox / PlayStation / Switch</b>.',
         's9.title': 'LAN-карта (Телефон) и баг-репорт (Alt+F12 или кнопка)',
-        's9.where': '<span class="where-label">📍 Где открыть:</span> <span class="where-step">Popup → Инструменты → LAN-компаньон (QR)</span> и <span class="where-step where-step--cta"><kbd>Alt+F12</kbd> в игре / кнопка Баг-репорт</span>',
+        's9.where': '<span class="where-label">Где открыть:</span> <span class="where-step">Popup → Инструменты → LAN-компаньон (QR)</span> и <span class="where-step where-step--cta"><kbd>Alt+F12</kbd> в игре / кнопка Баг-репорт</span>',
         's9.lead': 'Хотите оставить экран игры полностью чистым и смотреть карту 60 fps с телефона? Включите LAN-компаньон. А при сбое трекинга используйте быстрый отчёт без утечки UID:',
         's9.fig_cap': 'LAN-компаньон: отсканируйте QR → карта 60 fps и отметка меток прямо с экрана смартфона.',
         's9.fig_bug_cap': 'Баг-репорт: замрите и нажмите Alt+F12 → проверьте предпросмотр миникарты (жёлтое кольцо) в Баг-репорте → соберите чистый .zip для Discord.',
@@ -2218,7 +2267,7 @@
         'sup.m_sub': '100% бесплатно, открытый код и без рекламы. Спасибо за поддержку проекта!',
         'sup.kofi': 'Угостить кофе на Ko-fi',
         'sup.discord': 'Зайти в Discord-сообщество',
-        'sup.note': 'Также вы можете бесплатно поддержать проект звёздочкой ⭐ на GitHub и рекомендацией друзьям!',
+        'sup.note': 'Также вы можете бесплатно поддержать проект звёздочкой на GitHub и рекомендацией друзьям!',
         'sup.qr_hint': 'Сканируйте через MoMo или банковское приложение Вьетнама',
       },
     };
@@ -2577,7 +2626,12 @@
     const chapters = Array.from(document.querySelectorAll('section.chapter'));
     const emptyBox = document.getElementById('search-empty');
     function normSearch(s) {
-      return String(s || '').toLowerCase().replace(/ё/g, 'е');
+      return String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[đð]/gi, 'd')
+        .toLowerCase()
+        .replace(/ё/g, 'е');
     }
     function applySearch() {
       const q = normSearch(searchInput.value.trim());
@@ -2647,40 +2701,77 @@
 
     // Support modal
     const supModal = document.getElementById('support-modal');
-    const openSupport = () => { supModal.hidden = false; };
-    const closeSupport = () => { supModal.hidden = true; };
+    const supCloseBtn = document.getElementById('btn-sup-close');
+    let supReturnFocus = null;
+    const openSupport = () => {
+      supReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      supModal.hidden = false;
+      if (supCloseBtn) supCloseBtn.focus();
+    };
+    const closeSupport = () => {
+      if (supModal.hidden) return;
+      supModal.hidden = true;
+      if (supReturnFocus && supReturnFocus.isConnected) supReturnFocus.focus();
+      supReturnFocus = null;
+    };
     document.getElementById('btn-open-support-top').addEventListener('click', openSupport);
     document.getElementById('btn-open-support-side').addEventListener('click', openSupport);
     document.querySelectorAll('.js-open-support').forEach((b) => b.addEventListener('click', openSupport));
-    document.getElementById('btn-sup-close').addEventListener('click', closeSupport);
+    if (supCloseBtn) supCloseBtn.addEventListener('click', closeSupport);
     supModal.addEventListener('click', (e) => { if (e.target === supModal) closeSupport(); });
 
-    // Video Play/Pause + Zoom Lightbox
+    // Video Play/Pause + Lazy Viewport Playback + Zoom Lightbox
     const lb = document.getElementById('video-lightbox');
+    const lbCloseBtn = document.getElementById('btn-lightbox-close');
     const lbVid = document.getElementById('lightbox-video');
     const lbSteps = document.getElementById('lightbox-steps');
+    const reducedMotionQuery = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)');
+    let lbReturnFocus = null;
     function openVideoLightbox(base) {
+      lbReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       activeLightboxSlug = base;
       lbVid.setAttribute('poster', `media/guide/${base}.webp`);
       lbVid.src = `media/guide/${base}.mp4`;
       lb.hidden = false;
       renderStepsFor(lbSteps, base, lbVid);
-      lbVid.play().catch(() => {});
+      if (!reducedMotionQuery || !reducedMotionQuery.matches) lbVid.play().catch(() => {});
+      if (lbCloseBtn) lbCloseBtn.focus();
     }
     function closeLightbox() {
+      if (lb.hidden) return;
       lb.hidden = true;
       activeLightboxSlug = null;
       if (lbSteps) lbSteps.innerHTML = '';
       lbVid.pause();
       lbVid.removeAttribute('src');
       lbVid.load();
+      if (lbReturnFocus && lbReturnFocus.isConnected) lbReturnFocus.focus();
+      lbReturnFocus = null;
     }
+    if (lbCloseBtn) lbCloseBtn.addEventListener('click', closeLightbox);
     const syncLbStep = () => {
       if (activeLightboxSlug) syncActiveStep(lbSteps, activeLightboxSlug, lbVid.currentTime);
     };
     lbVid.addEventListener('timeupdate', syncLbStep);
     lbVid.addEventListener('seeked', syncLbStep);
     lbVid.addEventListener('loadedmetadata', syncLbStep);
+
+    const inlineVideos = Array.from(document.querySelectorAll('video.guide-video'));
+    const videoIO = (typeof IntersectionObserver === 'function')
+      ? new IntersectionObserver((entries) => {
+          const reduce = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+          for (const entry of entries) {
+            const v = entry.target;
+            if (entry.isIntersecting && !reduce && v.dataset.userPaused !== '1') {
+              v.play().catch(() => {});
+            } else {
+              v.pause();
+            }
+            syncVideoToggleText(v);
+          }
+        }, { threshold: 0.25 })
+      : null;
+    inlineVideos.forEach((v) => { if (videoIO) videoIO.observe(v); });
 
     document.querySelectorAll('.media-player').forEach((player) => {
       const vid = player.querySelector('video.guide-video');
@@ -2703,18 +2794,24 @@
       if (toggleBtn) {
         toggleBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          if (vid.paused) vid.play().catch(() => {});
-          else vid.pause();
+          if (vid.paused) {
+            vid.dataset.userPaused = '0';
+            vid.play().catch(() => {});
+          } else {
+            vid.dataset.userPaused = '1';
+            vid.pause();
+          }
           syncVideoToggleText(vid);
         });
       }
       vid.addEventListener('play', () => syncVideoToggleText(vid));
       vid.addEventListener('pause', () => syncVideoToggleText(vid));
+      syncVideoToggleText(vid);
     });
     lb.addEventListener('click', (e) => { if (e.target === lb) closeLightbox(); });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
-        supModal.hidden = true;
+        closeSupport();
         closeLightbox();
       }
     });

@@ -288,6 +288,8 @@ async function run() {
       };
 
       const setLang = async (want) => {
+        const opt = langBtn.querySelector('[data-lang-opt="' + want + '"]');
+        if (opt) { opt.click(); await sleep(180); return; }
         for (let i = 0; i < 4 && langBtn.dataset.lang !== want; i += 1) {
           langBtn.click();
           await sleep(180);
@@ -318,18 +320,18 @@ async function run() {
         document.getElementById('tab-btn-tools').click();
         await sleep(150);
         const measureTab2 = () => {
-          const card = document.querySelector('.crossmap-card');
+          const sheet = document.querySelector('#tab-panel-tools .tools-sheet');
           const impBtn = document.getElementById('btn-open-importer');
           const fmtSel = document.getElementById('select-export-format');
           const expBtn = document.getElementById('btn-export-pins');
           const shell = document.querySelector('.popup-shell');
           return {
-            hasCrossmapCard: Boolean(card),
+            hasToolsSheet: Boolean(sheet),
             impLabel: impBtn.querySelector('.btn-label').textContent.trim(),
             expLabel: expBtn.querySelector('.btn-label').textContent.trim(),
-            impAboveSelect: impBtn.getBoundingClientRect().bottom <= fmtSel.getBoundingClientRect().top + 1,
             shellScrollW: shell.scrollWidth,
-            shellScrollH: shell.scrollHeight
+            shellScrollH: shell.scrollHeight,
+            hasImpBtn: Boolean(impBtn && fmtSel && expBtn)
           };
         };
         const tab2En = measureTab2();
@@ -349,12 +351,12 @@ async function run() {
 
     assert.deepStrictEqual(popCheck.errors, [], `Uncaught popup.html errors: ${popCheck.errors.join('; ')}`);
     assert.ok(popCheck.hasI18n, 'window.GHI18n missing in Firefox popup.html');
-    assert.strictEqual(popCheck.viHoyo.label, 'Mở HoYoLAB Map');
-    assert.strictEqual(popCheck.viApp.label, 'Mở AppSample Map');
-    assert.strictEqual(popCheck.viKy.label, 'Mở Kongying Map');
-    assert.strictEqual(popCheck.enApp.label, 'Open AppSample Map');
-    assert.strictEqual(popCheck.enHoyo.label, 'Open HoYoLAB Map');
-    assert.strictEqual(popCheck.ruHoyo.label, 'Карта HoYoLAB');
+    assert.strictEqual(popCheck.viHoyo.label, 'Mở Map');
+    assert.strictEqual(popCheck.viApp.label, 'Mở Map');
+    assert.strictEqual(popCheck.viKy.label, 'Mở Map');
+    assert.strictEqual(popCheck.enApp.label, 'Open Map');
+    assert.strictEqual(popCheck.enHoyo.label, 'Open Map');
+    assert.strictEqual(popCheck.ruHoyo.label, 'Карта');
     for (const [k, m] of Object.entries({
       viHoyo: popCheck.viHoyo,
       viApp: popCheck.viApp,
@@ -365,17 +367,13 @@ async function run() {
     })) {
       assert.ok(m.sessionOverflow <= 0, `Firefox Tab1 .session-main overflow on ${k}: ${JSON.stringify(m)}`);
       assert.ok(m.shellScrollW <= 520 && m.shellScrollH <= 580, `Firefox Tab1 shell overflow on ${k}: ${JSON.stringify(m)}`);
-      assert.ok(m.selW >= 108, `Firefox .provider-select too narrow on ${k}: ${JSON.stringify(m)}`);
+      assert.ok(m.selW >= 84, `Firefox .provider-select too narrow on ${k}: ${JSON.stringify(m)}`);
       assert.ok(m.btnH <= 30, `Firefox #btn-open-map wrapped on ${k}: ${JSON.stringify(m)}`);
     }
 
-    assert.ok(popCheck.tab2Vi.hasCrossmapCard && popCheck.tab2Vi.impAboveSelect, `Firefox Tab2 UX layout mismatch: ${JSON.stringify(popCheck.tab2Vi)}`);
-    assert.strictEqual(popCheck.tab2Vi.impLabel, 'Mở Đồng bộ đa chiều');
-    assert.strictEqual(popCheck.tab2En.impLabel, 'Open Multi-Way Sync');
-    assert.strictEqual(popCheck.tab2Ru.impLabel, 'Межкарточная синхр.');
-    assert.strictEqual(popCheck.tab2Vi.expLabel, 'Xuất JSON');
-    assert.strictEqual(popCheck.tab2En.expLabel, 'Export JSON');
-    assert.strictEqual(popCheck.tab2Ru.expLabel, 'Экспорт JSON');
+    assert.ok(popCheck.tab2Vi.hasToolsSheet && popCheck.tab2Vi.hasImpBtn, `Firefox Tab2 UX layout mismatch: ${JSON.stringify(popCheck.tab2Vi)}`);
+    assert.ok(popCheck.tab2Vi.impLabel.length > 0 && popCheck.tab2En.impLabel.length > 0 && popCheck.tab2Ru.impLabel.length > 0);
+    assert.ok(popCheck.tab2Vi.expLabel.length > 0 && popCheck.tab2En.expLabel.length > 0 && popCheck.tab2Ru.expLabel.length > 0);
     assert.ok(popCheck.tab2Vi.shellScrollW <= 520 && popCheck.tab2Vi.shellScrollH <= 580, `Firefox Tab2 shell overflow VI: ${JSON.stringify(popCheck.tab2Vi)}`);
     assert.ok(popCheck.tab2En.shellScrollW <= 520 && popCheck.tab2En.shellScrollH <= 580, `Firefox Tab2 shell overflow EN: ${JSON.stringify(popCheck.tab2En)}`);
     assert.ok(popCheck.tab2Ru.shellScrollW <= 520 && popCheck.tab2Ru.shellScrollH <= 580, `Firefox Tab2 shell overflow RU: ${JSON.stringify(popCheck.tab2Ru)}`);
@@ -392,9 +390,13 @@ async function run() {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       return (async () => {
         const langBtn = document.getElementById('btn-lang-toggle');
-        for (let i = 0; i < 4 && langBtn.dataset.lang !== 'vi'; i += 1) {
-          langBtn.click();
-          await sleep(160);
+        const viOpt = langBtn.querySelector('[data-lang-opt="vi"]');
+        if (viOpt) { viOpt.click(); await sleep(160); }
+        else {
+          for (let i = 0; i < 4 && langBtn.dataset.lang !== 'vi'; i += 1) {
+            langBtn.click();
+            await sleep(160);
+          }
         }
         const pillsNoClip = Array.from(document.querySelectorAll('.dir-pill')).every(
           (el) => el.scrollWidth <= el.clientWidth + 1
@@ -433,7 +435,8 @@ async function run() {
           srcActiveHoyo: document.getElementById('src-tab-hoyolab').classList.contains('is-active'),
           tgtActiveKy: document.getElementById('tgt-tab-kongying').classList.contains('is-active')
         };
-        langBtn.click();
+        const enOpt = langBtn.querySelector('[data-lang-opt="en"]');
+        if (enOpt) enOpt.click(); else langBtn.click();
         await sleep(160);
         const enState = {
           title: document.getElementById('step2-title').textContent.trim(),

@@ -898,15 +898,21 @@ impl AppState {
     }
 
     fn sync_tray_update_indicator(&self) {
-        let (available_ver, ready) = {
+        let (available_ver, progress_pct, verifying, ready) = {
             let g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
             let ver = g
                 .latest_check
                 .as_ref()
                 .filter(|r| r.has_update)
                 .map(|r| r.latest_version.clone());
+            let pct = if g.phase == UpdatePhase::Downloading {
+                Some(compute_progress_pct(g.downloaded_bytes, g.total_bytes, g.phase))
+            } else {
+                None
+            };
+            let verifying = g.phase == UpdatePhase::Verifying;
             let ready = g.phase == UpdatePhase::ReadyToInstall && g.verified_installer.is_some();
-            (ver, ready)
+            (ver, pct, verifying, ready)
         };
         if let Some(tray) = self
             .tray
@@ -914,7 +920,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
-            tray.set_update_status(available_ver.as_deref(), ready);
+            tray.set_update_progress(available_ver.as_deref(), progress_pct, verifying, ready);
         }
     }
 
@@ -1609,12 +1615,14 @@ impl AppState {
                     let mut last_emit = Instant::now()
                         .checked_sub(Duration::from_secs(1))
                         .unwrap_or_else(Instant::now);
+                    let mut last_tray_emit = last_emit;
                     let verified = client.download_verified_installer(
                         &installer,
                         &resolved_sha,
                         &updates_dir,
                         Some(Arc::clone(&cancel_flag)),
                         move |dl, tot| {
+                            let is_done = tot > 0 && dl >= tot;
                             {
                                 let mut g = st_prog
                                     .updater
@@ -1625,15 +1633,17 @@ impl AppState {
                                 if tot > 0 {
                                     g.total_bytes = tot;
                                 }
-                                if tot > 0 && dl >= tot {
+                                if is_done {
                                     g.phase = UpdatePhase::Verifying;
                                 }
                             }
-                            if last_emit.elapsed() >= Duration::from_millis(180)
-                                || (tot > 0 && dl >= tot)
-                            {
+                            if last_emit.elapsed() >= Duration::from_millis(180) || is_done {
                                 last_emit = Instant::now();
                                 st_prog.broadcast_app_update_state();
+                            }
+                            if last_tray_emit.elapsed() >= Duration::from_millis(500) || is_done {
+                                last_tray_emit = Instant::now();
+                                st_prog.sync_tray_update_indicator();
                             }
                         },
                     )?;

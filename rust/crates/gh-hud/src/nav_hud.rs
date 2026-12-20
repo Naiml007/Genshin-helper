@@ -1960,6 +1960,7 @@ struct CardKey {
     palette: HudPalette,
     target_locked: bool,
     show_guide: bool,
+    guide_loading: bool,
     guide_placeholder: String,
     guide_footer: String,
     eff_guide_zoomed: bool,
@@ -3004,6 +3005,7 @@ impl NavHudRenderer {
         spot_large: bool,
         spot_media_large: Option<&GuideMedia>,
         spot_placeholder: &str,
+        guide_loading: bool,
         spot_footer: &str,
         guide_zoomed: bool,
         max_guide_w: Option<u32>,
@@ -3154,8 +3156,9 @@ impl NavHudRenderer {
         let mut total_w = pill_w;
         let mut guide_pixmap: Option<Arc<Pixmap>> = None;
         let mut guide_img_layout: Option<(i32, i32)> = None;
+        let mut guide_loading_box: Option<(i32, i32)> = None;
         let mut guide_lines: Vec<String> = Vec::new();
-        let mut guide_footer = String::new();
+        let mut guide_footer_lines: Vec<String> = Vec::new();
 
         if spot_large {
             has_spot = true;
@@ -3220,8 +3223,10 @@ impl NavHudRenderer {
 
             let body = if !spot_desc.is_empty() {
                 spot_desc
-            } else {
+            } else if !guide_loading {
                 spot_placeholder
+            } else {
+                ""
             };
             if !body.is_empty() {
                 self.text_shape_calls += 1;
@@ -3229,14 +3234,27 @@ impl NavHudRenderer {
                     .fonts
                     .wrap_lines(body, desc_style, inner_w as f32, max_desc_lines);
             }
+            if spot_media_large.is_none() && guide_loading {
+                let ph_h = (((inner_w as f32) * 9.0 / 16.0).round() as i32)
+                    .clamp((84.0 * s).round() as i32, max_gh);
+                guide_loading_box = Some((inner_w, ph_h));
+            }
             if !spot_footer.is_empty() {
-                self.text_shape_calls += 1;
-                guide_footer = self.fonts.truncate_line(spot_footer, sub_style, inner_w as f32);
+                for raw_line in spot_footer.split('\n').take(2) {
+                    let trimmed = raw_line.trim();
+                    if !trimmed.is_empty() {
+                        self.text_shape_calls += 1;
+                        guide_footer_lines.push(
+                            self.fonts.truncate_line(trimmed, sub_style, inner_w as f32),
+                        );
+                    }
+                }
             }
 
             let reserved_img_dim = guide_pixmap
                 .as_ref()
                 .map(|gp| (gp.width() as i32, gp.height() as i32))
+                .or(guide_loading_box)
                 .or_else(|| {
                     if spot_media_large.is_some_and(GuideMedia::is_animated) {
                         guide_img_layout
@@ -3255,8 +3273,9 @@ impl NavHudRenderer {
                 }
                 content_h += (guide_lines.len() as i32) * guide_line_h;
             }
-            if !guide_footer.is_empty() {
-                content_h += (8.0 * s).round() as i32 + guide_line_h;
+            if !guide_footer_lines.is_empty() {
+                content_h +=
+                    (8.0 * s).round() as i32 + (guide_footer_lines.len() as i32) * guide_line_h;
             }
             spot_h = ((40.0 * s).round() as i32).max(content_h + spot_pad_y * 2);
         } else if has_spot {
@@ -3487,6 +3506,49 @@ impl NavHudRenderer {
                     None,
                 );
                 cur_y += gp.height() as i32 + (8.0 * s).round() as i32;
+            } else if let Some((bw_i, bh_i)) = guide_loading_box {
+                let bx = ((total_w - bw_i) / 2) as f32;
+                let by = cur_y as f32;
+                let r_box = (8.0 * s).clamp(5.0, 12.0);
+                if let Some(p_box) = build_rounded_rect_path(bx, by, bw_i as f32, bh_i as f32, r_box) {
+                    pixmap.fill_path(
+                        &p_box,
+                        &make_paint([21, 25, 35, 238]),
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                    let stroke = Stroke {
+                        width: (1.0 * s).clamp(1.0, 2.0),
+                        ..Default::default()
+                    };
+                    pixmap.stroke_path(
+                        &p_box,
+                        &make_paint([211, 188, 142, 72]),
+                        &stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+                if !spot_placeholder.is_empty() {
+                    let mut pm_mut = pixmap.as_mut();
+                    let ph_w = (bw_i as f32 - 20.0 * s).max(40.0);
+                    let ph_x = bx + (bw_i as f32 - ph_w) * 0.5;
+                    let ph_y = by + (bh_i as f32 - guide_line_h as f32) * 0.5;
+                    self.fonts.draw_text(
+                        &mut pm_mut,
+                        spot_placeholder,
+                        ph_x,
+                        ph_y,
+                        Some(ph_w),
+                        TextAlign::Center,
+                        Wrap::Word,
+                        Ellipsize::None,
+                        sub_style,
+                        TextEffect::None,
+                    );
+                }
+                cur_y += bh_i + (8.0 * s).round() as i32;
             } else if spot_media_large.is_some_and(GuideMedia::is_animated)
                 && let Some((gw_i, gh_i)) = guide_img_layout
             {
@@ -3517,29 +3579,32 @@ impl NavHudRenderer {
                 );
                 cur_y += guide_line_h;
             }
-            if !guide_footer.is_empty() {
+            if !guide_footer_lines.is_empty() {
                 if !guide_lines.is_empty() {
                     cur_y += (8.0 * s).round() as i32;
                 }
-                let fm = self.fonts.measure_text(
-                    &guide_footer,
-                    footer_style,
-                    None,
-                    Wrap::None,
-                    Ellipsize::None,
-                );
-                self.fonts.draw_text(
-                    &mut pm_mut,
-                    &guide_footer,
-                    spot_pad_x as f32,
-                    cur_y as f32 - fm.visual_top_offset,
-                    None,
-                    TextAlign::Left,
-                    Wrap::None,
-                    Ellipsize::None,
-                    footer_style,
-                    TextEffect::None,
-                );
+                for fline in &guide_footer_lines {
+                    let fm = self.fonts.measure_text(
+                        fline,
+                        footer_style,
+                        None,
+                        Wrap::None,
+                        Ellipsize::None,
+                    );
+                    self.fonts.draw_text(
+                        &mut pm_mut,
+                        fline,
+                        spot_pad_x as f32,
+                        cur_y as f32 - fm.visual_top_offset,
+                        None,
+                        TextAlign::Left,
+                        Wrap::None,
+                        Ellipsize::None,
+                        footer_style,
+                        TextEffect::None,
+                    );
+                    cur_y += guide_line_h;
+                }
             }
         } else if has_spot {
             let spot_top = pill_h + spot_gap;
@@ -3793,15 +3858,17 @@ impl NavHudRenderer {
 
         let mut guide_placeholder = String::new();
         let mut guide_footer = String::new();
+        let mut guide_loading = false;
         let eff_guide_zoomed = show_guide && opts.guide_zoomed;
         if show_guide && let Some(t) = target {
+            guide_loading = guide_media.is_none()
+                && !t.image_url.is_empty()
+                && (opts.guide_status == "loading" || opts.guide_status.is_empty());
             if t.description.is_empty() && guide_media.is_none() {
                 let source = [("source", guide_source_name(&t.id))];
                 if opts.guide_status == "error" {
                     guide_placeholder = t_lang("hud.guide.image_failed", Some(&eff_lang), &source);
-                } else if opts.guide_status == "loading"
-                    || (!t.image_url.is_empty() && opts.guide_status.is_empty())
-                {
+                } else if guide_loading {
                     guide_placeholder = t_lang("hud.guide.loading", Some(&eff_lang), &source);
                 } else {
                     guide_placeholder = t_lang("hud.guide.empty", Some(&eff_lang), &source);
@@ -3823,8 +3890,8 @@ impl NavHudRenderer {
                     )
                 };
             }
-            // Several community suggestions: say which one this is and how to see the next.
-            // It goes first because the footer is cut to one line.
+            // Several community suggestions: render suggestion tip and Alt+H hint on separate lines
+            // so long tips never truncate the close/zoom hotkey hint.
             if let Some((index, total)) = opts.guide_suggestion
                 && total > 1
                 && !opts.guide_next_hotkey_label.is_empty()
@@ -3841,7 +3908,7 @@ impl NavHudRenderer {
                 guide_footer = if guide_footer.is_empty() {
                     hint
                 } else {
-                    format!("{hint} • {guide_footer}")
+                    format!("{hint}\n{guide_footer}")
                 };
             }
         }
@@ -3876,6 +3943,7 @@ impl NavHudRenderer {
             palette,
             target_locked,
             show_guide,
+            guide_loading,
             guide_placeholder: guide_placeholder.clone(),
             guide_footer: guide_footer.clone(),
             eff_guide_zoomed,
@@ -3910,6 +3978,7 @@ impl NavHudRenderer {
                     show_guide,
                     guide_media.as_ref(),
                     &guide_placeholder,
+                    guide_loading,
                     &guide_footer,
                     eff_guide_zoomed,
                     san_guide_w,
@@ -4362,7 +4431,7 @@ fn hud_scale_and_guide_limits(win_rect: Option<RectI32>, screen: (i32, i32)) -> 
             }
         }
     };
-    let scale = ((win_h as f32) / 1080.0).clamp(0.85, 1.6);
+    let scale = crate::layered::compute_dpi_scale(win_h, 1080.0, 0.85, 1.6);
     let max_guide_w = ((win_w as f64 * 0.70) as u32).max(340);
     let max_guide_h = ((win_h as f64 * 0.60) as u32).max(240);
     (scale, max_guide_w, max_guide_h)
@@ -8053,6 +8122,72 @@ mod tests {
         assert_eq!(plain, single, "a single guide needs no position hint");
         assert_ne!(plain, second, "several suggestions show the position hint");
         assert_ne!(second, third, "the hint follows the shown suggestion");
+        let h_plain = r
+            .render(
+                &g,
+                &NavRenderOptions {
+                    lang: Some("vi"),
+                    guide_open: true,
+                    guide_status: "ready",
+                    guide_hotkey_label: "Alt+H",
+                    guide_suggestion: None,
+                    guide_next_hotkey_label: "Alt+N",
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .height();
+        let h_multi = r
+            .render(
+                &g,
+                &NavRenderOptions {
+                    lang: Some("vi"),
+                    guide_open: true,
+                    guide_status: "ready",
+                    guide_hotkey_label: "Alt+H",
+                    guide_suggestion: Some((2, 5)),
+                    guide_next_hotkey_label: "Alt+N",
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .height();
+        assert!(
+            h_multi > h_plain,
+            "suggestion tip and Alt+H hint must render on 2 separate lines (h_plain={h_plain}, h_multi={h_multi})"
+        );
+
+        let pin_img = NavPin {
+            id: "appsample:10".into(),
+            name: "Ghim".into(),
+            map_id: 2,
+            image_url: "https://example.invalid/guide.png".into(),
+            ..Default::default()
+        };
+        let g_img = NavGuidance {
+            state: NavState::Tracking,
+            target: Some(pin_img),
+            distance_m: 35.0,
+            target_distance_m: Some(35.0),
+            ..Default::default()
+        };
+        let h_loading = r
+            .render(
+                &g_img,
+                &NavRenderOptions {
+                    lang: Some("vi"),
+                    guide_open: true,
+                    guide_status: "loading",
+                    guide_hotkey_label: "Alt+H",
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .height();
+        assert!(
+            h_loading > h_plain + 100,
+            "loading guide image must reserve steady 16:9 placeholder box (h_plain={h_plain}, h_loading={h_loading})"
+        );
     }
 
     #[test]

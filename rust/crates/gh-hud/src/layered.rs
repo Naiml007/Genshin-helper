@@ -67,6 +67,20 @@ fn env_flag_truthy(val: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+/// Computes a clamped DPI scale relative to `base_h`.
+#[inline]
+pub fn compute_dpi_scale(screen_h: i32, base_h: f32, min_scale: f32, max_scale: f32) -> f32 {
+    let h = screen_h.max(1) as f32;
+    let base = base_h.max(1.0);
+    (h / base).clamp(min_scale, max_scale)
+}
+
+/// Shared 1080p-baseline DPI scale (`[0.85, 2.5]`) for overlays.
+#[inline]
+pub fn compute_dpi_scale_1080(screen_h: i32) -> f32 {
+    compute_dpi_scale(screen_h, 1080.0, 0.85, 2.5)
+}
+
 /// Returns true when `GH_HUD_OFFSCREEN` asks overlays to shift offscreen during tests.
 pub fn is_hud_offscreen_env() -> bool {
     env_flag_truthy(std::env::var("GH_HUD_OFFSCREEN").ok().as_deref())

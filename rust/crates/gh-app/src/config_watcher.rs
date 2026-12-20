@@ -137,11 +137,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
             state.prefetch_map_locales_for_lang(&resolved);
         }
         state.refresh_last_sync_localization(&resolved);
-        state.nav_hud.set_hotkey_labels(
-            Some(&state.hotkey_mgr.get_display_name("nav_mark")),
-            Some(&state.hotkey_mgr.get_display_name("nav_guide")),
-            Some(&state.hotkey_mgr.get_display_name("nav_layout")),
-        );
+        state.refresh_nav_hud_labels();
         state.nav_hud.set_language(Some(&resolved));
 
         if let Some(ref tgt) = cur_target
@@ -187,6 +183,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         || (new_cfg.radar_opacity - old_cfg.radar_opacity).abs() > 1e-6;
     if radar_changed {
         state.apply_radar_enabled(new_cfg.radar_enabled);
+        state.refresh_tray_state();
         if new_cfg.radar_enabled
             && let Ok(guard) = state.radar_map.lock()
             && let Some(ref ctrl) = *guard
@@ -214,6 +211,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         || new_cfg.nav_hud_guide_zoom_mode != old_cfg.nav_hud_guide_zoom_mode
         || new_cfg.mmap_overlay_mode != old_cfg.mmap_overlay_mode;
     if hud_changed {
+        state.refresh_tray_state();
         if new_cfg.nav_hud_custom_pos != old_cfg.nav_hud_custom_pos {
             state
                 .nav_hud

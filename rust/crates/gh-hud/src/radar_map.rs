@@ -105,7 +105,7 @@ pub struct RadarPin {
 }
 
 /// Default cyan RGBA color for legacy TSP route legs when no section color is provided.
-pub const DEFAULT_RADAR_ROUTE_COLOR: [u8; 4] = [56, 189, 248, 228];
+pub const DEFAULT_RADAR_ROUTE_COLOR: [u8; 4] = [126, 232, 255, 228];
 
 /// Route leg segment in world coordinates (`lat`/`lng` = `world_y`/`world_x`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1553,7 +1553,7 @@ impl RadarUiState {
 
         let wf = w as f32;
         let hf = h as f32;
-        let dpi_scale = (scene.game_rect.height as f32 / 1080.0).clamp(0.75, 2.0);
+        let dpi_scale = crate::layered::compute_dpi_scale(scene.game_rect.height, 1080.0, 0.75, 2.0);
         let pad = 2.0f32;
         let radius = (12.0 * dpi_scale).clamp(8.0, 18.0);
 
@@ -2451,7 +2451,7 @@ impl RadarUiState {
         // 8. Center Player Arrow + Camera FOV Cone (60 Hz, matches Genshin minimap). The Edit Mode
         //    placeholder has no player, so it says why instead.
         if let Some(status) = placeholder_status {
-            self.draw_placeholder_status(&mut pm, wf, hf, status);
+            self.draw_placeholder_status(&mut pm, wf, hf, status, dpi_scale);
         } else {
             draw_player_fov_and_arrow(
                 &mut pm,
@@ -2751,20 +2751,28 @@ impl RadarUiState {
         }
     }
 
-    fn draw_placeholder_status(&mut self, pm: &mut Pixmap, wf: f32, hf: f32, status: &str) {
-        let style = TextStyle::new(13.0, FontWeightRole::Bold, [236, 229, 216, 230])
-            .with_line_height(17.0);
+    fn draw_placeholder_status(
+        &mut self,
+        pm: &mut Pixmap,
+        wf: f32,
+        hf: f32,
+        status: &str,
+        dpi_scale: f32,
+    ) {
+        let s = dpi_scale.clamp(0.75, 2.0);
+        let style = TextStyle::new((13.0 * s).max(11.0), FontWeightRole::Bold, [242, 236, 224, 236])
+            .with_line_height((17.0 * s).max(14.0));
         let fx = TextEffect::Shadow {
             offset_x: 1,
             offset_y: 1,
             color: [6, 9, 16, 210],
         };
-        let max_w = (wf - 32.0).max(40.0);
+        let max_w = (wf - 32.0 * s).max(40.0);
         let _ = self.fonts.draw_text(
             &mut pm.as_mut(),
             status,
             (wf - max_w) * 0.5,
-            hf * 0.5 - 9.0,
+            hf * 0.5 - 9.0 * s,
             Some(max_w),
             TextAlign::Center,
             Wrap::Word,
@@ -3250,6 +3258,28 @@ impl RadarMapController {
         }
         if self.host.is_thread_running() {
             let _ = self.host.post_message(WM_APP_RADAR_EDIT, 0, 0);
+        }
+    }
+
+    /// Refreshes localized edit-mode hint and placeholder status live (e.g. after switching language).
+    pub fn refresh_edit_texts(&self, edit_hint: String, status: String) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut scene) = g.scene {
+                let mut next = (**scene).clone();
+                next.edit_hint = edit_hint.clone();
+                g.scene = Some(Arc::new(next));
+            }
+            if let Some(ref mut ph) = g.edit_placeholder {
+                ph.edit_hint = edit_hint;
+                ph.status = status;
+            }
+        }
+        if self.host.is_thread_running() {
+            let _ = self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0);
         }
     }
 

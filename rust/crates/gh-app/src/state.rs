@@ -167,6 +167,7 @@ pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
         "route_prev" => state.handle_route_prev_hotkey(),
         "route_next" => state.handle_route_next_hotkey(),
         "route_stop" => state.handle_route_stop_hotkey(),
+        "edit_mode_cancel" => state.handle_edit_mode_cancel(),
         _ => {}
     }
 }
@@ -1231,6 +1232,11 @@ impl AppState {
         let Some(tray) = tray_opt else {
             return;
         };
+        let (hud_on, radar_on) = {
+            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (g.nav_hud_enabled, g.radar_enabled)
+        };
+        tray.set_overlay_toggles(hud_on, radar_on);
         let active = self.engine_active.load(Ordering::Acquire);
         if !active {
             tray.set_state(TrayState::Paused, "", Some(false));
@@ -3671,11 +3677,20 @@ impl AppState {
         );
         self.nav_hud
             .set_guide_next_hotkey_label(&cached.guide_next);
+        self.refresh_radar_edit_texts(&cached.radar_edit_hint);
         *self
             .cached_hud_labels
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(cached.clone());
         cached
+    }
+
+    pub fn refresh_radar_edit_texts(&self, edit_hint: &str) {
+        if let Ok(guard) = self.radar_map.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.refresh_edit_texts(edit_hint.to_owned(), t("radar.edit.no_position", &[]));
+        }
     }
 
     fn current_cached_hud_labels(&self) -> CachedHudLabels {
@@ -4253,6 +4268,7 @@ impl AppState {
             self.pause_minimap_tracker("standby");
             self.nav_hud.hide();
         }
+        self.sync_edit_mode_escape_hotkey();
         self.refresh_tray_state();
         active
     }
@@ -4802,7 +4818,9 @@ impl AppState {
         if !cfg_clone.nav_hud_enabled && !edit_mode {
             self.nav_hud.hide();
         }
+        self.sync_edit_mode_escape_hotkey();
         self.sync_toast_top_clearance();
+        self.refresh_tray_state();
 
         Ok(json!({
             "enabled": cfg_clone.nav_hud_enabled,
@@ -5883,9 +5901,35 @@ impl AppState {
         }
     }
 
+    pub fn is_radar_edit_mode(&self) -> bool {
+        self.radar_active.load(Ordering::Acquire)
+            && self
+                .radar_map
+                .lock()
+                .map(|g| g.as_ref().is_some_and(|c| c.is_edit_mode()))
+                .unwrap_or(false)
+    }
+
+    pub fn sync_edit_mode_escape_hotkey(&self) {
+        let editing = self.nav_hud.is_edit_mode() || self.is_radar_edit_mode();
+        let _ = self.hotkey_mgr.set_enabled("edit_mode_cancel", editing);
+    }
+
+    pub fn handle_edit_mode_cancel(&self) {
+        if !(self.nav_hud.is_edit_mode() || self.is_radar_edit_mode()) {
+            let _ = self.hotkey_mgr.set_enabled("edit_mode_cancel", false);
+            return;
+        }
+        self.nav_hud.set_edit_mode(false);
+        self.set_radar_edit_mode(false);
+        let _ = self.hotkey_mgr.set_enabled("edit_mode_cancel", false);
+        self.nav_flash("hud.edit.saved", HudPalette::Success, 2.0, &[]);
+    }
+
     pub fn handle_nav_layout_hotkey(&self) {
         let editing = self.nav_hud.toggle_edit_mode();
         self.set_radar_edit_mode(editing);
+        self.sync_edit_mode_escape_hotkey();
         if !editing {
             self.nav_flash("hud.edit.saved", HudPalette::Success, 2.0, &[]);
         } else if self.radar_waiting_for_position() {
@@ -6170,13 +6214,19 @@ impl AppState {
         } else {
             "toast.radar_hidden"
         };
+        let (sub, dur_ms) = if final_enabled && self.radar_waiting_for_position() {
+            (t("toast.radar_no_position.body", &[]), 3500u64)
+        } else {
+            (self.hotkey_mgr.get_display_name("radar_toggle"), 1500u64)
+        };
         self.hud_toast.show_toast(
             &t(toast_key, &[]),
-            &self.hotkey_mgr.get_display_name("radar_toggle"),
+            &sub,
             ToastKind::Info,
-            1500,
+            dur_ms,
             rect,
         );
+        self.refresh_tray_state();
         self.audio.play_cue(AudioCue::Nav, "info", false);
     }
 

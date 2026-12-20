@@ -2104,6 +2104,8 @@ fn update_nav_hud_if_changed(
     );
     *nav_hud_visible = true;
     *last_hud_sig = Some(sig);
+    // Keep hidden Escape edit-cancel hotkey disarmed once 120s edit auto-timeout expires.
+    state.sync_edit_mode_escape_hotkey();
 }
 
 enum TrackCmd {

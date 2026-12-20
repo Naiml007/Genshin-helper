@@ -16,8 +16,8 @@ use tiny_skia::{
 };
 
 const BANNER_HEIGHT: f32 = 70.0;
-const BANNER_FILL: [u8; 4] = [15, 23, 42, 217];
-const BANNER_BORDER: [u8; 4] = [56, 189, 248, 255];
+const BANNER_FILL: [u8; 4] = [26, 30, 40, 224];
+const BANNER_BORDER: [u8; 4] = [126, 232, 255, 255];
 const STATUS_OK_COLOR: [u8; 4] = [74, 222, 128, 255];
 const STATUS_FAIL_COLOR: [u8; 4] = [248, 113, 113, 255];
 const INFO_TEXT_COLOR: [u8; 4] = [226, 232, 240, 255];

@@ -40,6 +40,7 @@ const TARGET_FONT_FILES: [&str; 8] = [
 
 const CJK_PRIMARY_FONT_FILES: [&str; 3] = ["YuGothR.ttc", "YuGothM.ttc", "YuGothB.ttc"];
 const CJK_FALLBACK_FONT_FILES: [&str; 3] = ["meiryo.ttc", "meiryob.ttc", "msgothic.ttc"];
+const CJK_WIDE_FALLBACK_FONT_FILES: [&str; 3] = ["msyh.ttc", "msyhbd.ttc", "simsun.ttc"];
 
 #[inline]
 fn is_cjk_or_kana_char(ch: char) -> bool {
@@ -202,8 +203,12 @@ impl HudFonts {
             let primary = load_font_files_into_db(&mut db, &fonts_dir, &CJK_PRIMARY_FONT_FILES);
             loaded_files += primary;
             if primary == 0 {
-                loaded_files +=
-                    load_font_files_into_db(&mut db, &fonts_dir, &CJK_FALLBACK_FONT_FILES);
+                let jp_fb = load_font_files_into_db(&mut db, &fonts_dir, &CJK_FALLBACK_FONT_FILES);
+                loaded_files += jp_fb;
+                if jp_fb == 0 {
+                    loaded_files +=
+                        load_font_files_into_db(&mut db, &fonts_dir, &CJK_WIDE_FALLBACK_FONT_FILES);
+                }
             }
             cjk_loaded = true;
         }
@@ -261,8 +266,12 @@ impl HudFonts {
         let primary = load_font_files_into_db(db, &self.fonts_dir, &CJK_PRIMARY_FONT_FILES);
         self.loaded_files += primary;
         if primary == 0 {
-            self.loaded_files +=
-                load_font_files_into_db(db, &self.fonts_dir, &CJK_FALLBACK_FONT_FILES);
+            let jp_fb = load_font_files_into_db(db, &self.fonts_dir, &CJK_FALLBACK_FONT_FILES);
+            self.loaded_files += jp_fb;
+            if jp_fb == 0 {
+                self.loaded_files +=
+                    load_font_files_into_db(db, &self.fonts_dir, &CJK_WIDE_FALLBACK_FONT_FILES);
+            }
         }
         for face in db.faces() {
             for (family_name, _) in &face.families {
@@ -1353,11 +1362,41 @@ mod tests {
                 style,
                 TextEffect::None,
             );
-            assert!(
-                fonts.swash_cache.image_cache.len() <= 2048,
-                "swash image_cache exceeded 2048: {}",
-                fonts.swash_cache.image_cache.len()
+        assert!(
+            fonts.swash_cache.image_cache.len() <= 2048,
+            "swash image_cache exceeded 2048: {}",
+            fonts.swash_cache.image_cache.len()
+        );
+        }
+    }
+
+    #[test]
+    fn cjk_and_mixed_vietnamese_cjk_rasterize_non_empty() {
+        let mut fonts = HudFonts::new();
+        let style = TextStyle::new(16.0, FontWeightRole::Regular, [242, 236, 224, 255]);
+        for sample in ["聖遺物 テスト", "Di Vật 聖遺物"] {
+            let mut pm = Pixmap::new(260, 48).expect("pixmap");
+            let mut pm_mut = pm.as_mut();
+            let _ = fonts.draw_text(
+                &mut pm_mut,
+                sample,
+                6.0,
+                8.0,
+                None,
+                TextAlign::Left,
+                Wrap::None,
+                Ellipsize::None,
+                style,
+                TextEffect::None,
             );
+            let ink = pm
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 20)
+                .count();
+            assert!(ink > 80, "expected visible glyphs for '{sample}', got {ink} px");
         }
     }
 }

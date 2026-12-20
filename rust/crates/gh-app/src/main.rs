@@ -677,6 +677,17 @@ async fn async_main() {
             None,
         );
     }
+    // Hidden non-config Escape binding armed only while HUD or Radar edit mode is active.
+    let st_esc = Arc::clone(&state);
+    hotkey_mgr.register(
+        "edit_mode_cancel",
+        "esc",
+        Arc::new(move || {
+            st_esc.handle_edit_mode_cancel();
+        }),
+        false,
+        Some(true),
+    );
     hotkey_mgr.start();
     let st_gp_fg = Arc::clone(&state);
     gamepad_mgr.set_foreground_check(Arc::new(move || st_gp_fg.is_foreground_for_gamepad()));
@@ -890,6 +901,10 @@ async fn async_main() {
     // Optional System Tray
     if !args.no_tray {
         let st_toggle = Arc::clone(&state);
+        let st_map = Arc::clone(&state);
+        let st_hud = Arc::clone(&state);
+        let st_radar = Arc::clone(&state);
+        let st_lang = Arc::clone(&state);
         let st_diag = Arc::clone(&state);
         let st_cfg = Arc::clone(&state);
         let st_quit = Arc::clone(&state);
@@ -910,8 +925,54 @@ async fn async_main() {
                         false,
                     );
                 })),
-                on_open_map: Some(Arc::new(|| {
-                    open_shell_target("https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2");
+                on_open_map: Some(Arc::new(move || {
+                    let prov = st_map.server.active_provider();
+                    let url = match prov.as_str() {
+                        "kongying" => "https://v3.yuanshen.site/",
+                        "appsample" => "https://genshin-impact-map.appsample.com/",
+                        _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",
+                    };
+                    open_shell_target(url);
+                })),
+                on_toggle_mini_hud: Some(Arc::new(move || {
+                    let next = !st_hud
+                        .config
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .nav_hud_enabled;
+                    if let Ok(res) = st_hud.set_nav_hud(&serde_json::json!({ "enabled": next })) {
+                        let mut bcast = match res {
+                            serde_json::Value::Object(m) => m,
+                            _ => serde_json::Map::new(),
+                        };
+                        bcast.insert(
+                            "type".to_owned(),
+                            serde_json::Value::String("NAV_HUD_UPDATED".to_owned()),
+                        );
+                        st_hud
+                            .server
+                            .broadcast(serde_json::Value::Object(bcast), false, false);
+                    }
+                    st_hud.refresh_tray_state();
+                })),
+                on_toggle_radar: Some(Arc::new(move || {
+                    st_radar.handle_radar_toggle_hotkey();
+                    st_radar.refresh_tray_state();
+                })),
+                on_set_language: Some(Arc::new(move |lang: &'static str| {
+                    if let Ok(res) = st_lang.set_language(lang) {
+                        let mut bcast = match res {
+                            serde_json::Value::Object(m) => m,
+                            _ => serde_json::Map::new(),
+                        };
+                        bcast.insert(
+                            "type".to_owned(),
+                            serde_json::Value::String("LANGUAGE_UPDATED".to_owned()),
+                        );
+                        st_lang
+                            .server
+                            .broadcast(serde_json::Value::Object(bcast), false, false);
+                    }
                 })),
                 on_open_diagnostics: Some(Arc::new(move || {
                     let _ = std::fs::create_dir_all(&st_diag.paths.diagnostics_dir);

@@ -28,7 +28,7 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 
 ## Capabilities and Constraints
 
-- Surface: Keep the toolbar popup (`extension/popup.html`, `extension/popup.css`, `extension/popup.js`) at ~520 px wide with a 2-column command-deck layout across the 4 existing tabs (`Control` / `Tools` / `Wishes` / `Hotkeys`), zero vertical scroll on Tab 1 and Tab 2 (`height <= 580 px`), and a sticky bottom footer keeping connection status and the voluntary Donate trigger visible at all times.
+- Surface: Keep the toolbar popup (`extension/popup.html`, `extension/popup.css`, `extension/popup.js`) at ~520 px wide with a 2-sheet Teyvat Craft v4 command-deck layout across the 4 tabs (`Control` / `Tools` / `Wishes` / `Hotkeys`), zero vertical scroll across all 4 languages (`height <= 580 px`), and a sticky bottom footer keeping connection status, Discord, Bug Report, and the voluntary AA crimson Support trigger visible at all times.
 - Offline & CSP constraints: Vanilla HTML/CSS/JS MV3 extension; must function 100% offline inside the extension bundle with zero external CDN requests, zero `eval()`, and no new permissions in `extension/manifest.json` (preserving the pinned RSA key / Extension ID `nfkijdoblmphmdljfogooajhbldkeojh`).
 - Existing contract & test invariants: Preserve all existing interactive element IDs required by `tests/verify_i18n_and_ext_v5.py` and `extension/popup.js`, keep strict `extension/locales/{vi,en,ja,ru}.json` key and placeholder parity, and preserve all 4 tabs and desktop API endpoints (`/status`, `/set_engine_state`, `/set_auto_sync`, `/set_minimap_tracking`, `/set_nav_hud`, `/set_audio`, `/set_single_monitor`, `/set_language`, `/set_hotkeys`, `/check_hotkey_conflicts`, `/remap_external_hotkey`, `/restore_external_hotkey`, `/lan_companion`, `/launch_borderless`, `/trigger_diagnostic`, `/minimap_preview`, `/quick_switch`, `/shutdown`).
 
@@ -55,5 +55,5 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 
 ## Accessibility & Inclusion
 
-- Keyboard-accessible tablist (`role="tablist"`), switches, hotkey recorders (`Esc` to cancel), and focus-visible rings across all interactive controls.
-- Full 4-language `VI | EN | JA | RU` UI switching with 1-tap Route Center & Paimon.moe wish import access and legible contrast for dark-room gaming.
+- Keyboard-accessible tablist (`role="tablist"`), 4-button `role="radiogroup"` language selectors, `aria-labelledby` + tooltips across all 32 KB/GP hotkey slots, focus-trapped/inert drawers, global `:focus-visible` rings, and `@media (prefers-reduced-motion: reduce)` across Popup, Route Center, Importer, WebMap, Paimon Bar, Mobile LAN Companion, and Illustrated Encyclopedia.
+- Full 4-language `VI | EN | JA | RU` UI switching synchronized live across the Extension, full dark-mode Win32 System Tray (status header, HUD/Radar toggles, language submenu, update progress), and in-game Win32 overlays (`tiny-skia` + `cosmic-text` with CJK fallback).

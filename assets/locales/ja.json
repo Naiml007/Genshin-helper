@@ -12,7 +12,7 @@
   "tray.menu.lan_companion": "LANコンパニオンを開く (スマホ/タブレット)",
   "tray.menu.launch_borderless": "原神を起動 (ボーダーレス 1クリック)",
   "tray.menu.cross_map_export": "他マップへデータ同期...",
-  "tray.menu.language": "言語: Tiếng Việt / English / 日本語 / Русский",
+  "tray.menu.language": "言語",
   "tray.menu.language_vi": "Tiếng Việt (ベトナム語)",
   "tray.menu.language_en": "English (英語)",
   "tray.menu.open_diag": "診断フォルダを開く (Diagnostics)",
@@ -116,7 +116,7 @@
   "toast.hud_hidden": "ミニHUDを非表示にしました",
   "toast.radar_shown": "ライブレーダーを有効化しました",
   "toast.radar_hidden": "ライブレーダーを無効化しました (CPU/RAM 0%)",
-  "radar.edit.hint": "ドラッグで移動 · 端をドラッグで拡大縮小 · ホイールでズーム · {hotkey}: 完了",
+  "radar.edit.hint": "Alt+ドラッグで移動/端でサイズ変更 · ホイールでズーム · Esc / {hotkey}: 完了",
   "radar.edit.no_position": "位置未取得",
   "toast.radar_no_position.title": "レーダーの位置がまだ取得されていません",
   "toast.radar_no_position.body": "配置やサイズ変更は可能です。メニューを閉じてプレイ中に表示されます",
@@ -158,5 +158,11 @@
   "toast.session_rec.started_title": "セッション録画を開始しました",
   "toast.session_rec.started_detail": "{hotkey} またはトレイから停止",
   "toast.session_rec.stopping_title": "録画を停止・保存しています...",
-  "toast.session_rec.saved_title": "録画を保存しました ({frames} フレーム, {mb} MB)"
+  "toast.session_rec.saved_title": "録画を保存しました ({frames} フレーム, {mb} MB)",
+  "tray.menu.language_ja": "日本語",
+  "tray.menu.language_ru": "Русский",
+  "tray.menu.status_active": "Genshin Helper v{version} · 稼働中",
+  "tray.menu.status_standby": "Genshin Helper v{version} · スタンバイ",
+  "tray.menu.update_downloading": "v{latest} をダウンロード中 ({pct}%)",
+  "tray.menu.update_verifying": "v{latest} の SHA-256 を検証中..."
 }
