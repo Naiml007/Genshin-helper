@@ -1800,7 +1800,7 @@ impl HoYoLABLabelCatalog {
             )),
             37 => Some((
                 "Temple of Space",
-                "Đền Thờ Không Gian",
+                "Thần Điện Không Gian",
                 "空の神殿",
                 "Храм пространства",
             )),

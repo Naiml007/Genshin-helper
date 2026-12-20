@@ -1724,6 +1724,88 @@ async function main() {
     })()`);
     record('appsample_routing_isolation_and_guest_mark_error', asMarkRes.ok, `ignoredAll=${asMarkRes.ignoredAll} detail="${asMarkRes.feedbackDetail}" toastVisible=${asMarkRes.toastVisible}`);
 
+    // (g2) Map 37 Temple of Space: hidden owner tab defers switch until visibilitychange + overlapping floor transitions
+    const asM37Res = await page.eval(`(async () => {
+      const adapter = window.__GH_MAP_PROVIDERS__.get('appsample');
+      const h = window.__ghFixtureHandles;
+      const st = h.store;
+      const prevOwner = window.__GH_BRIDGE__.isActiveOwner();
+      const origSwitchMap = adapter.switchMap;
+      const switched = [];
+      adapter.switchMap = (ctx, targetMapId) => { switched.push(Number(targetMapId)); return true; };
+      const origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden') || Object.getOwnPropertyDescriptor(document, 'hidden');
+      const origFetch = window.fetch;
+      const setMockHidden = (val) => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => val });
+      };
+      const restoreHidden = () => {
+        if (origHiddenDesc) Object.defineProperty(document, 'hidden', origHiddenDesc);
+        else delete document.hidden;
+      };
+      try {
+        // 1. Hidden owner tab defers switch (must NOT reload in background).
+        setMockHidden(true);
+        const isOwnerNow = window.__GH_BRIDGE__.isActiveOwner();
+        window.__ghSendServerEvent({
+          type: 'SYNC_POSITION_ONLY',
+          map_id: 37,
+          lat: 212.0,
+          lng: 2.0,
+          heading: 0,
+          zoom_ratio_t: 0.258,
+          is_underground: false
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        const hiddenDeferred = switched.length === 0;
+
+        // 2. Becoming visible triggers deferred switch to Map 37 for owner tab.
+        setMockHidden(false);
+        document.dispatchEvent(new Event('visibilitychange'));
+        await new Promise((r) => setTimeout(r, 30));
+        const visibleSwitched = isOwnerNow ? (switched.length === 1 && switched[0] === 37) : (switched.length === 0);
+
+        // Restore Map 2 state so subsequent fixtures start cleanly.
+        window.__ghSendServerEvent({
+          type: 'SYNC_POSITION_ONLY',
+          map_id: 2,
+          lat: 0.0,
+          lng: 0.0,
+          heading: 0,
+          zoom_ratio_t: 0.5,
+          is_underground: false
+        });
+        await new Promise((r) => setTimeout(r, 20));
+
+        // 3. Test overlapping Map 37 underground floor transitions via AppSampleAdapter.syncUnderground
+        const ctx = adapter.findContext();
+        const curMap = h.mapSync?.deps?.currentMap ? h.mapSync.deps.currentMap() : null;
+        const prevOverlays = curMap ? curMap.overlays : [];
+        const m37Overlays = [
+          { id: 286, groupId: 200, name: 'B1', bounds: { west: -0.15797, south: -0.04838, east: 0.10858, north: 0.18558 } },
+          { id: 288, groupId: 201, name: 'L1', bounds: { west: -0.01475, south: 0.03224, east: 0.00652, north: 0.05282 } },
+          { id: 291, groupId: 202, name: 'L1', bounds: { west: -0.01921, south: 0.02603, east: 0.01273, north: 0.05797 } },
+          { id: 290, groupId: 202, name: 'L2', bounds: { west: -0.035, south: 0.0367, east: -0.00307, north: 0.06929 } }
+        ];
+        if (curMap) curMap.overlays = m37Overlays;
+        const seq = [];
+        st.setState({ overlay: { mode: 'none' } });
+        for (const [ug, fid, gid] of [[true, 286, 200], [true, 288, 201], [true, 291, 202], [true, 290, 202], [false, null, null]]) {
+          adapter.syncUnderground(ctx, ug, { floorId: fid, groupId: gid, providerPoint: { x: -0.005, y: 0.045 } });
+          const ov = st.getState().overlay;
+          seq.push(ov.mode === 'group' ? (ov.groupId + ':' + ov.floorId) : ov.mode);
+        }
+        if (curMap) curMap.overlays = prevOverlays;
+        st.setState({ overlay: { mode: 'none' } });
+        const floorSeqOk = seq.join(',') === '200:286,201:288,202:291,202:290,none';
+        return { ok: hiddenDeferred && visibleSwitched && floorSeqOk, isOwnerNow, prevOwner, switched, hiddenDeferred, visibleSwitched, seq, floorSeqOk };
+      } finally {
+        adapter.switchMap = origSwitchMap;
+        restoreHidden();
+        window.fetch = origFetch;
+      }
+    })()`);
+    record('appsample_map37_deferred_owner_switch_and_floors', asM37Res.ok, JSON.stringify(asM37Res));
+
     // (h1) AppSample LAN_FOCUS_PIN: isolation, transformed camera focus, underground overlay & popup
     const asFocusRes = await page.eval(`(async () => {
       const h = window.__ghFixtureHandles;

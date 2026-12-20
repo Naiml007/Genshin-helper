@@ -57,6 +57,16 @@ pub const MAP7_SCALE_SLOPE_1440P: f64 = 0.9635;
 pub const MAP7_SCALE_MIN_1440P: f64 = 0.25;
 pub const MAP7_SCALE_MAX_1440P: f64 = 1.35;
 
+/// Map 37 (Temple of Space / Thần Điện Không Gian) linear scale law @2560x1440
+/// (`s_37(t) = MID - SLOPE * (t - 0.50)`).
+/// Anchored to measured real 1080p capture `01_game.png` (t=0.2578125 -> 0.9866 @1440p,
+/// 4-waypoint OLS RMSE 1.30 w & full-res Sobel ZNCC 0.5421) and Genshin's universal max
+/// zoom-in `SCALE_T1_1440P` (0.3186 @ t=1.0, matching Map 2 and Map 7).
+pub const MAP37_SCALE_MID_1440P: f64 = 0.7686;
+pub const MAP37_SCALE_SLOPE_1440P: f64 = 0.9000;
+pub const MAP37_SCALE_MIN_1440P: f64 = 0.22;
+pub const MAP37_SCALE_MAX_1440P: f64 = 1.30;
+
 const ZOOM_THUMB_TEMPLATE_PNG: &[u8] = include_bytes!("../../../../assets/zoom_thumb_template.png");
 
 /// Per-map scale multipliers relative to Map 2 (Teyvat) at the same zoom slider ratio `t`
@@ -69,7 +79,7 @@ pub const fn map_scale_multiplier(map_id: i32) -> f64 {
         34 => 0.713,
         9 => 0.762,
         7 => 0.715,
-        37 => 0.713,
+        37 => 0.685,
         _ => 0.75,
     }
 }
@@ -513,6 +523,11 @@ impl ZoomSliderDetector {
                 .clamp(MAP7_SCALE_MIN_1440P, MAP7_SCALE_MAX_1440P);
             return Some(s_7 * inv_map);
         }
+        if map_id == 37 {
+            let s_37 = (MAP37_SCALE_MID_1440P - MAP37_SCALE_SLOPE_1440P * (t - 0.50))
+                .clamp(MAP37_SCALE_MIN_1440P, MAP37_SCALE_MAX_1440P);
+            return Some(s_37 * inv_map);
+        }
         let s_m2 = (SCALE_T0_1440P + (SCALE_T1_1440P - SCALE_T0_1440P) * t) * inv_map;
         Some(s_m2 * map_scale_multiplier(map_id))
     }
@@ -688,6 +703,44 @@ mod tests {
             (s_1080 - exp_1080).abs() / exp_1080 <= 0.005,
             "1080p scale mismatch: got={s_1080:.5}, expected={exp_1080:.5}"
         );
+    }
+
+    #[test]
+    fn map37_scale_matches_measured_calibration_and_max_zoom() {
+        let make_res = |t: f64| ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: t,
+            rho: RHO_MIN + t * RHO_SPAN,
+            scale: 0.0,
+            match_score: 1.0,
+            score: 1.0,
+            ccoeff: 1.0,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        let r_meas = make_res(0.257_812_5);
+        let s_1080 = ZoomSliderDetector::get_map_scale_for_dims(Some(&r_meas), 37, 1920, 1080)
+            .expect("map 37 1080p scale");
+        let s_1440 = ZoomSliderDetector::get_map_scale_for_dims(Some(&r_meas), 37, 2560, 1440)
+            .expect("map 37 1440p scale");
+        assert!(
+            (s_1080 - 1.316_00).abs() / 1.316_00 <= 0.005,
+            "1080p got={s_1080:.5}, expected ~1.31600"
+        );
+        assert!(
+            (s_1440 - 0.986_6).abs() / 0.986_6 <= 0.005,
+            "1440p got={s_1440:.5}, expected ~0.9866"
+        );
+        let r_max = make_res(1.0);
+        let s_max = ZoomSliderDetector::get_map_scale_for_dims(Some(&r_max), 37, 2560, 1440)
+            .expect("map 37 max zoom scale");
+        assert!((s_max - SCALE_T1_1440P).abs() < 1e-4, "s_max={s_max}");
+        let s_uw = ZoomSliderDetector::get_map_scale_for_dims(Some(&r_meas), 37, 3440, 1440)
+            .expect("map 37 3440x1440 scale");
+        assert!((s_uw - s_1440).abs() < 1e-9);
     }
 
     #[test]

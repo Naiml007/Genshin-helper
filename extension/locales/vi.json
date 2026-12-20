@@ -724,7 +724,7 @@
   "routes.map.chasm": "Vực Đá Sâu Ngầm (Map 9)",
   "routes.map.bygone": "Biển Kỷ Nguyên Cũ (Map 34)",
   "routes.map.mountain": "Núi Thánh Cổ (Map 36)",
-  "routes.map.space": "Thần Miếu Không Gian (Map 37)",
+  "routes.map.space": "Thần Điện Không Gian (Map 37)",
   "routes.map.nodkrai": "Nod-Krai (Map 40)",
   "routes.builder.heading": "Tạo tuyến tối ưu từ Ghim cá nhân / Ghim đang bật",
   "routes.builder.desc": "Đọc ghim cá nhân (Custom Pins) hoặc ghim đang bật trên tab HoYoLAB / AppSample / Không Huỳnh, tự gom cụm theo Điểm Dịch Chuyển gần nhất và sắp thứ tự TSP 2-opt.",

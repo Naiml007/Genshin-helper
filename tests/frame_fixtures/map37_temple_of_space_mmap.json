@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "name": "map37_temple_of_space_mmap",
+  "description": "Temple of Space (Map 37) 1080p M-Map capture with readable Vietnamese region label and 4+ visible waypoints where old code missed OCR and false-locked onto Nod-Krai.",
+  "notes": "Captured at 1920x1080 (t=0.2578125, uid_redacted). Anchor-adjusted OLS fit across 4 Map 37 waypoints gives s_1080=1.31600 (s_1440=0.98700, RMSE 1.30 w, Sobel ZNCC 0.5421) placing player at (1.5, 217.0).",
+  "image": "scratch/frame_fixtures/map37_temple_of_space_01_game.png",
+  "width": 1920,
+  "height": 1080,
+  "is_gamepad": false,
+  "mmap_locate": {
+    "expected_map_id": 37,
+    "expected_world_x": 1.5,
+    "expected_world_y": 217.0,
+    "pos_tolerance_w": 35.0,
+    "perturb_seeds": [
+      717,
+      818
+    ]
+  }
+}

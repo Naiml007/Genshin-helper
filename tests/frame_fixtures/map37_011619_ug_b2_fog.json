@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "map37_011619_ug_b2_fog",
+  "description": "Temple of Space (Map 37) B2 (Group 199 Floor 284) 0% fog-of-war underground M-Map where weak-match guard bypass previously false-locked Group 198 ~1000w north.",
+  "notes": "Copied from local diagnostic report diag_20261220_011619/01_game.png (2560x1440, UID redacted). Ground truth fitted from overlay 37_g199_f284 Sobel alignment (score 0.6092).",
+  "image": "scratch/frame_fixtures/map37_011619_ug_b2_fog.png",
+  "width": 2560,
+  "height": 1440,
+  "is_gamepad": false,
+  "mmap_locate": {
+    "expected_map_id": 37,
+    "expected_world_x": 100.8,
+    "expected_world_y": 492.3,
+    "pos_tolerance_w": 25.0,
+    "perturb_seeds": [11619, 21619]
+  }
+}

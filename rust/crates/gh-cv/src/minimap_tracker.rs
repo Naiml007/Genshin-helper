@@ -7590,6 +7590,9 @@ impl HybridMinimapTracker {
             return None;
         }
 
+        let high_res_submap_idx = reloc
+            .index_z_for_map(target_map_id)
+            .is_some_and(|z| z >= -1);
         let mut best_global: Option<(f64, f64, usize, f64, f64)> = None;
         for cand in cands {
             let Some(cell_g) = self.get_or_build_ref_cell(
@@ -7608,7 +7611,16 @@ impl HybridMinimapTracker {
                 continue;
             };
             let mut verified = gninl >= 16;
-            if !verified && gninl >= 10 {
+            let sobel_gate = if gninl >= 10 {
+                Some((0.30_f64, 12.0_f64))
+            } else if high_res_submap_idx && gninl >= 7 && cand.score >= 12.0 {
+                // Three-way consensus for native z >= -1 sparse submaps (e.g. Map 37 Temple of Space):
+                // strong global RootSIFT bin + >=7 RANSAC geometric inliers + high Sobel ZNCC agreeing <= 8w.
+                Some((0.45_f64, 8.0_f64))
+            } else {
+                None
+            };
+            if !verified && let Some((min_sc, max_dist)) = sobel_gate {
                 let is_fv = g_theta_map.abs() > 10.0;
                 let s_chk = self.match_sobel_fast_clean(
                     mm_gray,
@@ -7627,8 +7639,8 @@ impl HybridMinimapTracker {
                     },
                 );
                 if let Some((sx, sy, sc)) = s_chk
-                    && sc >= 0.30
-                    && (sx - gwx).hypot(sy - gwy) <= 12.0
+                    && sc >= min_sc
+                    && (sx - gwx).hypot(sy - gwy) <= max_dist
                 {
                     verified = true;
                 }
@@ -15855,5 +15867,133 @@ mod tests {
         // Standby trim drops to 0.
         tracker.trim_ug_overlay_cache(0);
         assert!(tracker.ug_overlay_cache.is_empty());
+    }
+
+    #[test]
+    fn map37_real_fixtures_track_relocate_and_locate_without_ocr() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mm_json = root.join("data/multimap_v4.json");
+        let npz_path = root.join("data/terrain_n2_v4.npz");
+        let cave_path = root.join("data/cave_masks_v4.npz");
+        let game_png = root.join("scratch/frame_fixtures/map37_temple_of_space_01_game.png");
+        let mm_png = root.join("scratch/frame_fixtures/map37_temple_of_space_frame00_mm.png");
+        if !mm_json.is_file() || !npz_path.is_file() || !game_png.is_file() || !mm_png.is_file() {
+            return;
+        }
+
+        let db = Arc::new(gh_core::multimap::load_multimap_db(&mm_json).expect("multimap db"));
+        let loc_paths = crate::locator::LocatorPaths {
+            db_path: Some(mm_json),
+            terrain_npz_path: Some(npz_path.clone()),
+            cave_masks_npz_path: cave_path.is_file().then_some(cave_path),
+            ui_anchors_npz_path: None,
+            legacy_underground_db_path: None,
+        };
+        let loc = crate::locator::MapLocator::with_paths(loc_paths, None);
+
+        // 1. M-Map unhinted (ocr = None) locate_player and locate_view_with select Map 37.
+        let game_bgr = crate::image_io::read_image_bgr(&game_png).expect("read map37 01_game.png");
+        let lp = loc
+            .locate_player(game_bgr.view(), false, None)
+            .expect("unhinted Map 37 locate_player");
+        assert_eq!(lp.map_id, Some(37), "expected Map 37, got {:?} ({:?})", lp.map_id, lp.reason);
+        let (wx, wy) = (lp.world_x.unwrap(), lp.world_y.unwrap());
+        assert!((wx - 1.5).hypot(wy - 217.0) <= 35.0, "locate_player pos=({wx:.1},{wy:.1})");
+
+        let lv = loc
+            .locate_view_with(
+                game_bgr.view(),
+                None,
+                crate::locator::ViewHint::None,
+                crate::locator::ViewOptions {
+                    allow_terrain_only: false,
+                    translation_votes: true,
+                },
+            )
+            .expect("unhinted Map 37 locate_view");
+        assert_eq!(lv.map_id, 37, "expected Map 37 view, got {}", lv.map_id);
+        assert!(lv.is_confident(), "expected confident Map 37 view: {lv:?}");
+
+        // 2. Minimap tracker anchored on Map 37 Surface tracks frame_00 within 25w & stays Surface.
+        let mm_bgr = crate::image_io::read_image_bgr(&mm_png).expect("read map37 frame00 mm");
+        let mm_gray = bgr_to_gray(mm_bgr.view()).expect("mm gray");
+        let raster_m37 = crate::global_relocator::load_map_raster_from_npz(&npz_path, 37)
+            .expect("map 37 raster");
+        let mut tmap = BTreeMap::new();
+        tmap.insert(37, raster_m37);
+        let tmp = TempDirGuard::new("gh_mt_m37_real");
+        let tc = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 32,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: tmap.clone(),
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let reloc = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_npz(
+            &tmap,
+            Some(npz_path),
+            Some(tmp.0.join("teyvat_global_index_v4.npz")),
+            false,
+            false,
+        ));
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.enable_global_relocate = true;
+        let mut tracker = HybridMinimapTracker::new(tc, cfg)
+            .unwrap()
+            .with_multimap_db(db)
+            .with_global_relocator(reloc);
+
+        tracker
+            .set_map_m_anchor(37, -11.0, 207.0, false, None, "G", Some(1.0))
+            .unwrap();
+        let pose = tracker
+            .step_array3(Some(mm_bgr.view()), Some(4.0), None)
+            .expect("step map37 mm frame");
+        assert!(
+            matches!(pose.state, TrackerState::Tracking | TrackerState::Acquiring),
+            "unexpected state: {:?} method={}",
+            pose.state,
+            pose.match_method
+        );
+        let (tx, ty) = (pose.world_x.unwrap(), pose.world_y.unwrap());
+        assert!(
+            (tx - 2.0).hypot(ty - 212.0) <= 25.0,
+            "tracked pos=({tx:.1},{ty:.1}) too far from (2.0, 212.0)"
+        );
+        assert!(
+            !pose.is_underground,
+            "Map 37 surface minimap must stay Surface, got ug={} floor={}",
+            pose.is_underground,
+            pose.floor_name
+        );
+
+        // 3. Global relocate starting LOST with map_id=37 recovers within 35w of (2.0, 212.0).
+        tracker.fsm.force_lost(5.0).unwrap();
+        let mm_sz = mm_gray.dim().0.min(mm_gray.dim().1);
+        let reloc_pose = tracker
+            .try_global_relocate(
+                37,
+                mm_gray.view(),
+                Some(mm_bgr.view()),
+                None,
+                None,
+                mm_sz,
+                5.5,
+                1.0,
+                0.0,
+                Instant::now(),
+            )
+            .expect("try_global_relocate on Map 37 frame_00");
+        let (rx, ry) = (reloc_pose.world_x.unwrap(), reloc_pose.world_y.unwrap());
+        assert!(
+            (rx - 2.0).hypot(ry - 212.0) <= 35.0,
+            "relocated pos=({rx:.1},{ry:.1}) too far from (2.0, 212.0)"
+        );
     }
 }

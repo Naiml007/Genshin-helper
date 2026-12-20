@@ -166,6 +166,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_map_id_2() -> i32 {
+    2
+}
+
 fn default_min_bin_score() -> f64 {
     DEFAULT_MIN_BIN_SCORE
 }
@@ -182,6 +186,8 @@ pub struct SessionFrameSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GlobalRelocateExpectation {
+    #[serde(default = "default_map_id_2")]
+    pub map_id: i32,
     #[serde(default)]
     pub expected_world_x: Option<f64>,
     #[serde(default)]
@@ -1361,15 +1367,21 @@ fn check_global_relocate_result(
     exp: &GlobalRelocateExpectation,
     failures: &mut Vec<String>,
 ) -> String {
+    if !reloc.ensure_ready_for_map(exp.map_id) {
+        let detail = format!("map_id={} relocator index unavailable", exp.map_id);
+        failures.push(format!("global_relocate: {detail}"));
+        return detail;
+    }
     let mut bins = VoteBins::new();
-    let cands = reloc.query_candidates_frame(
+    let cands = reloc.query_candidates_frame_for_map(
+        exp.map_id,
         frame.as_view(),
         Some(&mut bins),
         DEFAULT_TOP_K,
         exp.min_bin_score,
     );
     let total_votes: usize = bins.values().map(Vec::len).sum();
-    let num_des = reloc.num_descriptors();
+    let num_des = reloc.num_descriptors_for_map(exp.map_id);
 
     if exp.expect_no_match {
         let top_score = cands.first().map_or(0.0, |c| c.score);
@@ -1961,6 +1973,7 @@ pub fn load_fixtures_from_dir(dir: &Path) -> Result<Vec<(PathBuf, FrameFixture)>
 struct RelocatorBuildTarget {
     terrain_sha: String,
     npz_path: PathBuf,
+    map_ids: BTreeSet<i32>,
 }
 
 type CropBatchSlot = Mutex<Option<Result<HashMap<DecodedFrameKey, FrameBuf>, String>>>;
@@ -2194,54 +2207,93 @@ fn build_single_relocator(
         let _ = std::fs::create_dir_all(&cache_dir);
         verify_and_prune_relocator_cache_dir(&cache_dir);
 
-        if idx_path.is_file() {
-            let fast = TeyvatGlobalRelocator::new_with_fallback(
-                None,
+        let mut built_any = false;
+        let reloc = if idx_path.is_file() {
+            let fast = TeyvatGlobalRelocator::from_terrain_data_with_npz(
+                &BTreeMap::new(),
+                Some(target.npz_path.clone()),
                 Some(idx_path.clone()),
                 false,
                 false,
             );
             if fast.is_ready() {
-                if !fast.loaded_from_cache()
-                    || !cache_dir.join(RELOCATOR_CHECKSUMS_FILENAME).is_file()
-                {
-                    record_relocator_cache_checksums(&cache_dir);
+                built_any |= !fast.loaded_from_cache();
+                fast
+            } else {
+                let Some(raster) = load_map2_raster_from_npz(&target.npz_path) else {
+                    return (
+                        Err(format!(
+                            "failed to load map_2_gray/map_2_meta from {}",
+                            target.npz_path.display()
+                        )),
+                        false,
+                    );
+                };
+                let mut m2 = BTreeMap::new();
+                m2.insert(2, raster);
+                let built = TeyvatGlobalRelocator::from_terrain_data_with_npz(
+                    &m2,
+                    Some(target.npz_path.clone()),
+                    Some(idx_path),
+                    false,
+                    false,
+                );
+                if !built.is_ready() {
+                    return (
+                        Err(format!(
+                            "failed to build global relocator index from {}",
+                            target.npz_path.display()
+                        )),
+                        false,
+                    );
                 }
-                let hit = fast.loaded_from_cache();
-                return (Ok(Arc::new(fast)), hit);
+                built_any |= !built.loaded_from_cache();
+                built
+            }
+        } else {
+            let Some(raster) = load_map2_raster_from_npz(&target.npz_path) else {
+                return (
+                    Err(format!(
+                        "failed to load map_2_gray/map_2_meta from {}",
+                        target.npz_path.display()
+                    )),
+                    false,
+                );
+            };
+            let mut m2 = BTreeMap::new();
+            m2.insert(2, raster);
+            let built = TeyvatGlobalRelocator::from_terrain_data_with_npz(
+                &m2,
+                Some(target.npz_path.clone()),
+                Some(idx_path),
+                false,
+                false,
+            );
+            if !built.is_ready() {
+                return (
+                    Err(format!(
+                        "failed to build global relocator index from {}",
+                        target.npz_path.display()
+                    )),
+                    false,
+                );
+            }
+            built_any |= !built.loaded_from_cache();
+            built
+        };
+
+        for &mid in &target.map_ids {
+            if mid != 2 {
+                let existed = reloc.submap_cache_path(mid).is_file();
+                if reloc.ensure_ready_for_map(mid) && !existed {
+                    built_any = true;
+                }
             }
         }
-
-        let Some(raster) = load_map2_raster_from_npz(&target.npz_path) else {
-            return (
-                Err(format!(
-                    "failed to load map_2_gray/map_2_meta from {}",
-                    target.npz_path.display()
-                )),
-                false,
-            );
-        };
-        let reloc = TeyvatGlobalRelocator::new_with_fallback(
-            Some(raster),
-            Some(idx_path),
-            false,
-            false,
-        );
-        if !reloc.is_ready() {
-            return (
-                Err(format!(
-                    "failed to build global relocator index from {}",
-                    target.npz_path.display()
-                )),
-                false,
-            );
-        }
-        if !reloc.loaded_from_cache()
-            || !cache_dir.join(RELOCATOR_CHECKSUMS_FILENAME).is_file()
-        {
+        if built_any || !cache_dir.join(RELOCATOR_CHECKSUMS_FILENAME).is_file() {
             record_relocator_cache_checksums(&cache_dir);
         }
-        let hit = reloc.loaded_from_cache();
+        let hit = !built_any;
         (Ok(Arc::new(reloc)), hit)
     } else {
         let Some(raster) = load_map2_raster_from_npz(&target.npz_path) else {
@@ -2255,8 +2307,11 @@ fn build_single_relocator(
         };
         let sb = sandbox_dir.expect("no_cache relocator sandbox must exist");
         let idx_path = sb.join(format!("idx_{idx}_{GLOBAL_INDEX_FILENAME}"));
-        let reloc = TeyvatGlobalRelocator::new_with_fallback(
-            Some(raster),
+        let mut m2 = BTreeMap::new();
+        m2.insert(2, raster);
+        let reloc = TeyvatGlobalRelocator::from_terrain_data_with_npz(
+            &m2,
+            Some(target.npz_path.clone()),
             Some(idx_path),
             false,
             false,
@@ -2269,6 +2324,11 @@ fn build_single_relocator(
                 )),
                 false,
             );
+        }
+        for &mid in &target.map_ids {
+            if mid != 2 {
+                let _ = reloc.ensure_ready_for_map(mid);
+            }
         }
         let hit = reloc.loaded_from_cache();
         (Ok(Arc::new(reloc)), hit)
@@ -2641,14 +2701,24 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
             .clone();
         match sha_res {
             Ok(terrain_sha) => {
+                let want_map_id = fixture
+                    .global_relocate
+                    .as_ref()
+                    .map_or(2, |g| g.map_id);
                 let target_idx = match target_idx_by_sha.get(&terrain_sha) {
-                    Some(&existing) => existing,
+                    Some(&existing) => {
+                        reloc_targets[existing].map_ids.insert(want_map_id);
+                        existing
+                    }
                     None => {
                         let new_idx = reloc_targets.len();
                         target_idx_by_sha.insert(terrain_sha.clone(), new_idx);
+                        let mut map_ids = BTreeSet::new();
+                        map_ids.insert(want_map_id);
                         reloc_targets.push(RelocatorBuildTarget {
                             terrain_sha,
                             npz_path,
+                            map_ids,
                         });
                         new_idx
                     }
@@ -3522,6 +3592,7 @@ mod tests {
             expect_circle_in_crop: true,
             mmap_locate: None,
             global_relocate: Some(GlobalRelocateExpectation {
+                map_id: 2,
                 expected_world_x: None,
                 expected_world_y: None,
                 pos_tolerance_w: None,
@@ -3614,6 +3685,7 @@ mod tests {
         assert!(reloc.is_ready());
 
         let exp_match = GlobalRelocateExpectation {
+            map_id: 2,
             expected_world_x: Some(5426.0),
             expected_world_y: Some(4402.0),
             pos_tolerance_w: Some(240.0),
@@ -3627,6 +3699,7 @@ mod tests {
 
         let flat = FrameBuf::new_zeroed(90, 90, PixelFormat::Bgr8);
         let exp_neg = GlobalRelocateExpectation {
+            map_id: 2,
             expected_world_x: None,
             expected_world_y: None,
             pos_tolerance_w: None,
@@ -3969,6 +4042,7 @@ mod tests {
             expect_circle_in_crop: true,
             mmap_locate: None,
             global_relocate: Some(GlobalRelocateExpectation {
+                map_id: 2,
                 expected_world_x: Some(5426.0),
                 expected_world_y: Some(4402.0),
                 pos_tolerance_w: Some(240.0),

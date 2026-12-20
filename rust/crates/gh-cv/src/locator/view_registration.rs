@@ -412,59 +412,55 @@ impl MapLocator {
             }
         }
 
-        // Case C: isolated sub-maps without a region hint.
-        if best.is_none()
-            && candidates.len() >= 2
-            && target_map_id.is_none()
-            && target_area_id.is_none()
-        {
+        // Case C: isolated sub-maps without a region hint, plus head-to-head challenge when
+        // Case B (Map 2) returns a weak match (<= 4 inliers) whose terrain disagrees.
+        if candidates.len() >= 2 && target_map_id.is_none() && target_area_id.is_none() {
             let probe_screen = (w as f64 * 0.5, h as f64 * 0.5);
-            let mut best_c_score = f64::NEG_INFINITY;
-            for &mid in &self.shared.map_order {
-                if mid == 2 {
-                    continue;
-                }
-                if is_ug_hint && ug_floors >= 2 && self.groups_for_map(mid).is_empty() {
-                    continue;
-                }
-                let Some(mdata) = self.db.map(mid) else {
-                    continue;
-                };
-                let strict_sub = ZoomSliderDetector::get_map_scale_for_dims(slider_res, mid, w, h);
-                let base_s = strict_sub.unwrap_or_else(|| map_base_scale_cfg(mid));
-                let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
-                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
+            if best.is_none() {
+                if let Some((mdata, inl, sc, t_vec, rmse, _)) = self.find_best_unhinted_submap(
                     candidates,
-                    mid,
-                    &mdata.waypoints,
-                    &all_idx,
-                    10,
+                    slider_res,
                     w,
                     h,
-                    base_s,
-                    None,
-                    None,
-                    false,
-                    strict_sub,
-                    Some(frame_gray),
-                    is_ug_hint,
-                    ug_floors,
-                ) && let Some(ts) = self.passes_unhinted_submap_guard(
                     frame_gray,
-                    mid,
-                    &inl,
-                    sc,
-                    t_vec,
                     probe_screen,
+                    None,
                     is_ug_hint,
                     ug_floors,
                 ) {
-                    let score = inl.len() as f64 * 150.0 + ts * 400.0 - (rmse * 5.0);
-                    if score > best_c_score {
-                        best_c_score = score;
-                        best = Some((mdata, inl, sc, t_vec, rmse));
-                    }
+                    best = Some((mdata, inl, sc, t_vec, rmse));
                 }
+            } else if !is_ug_hint
+                && self.has_terrain_for_map(2)
+                && let Some((mdata, ref inl, sc, t_vec, _)) = best
+                && mdata.id == 2
+                && inl.len() <= 4
+                && let Some(m2_ts) = self.score_terrain_alignment_checked(
+                    Some(frame_gray),
+                    2,
+                    sc,
+                    t_vec[0],
+                    t_vec[1],
+                    8,
+                )
+                && m2_ts < WEAK_MATCH_TERRAIN_REJECT_THRESH
+                && let Some((sub_meta, sub_inl, sub_sc, sub_t, sub_rmse, sub_ts)) = self
+                    .find_best_unhinted_submap(
+                        candidates,
+                        slider_res,
+                        w,
+                        h,
+                        frame_gray,
+                        probe_screen,
+                        None,
+                        is_ug_hint,
+                        ug_floors,
+                    )
+                && sub_inl.len() >= 3
+                && sub_ts >= SUBMAP_CHALLENGE_MIN_TERRAIN_SCORE
+                && sub_ts >= m2_ts + SUBMAP_CHALLENGE_MIN_TERRAIN_MARGIN
+            {
+                best = Some((sub_meta, sub_inl, sub_sc, sub_t, sub_rmse));
             }
         }
 
@@ -494,9 +490,12 @@ impl MapLocator {
             let t_sc = t_sc_opt.unwrap_or(0.0);
             let mut guard_overrode = false;
             if self.has_terrain_for_map(fb_mid)
-                && t_sc < WEAK_MATCH_TERRAIN_CHECK_THRESH
                 && let Some(fb_scale) =
                     ZoomSliderDetector::get_map_scale_for_dims(slider_res, fb_mid, w, h)
+                && (t_sc < WEAK_MATCH_TERRAIN_CHECK_THRESH
+                    || (inl_len == 2
+                        && ((sc - fb_scale).abs() / fb_scale.max(1e-6)) > 0.025
+                        && t_sc < 0.55))
                 && let Some(alt) =
                     self.match_zero_waypoint_terrain(frame_gray, fb_mid, fb_scale, target_area_id)
             {
@@ -547,7 +546,7 @@ impl MapLocator {
                 (w as f64 * 0.5, h as f64 * 0.5),
                 layer_info.total_floors,
                 target_area_id,
-                known_scale_m2,
+                ZoomSliderDetector::get_map_scale_for_dims(slider_res, mdata.id, w, h),
                 200.0,
                 350.0,
             )

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "map37_013324_surface_2p_guard",
+  "description": "Temple of Space (Map 37) surface M-Map where a fake cyan roof + WP 96368 produced a 2-point +4.76% scale warp (23.7w off) with t_sc=0.348 > 0.28.",
+  "notes": "Copied from local diagnostic report diag_20261220_013324/01_game.png (2560x1440, UID redacted). Ground truth fitted from map_37_gray Sobel alignment (score 0.8011, west/north islands both ~0.74).",
+  "image": "scratch/frame_fixtures/map37_013324_surface_2p_guard.png",
+  "width": 2560,
+  "height": 1440,
+  "is_gamepad": false,
+  "mmap_locate": {
+    "expected_map_id": 37,
+    "expected_world_x": -5.0,
+    "expected_world_y": 208.3,
+    "pos_tolerance_w": 15.0,
+    "perturb_seeds": [13324, 23324]
+  }
+}

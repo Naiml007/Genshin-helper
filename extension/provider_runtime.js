@@ -1281,9 +1281,23 @@
       try {
         const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
         const curMode = st.overlay && st.overlay.mode ? st.overlay.mode : 'none';
-        if (isUnderground && curMode === 'none') {
-          this.setFloor(ctx, { isSurface: false, providerPoint: opts && opts.providerPoint });
-        } else if (!isUnderground && curMode !== 'none') {
+        const curFloorId = st.overlay && st.overlay.floorId !== undefined && st.overlay.floorId !== null
+          ? Number(st.overlay.floorId) : 0;
+        const wantFloorId = opts && opts.floorId !== undefined && opts.floorId !== null
+          ? Number(opts.floorId) : 0;
+        if (isUnderground) {
+          const needsFloorChange = curMode === 'none' ||
+            (Number.isFinite(wantFloorId) && wantFloorId > 0 && curFloorId !== wantFloorId);
+          if (needsFloorChange) {
+            this.setFloor(ctx, {
+              isSurface: false,
+              floorId: opts && opts.floorId,
+              groupId: opts && opts.groupId,
+              floorName: opts && opts.floorName,
+              providerPoint: opts && opts.providerPoint
+            });
+          }
+        } else if (curMode !== 'none') {
           this.setFloor(ctx, { isSurface: true });
         }
       } catch (e) {}
@@ -1444,6 +1458,7 @@
   let lastCalibrationCheckMapId = null;
   let calibrationInFlight = false;
   let pendingVisiblePanLl = null;
+  let pendingVisibleMapSwitch = null;
   let lastHiddenHeadingState = null;
   let prevArrowAngle = null;
   let prevFovAngle = null;
@@ -5709,12 +5724,16 @@
       const now = Date.now();
       const canSwitch = !document.hidden && (isManualSync || isActiveOwnerTab) && (now - lastMapSwitchTs > 6000);
       if (canSwitch) {
+        pendingVisibleMapSwitch = null;
         lastMapSwitchTs = now;
         activeAdapter.switchMap(ctx, targetMapId);
         syncRouteOverlayForMapChange(ctx);
+      } else if (document.hidden && (isManualSync || isActiveOwnerTab)) {
+        pendingVisibleMapSwitch = { mapId: targetMapId, isManual: Boolean(isManualSync) };
       }
       return;
     }
+    pendingVisibleMapSwitch = null;
 
     ensureCalibrated(ctx);
     const tf = CT.getTransform(activeAdapter.id, targetMapId);
@@ -5728,7 +5747,10 @@
     if (typeof data.is_underground === 'boolean' && typeof activeAdapter.syncUnderground === 'function') {
       const fwdPt = CT.forward(tf, lng, lat);
       activeAdapter.syncUnderground(ctx, data.is_underground, {
-        providerPoint: fwdPt ? { x: fwdPt[0], y: fwdPt[1] } : null
+        providerPoint: fwdPt ? { x: fwdPt[0], y: fwdPt[1] } : null,
+        floorId: data.floor_id !== undefined ? data.floor_id : null,
+        groupId: data.group_id !== undefined ? data.group_id : null,
+        floorName: typeof data.floor_name === 'string' ? data.floor_name : ''
       });
     }
 
@@ -6317,6 +6339,24 @@
       return;
     }
     const ctx = getLiveContext();
+    if (ctx && pendingVisibleMapSwitch) {
+      const deferred = pendingVisibleMapSwitch;
+      pendingVisibleMapSwitch = null;
+      const now = Date.now();
+      if (
+        engineActive &&
+        (deferred.isManual || autoSyncEnabled) &&
+        !routeInspecting &&
+        (deferred.isManual || isActiveOwnerTab || focused) &&
+        activeAdapter.getCurrentMapId(ctx) !== deferred.mapId &&
+        (now - lastMapSwitchTs > 6000)
+      ) {
+        lastMapSwitchTs = now;
+        activeAdapter.switchMap(ctx, deferred.mapId);
+        syncRouteOverlayForMapChange(ctx);
+        return;
+      }
+    }
     if (pendingVisiblePanLl && autoPanPinned && !routeInspecting) {
       const llSnap = pendingVisiblePanLl;
       pendingVisiblePanLl = null;

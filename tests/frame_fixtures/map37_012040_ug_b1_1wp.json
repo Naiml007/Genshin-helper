@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "map37_012040_ug_b1_1wp",
+  "description": "Temple of Space (Map 37) B1 (Group 199 Floor 285) max zoom-in (t=1.0) fog-of-war underground M-Map with only 1 unlocked waypoint (WP 96380).",
+  "notes": "Copied from local diagnostic report diag_20261220_012040/01_game.png (2560x1440, UID redacted). Ground truth fitted from overlay 37_g199_f285 Sobel alignment (score 0.5763) and Common Chest 96569 (184.25, 399.82).",
+  "image": "scratch/frame_fixtures/map37_012040_ug_b1_1wp.png",
+  "width": 2560,
+  "height": 1440,
+  "is_gamepad": false,
+  "mmap_locate": {
+    "expected_map_id": 37,
+    "expected_world_x": 184.7,
+    "expected_world_y": 401.3,
+    "pos_tolerance_w": 25.0,
+    "perturb_seeds": [12040, 22040]
+  }
+}
