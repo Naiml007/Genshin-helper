@@ -1,6 +1,9 @@
-//! Process runtime helpers: single-instance lock (flock on a runtime-dir file) and env flags.
+//! Process runtime helpers: single-instance lock (flock on a per-user file) and env flags.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -48,14 +51,36 @@ impl HighResTimer {
     }
 }
 
-fn lock_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+/// `$XDG_RUNTIME_DIR` (per-user, 0700), else a private `genshin-helper` dir under
+/// `$XDG_DATA_HOME` (`~/.local/share`) — never the shared, world-writable `/tmp`.
+fn lock_dir() -> std::io::Result<PathBuf> {
+    let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = env_dir("XDG_RUNTIME_DIR") {
+        return Ok(dir);
+    }
+    let data = env_dir("XDG_DATA_HOME")
+        .or_else(|| env_dir("HOME").map(|h| h.join(".local/share")))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no XDG_RUNTIME_DIR or HOME"))?;
+    let dir = data.join("genshin-helper");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    Ok(dir)
 }
 
-/// Single-instance guard: an exclusive `flock` on `$XDG_RUNTIME_DIR/<name>.lock`, released by the
+/// The lock name, honoring `GH_SINGLE_INSTANCE_MUTEX` for sandboxed black-box tests
+/// (`tests/blackbox_contracts/sandbox.py`), like `gh-win32::runtime`.
+pub fn resolve_mutex_name_from(env_override: Option<&str>) -> String {
+    env_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(gh_core::SINGLE_INSTANCE_MUTEX)
+        .to_owned()
+}
+
+pub fn resolve_mutex_name() -> String {
+    resolve_mutex_name_from(std::env::var("GH_SINGLE_INSTANCE_MUTEX").ok().as_deref())
+}
+
+/// Single-instance guard: an exclusive `flock` on `<lock_dir>/<name>.lock`, released by the
 /// kernel when the process exits, so a crash never leaves a stale lock.
 #[derive(Debug)]
 pub struct SingleInstanceMutex {
@@ -69,7 +94,14 @@ impl SingleInstanceMutex {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
-        let file = File::create(lock_dir().join(format!("{safe}.lock")))?;
+        // No truncate (another instance holds it open) and no following a planted symlink.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(lock_dir()?.join(format!("{safe}.lock")))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file, name: name.to_owned() })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -77,6 +109,8 @@ impl SingleInstanceMutex {
         }
     }
 
+    /// Up to 4 tries `retry_delay` apart plus a final one, calling `on_contended_first` once on
+    /// the first contention (same schedule as `gh-win32::runtime`).
     pub fn acquire_with_takeover<F>(
         name: &str,
         retry_delay: Duration,
@@ -85,16 +119,25 @@ impl SingleInstanceMutex {
     where
         F: FnMut(),
     {
-        if let Some(m) = Self::try_acquire(name)? {
-            return Ok(Some(m));
+        for attempt in 0..4 {
+            if let Some(guard) = Self::try_acquire(name)? {
+                return Ok(Some(guard));
+            }
+            if attempt == 0 {
+                on_contended_first();
+            }
+            if !retry_delay.is_zero() {
+                std::thread::sleep(retry_delay);
+            }
         }
-        on_contended_first();
-        std::thread::sleep(retry_delay);
         Self::try_acquire(name)
     }
 
+    /// Asks a running instance to quit (`POST /shutdown` on `127.0.0.1:{port}`), then retries.
     pub fn acquire_for_port(port: u16) -> std::io::Result<Option<Self>> {
-        Self::try_acquire(&format!("genshin-helper-{port}"))
+        Self::acquire_with_takeover(&resolve_mutex_name(), Duration::from_millis(450), || {
+            send_shutdown_post(port);
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -103,6 +146,21 @@ impl SingleInstanceMutex {
 
     pub const fn is_primary(&self) -> bool {
         true
+    }
+}
+
+fn send_shutdown_post(port: u16) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_millis(1500);
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let req = format!(
+            "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let _ = stream.write_all(req.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.read(&mut [0u8; 256]);
     }
 }
 
@@ -162,5 +220,41 @@ mod tests {
         assert!(SingleInstanceMutex::try_acquire(&name).unwrap().is_none());
         drop(first);
         assert!(SingleInstanceMutex::try_acquire(&name).unwrap().is_some());
+    }
+
+    #[test]
+    fn mutex_name_env_override() {
+        assert_eq!(resolve_mutex_name_from(Some("  sandbox_1 ")), "sandbox_1");
+        assert_eq!(resolve_mutex_name_from(Some(" ")), gh_core::SINGLE_INSTANCE_MUTEX);
+        assert_eq!(resolve_mutex_name_from(None), gh_core::SINGLE_INSTANCE_MUTEX);
+    }
+
+    #[test]
+    fn takeover_asks_once_then_wins_when_holder_quits() {
+        let name = format!("gh-linux-takeover-{}", std::process::id());
+        let mut holder = Some(SingleInstanceMutex::try_acquire(&name).unwrap().expect("holder"));
+        let mut asks = 0;
+        let got = SingleInstanceMutex::acquire_with_takeover(&name, Duration::ZERO, || {
+            asks += 1;
+            holder.take(); // the running instance exits on /shutdown
+        })
+        .unwrap();
+        assert!(got.is_some());
+        assert_eq!(asks, 1);
+    }
+
+    #[test]
+    fn shutdown_post_is_a_valid_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 512];
+            let n = s.read(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        send_shutdown_post(port);
+        let req = server.join().unwrap();
+        assert!(req.starts_with("POST /shutdown HTTP/1.1\r\n") && req.ends_with("\r\n\r\n{}"));
     }
 }
