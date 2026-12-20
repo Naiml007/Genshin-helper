@@ -141,6 +141,8 @@ Launch `GenshinHelper.exe` directly (auto-prompts UAC; pass `--no-elevate` or `G
 
 </details>
 
+> 🐧 **Linux (experimental, community-maintained, best effort; the maintainer tests on Windows only):** The desktop app also runs on Linux with the game under Proton/Wine (XWayland) and a Wayland compositor with layer-shell (tested on Hyprland, with Firefox). Build and install with `scripts/install_linux.sh`; see [**docs/linux.md**](docs/linux.md) for setup and current limits.
+
 ---
 
 <a id="hotkeys"></a>
@@ -216,7 +218,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 | **Aspect Ratios / DPI / Input / Rotation** | Full support | Supports `16:9`, `16:10`, `21:9`, `4:3`, `100%–200%` DPI, KB+M & Gamepad (XInput + HID), Lock & Follow-View minimap. |
 
 - **NVIDIA Overlay Remap:** Opt-in only after explicit confirmation in Popup, with automatic backup and 1-click restore.
-- **Scope & License:** Windows 10/11 64-bit PC client only; released under the [MIT License](LICENSE) **AS IS**.
+- **Scope & License:** Windows 10/11 64-bit PC client (Linux: experimental, see [docs/linux.md](docs/linux.md)); released under the [MIT License](LICENSE) **AS IS**.
 
 ```text
 +----------------------------------+          localhost:8765 (HTTP)         +-----------------------------------------+

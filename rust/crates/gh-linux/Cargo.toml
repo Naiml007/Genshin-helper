@@ -1,0 +1,19 @@
+[package]
+name = "gh-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Linux platform integration (same module paths as gh-win32)."
+
+# Empty crate off Linux (see lib.rs), so every dependency is Linux-only.
+[target.'cfg(target_os = "linux")'.dependencies]
+gh-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+tokio.workspace = true
+image = { workspace = true, features = ["ico"] }
+x11rb = { version = "0.14", features = ["randr"] }
+tracing.workspace = true
+ksni = { version = "0.3.9", default-features = false, features = ["tokio"] }

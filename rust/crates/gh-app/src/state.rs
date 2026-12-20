@@ -8710,6 +8710,8 @@ mod tests {
         assert!(status_hy["next_section_start"].is_null());
     }
 
+    // controller input is Windows-only for now.
+    #[cfg(windows)]
     #[test]
     fn set_gamepad_record_and_conflicts_roundtrip() {
         static GP_SEQ: std::sync::atomic::AtomicUsize =

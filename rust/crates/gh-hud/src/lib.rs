@@ -3,9 +3,16 @@
 //!
 //! Acyclic dependency: depends ONLY on `gh-core` + `gh-win32`.
 
+// Linux provides the gh-win32 module paths from gh-linux, so `gh_win32::...` resolves on both.
+#[cfg(target_os = "linux")]
+extern crate gh_linux as gh_win32;
+
 pub mod diag_annotate;
 pub mod fonts;
+#[cfg_attr(not(windows), path = "layered_linux.rs")]
 pub mod layered;
+#[cfg(target_os = "linux")]
+mod wayland_presenter;
 pub mod mmap_overlay;
 pub mod nav_hud;
 pub mod radar_map;
