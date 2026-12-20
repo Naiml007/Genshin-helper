@@ -1,5 +1,9 @@
 # Running Genshin Helper on Linux
 
+> **Experimental, community-maintained (best effort).** The primary maintainer develops and tests
+> on Windows only. New Windows features may first arrive on Linux as stubs, until a community
+> pull request ports them.
+
 Linux support is a port of the Windows app: same tracking, HUD, web-map sync and hotkeys.
 Linux code lives in the `gh-linux` crate and Windows behaviour is unchanged. So far it has been
 tested on Hyprland, with the game running through Proton or Wine under XWayland and Firefox
@@ -23,8 +27,9 @@ scripts/install_linux.sh
 
 The script builds release binaries and installs them to `~/.local/lib/genshin-helper/`.
 Set `GH_INSTALL_DIR` to install somewhere else. It also writes the Firefox native-messaging
-manifest to `~/.mozilla/native-messaging-hosts/com.genshinhelper.host.json`. It is safe to run
-while the app is running: the new binaries take effect at the next start.
+manifest to `~/.mozilla/native-messaging-hosts/com.genshinhelper.host.json`. When upgrading,
+quit Genshin Helper first or restart it afterwards: until it restarts, the browser bridge refuses
+the running instance, because its binary file has been replaced.
 
 Start the app with:
 

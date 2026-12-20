@@ -36,3 +36,7 @@ EOF
 echo "Installed to $lib_dir"
 echo "Firefox native host: $nm_dir/$host_name.json"
 echo "Start the app with: $lib_dir/GenshinHelper"
+if pgrep -x GenshinHelper >/dev/null 2>&1; then
+    # The host checks /proc/<pid>/exe, which now reads "(deleted)" for the old instance.
+    echo "GenshinHelper is running: restart it so the browser bridge accepts the new build."
+fi
