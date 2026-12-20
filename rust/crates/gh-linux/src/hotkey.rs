@@ -444,13 +444,30 @@ fn fire(inner: &Mutex<Inner>, stats: &Stats, grabs: &[Grab], key: Grabbed, mods:
 
 fn wanted_grabs(inner: &Mutex<Inner>, keymap: &Keymap) -> Vec<Grab> {
     let g = inner.lock().unwrap_or_else(|e| e.into_inner());
-    g.order
+    let grabs = g
+        .order
         .iter()
         .filter_map(|name| {
             let b = g.bindings.get(name).filter(|b| b.enabled)?;
             keymap.grab_for(name, parse_trigger(&b.hotkey_str)?)
         })
-        .collect()
+        .collect();
+    with_sprint_fallbacks(grabs, keymap.alt_mask)
+}
+
+/// Holding Shift to sprint must not let an Alt hotkey's key reach the game (Alt+Shift+E would
+/// cast the Elemental Skill): like `gh-win32::hotkey`, an Alt-only binding also takes
+/// Alt+Shift+<key> unless another binding owns that combination.
+fn with_sprint_fallbacks(mut grabs: Vec<Grab>, alt_mask: u16) -> Vec<Grab> {
+    let shift = u16::from(ModMask::SHIFT);
+    let extra: Vec<Grab> = grabs
+        .iter()
+        .filter(|g| g.mods == alt_mask)
+        .filter(|g| !grabs.iter().any(|o| o.key == g.key && o.mods == alt_mask | shift))
+        .map(|g| Grab { mods: alt_mask | shift, ..g.clone() })
+        .collect();
+    grabs.extend(extra);
+    grabs
 }
 
 fn set_grabs(conn: &RustConnection, root: Window, keymap: &Keymap, old: &[Grab], new: &[Grab], stats: &Stats) {
@@ -519,6 +536,29 @@ fn wait_readable(conn: &RustConnection, timeout_ms: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_bindings_also_take_alt_shift_unless_owned() {
+        const ALT: u16 = 0x8;
+        let shift = u16::from(ModMask::SHIFT);
+        let g = |name: &str, code, mods| Grab { name: name.to_owned(), key: Grabbed::Key(code), mods };
+        let out = with_sprint_fallbacks(
+            vec![
+                g("mark", 41, ALT),                // Alt+F: gains Alt+Shift+F
+                g("nav", 45, ALT),                 // Alt+K: Alt+Shift+K belongs to "undo"
+                g("undo", 45, ALT | shift),
+                g("f9", 75, 0),                    // no Alt: unchanged
+                g("ctrl", 28, ALT | u16::from(ModMask::CONTROL)), // Alt+Ctrl: unchanged
+            ],
+            ALT,
+        );
+        let owners = |code, mods| -> Vec<String> {
+            out.iter().filter(|x| x.key == Grabbed::Key(code) && x.mods == mods).map(|x| x.name.clone()).collect()
+        };
+        assert_eq!(owners(41, ALT | shift), ["mark"]);
+        assert_eq!(owners(45, ALT | shift), ["undo"]);
+        assert_eq!(out.len(), 6);
+    }
 
     /// Needs an X display: `cargo test -p gh-linux live_keymap -- --ignored --nocapture`.
     #[test]
