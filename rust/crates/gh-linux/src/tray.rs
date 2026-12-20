@@ -334,8 +334,23 @@ impl SystemTrayApp {
             let _ = tx.send(Msg::Close);
         }
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+            // A stalled D-Bus must not hang shutdown: wait at most 1.5 s, then leave the thread.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                tracing::warn!("[Tray] tray thread did not stop within 1.5 s; detaching it");
+            }
         }
+    }
+}
+
+impl Drop for SystemTrayApp {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
