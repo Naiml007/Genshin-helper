@@ -3,7 +3,7 @@
 //! shortcut: no controller backend on Linux yet (evdev/SDL later); the manager accepts config
 //! and reports no connected controllers.
 
-use gh_core::gamepad::GamepadConfig;
+use gh_core::gamepad::{GamepadConfig, GamepadGlyphStyle};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -77,11 +77,16 @@ impl GamepadManager {
     }
     pub fn telemetry_snapshot(&self) -> GamepadTelemetrySnapshot {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        // Same rule as Windows: the chosen button names win, `auto` without a controller is Xbox.
+        let style = match GamepadGlyphStyle::from_str_lossy(&cfg.glyph_style) {
+            GamepadGlyphStyle::Auto => GamepadGlyphStyle::Xbox,
+            chosen => chosen,
+        };
         GamepadTelemetrySnapshot {
             enabled: cfg.enabled,
             hud_safe_area: false,
-            glyph_style: String::new(),
-            detected_glyph_style: String::new(),
+            glyph_style: cfg.glyph_style.clone(),
+            detected_glyph_style: style.as_str().to_owned(),
             trigger_threshold: 0.0,
             stick_deadzone: 0.0,
             poll_hz: 0,
