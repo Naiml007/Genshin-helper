@@ -386,10 +386,40 @@ enum Cmd {
     },
 }
 
+/// Windows may put a hidden, windowless process on the efficiency cores, which made the same QA run
+/// take 100 s instead of 56 s. Priority is unaffected, so `check.ps1` still runs this at BelowNormal.
+#[cfg(windows)]
+fn opt_out_of_efficiency_mode() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: `state` is a valid, correctly sized struct for `ProcessPowerThrottling`.
+    let res = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            std::ptr::from_ref(&state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if let Err(e) = res {
+        tracing::warn!("could not opt out of Windows efficiency mode: {e}");
+    }
+}
+
 fn main() {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt().with_env_filter(env_filter).try_init();
+    #[cfg(windows)]
+    opt_out_of_efficiency_mode();
 
     let cli = Cli::parse();
     match cli.cmd {
