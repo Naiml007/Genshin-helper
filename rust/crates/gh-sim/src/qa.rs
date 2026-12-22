@@ -2945,6 +2945,7 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
             );
             let (codec, color_safe) = read_session_codec_info(sdir);
             let replay_opts = ReplayOptions {
+                heading_ticks: 0,
                 source_dir: sdir.clone(),
                 data_dir: opts.data_dir.clone(),
                 gt_file: opts.gt_file.clone(),
@@ -3408,6 +3409,7 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                                     ..
                                 } => {
                                     let replay_opts = ReplayOptions {
+                                        heading_ticks: 0,
                                         source_dir: sdir.clone(),
                                         data_dir: opts.data_dir.clone(),
                                         gt_file: opts.gt_file.clone(),

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 pub type GamepadActionCallback = Arc<dyn Fn(&str) + Send + Sync>;
-pub type GamepadControllerConnectedCallback = Arc<dyn Fn() + Send + Sync>;
+pub type GamepadControllersChangedCallback = Arc<dyn Fn() + Send + Sync>;
 pub type GamepadForegroundCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,7 +55,7 @@ impl GamepadManager {
     pub fn new(config: GamepadConfig, _on_action: GamepadActionCallback) -> Arc<Self> {
         Arc::new(Self { config: Mutex::new(config) })
     }
-    pub fn set_on_controller_connected(&self, _cb: GamepadControllerConnectedCallback) {}
+    pub fn set_on_controllers_changed(&self, _cb: GamepadControllersChangedCallback) {}
     pub fn set_foreground_check(&self, _check: GamepadForegroundCheck) {}
     pub fn update_config(&self, config: GamepadConfig) {
         *self.config.lock().unwrap_or_else(|e| e.into_inner()) = config;

@@ -138,6 +138,9 @@ pub struct ReplayOptions {
     pub video: Option<VideoRenderOptions>,
     /// Bypass reading/writing the `.ghfc` decoded-frame cache for this replay.
     pub no_frame_cache: bool,
+    /// Timing only: after each tracked minimap tick, also run this many 60 Hz heading ticks, as the
+    /// live loop does between full steps. Poses then differ from a normal replay.
+    pub heading_ticks: usize,
     /// Optional override for the `.ghfc` cache directory (defaults to [`crate::frame_cache::default_frame_cache_dir`]).
     pub frame_cache_dir: Option<PathBuf>,
 }
@@ -164,6 +167,48 @@ pub struct PerformanceReport {
     pub tick_ms_p50: f64,
     pub tick_ms_p90: f64,
     pub tick_ms_p99: f64,
+    /// Tick cost split by `match_method`, most expensive total first, so a slow tick class
+    /// (paused, lost, relocating) is visible instead of being hidden by the overall median.
+    #[serde(default)]
+    pub tick_ms_by_method: Vec<MethodTickCost>,
+    /// 60 Hz heading ticks run through `ReplayOptions::heading_ticks`.
+    #[serde(default)]
+    pub heading_ticks: usize,
+    #[serde(default)]
+    pub heading_ms_p50: f64,
+    #[serde(default)]
+    pub heading_ms_p90: f64,
+}
+
+/// CPU-side cost of one tick class (capture is replayed from memory, so no DWM wait is included).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MethodTickCost {
+    pub method: String,
+    pub ticks: usize,
+    pub total_ms: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub max_ms: f64,
+}
+
+fn summarize_tick_cost_by_method(observed: &[ObservedFrame], tick_ms: &[f64]) -> Vec<MethodTickCost> {
+    let mut by_method: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    for (obs, &ms) in observed.iter().zip(tick_ms) {
+        by_method.entry(obs.match_method.as_str()).or_default().push(ms);
+    }
+    let mut out: Vec<MethodTickCost> = by_method
+        .into_iter()
+        .map(|(method, ms)| MethodTickCost {
+            method: method.to_owned(),
+            ticks: ms.len(),
+            total_ms: round3(ms.iter().sum()),
+            p50_ms: round3(percentile(&ms, 0.50).unwrap_or(0.0)),
+            p90_ms: round3(percentile(&ms, 0.90).unwrap_or(0.0)),
+            max_ms: round3(ms.iter().copied().fold(0.0, f64::max)),
+        })
+        .collect();
+    out.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms));
+    out
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -888,6 +933,7 @@ fn build_offline_replay_state_with_ocr_cache(
             None
         },
         mmap_registrar: None,
+        teleport_intent: gh_app::teleport_intent::TeleportIntent::new_inline(),
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
@@ -1975,6 +2021,7 @@ fn run_replay_attempt(
     let mut match_methods: BTreeMap<String, usize> = BTreeMap::new();
     let mut post_tick = PostTickTelemetry::default();
     let mut tick_ms = Vec::with_capacity(records.len());
+    let mut heading_ms: Vec<f64> = Vec::new();
     let mut observed = Vec::with_capacity(records.len());
     let mut map_m_syncs: Vec<MapMSyncRecord> = Vec::new();
     let mut truth_meta = ReplayTruthMeta::default();
@@ -2111,7 +2158,7 @@ fn run_replay_attempt(
         };
 
         let t0 = Instant::now();
-        let out = run_tick_worker(&state, params);
+        let out = run_tick_worker(&state, params.clone());
         if let Some(ref vf) = out.view {
             post_tick.mmap_view_frames += 1;
             if vf.transform.is_some() {
@@ -2343,6 +2390,22 @@ fn run_replay_attempt(
 
         tick_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         observed.push(obs);
+        if rt.last_pose_tracking() {
+            for i in 1..=opts.heading_ticks {
+                let t_fast = Instant::now();
+                let fast = run_tick_worker(
+                    &state,
+                    TickParams {
+                        fast_ok: true,
+                        now_s: Some(now_s + i as f64 / 60.0),
+                        ..params.clone()
+                    },
+                );
+                if fast.mode == TickMode::MinimapFast {
+                    heading_ms.push(t_fast.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
         if let Some(used) = capturer.take_frame() {
             if let Some(ref writer) = frame_cache_writer {
                 let (needed_full, used_roi_mask) = capturer.take_tick_roi_usage();
@@ -2430,6 +2493,10 @@ fn run_replay_attempt(
             tick_ms_p50: round3(percentile(&tick_ms, 0.50).unwrap_or(0.0)),
             tick_ms_p90: round3(percentile(&tick_ms, 0.90).unwrap_or(0.0)),
             tick_ms_p99: round3(percentile(&tick_ms, 0.99).unwrap_or(0.0)),
+            tick_ms_by_method: summarize_tick_cost_by_method(&observed, &tick_ms),
+            heading_ticks: heading_ms.len(),
+            heading_ms_p50: round3(percentile(&heading_ms, 0.50).unwrap_or(0.0)),
+            heading_ms_p90: round3(percentile(&heading_ms, 0.90).unwrap_or(0.0)),
         },
         modes,
         match_methods,
@@ -2513,6 +2580,7 @@ mod tests {
         let out_report = sandbox.0.join("report.json");
 
         let report = run_replay(&ReplayOptions {
+            heading_ticks: 0,
             source_dir: session_dir,
             data_dir,
             gt_file,
@@ -2607,6 +2675,7 @@ mod tests {
         .unwrap();
 
         let rep_hermetic = run_replay(&ReplayOptions {
+            heading_ticks: 0,
             source_dir: s_hermetic,
             data_dir: fallback_data_dir.clone(),
             gt_file: sandbox.0.join("verified_gt.json"),
@@ -2650,6 +2719,7 @@ mod tests {
         .unwrap();
 
         let rep_mismatch = run_replay(&ReplayOptions {
+            heading_ticks: 0,
             source_dir: s_mismatch,
             data_dir: fallback_data_dir,
             gt_file: sandbox.0.join("verified_gt.json"),
@@ -2847,6 +2917,7 @@ mod tests {
 
         // Replay full-frame lossless video through production run_tick_worker + apply_tick_output
         let rep = run_replay(&ReplayOptions {
+            heading_ticks: 0,
             source_dir: sess_dir,
             data_dir,
             gt_file: sandbox.0.join("verified_gt.json"),
@@ -3168,6 +3239,7 @@ mod tests {
 
         let run_case = || {
             run_replay(&ReplayOptions {
+                heading_ticks: 0,
                 source_dir: session_dir.clone(),
                 data_dir: data_dir.clone(),
                 gt_file: sandbox.0.join("verified_gt.json"),
@@ -3516,6 +3588,7 @@ mod tests {
         .unwrap();
 
         let rep_init = run_replay(&ReplayOptions {
+            heading_ticks: 0,
             source_dir: sess_with_init,
             data_dir: data_dir.clone(),
             gt_file: gt_path.clone(),
@@ -3570,6 +3643,7 @@ mod tests {
         .unwrap();
 
         let rep_legacy = run_replay(&ReplayOptions {
+            heading_ticks: 0,
             source_dir: sess_legacy,
             data_dir,
             gt_file: gt_path,
@@ -3776,6 +3850,7 @@ mod tests {
         crate::video::VideoLayout {
             nav_hud_position: "custom".to_owned(),
             nav_hud_custom_pos: Some([0.4195, 0.0208]),
+            nav_hud_scale: 1.0,
             radar: Some(crate::video::RadarLayout {
                 rect: Some([0.0059, 0.5556, 0.216, 0.3861]),
                 zoom: 0.24,
@@ -3810,6 +3885,7 @@ mod tests {
         };
         let replay = |video: Option<VideoRenderOptions>| {
             run_replay(&ReplayOptions {
+                heading_ticks: 0,
                 source_dir: session_dir.clone(),
                 data_dir: data_dir.clone(),
                 gt_file: sandbox.0.join("verified_gt.json"),

@@ -489,11 +489,13 @@ async fn async_main() {
     ));
 
     let state_slot_pos = Arc::clone(&state_slot);
+    let state_slot_scale = Arc::clone(&state_slot);
     let catalog_for_hud = label_catalog.clone();
     let nav_hud = Arc::new(
         NavMiniHud::new(NavHudConfig {
             position_mode: PositionMode::from_str_lossy(&cfg.nav_hud_position),
             custom_pos: cfg.nav_hud_custom_pos,
+            user_scale: cfg.nav_hud_scale,
             gamepad_mode: cfg.gamepad.hud_safe_area,
             lang: Some(get_language()),
             hotkey_label: hotkey_mgr.get_display_name("nav_mark"),
@@ -510,6 +512,15 @@ async fn async_main() {
                 .clone()
             {
                 st.on_hud_position_changed(mode, pos);
+            }
+        }))
+        .with_scale_callback(Arc::new(move |scale| {
+            if let Some(st) = state_slot_scale
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                st.on_hud_scale_changed(scale);
             }
         }))
         .with_label_resolver(Arc::new(move |mid, lid, lang| {
@@ -634,6 +645,7 @@ async fn async_main() {
         mmap_overlay: Arc::new(MMapOverlayController::new()),
         mmap_view: Some(mmap_view),
         mmap_registrar: Some(mmap_registrar),
+        teleport_intent: gh_app::teleport_intent::TeleportIntent::new(),
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
@@ -732,8 +744,8 @@ async fn async_main() {
     let st_gp_fg = Arc::clone(&state);
     gamepad_mgr.set_foreground_check(Arc::new(move || st_gp_fg.is_foreground_for_gamepad()));
     let st_gp_conn = Arc::clone(&state);
-    gamepad_mgr.set_on_controller_connected(Arc::new(move || {
-        let _ = st_gp_conn.maybe_auto_enable_gamepad_on_controller_connect();
+    gamepad_mgr.set_on_controllers_changed(Arc::new(move || {
+        st_gp_conn.handle_controllers_changed();
     }));
     gamepad_mgr.start();
     state.refresh_nav_hud_labels();

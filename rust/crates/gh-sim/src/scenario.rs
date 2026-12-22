@@ -934,6 +934,7 @@ pub(crate) fn run_scenario_with_context_and_meta(
         capture_ui_snapshots: true,
     };
     let opts = ReplayOptions {
+        heading_ticks: 0,
         source_dir: session_dir.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
         gt_file: gt_file.to_path_buf(),

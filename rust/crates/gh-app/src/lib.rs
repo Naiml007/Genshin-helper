@@ -20,6 +20,7 @@ pub mod mmap_guide;
 pub mod mmap_view;
 pub mod session_recorder;
 pub mod state;
+pub mod teleport_intent;
 pub mod tracking_loop;
 pub mod tracking_stack;
 pub mod updater;

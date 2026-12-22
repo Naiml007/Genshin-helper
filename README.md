@@ -159,7 +159,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 | **Prev / Next Route Section** | `Alt + F5` / `Alt + F6` | Switches to the previous or next section in the active farming route (wraps around). |
 | **Detour Nearby Pin / Stop Route** | `Alt + V` / `Alt + F7` | Temporarily locks/cycles nearby off-route chests or oculi without losing route progress / clears active route immediately. |
 | **Live Radar / Mini-HUD** | ``Alt + ` `` / `Alt + X` | Toggles 60 fps Floating Live Radar (default OFF) / shows or hides Mini-HUD. |
-| **Edit Layout / Switch Window** | `Alt + F3` / `Alt + Q` | Drag/resize Mini-HUD & Radar layout (works even before first sync) / switches focus Game ↔ Map tab. |
+| **Edit Layout / Switch Window** | `Alt + F3` / `Alt + Q` | Drag Mini-HUD & Radar; scroll over the Mini-HUD to resize it (80–200%), drag Radar edges to resize it (works even before first sync) / switches focus Game ↔ Map tab. |
 | **Cycle Cave Floor / Bug Report (`.zip`)** | `Alt + B` / `Alt + F12` | Cycles overlapping cave floors → Surface (`G`) → Auto unlock without Alt-Tab / creates a UID-blurred diagnostic `.zip` bundle for Discord `#report-a-bug`. (Map `M` auto-syncs position & cave floor.) |
 
 - **All 16 hotkeys + Gamepad safe presets & live conflict advisor:** see **[Encyclopedia §9](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hotkeys)** (`M` syncs position only — `Alt + F` marks collectible pins).

@@ -8,6 +8,8 @@ use crate::ops::{CvError, CvResult, FeatureMatcher, Interpolation, KeyPoint};
 use gh_core::frame::FrameView;
 use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SiftParams {
@@ -135,21 +137,20 @@ impl SiftExtractor {
         }
 
         // Build DoG pyramid
-        let mut dog_pyr: Vec<Vec<Array2<f32>>> = Vec::with_capacity(gauss_pyr.len());
-        for oct in &gauss_pyr {
-            let mut dogs = Vec::with_capacity(oct.len() - 1);
-            for i in 0..(oct.len() - 1) {
-                let a = oct[i + 1].as_slice().expect("contiguous a");
-                let b = oct[i].as_slice().expect("contiguous b");
-                let mut d = Array2::<f32>::zeros(oct[i].dim());
-                let ds = d.as_slice_mut().expect("contiguous d");
-                for ((dst, &va), &vb) in ds.iter_mut().zip(a.iter()).zip(b.iter()) {
-                    *dst = va - vb;
-                }
-                dogs.push(d);
-            }
-            dog_pyr.push(dogs);
-        }
+        let diff = |a: &Array2<f32>, b: &Array2<f32>| -> Array2<f32> {
+            let v: Vec<f32> = a
+                .as_slice()
+                .expect("contiguous a")
+                .iter()
+                .zip(b.as_slice().expect("contiguous b"))
+                .map(|(&va, &vb)| va - vb)
+                .collect();
+            Array2::from_shape_vec(a.dim(), v).expect("same length")
+        };
+        let dog_pyr: Vec<Vec<Array2<f32>>> = gauss_pyr
+            .iter()
+            .map(|oct| (0..oct.len() - 1).into_par_iter().map(|i| diff(&oct[i + 1], &oct[i])).collect())
+            .collect();
 
         let prelim_thresh = (0.5 * self.params.contrast_threshold / n_oct_layers as f64) as f32;
         let edge_r = self.params.edge_threshold;
@@ -172,6 +173,8 @@ impl SiftExtractor {
             response: f32,
         }
 
+        /// Rows searched per task.
+        const ROWS_PER_TASK: usize = 48;
         let mut candidates: Vec<RawCandidate> = Vec::new();
         for (o, dogs) in dog_pyr.iter().enumerate() {
             let oct_scale = 0.5f64 * (1usize << o) as f64;
@@ -188,7 +191,7 @@ impl SiftExtractor {
                 let prev = dog_slices[layer_init - 1];
                 let curr = dog_slices[layer_init];
                 let next = dog_slices[layer_init + 1];
-                for y_init in BORDER..(oh - BORDER) {
+                let search_row = |y_init: usize, candidates: &mut Vec<RawCandidate>| {
                     let row_off = y_init * ow;
                     for x_init in BORDER..(ow - BORDER) {
                         let val = curr[row_off + x_init];
@@ -350,6 +353,24 @@ impl SiftExtractor {
                             response: contr.abs() as f32,
                         });
                     }
+                };
+                let rows: Vec<usize> = (BORDER..(oh - BORDER)).collect();
+                if rows.len() <= ROWS_PER_TASK {
+                    for &y in &rows {
+                        search_row(y, &mut candidates);
+                    }
+                } else {
+                    let found: Vec<Vec<RawCandidate>> = rows
+                        .par_chunks(ROWS_PER_TASK)
+                        .map(|ys| {
+                            let mut out = Vec::new();
+                            for &y in ys {
+                                search_row(y, &mut out);
+                            }
+                            out
+                        })
+                        .collect();
+                    candidates.extend(found.into_iter().flatten());
                 }
             }
         }
@@ -365,15 +386,16 @@ impl SiftExtractor {
             candidates.truncate(self.params.nfeatures + 32);
         }
 
+        let grads: Vec<Vec<OnceLock<GradientMap<'_>>>> = gauss_pyr
+            .iter()
+            .map(|oct| oct.iter().map(|_| OnceLock::new()).collect())
+            .collect();
         let process_candidate = |cand: &RawCandidate| -> Vec<(KeyPoint, [f32; 128])> {
-            let gauss_img = &gauss_pyr[cand.o][cand.ul];
-            let (gh, gw) = gauss_img.dim();
-            let g_s = gauss_img.as_slice().expect("contiguous gauss_img");
+            let grad = grads[cand.o][cand.ul]
+                .get_or_init(|| GradientMap::new(&gauss_pyr[cand.o][cand.ul]));
 
             let hist = calc_orientation_hist(
-                g_s,
-                gh,
-                gw,
+                grad,
                 cand.x,
                 cand.y,
                 (3.0 * 1.5 * cand.scale_in_oct).round() as isize,
@@ -403,9 +425,7 @@ impl SiftExtractor {
                     }
                     let angle_deg = (360.0 - bin * 10.0) % 360.0;
                     let desc = calc_sift_descriptor(
-                        g_s,
-                        gh,
-                        gw,
+                        grad,
                         cand.x as f64 + cand.off_x,
                         cand.y as f64 + cand.off_y,
                         angle_deg,
@@ -535,15 +555,84 @@ fn solve_3x3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> Option<[f64; 3]> {
     Some([x0, x1, x2])
 }
 
-fn calc_orientation_hist(
-    img: &[f32],
+/// Image gradients of one Gaussian layer, computed on first use and shared by every keypoint whose
+/// window covers the pixel. Windows overlap heavily, so most `atan2` calls are repeats.
+struct GradientMap<'a> {
+    img: &'a [f32],
     h: usize,
     w: usize,
+    /// `magnitude bits << 32 | angle bits`; `0` = not computed yet (also the value of a flat pixel
+    /// with angle `+0`, which is then simply recomputed). Racing writers store the same value.
+    /// Empty for layers above [`GRADIENT_MAP_MAX_PX`], which are computed directly.
+    cells: Vec<AtomicU64>,
+}
+
+/// Largest layer that gets a cache (8 MiB); keeps whole-tile index builds from growing RAM.
+const GRADIENT_MAP_MAX_PX: usize = 1 << 20;
+
+impl<'a> GradientMap<'a> {
+    fn new(layer: &'a Array2<f32>) -> Self {
+        let (h, w) = layer.dim();
+        Self {
+            img: layer.as_slice().expect("contiguous gauss_img"),
+            h,
+            w,
+            cells: if h * w <= GRADIENT_MAP_MAX_PX {
+                std::iter::repeat_with(|| AtomicU64::new(0)).take(h * w).collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// `(magnitude, angle in degrees within [-180, 180])` at interior pixel `idx`.
+    #[inline]
+    fn at(&self, idx: usize) -> (f32, f32) {
+        let cell = self.cells.get(idx);
+        let packed = cell.map_or(0, |c| c.load(Ordering::Relaxed));
+        if packed != 0 {
+            return (f32::from_bits((packed >> 32) as u32), f32::from_bits(packed as u32));
+        }
+        let gx = self.img[idx + 1] - self.img[idx - 1];
+        let gy = self.img[idx - self.w] - self.img[idx + self.w];
+        let mag = (gx * gx + gy * gy).sqrt();
+        let deg = gy.atan2(gx).to_degrees();
+        if let Some(c) = cell {
+            c.store(
+                (u64::from(mag.to_bits()) << 32) | u64::from(deg.to_bits()),
+                Ordering::Relaxed,
+            );
+        }
+        (mag, deg)
+    }
+}
+
+/// `t.rem_euclid(8.0)` without the `fmod` call for the range descriptors use (`|t| < 8`).
+#[inline]
+fn wrap_ori_bin(t: f32) -> f32 {
+    if (0.0..8.0).contains(&t) {
+        t
+    } else if t > -8.0 && t < 0.0 {
+        t + 8.0
+    } else {
+        t.rem_euclid(8.0)
+    }
+}
+
+/// `v.floor()` for `v > -1`, without a libm call on baseline x86-64 (no SSE4.1 `roundsd`).
+#[inline]
+fn floor_above_minus_one(v: f64) -> isize {
+    if v < 0.0 { -1 } else { v as isize }
+}
+
+fn calc_orientation_hist(
+    grad: &GradientMap<'_>,
     cx: usize,
     cy: usize,
     radius: isize,
     sigma: f64,
 ) -> [f64; 36] {
+    let (h, w) = (grad.h, grad.w);
     let mut raw = [0.0f64; 36];
     let exp_scale = -1.0 / (2.0 * sigma * sigma);
     let r = radius.clamp(1, 48);
@@ -564,17 +653,12 @@ fn calc_orientation_hist(
     for py in y_min..=y_max {
         let dy_abs = (py - cy_i).unsigned_abs();
         let wy = exp_lut[dy_abs];
-        let uy = py as usize;
-        let row_m1 = &img[(uy - 1) * w..(uy - 1) * w + w];
-        let row_0 = &img[uy * w..uy * w + w];
-        let row_p1 = &img[(uy + 1) * w..(uy + 1) * w + w];
+        let row = py as usize * w;
         for px in x_min..=x_max {
-            let ux = px as usize;
-            let gx = row_0[ux + 1] - row_0[ux - 1];
-            let gy = row_m1[ux] - row_p1[ux];
-            let mag = (gx * gx + gy * gy).sqrt() as f64;
+            let (mag, deg) = grad.at(row + px as usize);
+            let mag = f64::from(mag);
             let wt = wy * exp_lut[(px - cx_i).unsigned_abs()];
-            let mut ori = gy.atan2(gx).to_degrees() as f64;
+            let mut ori = f64::from(deg);
             if ori < 0.0 {
                 ori += 360.0;
             }
@@ -594,10 +678,23 @@ fn calc_orientation_hist(
     smoothed
 }
 
+/// Narrows `[lo, hi]` to the offsets `j` where `|j * step + base| < limit` can hold, one pixel
+/// wider on each side so rounding never drops a sample; callers still test every pixel.
+#[inline]
+fn narrow_window(lo: isize, hi: isize, step: f32, base: f32, limit: f32) -> (isize, isize) {
+    if step.abs() < 1e-4 {
+        return (lo, hi);
+    }
+    let (a, b) = ((-limit - base) / step, (limit - base) / step);
+    // Float-to-int casts saturate, so far-away bounds are safe.
+    (
+        lo.max((a.min(b) as isize).saturating_sub(1)),
+        hi.min((a.max(b) as isize).saturating_add(1)),
+    )
+}
+
 fn calc_sift_descriptor(
-    img: &[f32],
-    h: usize,
-    w: usize,
+    grad: &GradientMap<'_>,
     ptx: f64,
     pty: f64,
     ori_deg: f64,
@@ -605,6 +702,7 @@ fn calc_sift_descriptor(
 ) -> [f32; 128] {
     const D: usize = 4;
     const N_ORI: usize = 8;
+    let (h, w) = (grad.h, grad.w);
     let angle_rad = (360.0 - ori_deg).to_radians();
     let cos_t = angle_rad.cos();
     let sin_t = angle_rad.sin();
@@ -630,13 +728,14 @@ fn calc_sift_descriptor(
 
     for py in y_min..=y_max {
         let i = (py - cy) as f32;
-        let uy = py as usize;
-        let row_m1 = &img[(uy - 1) * w..(uy - 1) * w + w];
-        let row_0 = &img[uy * w..uy * w + w];
-        let row_p1 = &img[(uy + 1) * w..(uy + 1) * w + w];
+        let row = py as usize * w;
         let c_base = -i * sin_rot;
         let r_base = i * cos_rot;
-        for px in x_min..=x_max {
+        // Both rotated coordinates must stay within 2.5 bins of the centre.
+        let half = d_limit - d_offset;
+        let (j0, j1) = narrow_window(x_min - cx, x_max - cx, cos_rot, c_base, half);
+        let (j0, j1) = narrow_window(j0, j1, sin_rot, r_base, half);
+        for px in cx + j0..=cx + j1 {
             let j = (px - cx) as f32;
             let c_rot = j * cos_rot + c_base;
             let r_rot = j * sin_rot + r_base;
@@ -645,21 +744,17 @@ fn calc_sift_descriptor(
             if rbin <= -1.0 || rbin >= d_limit || cbin <= -1.0 || cbin >= d_limit {
                 continue;
             }
-            let ux = px as usize;
-            let gx = row_0[ux + 1] - row_0[ux - 1];
-            let gy = row_m1[ux] - row_p1[ux];
-            let mag = (gx * gx + gy * gy).sqrt();
+            let (mag, mut ori) = grad.at(row + px as usize);
             let wt = (((c_rot * c_rot + r_rot * r_rot) * exp_scale).exp() * mag) as f64;
 
-            let mut ori = gy.atan2(gx).to_degrees();
             if ori < 0.0 {
                 ori += 360.0;
             }
-            let obin = ((ori - ori_base) * bins_per_deg).rem_euclid(N_ORI as f32) as f64;
+            let obin = f64::from(wrap_ori_bin((ori - ori_base) * bins_per_deg));
 
-            let r0 = (rbin as f64).floor() as isize;
-            let c0 = (cbin as f64).floor() as isize;
-            let o0 = obin.floor() as usize;
+            let r0 = floor_above_minus_one(f64::from(rbin));
+            let c0 = floor_above_minus_one(f64::from(cbin));
+            let o0 = obin as usize;
             let dr = rbin as f64 - r0 as f64;
             let dc = cbin as f64 - c0 as f64;
             let do_f = obin - o0 as f64;
@@ -750,5 +845,94 @@ mod tests {
         assert!((l2 - 1.0).abs() < 1e-3, "RootSIFT L2 norm^2={l2}");
         let q = quantize_rootsift_u8(&rdes, 400.0);
         assert!(q.iter().any(|&v| v > 0));
+    }
+
+    /// Textbook descriptor loop (fresh gradients, libm `floor`/`rem_euclid`): the oracle for the
+    /// optimized one, which must return the same bits.
+    fn reference_descriptor(img: &Array2<f32>, ptx: f64, pty: f64, ori_deg: f64, scl: f64) -> [f64; 128] {
+        let (h, w) = img.dim();
+        let angle = (360.0 - ori_deg).to_radians();
+        let hist_width = 3.0 * scl;
+        let cos_rot = (angle.cos() / hist_width) as f32;
+        let sin_rot = (angle.sin() / hist_width) as f32;
+        let radius = ((hist_width * std::f64::consts::SQRT_2 * 5.0 * 0.5).round() as isize)
+            .min((h.max(w) / 2) as isize);
+        let (cx, cy) = (ptx.round() as isize, pty.round() as isize);
+        let mut hist = [0.0f64; 128];
+        for py in (cy - radius).max(1)..=(cy + radius).min(h as isize - 2) {
+            for px in (cx - radius).max(1)..=(cx + radius).min(w as isize - 2) {
+                let (i, j) = ((py - cy) as f32, (px - cx) as f32);
+                let c_rot = j * cos_rot + -i * sin_rot;
+                let r_rot = j * sin_rot + i * cos_rot;
+                let (rbin, cbin) = (r_rot + 1.5, c_rot + 1.5);
+                if rbin <= -1.0 || rbin >= 4.0 || cbin <= -1.0 || cbin >= 4.0 {
+                    continue;
+                }
+                let (y, x) = (py as usize, px as usize);
+                let gx = img[[y, x + 1]] - img[[y, x - 1]];
+                let gy = img[[y - 1, x]] - img[[y + 1, x]];
+                let mag = (gx * gx + gy * gy).sqrt();
+                let wt = (((c_rot * c_rot + r_rot * r_rot) * -0.125f32).exp() * mag) as f64;
+                let mut ori = gy.atan2(gx).to_degrees();
+                if ori < 0.0 {
+                    ori += 360.0;
+                }
+                let obin = ((ori - (360.0 - ori_deg) as f32) * (8.0f32 / 360.0)).rem_euclid(8.0) as f64;
+                let (r0, c0, o0) =
+                    ((rbin as f64).floor(), (cbin as f64).floor(), obin.floor() as usize);
+                let (dr, dc, dof) = (rbin as f64 - r0, cbin as f64 - c0, obin - o0 as f64);
+                for (rr, wr) in [(r0 as isize, 1.0 - dr), (r0 as isize + 1, dr)] {
+                    for (cc, wc) in [(c0 as isize, 1.0 - dc), (c0 as isize + 1, dc)] {
+                        if (0..4).contains(&rr) && (0..4).contains(&cc) {
+                            let base = (rr as usize * 4 + cc as usize) * 8;
+                            hist[base + (o0 & 7)] += wt * wr * wc * (1.0 - dof);
+                            hist[base + ((o0 + 1) & 7)] += wt * wr * wc * dof;
+                        }
+                    }
+                }
+            }
+        }
+        hist
+    }
+
+    fn finish_reference(mut hist: [f64; 128]) -> [f32; 128] {
+        let thr = hist.iter().map(|&v| v * v).sum::<f64>().sqrt() * 0.2;
+        let mut sq = 0.0;
+        for v in &mut hist {
+            *v = if *v > thr { thr } else { *v };
+            sq += *v * *v;
+        }
+        let scale = if sq > 1e-18 { 512.0 / sq.sqrt() } else { 0.0 };
+        hist.map(|v| (v * scale) as f32)
+    }
+
+    #[test]
+    fn cached_gradient_descriptor_is_bit_exact_with_reference() {
+        let img = Array2::from_shape_fn((90, 110), |(y, x)| {
+            // Flat stripes keep zero gradients (the "not computed yet" cache value) in the window.
+            if x % 23 < 4 {
+                0.25
+            } else {
+                ((x as f32 * 0.31).sin() * (y as f32 * 0.27).cos() + ((x * 7 + y * 13) % 11) as f32 * 0.07) * 0.4
+            }
+        });
+        let grad = GradientMap::new(&img);
+        assert!(!grad.cells.is_empty());
+        let uncached = GradientMap { cells: Vec::new(), ..GradientMap::new(&img) };
+        for (n, ori) in [0.0, 0.1, 45.0, 89.999, 180.0, 271.3, 359.99, 360.0].into_iter().enumerate() {
+            for scl in [1.6, 2.3, 3.2] {
+                // Includes windows cut by every border.
+                for (x, y) in [(6.2, 5.4), (55.5, 44.49), (103.0, 83.7), (31.0 + n as f64, 60.5)] {
+                    let want = finish_reference(reference_descriptor(&img, x, y, ori, scl)).map(f32::to_bits);
+                    for g in [&grad, &uncached] {
+                        let got = calc_sift_descriptor(g, x, y, ori, scl).map(f32::to_bits);
+                        assert_eq!(got, want, "ori={ori} scl={scl} at ({x}, {y})");
+                    }
+                }
+            }
+        }
+        for t in [-7.999_999f32, -1e-9, -0.0, 0.0, 3.5, 7.999_999, 8.0, -8.0, 8.5] {
+            assert_eq!(wrap_ori_bin(t).to_bits(), t.rem_euclid(8.0).to_bits(), "t={t}");
+        }
     }
 }

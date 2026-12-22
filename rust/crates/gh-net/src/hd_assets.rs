@@ -776,9 +776,21 @@ struct UgOverlayState {
     net_backoff_until: Option<Instant>,
     mem_cache: VecDeque<((i32, i32, i32), CachedOverlayBytes)>,
     mem_cache_bytes: usize,
+    /// Floors recently found missing on disk. Cache-only searches probe every cave floor of a map
+    /// twice a second, and each miss costs a guarded file open.
+    absent_on_disk: HashMap<(i32, i32, i32), Instant>,
 }
 
+/// How long a cache-only lookup trusts an earlier miss; a finished download clears it at once.
+const UG_ABSENT_TTL: Duration = Duration::from_secs(30);
+
 impl UgOverlayState {
+    fn known_absent(&self, key: &(i32, i32, i32)) -> bool {
+        self.absent_on_disk
+            .get(key)
+            .is_some_and(|t| t.elapsed() < UG_ABSENT_TTL)
+    }
+
     fn get_cached(&mut self, key: &(i32, i32, i32)) -> Option<CachedOverlayBytes> {
         let pos = self.mem_cache.iter().position(|(k, _)| k == key)?;
         let entry = self.mem_cache.remove(pos)?;
@@ -788,6 +800,7 @@ impl UgOverlayState {
     }
 
     fn insert_mem_cache(&mut self, key: (i32, i32, i32), entry: CachedOverlayBytes) {
+        self.absent_on_disk.remove(&key);
         let add_bytes = entry.raw_png.len();
         if add_bytes > MAX_UG_MEM_CACHE_BYTES {
             return;
@@ -956,6 +969,9 @@ impl UndergroundOverlayProvider {
             if let Some(cached) = st.get_cached(&ckey) {
                 return Some(cached);
             }
+            if local_only && st.known_absent(&ckey) {
+                return None;
+            }
             if !local_only && effective_async && st.inflight.contains(&ckey) {
                 return None;
             }
@@ -979,6 +995,8 @@ impl UndergroundOverlayProvider {
         }
 
         if local_only || self.inner.offline {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.absent_on_disk.insert(ckey, Instant::now());
             return None;
         }
 
@@ -1672,6 +1690,16 @@ mod tests {
             .expect("cached-only disk/mem hit");
         assert_eq!(cached_only, raw_overlay);
         assert!(ug_off.get_cached_overlay_bytes(2, "100:999").is_none());
+
+        // A cache-only miss is remembered, and storing the floor makes it visible at once.
+        let key = (2, 100, 501);
+        let mut st = ug_off.inner.state.lock().unwrap();
+        st.absent_on_disk.insert(key, Instant::now());
+        assert!(st.known_absent(&key));
+        let kept = st.get_cached(&key).expect("still in memory");
+        st.insert_mem_cache(key, kept);
+        assert!(!st.known_absent(&key));
+        drop(st);
         ug_off.close();
 
         let _ = std::fs::remove_dir_all(&base);

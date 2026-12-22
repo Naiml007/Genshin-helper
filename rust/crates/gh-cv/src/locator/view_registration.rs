@@ -144,6 +144,18 @@ impl MapLocator {
         hint: ViewHint,
         opts: ViewOptions,
     ) -> Option<ViewRegistration> {
+        self.locate_view_first_confident(raw_frame, slider_res_override, &[hint], opts)
+    }
+
+    /// Tries `hints` in order and returns the first confident registration (else the last one
+    /// found). Waypoint icons are detected once, so extra hints cost only their own matching.
+    pub fn locate_view_first_confident(
+        &self,
+        raw_frame: ArrayView3<'_, u8>,
+        slider_res_override: Option<&ZoomSliderResult>,
+        hints: &[ViewHint],
+        opts: ViewOptions,
+    ) -> Option<ViewRegistration> {
         let (rh, rw, rc) = raw_frame.dim();
         if rh == 0 || rw == 0 || rc < 3 || self.db.maps.is_empty() {
             return None;
@@ -171,7 +183,7 @@ impl MapLocator {
             frame_bgr
         };
         let n_px = h * w;
-        let mut reg = self.locate_view_inner(bgr3, frame_bgr, n_px, eff_slider, hint, opts)?;
+        let mut reg = self.locate_view_inner(bgr3, frame_bgr, n_px, eff_slider, hints, opts)?;
         if off_x > 0.0 || off_y > 0.0 {
             reg.tx -= reg.scale * off_x;
             reg.ty -= reg.scale * off_y;
@@ -185,7 +197,7 @@ impl MapLocator {
         raw_src: ArrayView3<'_, u8>,
         n_px: usize,
         slider_res_override: Option<&ZoomSliderResult>,
-        hint: ViewHint,
+        hints: &[ViewHint],
         opts: ViewOptions,
     ) -> Option<ViewRegistration> {
         let allow_terrain_only = opts.allow_terrain_only;
@@ -215,17 +227,25 @@ impl MapLocator {
             fill_gray_into(raw_src, gray_s);
             let frame_gray = ArrayView2::from_shape((h, w), gray_s).ok()?;
             let _terrain_scope = TerrainQueryScope::enter(frame_gray);
-            self.locate_view_with_candidates(
-                bgr3,
-                frame_gray,
-                &layer_info,
-                slider_res,
-                zoom_t,
-                known_scale_m2,
-                &candidates,
-                hint,
-                opts,
-            )
+            let mut found = None;
+            for &hint in hints {
+                let reg = self.locate_view_with_candidates(
+                    bgr3,
+                    frame_gray,
+                    &layer_info,
+                    slider_res,
+                    zoom_t,
+                    known_scale_m2,
+                    &candidates,
+                    hint,
+                    opts,
+                );
+                if reg.as_ref().is_some_and(ViewRegistration::is_confident) {
+                    return reg;
+                }
+                found = reg.or(found);
+            }
+            found
         })
     }
 

@@ -1518,7 +1518,7 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 }
             }
             WM_MOUSEWHEEL => {
-                if state.inner.edit_mode.get() && state.inner.shared.config.resizable {
+                if state.inner.edit_mode.get() {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                     let ctrl_held = (wparam.0 & 0x0008) != 0; // MK_CONTROL
                     with_handler_ctx(&state, hwnd, |h, ctx| h.on_wheel(ctx, delta, ctrl_held));

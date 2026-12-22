@@ -119,6 +119,11 @@ enum Cmd {
         /// Bypass reading/writing the `.ghfc` decoded-frame cache for this replay.
         #[arg(long)]
         no_frame_cache: bool,
+
+        /// Timing only: also run N 60 Hz heading ticks after each tracked frame, as the live loop
+        /// does (3 is typical). Poses then differ from a normal replay.
+        #[arg(long, default_value_t = 0)]
+        heading_ticks: usize,
     },
 
     /// Copy an Alt+F12 diagnostic folder into scratch/diagnostics/ and record human-verified GT in tests/verified_gt.json.
@@ -386,10 +391,40 @@ enum Cmd {
     },
 }
 
+/// Windows may put a hidden, windowless process on the efficiency cores, which made the same QA run
+/// take 100 s instead of 56 s. Priority is unaffected, so `check.ps1` still runs this at BelowNormal.
+#[cfg(windows)]
+fn opt_out_of_efficiency_mode() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: `state` is a valid, correctly sized struct for `ProcessPowerThrottling`.
+    let res = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            std::ptr::from_ref(&state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if let Err(e) = res {
+        tracing::warn!("could not opt out of Windows efficiency mode: {e}");
+    }
+}
+
 fn main() {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt().with_env_filter(env_filter).try_init();
+    #[cfg(windows)]
+    opt_out_of_efficiency_mode();
 
     let cli = Cli::parse();
     match cli.cmd {
@@ -415,6 +450,7 @@ fn main() {
             video_icons,
             out,
             no_frame_cache,
+            heading_ticks,
         } => {
             let layout = match video_config
                 .as_deref()
@@ -438,6 +474,7 @@ fn main() {
                 icons: video_icons,
             });
             let res = run_replay(&ReplayOptions {
+                heading_ticks,
                 source_dir: source,
                 data_dir,
                 gt_file,

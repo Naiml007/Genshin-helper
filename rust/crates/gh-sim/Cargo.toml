@@ -27,6 +27,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 gh-win32.workspace = true
+windows = { workspace = true, features = ["Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gh-linux.workspace = true
