@@ -333,10 +333,9 @@ impl LayeredWindowCtx<'_> {
     }
 
     pub fn set_edit_mode(&mut self, enabled: bool) {
-        if !enabled {
-            self.inner.pointer_drag.set(None);
-            self.inner.dragging.set(false);
-        }
+        // Disabling edit mode must not drop an in-flight drag here: the drag is
+        // ended (exactly once) by its synthetic Release or by the run-loop
+        // drain, so the handler still receives the final on_drag_end.
         self.inner.edit_mode.set(enabled);
         self.sync_shared_flags();
     }
@@ -783,6 +782,10 @@ fn run_event_loop<H: LayeredHandler>(
     rx: &mpsc::Receiver<PostedMsg>,
 ) {
     loop {
+        // Edit mode can be switched off while a pointer drag is in progress
+        // (edit timeout, explicit edit-mode off, hide). End that drag exactly
+        // once with its final rect; a later synthetic Release finds no drag.
+        drain_interrupted_drag(inner, handler, hwnd);
         let namespace = shared_namespace(inner);
         let pointer_events = sync_presenter(inner, &namespace);
         if !pointer_events.is_empty() {
@@ -898,12 +901,18 @@ fn handle_pointer_event<H: LayeredHandler>(
     batch_origin: (i32, i32),
     event: PointerInput,
 ) {
-    if !inner.edit_mode.get() {
+    // Pointer input only drives drags in edit mode, except that a Release
+    // must still end a drag that was in flight when edit mode was switched
+    // off (edit timeout, edit-mode off, hide).
+    if !inner.edit_mode.get() && inner.pointer_drag.get().is_none() {
         return;
     }
 
     match event {
         PointerInput::Press { position } => {
+            if !inner.edit_mode.get() {
+                return;
+            }
             if inner.pointer_drag.get().is_some() {
                 return;
             }
@@ -959,6 +968,9 @@ fn handle_pointer_event<H: LayeredHandler>(
             handler.on_drag_start(&mut ctx);
         }
         PointerInput::Delta { dx, dy } => {
+            if !inner.edit_mode.get() {
+                return;
+            }
             let Some(mut drag) = inner.pointer_drag.get() else {
                 return;
             };
@@ -969,6 +981,9 @@ fn handle_pointer_event<H: LayeredHandler>(
             apply_drag_update(inner, handler, hwnd, drag, total_dx, total_dy);
         }
         PointerInput::Motion { position } => {
+            if !inner.edit_mode.get() {
+                return;
+            }
             let Some(drag) = inner.pointer_drag.get() else {
                 return;
             };
@@ -995,30 +1010,52 @@ fn handle_pointer_event<H: LayeredHandler>(
             );
         }
         PointerInput::Wheel { delta } => {
+            if !inner.edit_mode.get() {
+                return;
+            }
             if inner.shared.config.resizable && delta != 0 {
                 let mut ctx = LayeredWindowCtx { hwnd, inner };
                 handler.on_wheel(&mut ctx, delta, false);
             }
         }
         PointerInput::Release => {
-            if let Some(drag) = inner.pointer_drag.take() {
-                inner.dragging.set(false);
-                // Match Windows callback contracts: resizable hosts report offset-free rects
-                // (`WM_LBUTTONUP`), while non-resizable hosts report window rects including
-                // `screen_offset` (`WM_EXITSIZEMOVE`), which `NavHandler::on_drag_end` subtracts.
-                let end_rect = if inner.shared.config.resizable {
-                    drag.last_rect
-                } else {
-                    gh_core::frame::RectI32 {
-                        x: drag.last_rect.x.saturating_add(drag.offset.0),
-                        y: drag.last_rect.y.saturating_add(drag.offset.1),
-                        ..drag.last_rect
-                    }
-                };
-                let mut ctx = LayeredWindowCtx { hwnd, inner };
-                handler.on_drag_end(&mut ctx, end_rect);
-            }
+            end_active_drag(inner, handler, hwnd);
         }
+    }
+}
+
+/// Ends the in-flight pointer drag (if any) by delivering the final
+/// `on_drag_end` with the drag's last rect.
+///
+/// Idempotent: no-op when no drag is active, so a synthetic Release arriving
+/// after an edit-mode-off/hide fallback cannot double-fire the callback.
+fn end_active_drag<H: LayeredHandler>(inner: &WindowInner, handler: &mut H, hwnd: isize) {
+    let Some(drag) = inner.pointer_drag.take() else {
+        return;
+    };
+    inner.dragging.set(false);
+    // Match Windows callback contracts: resizable hosts report offset-free rects
+    // (`WM_LBUTTONUP`), while non-resizable hosts report window rects including
+    // `screen_offset` (`WM_EXITSIZEMOVE`), which `NavHandler::on_drag_end` subtracts.
+    let end_rect = if inner.shared.config.resizable {
+        drag.last_rect
+    } else {
+        gh_core::frame::RectI32 {
+            x: drag.last_rect.x.saturating_add(drag.offset.0),
+            y: drag.last_rect.y.saturating_add(drag.offset.1),
+            ..drag.last_rect
+        }
+    };
+    let mut ctx = LayeredWindowCtx { hwnd, inner };
+    handler.on_drag_end(&mut ctx, end_rect);
+}
+
+/// Ends a drag that is still active once edit mode has been switched off or
+/// the overlay was hidden, without waiting for the compositor's synthetic
+/// Release. No-op otherwise.
+fn drain_interrupted_drag<H: LayeredHandler>(inner: &WindowInner, handler: &mut H, hwnd: isize) {
+    if inner.pointer_drag.get().is_some() && (!inner.edit_mode.get() || !inner.visible.get()) {
+        end_active_drag(inner, handler, hwnd);
     }
 }
 
@@ -1634,5 +1671,225 @@ mod tests {
             })
         );
         assert_eq!(*h2.wheel.lock().unwrap(), Some((120, false)));
+    }
+
+    #[derive(Default)]
+    struct DragAudit {
+        drag_starts: usize,
+        moves: usize,
+        drag_ends: usize,
+        last_move: Option<gh_core::frame::RectI32>,
+        last_end: Option<gh_core::frame::RectI32>,
+    }
+
+    impl LayeredHandler for DragAudit {
+        fn on_drag_start(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {
+            self.drag_starts += 1;
+        }
+        fn on_moving(&mut self, _ctx: &mut LayeredWindowCtx<'_>, rect: gh_core::frame::RectI32) {
+            self.moves += 1;
+            self.last_move = Some(rect);
+        }
+        fn on_drag_end(&mut self, _ctx: &mut LayeredWindowCtx<'_>, rect: gh_core::frame::RectI32) {
+            self.drag_ends += 1;
+            self.last_end = Some(rect);
+        }
+    }
+
+    fn expected_drag_end_rect(
+        inner: &WindowInner,
+        last_move: gh_core::frame::RectI32,
+    ) -> gh_core::frame::RectI32 {
+        if inner.shared.config.resizable {
+            last_move
+        } else {
+            let offset = inner
+                .shared
+                .state
+                .lock()
+                .expect("layered host lock poisoned")
+                .screen_offset;
+            gh_core::frame::RectI32 {
+                x: last_move.x.saturating_add(offset.0),
+                y: last_move.y.saturating_add(offset.1),
+                ..last_move
+            }
+        }
+    }
+
+    #[test]
+    fn edit_mode_off_while_dragging_delivers_exactly_one_final_drag_end() {
+        // Non-resizable host (NavMiniHud-like): the end rect includes the offset.
+        let inner = make_test_inner(LayeredWindowConfig::default(), (110, 120), (10, 20));
+        let mut handler = DragAudit::default();
+        let origin = (110, 120);
+        handle_pointer_event(
+            &inner,
+            &mut handler,
+            1,
+            origin,
+            PointerInput::Press {
+                position: (50.0, 50.0),
+            },
+        );
+        handle_pointer_event(
+            &inner,
+            &mut handler,
+            1,
+            origin,
+            PointerInput::Delta { dx: 10.0, dy: 5.0 },
+        );
+        assert!(handler.drag_starts > 0);
+        assert!(handler.moves > 0);
+        let last_move_before = handler
+            .last_move
+            .expect("drag must have produced a moving rect");
+        // Edit mode is switched off while the pointer is still down.
+        let mut ctx = LayeredWindowCtx {
+            hwnd: 1,
+            inner: &inner,
+        };
+        ctx.set_edit_mode(false);
+        assert!(!ctx.is_edit_mode());
+        assert!(
+            ctx.is_dragging(),
+            "edit-mode off must not drop the in-flight drag by itself"
+        );
+        // Pointer input no longer drives the (interrupted) drag: no further
+        // moves and no drag end before the Release arrives.
+        let motion = PointerInput::Motion {
+            position: (500.0, 500.0),
+        };
+        let delta = PointerInput::Delta {
+            dx: 500.0,
+            dy: 500.0,
+        };
+        handle_pointer_event(&inner, &mut handler, 1, origin, motion);
+        handle_pointer_event(&inner, &mut handler, 1, origin, delta);
+        assert_eq!(handler.drag_ends, 0, "no drag end before the Release");
+        assert_eq!(
+            handler.last_move,
+            Some(last_move_before),
+            "no further moves while click-through"
+        );
+        // The compositor emits a synthetic Release; the host must still
+        // deliver the single final on_drag_end with the last rect.
+        handle_pointer_event(&inner, &mut handler, 1, origin, PointerInput::Release);
+        assert_eq!(handler.drag_ends, 1, "exactly one on_drag_end");
+        let last_move = handler
+            .last_move
+            .expect("drag must have produced a moving rect");
+        assert_eq!(
+            handler.last_end,
+            Some(expected_drag_end_rect(&inner, last_move)),
+            "end rect must use the final drag rect (plus offset for non-resizable)"
+        );
+        assert!(!ctx.is_dragging(), "dragging state must be cleared");
+        assert!(inner.pointer_drag.get().is_none());
+        // A later Release (real or synthetic) must not fire again.
+        handle_pointer_event(&inner, &mut handler, 1, origin, PointerInput::Release);
+        assert_eq!(handler.drag_ends, 1, "no double on_drag_end");
+    }
+
+    #[test]
+    fn edit_mode_off_without_release_is_drained_with_one_final_drag_end() {
+        let inner = make_test_inner(LayeredWindowConfig::default(), (110, 120), (10, 20));
+        let mut handler = DragAudit::default();
+        let origin = (110, 120);
+        handle_pointer_event(
+            &inner,
+            &mut handler,
+            1,
+            origin,
+            PointerInput::Press {
+                position: (50.0, 50.0),
+            },
+        );
+        handle_pointer_event(
+            &inner,
+            &mut handler,
+            1,
+            origin,
+            PointerInput::Delta { dx: 10.0, dy: 5.0 },
+        );
+        let mut ctx = LayeredWindowCtx {
+            hwnd: 1,
+            inner: &inner,
+        };
+        ctx.set_edit_mode(false);
+        // No synthetic Release arrives: the run-loop drain must end the drag.
+        drain_interrupted_drag(&inner, &mut handler, 1);
+        assert_eq!(
+            handler.drag_ends, 1,
+            "drain delivers exactly one on_drag_end"
+        );
+        let last_move = handler
+            .last_move
+            .expect("drag must have produced a moving rect");
+        assert_eq!(
+            handler.last_end,
+            Some(expected_drag_end_rect(&inner, last_move)),
+            "end rect must use the final drag rect"
+        );
+        assert!(!ctx.is_dragging());
+        assert!(inner.pointer_drag.get().is_none());
+        // The compositor Release that follows finds no drag and does nothing.
+        handle_pointer_event(&inner, &mut handler, 1, origin, PointerInput::Release);
+        assert_eq!(handler.drag_ends, 1, "no double on_drag_end");
+    }
+
+    #[test]
+    fn hide_while_dragging_ends_the_drag_once() {
+        let inner = make_test_inner(LayeredWindowConfig::default(), (110, 120), (10, 20));
+        let mut handler = DragAudit::default();
+        let origin = (110, 120);
+        handle_pointer_event(
+            &inner,
+            &mut handler,
+            1,
+            origin,
+            PointerInput::Press {
+                position: (50.0, 50.0),
+            },
+        );
+        handle_pointer_event(
+            &inner,
+            &mut handler,
+            1,
+            origin,
+            PointerInput::Delta { dx: 10.0, dy: 5.0 },
+        );
+        // Hiding the overlay while the pointer is down.
+        let mut ctx = LayeredWindowCtx {
+            hwnd: 1,
+            inner: &inner,
+        };
+        ctx.hide();
+        assert!(!ctx.is_visible());
+        drain_interrupted_drag(&inner, &mut handler, 1);
+        assert_eq!(handler.drag_ends, 1, "hide must end the drag once");
+        let last_move = handler
+            .last_move
+            .expect("drag must have produced a moving rect");
+        assert_eq!(
+            handler.last_end,
+            Some(expected_drag_end_rect(&inner, last_move)),
+            "hide must deliver the final drag rect"
+        );
+        assert!(!ctx.is_dragging());
+        assert!(inner.pointer_drag.get().is_none());
+    }
+
+    #[test]
+    fn release_without_active_drag_fires_no_drag_end() {
+        let inner = make_test_inner(LayeredWindowConfig::default(), (110, 120), (10, 20));
+        let mut handler = DragAudit::default();
+        let mut ctx = LayeredWindowCtx {
+            hwnd: 1,
+            inner: &inner,
+        };
+        ctx.set_edit_mode(false);
+        handle_pointer_event(&inner, &mut handler, 1, (110, 120), PointerInput::Release);
+        assert_eq!(handler.drag_ends, 0, "no active drag means no on_drag_end");
     }
 }

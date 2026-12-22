@@ -2826,9 +2826,10 @@ impl LayeredHandler for RadarUiState {
             WM_APP_RADAR_EDIT => {
                 let want = self.shared.lock().unwrap_or_else(|e| e.into_inner()).edit_mode;
                 ctx.set_edit_mode(want);
-                if !want {
-                    self.live_interaction_rect = None;
-                }
+                // Do not clear `live_interaction_rect` here: a drag cut short
+                // by edit-mode off must still be ended (the host delivers
+                // on_drag_end), which clears this and persists the final
+                // rect.
                 self.step_and_render(ctx, true);
                 Some(0)
             }
