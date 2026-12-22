@@ -29,6 +29,7 @@ use crate::ops::resize::{resize_f32, resize_u8, resize_u8_hwc};
 use crate::ops::sift::SiftExtractor;
 use crate::ops::sobel::sobel_magnitude_u8_f32;
 use crate::ops::warp::{get_rotation_matrix_2d, invert_affine_transform, warp_affine_u8};
+use crate::teleport_select::{TeleportCandidate, TeleportSelection};
 use crate::ops::{BorderMode, CvError, CvResult, Interpolation, KeyPoint, TemplateMatchMode};
 use crate::tile_cache::{
     ALPHA_TRANSPARENT_CUTOFF, LruTerrainTileCache, OverlayBounds,
@@ -2166,6 +2167,30 @@ const UG_LANDING_RADIUS_W: f64 = 24.0;
 const LAYER_HIT_MEMORY_S: f64 = 2.5;
 const LAYER_HIT_RADIUS_W: f64 = 12.0;
 
+/// The teleport panel closes, then the map: a longer gap means the player picked a point and then
+/// did something else.
+const TELEPORT_PANEL_MAX_AGE_S: f64 = 1.5;
+const TELEPORT_TARGET_TIMEOUT_S: f64 = 6.0;
+const TELEPORT_TARGET_RETRY_S: f64 = 0.1;
+/// Players appear up to ~33w from the waypoint.
+const TELEPORT_SIFT_RADIUS_W: f64 = 60.0;
+const TELEPORT_SOBEL_RADIUS_W: f64 = 36.0;
+/// When the game itself singled out the destination, start tracking from it after this long even if
+/// the ground there has too little texture to match.
+const TELEPORT_TRUST_AFTER_S: f64 = 1.0;
+
+/// Where the player is about to land, read from the M-Map (see [`crate::teleport_select`]).
+#[derive(Debug, Clone)]
+struct TeleportTarget {
+    candidates: Vec<TeleportCandidate>,
+    certain: bool,
+    /// Last time the teleport panel was on screen.
+    seen_ts: f64,
+    /// First minimap frame after the loading screen.
+    live_since: Option<f64>,
+    next_ts: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct UgLandingWatch {
     map_id: i32,
@@ -2227,6 +2252,7 @@ pub struct HybridMinimapTracker {
     map_m_anchor_unconfirmed: bool,
     /// Landed next to an underground waypoint while the minimap still showed the surface.
     ug_landing_watch: Option<UgLandingWatch>,
+    teleport_target: Option<TeleportTarget>,
     map_m_floor_grace_until_ts: Option<f64>,
     map_m_anchor_xy: Option<(f64, f64)>,
     manual_floor_lock: Option<ManualFloorLock>,
@@ -2399,6 +2425,7 @@ impl HybridMinimapTracker {
             loading_flash_since_map_m: false,
             map_m_anchor_unconfirmed: false,
             ug_landing_watch: None,
+            teleport_target: None,
             map_m_floor_grace_until_ts: None,
             map_m_anchor_xy: None,
             manual_floor_lock: None,
@@ -5300,7 +5327,7 @@ impl HybridMinimapTracker {
         let theta_mm_to_ref = m[3].atan2(m[0]).to_degrees();
         let theta_map_deg = ((-theta_mm_to_ref) + 180.0).rem_euclid(360.0) - 180.0;
         let span_w = (sz as f64 * sc) / cell.ppu;
-        let k = self.cur_span_scale();
+        let k = Self::minimap_span_scale(self.cell_cache[cell_idx].0.map_id);
         if !(95.0 * k..=430.0 * k).contains(&span_w) {
             return None;
         }
@@ -7586,7 +7613,7 @@ impl HybridMinimapTracker {
         cone_excl: f64,
         t_match_start: Instant,
     ) -> Option<MinimapPose> {
-        if !self.config.enable_global_relocate {
+        if !self.config.enable_global_relocate || self.awaits_certain_target() {
             return None;
         }
         let reloc = self.global_relocator.as_ref().map(Arc::clone)?;
@@ -7792,6 +7819,210 @@ impl HybridMinimapTracker {
         ))
     }
 
+    /// Remembers where the player is about to teleport and starts loading what it takes to
+    /// recognize the place, so that is done by the time the loading screen ends.
+    pub fn set_teleport_target(&mut self, sel: &TeleportSelection, ts: f64) {
+        for c in &sel.candidates {
+            if let Some(fid) = c.floor_id {
+                let _ = self.load_ug_overlay_cached(c.map_id, fid, None);
+            }
+        }
+        if let Some(c) = sel.candidates.first() {
+            let _ = self.get_or_build_ref_cell(c.map_id, c.x, c.y, false, None, -1);
+        }
+        self.teleport_target = Some(TeleportTarget {
+            candidates: sel.candidates.clone(),
+            certain: sel.certain,
+            seen_ts: ts,
+            live_since: None,
+            next_ts: 0.0,
+        });
+    }
+
+    /// The teleport panel is still open at `ts`.
+    pub fn touch_teleport_target(&mut self, ts: f64) {
+        if let Some(t) = self.teleport_target.as_mut() {
+            t.seen_ts = ts;
+        }
+    }
+
+    /// The destination is known for sure, so searching whole maps for it would be wasted work.
+    fn awaits_certain_target(&self) -> bool {
+        self.teleport_target
+            .as_ref()
+            .is_some_and(|t| t.certain && t.live_since.is_some())
+    }
+
+    /// First frames after a loading screen: checks the minimap against the selected destination.
+    fn try_teleport_target(
+        &mut self,
+        mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
+        ts: f64,
+        p_score: f64,
+    ) -> Option<MinimapPose> {
+        let mut target = self.teleport_target.take()?;
+        if !self.long_pause_pending || self.manual_floor_lock.is_some() {
+            return None; // position already known again
+        }
+        if target.live_since.is_none() {
+            let closed_ts = self.last_map_m_open_ts?;
+            let loaded =
+                self.loading_flash_since_map_m || ts - closed_ts > MAP_M_CLOSE_NO_TELEPORT_S;
+            if !loaded || closed_ts - target.seen_ts > TELEPORT_PANEL_MAX_AGE_S {
+                return None;
+            }
+        }
+        let live_since = *target.live_since.get_or_insert(ts);
+        if ts - live_since > TELEPORT_TARGET_TIMEOUT_S {
+            return None;
+        }
+        if ts < target.next_ts {
+            self.teleport_target = Some(target);
+            return None;
+        }
+        target.next_ts = ts + TELEPORT_TARGET_RETRY_S;
+        let t_start = Instant::now();
+        let cone_excl = self.cone_mask_heading().unwrap_or(0.0);
+        let (kp, des, sz) = self.extract_mm_sift(mm_gray, mm_bgr, 128);
+        for c in &target.candidates {
+            if c.floor_id.is_some()
+                && let Some(pose) = self.try_ug_waypoint_relocate(
+                    c.map_id,
+                    Some((c.x, c.y)),
+                    mm_gray,
+                    mm_bgr,
+                    ts,
+                    p_score,
+                    cone_excl,
+                    t_start,
+                )
+            {
+                return Some(pose);
+            }
+            // Also for caves: the game first draws the surface above them.
+            if let Some((wx, wy, span_w, theta, ninl)) =
+                self.match_surface_near(c, mm_gray, mm_bgr, &kp, &des, sz)
+            {
+                self.land_at(c.map_id, (wx, wy), None, ts);
+                self.update_zoom_from_span(span_w);
+                self.apply_rotation_mode(theta, ninl);
+                self.last_sift_inliers = ninl;
+                self.ug_landing_watch = Some(UgLandingWatch {
+                    map_id: c.map_id,
+                    x: wx,
+                    y: wy,
+                    until_ts: ts + UG_LANDING_WATCH_S,
+                    next_ts: ts,
+                });
+                self.seed_phase_keyframe_lazy(mm_gray, cone_excl, Some((wx, wy)));
+                self.last_match_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                return Some(self.build_pose(ts, false, "teleport_target", None, true, p_score, ninl));
+            }
+        }
+        if target.certain
+            && ts - live_since >= TELEPORT_TRUST_AFTER_S
+            && let [c] = target.candidates.as_slice()
+        {
+            self.land_at(c.map_id, (c.x, c.y), c.floor_id, ts);
+            self.map_m_anchor_unconfirmed = true;
+            self.map_m_floor_grace_until_ts = Some(ts + 2.5);
+            self.map_m_anchor_xy = Some((c.x, c.y));
+            self.last_match_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            return Some(self.build_pose(ts, false, "teleport_target_trusted", None, true, p_score, 0));
+        }
+        self.teleport_target = Some(target);
+        None
+    }
+
+    /// Matches the minimap against the surface around `c`: `(x, y, span, rotation, inliers)`.
+    fn match_surface_near(
+        &mut self,
+        c: &TeleportCandidate,
+        mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
+        kp: &[KeyPoint],
+        des: &[[f32; 128]],
+        sz: usize,
+    ) -> Option<(f64, f64, f64, f64, usize)> {
+        let cell = self.get_or_build_ref_cell(c.map_id, c.x, c.y, false, None, -1)?;
+        if let Some((wx, wy, ninl, span_w, theta)) =
+            self.match_sift_feats(kp, des, sz, cell, c.x, c.y, TELEPORT_SIFT_RADIUS_W)
+            && ninl >= 8
+        {
+            return Some((wx, wy, span_w, theta, ninl));
+        }
+        let follow = self.minimap_mode == MinimapMode::FollowView;
+        let theta = if follow { self.map_rotation_deg } else { 0.0 };
+        let cone = if follow { Some(0.0) } else { self.cone_mask_heading() };
+        let k = Self::minimap_span_scale(c.map_id);
+        let mut best: Option<(f64, f64, f64, f64)> = None;
+        for span in [self.config.open_world_span_world * k, self.config.city_span_world * k] {
+            if let Some((wx, wy, sc)) = self.match_sobel_fast_clean(
+                mm_gray, mm_bgr, false, cell, c.x, c.y, span, TELEPORT_SOBEL_RADIUS_W, -theta, cone,
+            ) && best.is_none_or(|b| sc > b.2)
+            {
+                best = Some((wx, wy, sc, span));
+            }
+        }
+        let (wx, wy, sc, span) = best?;
+        let sure = sc >= 0.58
+            || (sc >= 0.46
+                && self
+                    .verify_surface_sobel_resume_peak(
+                        mm_gray, mm_bgr, cell, c.x, c.y, span, TELEPORT_SOBEL_RADIUS_W, -theta, cone,
+                    )
+                    .is_some_and(|(fx, fy, corr, margin)| {
+                        corr >= 0.46 && margin >= 0.10 && (fx - wx).hypot(fy - wy) <= 10.0
+                    }));
+        sure.then_some((wx, wy, span, theta, 0))
+    }
+
+    /// Restarts tracking at a place reached by teleport.
+    fn land_at(&mut self, map_id: i32, (x, y): (f64, f64), floor_id: Option<i32>, ts: f64) {
+        let floor_name = floor_id
+            .and_then(|f| self.multimap_db.as_ref()?.resolve_floor_label(map_id, f))
+            .unwrap_or_else(|| "G".to_owned());
+        self.long_pause_pending = false;
+        self.relocate_tier2_left = 0;
+        self.just_resumed_from_pause = false;
+        self.resume_frames_left = 0;
+        self.motion_fallback_frames = 0;
+        self.clear_unverified_hold();
+        self.clear_relocating_hold();
+        self.clear_phase_keyframe();
+        self.consecutive_sift_misses = 0;
+        self.sift_interframe_budget = 0;
+        self.pending_layer_key = None;
+        self.pending_layer_score = 0;
+        self.pending_layer_hit = None;
+        self.direct_floor_cand = None;
+        self.direct_floor_streak = 0;
+        self.global_vote_bins.clear();
+        self.global_vote_map_id = None;
+        self.global_query_count = 0;
+        self.global_consec_fails = 0;
+        self.global_next_allowed_ts = 0.0;
+        self.last_zoom_tier = -1;
+        self.stationary_settled = false;
+        self.zoom_regime = ZoomRegime::OpenWorld;
+        self.zoom_alt_streak = 0;
+        self.span_confirmed = false;
+        self.confirmed_span_world =
+            self.config.open_world_span_world * Self::minimap_span_scale(map_id);
+        let _ = self
+            .fsm
+            .set_anchor(map_id, x, y, ts, floor_id.is_some(), floor_id, &floor_name);
+        if map_id != 2
+            && let Some(ref reloc) = self.global_relocator
+            && !reloc.is_sync_mode()
+            && !reloc.is_ready_for_map(map_id)
+            && reloc.has_map(map_id)
+        {
+            reloc.warmup_map_async(map_id);
+        }
+    }
+
     /// See [`UG_LANDING_WATCH_S`].
     fn check_ug_landing_watch(
         &mut self,
@@ -7847,7 +8078,7 @@ impl HybridMinimapTracker {
         cone_excl: f64,
         t_match_start: Instant,
     ) -> Option<MinimapPose> {
-        if !self.config.enable_global_relocate {
+        if !self.config.enable_global_relocate || (near.is_none() && self.awaits_certain_target()) {
             return None;
         }
         let db = self.multimap_db.as_ref().map(Arc::clone)?;
@@ -9016,6 +9247,9 @@ impl HybridMinimapTracker {
         );
 
         if let Some(pose) = self.check_ug_landing_watch(mm_gray, mm_bgr_opt, ts, p_score) {
+            return Ok(pose);
+        }
+        if let Some(pose) = self.try_teleport_target(mm_gray, mm_bgr_opt, ts, p_score) {
             return Ok(pose);
         }
 
@@ -13923,6 +14157,87 @@ mod tests {
             assert_eq!(pose.is_underground, expect_cave, "{}", pose.match_method);
             assert_eq!(pose.floor_id, expect_cave.then_some(356));
             assert!(tracker.ug_landing_watch.is_none());
+        }
+    }
+
+    fn cave_selection(certain: bool) -> TeleportSelection {
+        TeleportSelection {
+            candidates: vec![TeleportCandidate {
+                waypoint_id: 106195,
+                map_id: 2,
+                x: 1351.0,
+                y: 1024.0,
+                floor_id: Some(356),
+            }],
+            certain,
+            ring_px: None,
+        }
+    }
+
+    /// Player elsewhere (another map) picks the cave waypoint at 14 s; the map closes at `closed`.
+    fn after_picking_cave(
+        tmp: &TempDirGuard,
+        certain: bool,
+        closed: f64,
+    ) -> (HybridMinimapTracker, Array3<u8>) {
+        let mut tracker = make_cave_waypoint_tracker(tmp);
+        let cave = cave_minimap(&mut tracker);
+        tracker
+            .set_map_m_anchor(7, 90.0, 5.0, false, None, "G", Some(10.0))
+            .unwrap();
+        let _ = tracker.pause(Some(10.1), "map_m_open", 0.0).unwrap();
+        tracker.set_teleport_target(&cave_selection(certain), 14.0);
+        let _ = tracker.pause(Some(closed), "map_m_open", 0.0).unwrap();
+        (tracker, cave)
+    }
+
+    #[test]
+    fn selected_destination_is_recognized_on_the_first_frame_even_on_another_map() {
+        let tmp = TempDirGuard::new("gh_mt_tp_target");
+        let (mut tracker, cave) = after_picking_cave(&tmp, false, 14.2);
+        let _ = tracker.pause(Some(16.0), "loading_screen", 0.0).unwrap();
+        let pose = tracker
+            .step_array3(Some(cave.view()), Some(16.5), None)
+            .unwrap();
+        assert_eq!((pose.map_id, pose.floor_id), (Some(2), Some(356)));
+        assert!(pose.should_broadcast_web);
+        let err = (pose.world_x.unwrap() - 1353.0).hypot(pose.world_y.unwrap() - 1012.0);
+        assert!(err < 6.0, "{err:.1}w off");
+        assert!(tracker.teleport_target.is_none());
+    }
+
+    #[test]
+    fn selection_is_ignored_unless_a_teleport_followed_it() {
+        let tmp = TempDirGuard::new("gh_mt_tp_ignored");
+        // (map closed at, minimap back at): no loading screen / panel closed long before the map
+        for (closed, back) in [(14.2, 14.4), (18.0, 20.0)] {
+            let (mut tracker, cave) = after_picking_cave(&tmp, true, closed);
+            let pose = tracker
+                .step_array3(Some(cave.view()), Some(back), None)
+                .unwrap();
+            assert_eq!(pose.map_id, Some(7), "closed {closed} back {back}");
+            assert!(tracker.teleport_target.is_none());
+        }
+    }
+
+    #[test]
+    fn unmatched_destination_is_trusted_only_when_the_game_singled_it_out() {
+        let tmp = TempDirGuard::new("gh_mt_tp_trust");
+        let unknown = build_textured_gray(218, 218, 0.53, 0.47, 0.9);
+        let unknown = make_circular_minimap_from_gray(unknown.view());
+        for certain in [true, false] {
+            let (mut tracker, _) = after_picking_cave(&tmp, certain, 14.2);
+            let _ = tracker.pause(Some(16.0), "loading_screen", 0.0).unwrap();
+            let early = tracker
+                .step_array3(Some(unknown.view()), Some(16.5), None)
+                .unwrap();
+            assert_eq!(early.map_id, Some(7), "must wait for a match first");
+            assert_eq!(tracker.awaits_certain_target(), certain);
+            let late = tracker
+                .step_array3(Some(unknown.view()), Some(17.6), None)
+                .unwrap();
+            assert_eq!(late.map_id, Some(if certain { 2 } else { 7 }));
+            assert_eq!(late.floor_id, certain.then_some(356));
         }
     }
 

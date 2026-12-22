@@ -790,6 +790,8 @@ pub struct AppState {
     pub mmap_view: Option<Arc<MMapViewEngine>>,
     /// Shared locator registrar backing `mmap_view` for hot-reloading map datasets (`None` in tests).
     pub mmap_registrar: Option<Arc<crate::mmap_view::LocatorRegistrar>>,
+    /// Reads the teleport destination selected on the M-Map.
+    pub teleport_intent: crate::teleport_intent::TeleportIntent,
     /// Opt-in Native Floating Live Radar Map (`None` when disabled = strict zero-overhead).
     pub radar_map: Mutex<Option<RadarMapController>>,
     pub radar_active: AtomicBool,
@@ -6875,6 +6877,7 @@ fn make_test_state_full(
         )),
         mmap_view: None,
         mmap_registrar: None,
+        teleport_intent: crate::teleport_intent::TeleportIntent::new_inline(),
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),

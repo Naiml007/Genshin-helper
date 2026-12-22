@@ -12,6 +12,7 @@ pub mod map_state;
 pub mod minimap_clean;
 pub mod minimap_tracker;
 pub mod ops;
+pub mod teleport_select;
 pub mod tile_cache;
 pub mod view_tracker;
 pub mod zoom_slider;

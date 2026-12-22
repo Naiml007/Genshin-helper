@@ -888,6 +888,7 @@ fn build_offline_replay_state_with_ocr_cache(
             None
         },
         mmap_registrar: None,
+        teleport_intent: gh_app::teleport_intent::TeleportIntent::new_inline(),
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),

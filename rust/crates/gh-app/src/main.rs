@@ -634,6 +634,7 @@ async fn async_main() {
         mmap_overlay: Arc::new(MMapOverlayController::new()),
         mmap_view: Some(mmap_view),
         mmap_registrar: Some(mmap_registrar),
+        teleport_intent: gh_app::teleport_intent::TeleportIntent::new(),
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),

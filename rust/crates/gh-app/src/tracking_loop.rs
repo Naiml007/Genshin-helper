@@ -544,6 +544,19 @@ fn step_map_frame(
         (pre, res)
     };
     let frame = Arc::new(frame);
+    if p.do_minimap {
+        let intent = &state.teleport_intent;
+        intent.on_map_frame(
+            &frame,
+            step.check.slider_res.as_ref(),
+            || state.locator(),
+            tick_ts,
+        );
+        let mut tracker = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((tr, _)) = tracker.as_mut() {
+            intent.sync_tracker(tr);
+        }
+    }
     let view = match state.mmap_view.as_ref() {
         Some(engine) if p.guide_view && step.state != MapState::Closed => {
             Some(engine.step_at(
@@ -881,6 +894,9 @@ fn run_tick_worker_with_scratch(
                     prev_ts_for_ring = *last_ts;
                     let ts = if now < *last_ts { *last_ts } else { now };
                     *last_ts = ts;
+                    if state.teleport_intent.has_result() {
+                        state.teleport_intent.sync_tracker(tr);
+                    }
                     let was_locked = tr.manual_floor_locked();
                     let pose = tr
                         .step_from_hud(

@@ -1923,6 +1923,65 @@ impl MapLocator {
         (None, None, raw_text)
     }
 
+    pub(crate) fn waypoints_for_map(&self, map_id: i32) -> &[WaypointEntry] {
+        self.db.waypoints_for_map(map_id)
+    }
+
+    /// Every cave floor as `(map_id, floor_id, localized name, English name)`.
+    pub(crate) fn floor_names(&self) -> impl Iterator<Item = (i32, i32, &str, Option<&str>)> + '_ {
+        self.db.maps.iter().flat_map(|(&map_id, m)| {
+            m.point_groups.iter().flat_map(move |g| {
+                g.floors
+                    .iter()
+                    .map(move |f| (map_id, f.id, f.floor_name.as_str(), f.floor_name_en.as_deref()))
+            })
+        })
+    }
+
+    /// Maps that a destination line can belong to, likeliest first. A region name also labels its
+    /// isolated sub-maps: Enkanomiya reads "Inazuma - ...", the Sea of Bygone Eras "Fontaine - ...".
+    pub(crate) fn maps_for_destination(&self, text: &str) -> Vec<i32> {
+        let maps: &[i32] = match Self::match_region_keywords(text) {
+            (Some(2), Some(area)) => match area {
+                2 => &[2, 9],
+                3 => &[2, 7],
+                8 => &[2, 34],
+                11 => &[2, 36],
+                13 => &[2, 37],
+                _ => &[2],
+            },
+            (Some(m), _) => return vec![m],
+            // Frost Moon destinations have no region name.
+            (None, _) => &[40, 2, 34, 7, 36, 9, 37],
+        };
+        maps.iter()
+            .copied()
+            .filter(|m| self.db.maps.contains_key(m))
+            .collect()
+    }
+
+    /// Destination line of the open "Teleport Waypoint" panel.
+    pub(crate) fn read_teleport_panel_text(&self, frame_bgr: ArrayView3<'_, u8>) -> Option<String> {
+        let (h, w, c) = frame_bgr.dim();
+        let ocr = self.ocr.as_ref()?;
+        let (x0, y0, x1, y1) =
+            crate::teleport_select::DESTINATION_LINE.resolve_in_frame(w, h, 2560.0, 1440.0);
+        if c < 3 || y1 <= y0 || x1 <= x0 {
+            return None;
+        }
+        let mut buf = FrameBuf::new_zeroed((x1 - x0) as u32, (y1 - y0) as u32, PixelFormat::Bgr8);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = (y - y0) * buf.stride + (x - x0) * 3;
+                for k in 0..3 {
+                    buf.data[off + k] = frame_bgr[[y, x, k]];
+                }
+            }
+        }
+        let text = ocr.recognize_text(buf.as_view()).ok()?;
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     fn groups_for_map(&self, map_id: i32) -> Vec<&PointGroupEntry> {
         if let Some(m) = self.db.map(map_id)
             && !m.point_groups.is_empty()
