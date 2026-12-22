@@ -208,6 +208,28 @@
         <button id="btn-build-activate" type="button" class="btn btn-primary" disabled data-i18n="routes.builder.build_activate_btn">Tạo tuyến & Kích hoạt</button>
         <button id="btn-build-export" type="button" class="btn btn-secondary" disabled data-i18n="routes.builder.build_export_btn">Tạo & Tải file .ghroute.json</button>
       </div>
+
+      <!-- Every pin the player created, on all maps, as raw data (no route) -->
+      <div class="pin-export">
+        <div class="section-head">
+          <h2 data-i18n="routes.pins.heading">Xuất toàn bộ ghim tự tạo</h2>
+        </div>
+        <p class="panel-desc" data-i18n="routes.pins.desc">Đọc mọi ghim bạn tự tạo trên cả 7 bản đồ trong một lần, giữ nguyên tọa độ, tên, ghi chú và ảnh, không sắp thành tuyến. Dùng để gửi ghim cho người khác hoặc sao lưu.</p>
+        <div class="action-row">
+          <select id="pins-provider" class="field-select" data-i18n-aria-label="routes.builder.provider_label">
+            <option value="hoyolab">HoYoLAB Map</option>
+            <option value="appsample">Appsample Map</option>
+            <option value="kongying" disabled data-i18n="routes.pins.kongying_none">Kongying Tavern (không có ghim tự tạo)</option>
+          </select>
+          <button id="btn-pins-scan" type="button" class="btn btn-primary" data-i18n="routes.pins.scan_btn">Quét ghim tự tạo</button>
+          <span id="pins-summary" class="muted-meta" aria-live="polite"></span>
+        </div>
+        <div id="pins-groups" class="pin-preview-list" hidden></div>
+        <div class="action-row">
+          <button id="btn-pins-export" type="button" class="btn btn-secondary" disabled data-i18n="routes.pins.export_btn">Tải file .ghpins.json</button>
+          <span class="muted-meta" data-i18n="routes.pins.privacy">File có cả ghi chú và ảnh của ghim. Bỏ chọn nhóm bạn không muốn chia sẻ.</span>
+        </div>
+      </div>
     </section>
 
     <!-- Tab 4: Community Farming Packs (On-Demand) -->

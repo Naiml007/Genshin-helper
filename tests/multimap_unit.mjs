@@ -16,6 +16,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { runCustomPinsCases } from './custom_pins_cases.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COORD_TRANSFORM_PATH = process.env.GH_COORD_TRANSFORM_PATH
@@ -66,7 +67,7 @@ function approxEq(actual, expected, tol) {
   return Number.isFinite(actual) && Number.isFinite(expected) && Math.abs(actual - expected) <= tol;
 }
 
-function runSuite() {
+async function runSuite() {
   const counts = { pass: 0, fail: 0, 'known-fail': 0, xpass: 0 };
 
   function record(id, ok, detail, knownBug = null) {
@@ -522,6 +523,9 @@ function runSuite() {
     }
   }
 
+  // Player-created pins (HoYoLAB / AppSample / Kongying)
+  await runCustomPinsCases({ root: ROOT, coord, record });
+
   console.log(
     `Multimap unit: pass ${counts.pass} | fail ${counts.fail} | known-fail ${counts['known-fail']} | xpass ${counts.xpass}`
   );
@@ -529,7 +533,7 @@ function runSuite() {
 }
 
 try {
-  process.exit(runSuite());
+  process.exit(await runSuite());
 } catch (err) {
   console.error('[ERROR]', err && err.stack ? err.stack : err);
   process.exit(1);

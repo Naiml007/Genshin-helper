@@ -547,6 +547,17 @@ async function main() {
                   game_running: true
                 });
               }
+              if (msg && msg.kind === 'CUSTOM_PINS_SCAN') {
+                const pin = (id, map_id, group, extra) => ({ id, map_id, group, lat: 1, lng: 2, name: 'n' + id, note: 'x', floor_id: null, floor_group_id: null, img_url: '', icon_url: '', needs_detail: false, ...extra });
+                return reply({ ok: true, provider: 'hoyolab', tabId: 7, skipped_routes: 0,
+                  maps: [{ map_id: 2, count: 602, unplaced: 0, error: '' }, { map_id: 40, count: 0, unplaced: 0, error: 'HTTP 500' }],
+                  groups: [{ key: '2:1', map_id: 2, name: 'Chests', in_game: false, icon_url: '', count: 600 }, { key: '2:2', map_id: 2, name: '', in_game: false, icon_url: 'https://webstatic.hoyoverse.com/x.png', count: 1 }, { key: '2:3', map_id: 2, name: '', in_game: true, icon_url: '', count: 1 }],
+                  pins: [...Array.from({ length: 600 }, (_, i) => pin('c' + i, 2, '2:1', i < 50 ? { needs_detail: true, note: '' } : {})), pin('p', 2, '2:2', {}), pin('g', 2, '2:3', {})] });
+              }
+              if (msg && msg.kind === 'CUSTOM_PINS_DETAILS') {
+                window.__ghDetailCalls = (window.__ghDetailCalls || []).concat([{ tabId: msg.tabId, n: msg.refs.length }]);
+                return reply({ ok: true, items: Object.fromEntries(msg.refs.filter((r) => r.id !== 'c49').map((r) => [r.id, { name: '', note: 'detail', img_url: '' }])), failed: [] });
+              }
               if (msg && msg.kind === 'HOYOLAB_GET_MARKED') {
                 window.__ghBgRouteCmds.push(msg);
                 return reply({ ok: true, loggedIn: true, markedByMap: { '2': [111, 222] } });
@@ -738,6 +749,42 @@ async function main() {
       if (!res.hlHref.includes('share_id=abc') || res.hlHref.toLowerCase().includes('lang=')) {
         throw new Error(`Expected sanitized HoYoLAB href preserving share_id without lang=, got ${res.hlHref}`);
       }
+    });
+
+    await runExtraCheck('routes_hub_custom_pins_export', async () => {
+      const res = await hubPage.eval(`(async () => {
+        const until = async (fn) => { for (let i = 0; i < 100 && !fn(); i += 1) await new Promise((r) => setTimeout(r, 20)); return fn(); };
+        const $ = (id) => document.getElementById(id);
+        await window.GHI18n.setLang('en');
+        document.querySelector('.hub-tab[data-tab="builder"]').click();
+        let blob = null;
+        const orig = URL.createObjectURL;
+        URL.createObjectURL = (b) => { blob = b; return orig.call(URL, b); };
+        $('btn-pins-scan').click();
+        await until(() => !$('btn-pins-export').disabled);
+        const boxes = Array.from($('pins-groups').querySelectorAll('input'));
+        const initial = boxes.map((b) => b.checked);
+        const icons = Array.from($('pins-groups').children).map((r) => (r.querySelector('img') || {}).src || '');
+        const scanBanner = $('global-banner').textContent;
+        boxes[1].click();
+        const summary = $('pins-summary').textContent;
+        $('btn-pins-export').click();
+        await until(() => blob);
+        await until(() => !$('btn-pins-export').disabled);
+        URL.createObjectURL = orig;
+        const doc = JSON.parse(await blob.text());
+        const r = $('panel-builder').getBoundingClientRect();
+        const overflow = Array.from($('panel-builder').querySelectorAll('.pin-export *')).some((e) => e.getBoundingClientRect().right > r.right + 1);
+        return { initial, icons, scanBanner, summary, doc: { format: doc.format, maps: doc.maps, groups: doc.groups.map((g) => g.key), n: doc.pins.length, c0: doc.pins[0], c49: doc.pins[49] },
+          banner: $('global-banner').textContent, calls: window.__ghDetailCalls, overflow, kyDisabled: $('pins-provider').querySelector('[value="kongying"]').disabled, errors: window.__ghMockErrors };
+      })()`);
+      const d = res.doc;
+      const ok = JSON.stringify(res.initial) === '[true,true,false]' && JSON.stringify(res.icons) === '["","https://webstatic.hoyoverse.com/x.png",""]' && res.scanBanner.includes('Nod-Krai') && res.summary.includes('600 of 602') &&
+        d.format === 'genshin-helper-custom-pins' && d.n === 600 && JSON.stringify(d.groups) === '["2:1"]' && d.maps[1].error === 'HTTP 500' &&
+        d.c0.note === 'detail' && !('needs_detail' in d.c0) && !d.c0.details_missing && d.c49.details_missing === true &&
+        JSON.stringify(res.calls) === '[{"tabId":7,"n":40},{"tabId":7,"n":10}]' && res.banner.includes('1 pins could not') &&
+        !res.overflow && res.kyDisabled && res.errors.length === 0;
+      if (!ok) throw new Error('Custom pins export: ' + JSON.stringify(res));
     });
 
     await runExtraCheck('popup_hotkeys_and_gamepad_tabs_520x580_zero_scroll', async () => {
