@@ -117,15 +117,21 @@ pub fn ultrawide_hud_inset_x_px(frame_w: usize, frame_h: usize) -> f64 {
 /// Ultrawide (>16:9) horizontal HUD safe-area inset ratio per extra reference-canvas pixel
 /// beyond 16:9 (`REF_CANVAS_W = 1920`).
 ///
-/// Calibrated from the single measured 21:9 capture (`2560x1080`, `01_game.png`):
+/// Calibrated from the measured 21:9 capture (`2560x1080`, `01_game.png`):
 /// - Extra canvas width beyond 16:9: `2560 - 1920 = 640` canvas px (`scale_ui = 1.0`).
 /// - Measured top-left HUD shift (minimap + Paimon + quest icons): `+72 px X, +0 px Y`.
 /// - Ratio: `72.0 / 640.0 = 0.1125` (`9 / 80`).
 ///
-/// Only `2560x1080` is backed by a real capture; all other ultrawide widths
-/// (e.g. `3440x1440`, `3840x1600`, `5120x1440` 32:9) are linear extrapolations of this ratio
-/// until additional ultrawide captures are collected.
+/// Only applies between 16:9 and `2560x1080`, where no capture exists yet; wider viewports are
+/// capped at [`ULTRAWIDE_INSET_X_MAX_CANVAS`].
 pub const ULTRAWIDE_INSET_X_RATIO: f64 = 72.0 / 640.0;
+
+/// Upper bound of the ultrawide HUD inset in reference-canvas pixels.
+///
+/// The inset does not keep growing with width: real captures at `2560x1080`, `3440x1440` and
+/// `3840x1200` (32:10) all place the minimap at the same `+72` canvas px. 32:9 has no capture
+/// yet and is assumed to follow.
+pub const ULTRAWIDE_INSET_X_MAX_CANVAS: f64 = 72.0;
 
 pub const MINIMAP_RECT_DESKTOP_1080P: RectI32 = RectI32 {
     x: 59,
@@ -266,7 +272,9 @@ fn ultrawide_hud_inset_x_canvas(aspect: f64, canvas_w_exact: f64) -> i32 {
         return 0;
     }
     let extra_canvas_w = (canvas_w_exact - REF_CANVAS_W as f64).max(0.0);
-    (extra_canvas_w * ULTRAWIDE_INSET_X_RATIO).round_ties_even() as i32
+    (extra_canvas_w * ULTRAWIDE_INSET_X_RATIO)
+        .min(ULTRAWIDE_INSET_X_MAX_CANVAS)
+        .round_ties_even() as i32
 }
 
 /// Computes Unity CanvasScaler (`ScaleWithScreenSize`, `1920x1080` Expand) UI geometry
@@ -998,13 +1006,13 @@ mod tests {
         assert_rect_inside(g2560.minimap_rect, g2560.minimap_maybe_rect, "2560x1080 gamepad minimap");
         assert_eq!(compute_tracker_hud_crop(&g2560), (419, 255));
 
-        // 3440x1440 desktop (extrapolated inset_x_canvas = round_ties_even((2580 - 1920) * 0.1125) = 74)
+        // 3440x1440 desktop (measured inset 72 canvas px: capped, not the linear 74)
         let d3440 = compute_ui_layout(3440, 1440, false).unwrap();
         assert_eq!(d3440.aspect_label, AspectLabel::Ratio21x9);
         assert_eq!(
             d3440.minimap_rect_canvas,
             RectI32 {
-                x: 133,
+                x: 131,
                 y: 15,
                 width: 218,
                 height: 218
@@ -1013,7 +1021,7 @@ mod tests {
         assert_eq!(
             d3440.minimap_rect,
             RectI32 {
-                x: 177,
+                x: 175,
                 y: 20,
                 width: 291,
                 height: 291
@@ -1022,7 +1030,7 @@ mod tests {
         assert_eq!(
             d3440.paimon_rect_canvas,
             RectI32 {
-                x: 99,
+                x: 97,
                 y: 12,
                 width: 68,
                 height: 77
@@ -1031,7 +1039,7 @@ mod tests {
         assert_eq!(
             d3440.paimon_rect,
             RectI32 {
-                x: 132,
+                x: 129,
                 y: 16,
                 width: 91,
                 height: 103
@@ -1040,7 +1048,7 @@ mod tests {
         assert_eq!(
             d3440.paimon_maybe_rect,
             RectI32 {
-                x: 99,
+                x: 96,
                 y: 0,
                 width: 256,
                 height: 144
@@ -1049,7 +1057,7 @@ mod tests {
         assert_eq!(
             d3440.minimap_maybe_rect,
             RectI32 {
-                x: 99,
+                x: 96,
                 y: 0,
                 width: 460,
                 height: 316
@@ -1057,14 +1065,14 @@ mod tests {
         );
         assert_rect_inside(d3440.paimon_rect, d3440.paimon_maybe_rect, "3440x1440 desktop paimon");
         assert_rect_inside(d3440.minimap_rect, d3440.minimap_maybe_rect, "3440x1440 desktop minimap");
-        assert_eq!(compute_tracker_hud_crop(&d3440), (532, 348));
+        assert_eq!(compute_tracker_hud_crop(&d3440), (530, 348));
 
         // 3440x1440 gamepad
         let g3440 = compute_ui_layout(3440, 1440, true).unwrap();
         assert_eq!(
             g3440.minimap_rect,
             RectI32 {
-                x: 255,
+                x: 252,
                 y: 60,
                 width: 243,
                 height: 243
@@ -1073,7 +1081,7 @@ mod tests {
         assert_eq!(
             g3440.paimon_rect,
             RectI32 {
-                x: 217,
+                x: 215,
                 y: 56,
                 width: 76,
                 height: 85
@@ -1081,12 +1089,47 @@ mod tests {
         );
         assert_rect_inside(g3440.paimon_rect, g3440.paimon_maybe_rect, "3440x1440 gamepad paimon");
         assert_rect_inside(g3440.minimap_rect, g3440.minimap_maybe_rect, "3440x1440 gamepad minimap");
-        assert_eq!(compute_tracker_hud_crop(&g3440), (562, 340));
+        assert_eq!(compute_tracker_hud_crop(&g3440), (559, 340));
+    }
+
+    #[test]
+    fn compute_ui_layout_32x10_uses_capped_hud_inset() {
+        // 3840x1200 (32:10): real capture shows the minimap at the same 72 canvas px inset as
+        // 21:9. Growing the inset linearly (173) cropped ~112 px right of the real minimap.
+        let d = compute_ui_layout(3840, 1200, false).unwrap();
+        assert_eq!(d.hud_inset_x_canvas(), 72);
+        assert_eq!(
+            d.minimap_rect,
+            RectI32 {
+                x: 146,
+                y: 17,
+                width: 242,
+                height: 242
+            }
+        );
+        assert_eq!(
+            d.paimon_rect,
+            RectI32 {
+                x: 108,
+                y: 13,
+                width: 76,
+                height: 86
+            }
+        );
+        // True minimap circle on the 3840x1200 capture: cx=267.8, cy=137.8, r=118.3
+        assert!(267.8 - 118.3 >= d.minimap_rect.x as f64);
+        assert!(267.8 + 118.3 <= (d.minimap_rect.x + d.minimap_rect.width) as f64);
+        assert!((ultrawide_hud_inset_x_px(3840, 1200) - 80.0).abs() < 1e-9);
+
+        let g = compute_ui_layout(3840, 1200, true).unwrap();
+        assert_eq!(g.hud_inset_x_canvas(), 72);
+        assert_eq!(compute_ui_layout(5120, 1440, false).unwrap().hud_inset_x_canvas(), 72);
     }
 
     #[test]
     fn compute_ui_layout_32x9_and_extreme_ultrawide_stay_in_bounds() {
-        // Note: 32:9 and wider have no real capture yet; exact HUD placement is unverified.
+        // Note: 32:9 and wider have no real capture yet; the HUD inset is assumed to stay at the
+        // 72 canvas px measured on 2560x1080, 3440x1440 and 3840x1200.
         // This test guarantees non-panicking finite geometry strictly within frame bounds.
         let check_in_bounds = |r: RectI32, w: i32, h: i32, name: &str| {
             assert!(
@@ -1278,7 +1321,7 @@ mod tests {
 
         assert_eq!(compute_ui_layout(1920, 1080, false).unwrap().hud_inset_x_canvas(), 0);
         assert_eq!(compute_ui_layout(2560, 1080, false).unwrap().hud_inset_x_canvas(), 72);
-        assert_eq!(compute_ui_layout(3440, 1440, false).unwrap().hud_inset_x_canvas(), 74);
+        assert_eq!(compute_ui_layout(3440, 1440, false).unwrap().hud_inset_x_canvas(), 72);
     }
 
     #[test]

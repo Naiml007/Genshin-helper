@@ -785,7 +785,7 @@ mod tests {
         // Synthetic 3440x1440 (21:9 with ultrawide safe inset, t=0.5 -> rho=0.5 -> py0=388)
         let tpl = base_template();
         let mut f_uw = Array3::<u8>::from_elem((1440, 3440, 3), 30u8);
-        let x_uw = 48usize + 99usize; // base + 21:9 inset
+        let x_uw = 48usize + 96usize; // base + ultrawide inset (72 canvas px)
         let y_uw = 316usize + 388usize;
         for dy in 0..31 {
             for dx in 0..31 {

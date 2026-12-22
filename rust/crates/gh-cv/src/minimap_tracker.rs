@@ -13907,6 +13907,7 @@ mod tests {
             (2560, 1080, false),
             (3440, 1440, false),
             (3440, 1440, true),
+            (3840, 1200, false),
             (5120, 1440, false),
         ] {
             let lay = compute_ui_layout(w, h, is_gp).unwrap();
