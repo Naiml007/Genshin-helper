@@ -52,6 +52,13 @@ pub fn gaussian_kernel_1d(ksize: usize, sigma: f64) -> CvResult<Vec<f64>> {
     Ok(k)
 }
 
+/// Largest intermediate row buffer kept per thread (4 MiB; a tracking patch needs 1.2 MiB).
+const BLUR_TMP_MAX_KEPT: usize = 1 << 20;
+
+thread_local! {
+    static BLUR_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Separable 2D Gaussian blur on 2D `f32` array (`BORDER_REFLECT_101`).
 pub fn gaussian_blur_f32(
     src: ArrayView2<'_, f32>,
@@ -85,7 +92,9 @@ pub fn gaussian_blur_f32(
         src_contig.as_slice().unwrap()
     };
 
-    let mut tmp = vec![0.0f32; h * w];
+    // Every value is overwritten below, so the buffer is reused as is.
+    let mut tmp = BLUR_TMP.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    tmp.resize(h * w, 0.0);
     let right_kx = &kern_x[rx_u + 1..];
     let kc_x = kern_x[rx_u];
     let blur_horiz_row = |y: usize, trow: &mut [f32]| {
@@ -98,13 +107,20 @@ pub fn gaussian_blur_f32(
                 }
                 *dst = acc;
             }
-            for x in rx_u..(w - rx_u) {
-                let mut acc = srow[x] * kc_x;
-                for (d, &kd) in right_kx.iter().enumerate() {
-                    let dist = d + 1;
-                    acc += (srow[x - dist] + srow[x + dist]) * kd;
+            // One kernel tap at a time over the whole row: the same sums in the same order as a
+            // per-pixel loop, but the compiler can vectorize it.
+            let mid = &mut trow[rx_u..w - rx_u];
+            let n = mid.len();
+            for (dst, &v) in mid.iter_mut().zip(&srow[rx_u..]) {
+                *dst = v * kc_x;
+            }
+            for (d, &kd) in right_kx.iter().enumerate() {
+                let dist = d + 1;
+                let left = &srow[rx_u - dist..][..n];
+                let right = &srow[rx_u + dist..][..n];
+                for ((dst, &l), &r) in mid.iter_mut().zip(left).zip(right) {
+                    *dst += (l + r) * kd;
                 }
-                trow[x] = acc;
             }
             for x in (w - rx_u)..w {
                 let mut acc = 0.0f32;
@@ -169,6 +185,9 @@ pub fn gaussian_blur_f32(
         for (y, out_row) in out_s.chunks_exact_mut(w).enumerate() {
             blur_vert_row(y, out_row);
         }
+    }
+    if tmp.capacity() <= BLUR_TMP_MAX_KEPT {
+        BLUR_TMP.with(|b| *b.borrow_mut() = tmp);
     }
     Ok(out)
 }

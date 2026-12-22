@@ -135,21 +135,20 @@ impl SiftExtractor {
         }
 
         // Build DoG pyramid
-        let mut dog_pyr: Vec<Vec<Array2<f32>>> = Vec::with_capacity(gauss_pyr.len());
-        for oct in &gauss_pyr {
-            let mut dogs = Vec::with_capacity(oct.len() - 1);
-            for i in 0..(oct.len() - 1) {
-                let a = oct[i + 1].as_slice().expect("contiguous a");
-                let b = oct[i].as_slice().expect("contiguous b");
-                let mut d = Array2::<f32>::zeros(oct[i].dim());
-                let ds = d.as_slice_mut().expect("contiguous d");
-                for ((dst, &va), &vb) in ds.iter_mut().zip(a.iter()).zip(b.iter()) {
-                    *dst = va - vb;
-                }
-                dogs.push(d);
-            }
-            dog_pyr.push(dogs);
-        }
+        let diff = |a: &Array2<f32>, b: &Array2<f32>| -> Array2<f32> {
+            let v: Vec<f32> = a
+                .as_slice()
+                .expect("contiguous a")
+                .iter()
+                .zip(b.as_slice().expect("contiguous b"))
+                .map(|(&va, &vb)| va - vb)
+                .collect();
+            Array2::from_shape_vec(a.dim(), v).expect("same length")
+        };
+        let dog_pyr: Vec<Vec<Array2<f32>>> = gauss_pyr
+            .iter()
+            .map(|oct| (0..oct.len() - 1).into_par_iter().map(|i| diff(&oct[i + 1], &oct[i])).collect())
+            .collect();
 
         let prelim_thresh = (0.5 * self.params.contrast_threshold / n_oct_layers as f64) as f32;
         let edge_r = self.params.edge_threshold;
@@ -172,6 +171,8 @@ impl SiftExtractor {
             response: f32,
         }
 
+        /// Rows searched per task.
+        const ROWS_PER_TASK: usize = 48;
         let mut candidates: Vec<RawCandidate> = Vec::new();
         for (o, dogs) in dog_pyr.iter().enumerate() {
             let oct_scale = 0.5f64 * (1usize << o) as f64;
@@ -188,7 +189,7 @@ impl SiftExtractor {
                 let prev = dog_slices[layer_init - 1];
                 let curr = dog_slices[layer_init];
                 let next = dog_slices[layer_init + 1];
-                for y_init in BORDER..(oh - BORDER) {
+                let search_row = |y_init: usize, candidates: &mut Vec<RawCandidate>| {
                     let row_off = y_init * ow;
                     for x_init in BORDER..(ow - BORDER) {
                         let val = curr[row_off + x_init];
@@ -350,6 +351,24 @@ impl SiftExtractor {
                             response: contr.abs() as f32,
                         });
                     }
+                };
+                let rows: Vec<usize> = (BORDER..(oh - BORDER)).collect();
+                if rows.len() <= ROWS_PER_TASK {
+                    for &y in &rows {
+                        search_row(y, &mut candidates);
+                    }
+                } else {
+                    let found: Vec<Vec<RawCandidate>> = rows
+                        .par_chunks(ROWS_PER_TASK)
+                        .map(|ys| {
+                            let mut out = Vec::new();
+                            for &y in ys {
+                                search_row(y, &mut out);
+                            }
+                            out
+                        })
+                        .collect();
+                    candidates.extend(found.into_iter().flatten());
                 }
             }
         }
