@@ -462,6 +462,7 @@ def verify_js_with_node() -> None:
         "extension/i18n_bridge.js",
         "extension/providers_registry.js",
         "extension/coord_transform.js",
+        "extension/custom_pins.js",
         "extension/provider_runtime.js",
         "extension/popup.js",
         "extension/importer.js",

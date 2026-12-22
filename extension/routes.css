@@ -198,6 +198,30 @@
   padding-bottom: 0;
 }
 
+.pin-export {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-top: 1px solid var(--obs-border);
+  margin-top: 6px;
+  padding-top: 16px;
+}
+
+.pin-group-row {
+  justify-content: space-between;
+}
+
+.pin-group-icon {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+}
+
+.pin-group-row .chk-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .notice-bar {
   background: rgba(82, 196, 160, 0.08);
   border: 1px solid rgba(82, 196, 160, 0.35);

@@ -11025,122 +11025,10 @@
         }
     }
 
-    async function readHoyolabRoutePins(mode = 'visible') {
+    // Pins shown on the map. The player's own pins are read by custom_pins.js (injected on demand).
+    async function readHoyolabRoutePins(maxPins = 5000) {
         const ctx = findMapContext();
         const mapId = getCurrentWebMapId();
-        const normMode = String(mode || 'visible').trim().toLowerCase() === 'custom' ? 'custom' : 'visible';
-
-        const mapCustomSpotToPin = (rawPt, idx) => {
-            if (!rawPt || typeof rawPt !== 'object') return null;
-            const lat = Number(rawPt.y_pos ?? rawPt.lat);
-            const lng = Number(rawPt.x_pos ?? rawPt.lng);
-            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-            const pid = rawPt.id !== undefined && rawPt.id !== null
-                ? `hl_custom:${rawPt.id}`
-                : `hl_custom:${mapId}:${idx}`;
-            const fid = rawPt.floor_id !== undefined && rawPt.floor_id !== null && String(rawPt.floor_id) !== '0'
-                ? String(rawPt.floor_id)
-                : null;
-            const name = String(rawPt.point_name || rawPt.name || rawPt.title || rawPt.kind_name || `Custom Pin #${idx + 1}`).trim();
-            const note = String(rawPt.content || rawPt.description || '').trim();
-            const rawImg = String(rawPt.picture || rawPt.img || '').trim();
-            const rawIco = String(rawPt.icon || '').trim();
-            return {
-                id: pid,
-                lat,
-                lng,
-                name,
-                note,
-                label_id: Number(rawPt.label_id || 0) || 0,
-                floor_id: fid,
-                floor_name: fid ? _resolveFloorNameFromId(fid) : '',
-                is_underground: Boolean(fid || rawPt.is_underground),
-                img_url: rawImg.startsWith('https://') ? rawImg : '',
-                icon_url: rawIco.startsWith('https://') ? rawIco : '',
-                is_custom: true
-            };
-        };
-
-        if (normMode === 'custom') {
-            const apiBase = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
-            const apiLang = _ghHoyolabApiLang();
-            try {
-                const kindsEnv = await _fetchHoyolabOriginJson(
-                    `${apiBase}/v1/map/spot_kind/get_spot_kinds?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`
-                );
-                const rc = Number(kindsEnv && kindsEnv.retcode);
-                if (rc === -2004 || rc === -100) {
-                    return {
-                        ok: false,
-                        authRequired: true,
-                        provider: 'hoyolab',
-                        map_id: mapId,
-                        mode: 'custom',
-                        pins: [],
-                        error: (kindsEnv && kindsEnv.message) || 'Please log in on HoYoLAB Map first'
-                    };
-                }
-                const kindList = (kindsEnv && kindsEnv.data && Array.isArray(kindsEnv.data.list))
-                    ? kindsEnv.data.list
-                    : [];
-                const kindNameById = new Map();
-                const kindIds = [];
-                for (const k of kindList) {
-                    if (!k) continue;
-                    const kid = k.id ?? k.kind_id;
-                    if (kid !== undefined && kid !== null && String(kid).trim() !== '') {
-                        kindIds.push(kid);
-                        kindNameById.set(String(kid), String(k.name || ''));
-                    }
-                }
-                if (kindIds.length === 0) {
-                    return { ok: true, provider: 'hoyolab', map_id: mapId, mode: 'custom', pins: [] };
-                }
-                const spotsRes = await fetch(
-                    `${apiBase}/v1/map/spot/get_map_spots_by_kinds?app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`,
-                    {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers: {
-                            'x-rpc-map_version': '4.5',
-                            'Content-Type': 'application/json'
-                        },
-                        body: JSON.stringify({ map_id: mapId, kind_ids: kindIds })
-                    }
-                );
-                if (!spotsRes.ok) {
-                    throw new Error(`HTTP ${spotsRes.status}`);
-                }
-                const spotsEnv = await spotsRes.json();
-                const d = (spotsEnv && spotsEnv.data) || {};
-                const rawSpots = Array.isArray(d.spot_list)
-                    ? d.spot_list
-                    : (Array.isArray(d.list) ? d.list : (Array.isArray(d.spots) ? d.spots : []));
-                const pins = [];
-                for (let i = 0; i < rawSpots.length; i += 1) {
-                    const pt = rawSpots[i];
-                    if (pt && pt.kind_id !== undefined && !pt.kind_name) {
-                        pt.kind_name = kindNameById.get(String(pt.kind_id)) || '';
-                    }
-                    const pin = mapCustomSpotToPin(pt, i);
-                    if (pin) {
-                        pins.push(pin);
-                        if (pins.length >= 500) break;
-                    }
-                }
-                return { ok: true, provider: 'hoyolab', map_id: mapId, mode: 'custom', pins };
-            } catch (err) {
-                return {
-                    ok: false,
-                    provider: 'hoyolab',
-                    map_id: mapId,
-                    mode: 'custom',
-                    pins: [],
-                    error: (err && err.message) ? err.message : 'Failed to fetch HoYoLAB custom pins'
-                };
-            }
-        }
-
         if (!ctx) {
             return { ok: false, provider: 'hoyolab', map_id: mapId, mode: 'visible', pins: [], error: 'HoYoLAB map context not ready' };
         }
@@ -11156,8 +11044,8 @@
                 }
             }
         } catch (e) {}
-        const rawPins = queryNearbyUncollectedPins(centerLat, centerLng, 1e9, 500);
-        const pins = rawPins.map((p, idx) => ({
+        const rawPins = queryNearbyUncollectedPins(centerLat, centerLng, 1e9, maxPins + 1);
+        const pins = rawPins.slice(0, maxPins).map((p, idx) => ({
             id: (p.id !== null && p.id !== undefined) ? String(p.id) : `pin_${mapId}_${idx}`,
             lat: Number(p.lat),
             lng: Number(p.lng),
@@ -11172,7 +11060,7 @@
             is_custom: false
         })).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
 
-        return { ok: true, provider: 'hoyolab', map_id: mapId, mode: 'visible', pins };
+        return { ok: true, provider: 'hoyolab', map_id: mapId, mode: 'visible', pins, truncated: rawPins.length > maxPins };
     }
 
     window.__GH_BRIDGE__ = Object.freeze({

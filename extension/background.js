@@ -83,6 +83,60 @@ const MAP_TAB_FORWARDED_EVENTS = new Set([
   'SYNC_POSITION_ONLY'
 ]);
 
+// The desktop app accepts at most this many pins in one route build.
+const MAX_ROUTE_PINS = 5000;
+
+const PIN_SOURCE_URLS = {
+  hoyolab: ['https://act.hoyolab.com/ys/app/interactive-map/*'],
+  appsample: ['https://genshin-impact-map.appsample.com/*'],
+  kongying: ['https://v3.yuanshen.site/*', 'https://yuanshen.site/*']
+};
+
+async function findPinSourceTab(provider) {
+  const key = typeof provider === 'string' ? provider.trim().toLowerCase() : 'auto';
+  const url = Object.prototype.hasOwnProperty.call(PIN_SOURCE_URLS, key)
+    ? PIN_SOURCE_URLS[key]
+    : Object.values(PIN_SOURCE_URLS).flat();
+  const tabs = await new Promise((res) => {
+    chrome.tabs.query({ url }, (list) => {
+      void chrome.runtime.lastError;
+      // Tabs the browser restored or discarded but has not loaded cannot run scripts.
+      res((Array.isArray(list) ? list : []).filter((t) => t && typeof t.id === 'number' && !t.discarded && t.status !== 'unloaded'));
+    });
+  });
+  const primaryId = resolvePrimaryMapTabId();
+  return tabs.find((t) => t.active) || tabs.find((t) => t.id === primaryId) || tabs[0] || null;
+}
+
+// Loads custom_pins.js into the map tab only when it is needed, then runs one of its actions.
+async function runCustomPins(tabId, action, arg) {
+  const target = { tabId };
+  await EXT.scripting.executeScript({ target, world: 'MAIN', files: ['custom_pins.js'] });
+  const results = await EXT.scripting.executeScript({
+    target,
+    world: 'MAIN',
+    args: [action, arg],
+    func: async (act, param) => {
+      const reader = window.__GHCustomPins.currentReader();
+      if (act === 'scan') return reader.scan();
+      if (act === 'details') return reader.details(param);
+      const mapId = reader.currentMapId();
+      const res = await reader.scan([mapId]);
+      const pins = (res.pins || []).slice(0, param).map((p) => ({
+        ...p,
+        label_id: 0,
+        floor_name: '',
+        is_underground: Boolean(p.floor_id),
+        is_custom: true
+      }));
+      return { ...res, map_id: mapId, mode: 'custom', pins, truncated: (res.pins || []).length > param };
+    }
+  });
+  const payload = results && results[0] && results[0].result;
+  if (!payload || typeof payload !== 'object') throw new Error('Empty response from map tab');
+  return payload;
+}
+
 const IS_FIREFOX_EXT = (() => {
   try {
     return (
@@ -2527,43 +2581,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'READ_MAP_TAB_PINS') {
     (async () => {
-      const reqProv = typeof msg.provider === 'string' ? msg.provider.trim().toLowerCase() : 'auto';
-      const reqMode = typeof msg.mode === 'string' && msg.mode.trim().toLowerCase() === 'custom'
-        ? 'custom'
-        : 'visible';
-      const urlGroups = {
-        hoyolab: ['https://act.hoyolab.com/ys/app/interactive-map/*'],
-        appsample: ['https://genshin-impact-map.appsample.com/*'],
-        kongying: ['https://v3.yuanshen.site/*', 'https://yuanshen.site/*']
-      };
-      const patterns = Object.prototype.hasOwnProperty.call(urlGroups, reqProv)
-        ? urlGroups[reqProv]
-        : [...urlGroups.hoyolab, ...urlGroups.appsample, ...urlGroups.kongying];
-      const tabs = await new Promise((res) => {
-        chrome.tabs.query({ url: patterns }, (list) => {
-          void chrome.runtime.lastError;
-          res(Array.isArray(list) ? list : []);
-        });
-      });
-      if (tabs.length === 0) {
-        return { ok: false, noTab: true, pins: [], error: 'No open supported map tab found' };
-      }
-      const primaryId = resolvePrimaryMapTabId();
-      const tab = tabs.find((t) => t && t.active)
-        || (primaryId !== null ? tabs.find((t) => t && t.id === primaryId) : null)
-        || tabs[0];
-      if (!tab || typeof tab.id !== 'number') {
-        return { ok: false, noTab: true, pins: [], error: 'No open supported map tab found' };
+      const tab = await findPinSourceTab(msg.provider);
+      if (!tab) return { ok: false, noTab: true, pins: [], error: 'No open supported map tab found' };
+      if (msg.mode === 'custom') {
+        return { ...(await runCustomPins(tab.id, 'current', MAX_ROUTE_PINS)), tabId: tab.id };
       }
       const results = await EXT.scripting.executeScript({
         target: { tabId: tab.id },
         world: 'MAIN',
-        args: [reqMode],
-        func: async (modeArg) => {
+        args: [MAX_ROUTE_PINS],
+        func: async (maxPins) => {
           if (!window.__GH_BRIDGE__ || typeof window.__GH_BRIDGE__.readRoutePins !== 'function') {
             return { ok: false, pins: [], error: 'Map tab bridge not ready — reload the map tab once.' };
           }
-          return await window.__GH_BRIDGE__.readRoutePins(modeArg);
+          return await window.__GH_BRIDGE__.readRoutePins(maxPins);
         }
       });
       const payload = results && results[0] && results[0].result;
@@ -2573,6 +2604,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return { ...payload, tabId: tab.id };
     })().then(sendResponse).catch((err) => {
       sendResponse({ ok: false, pins: [], error: (err && err.message) ? err.message : 'Failed to read pins from map tab' });
+    });
+    return true;
+  }
+
+  if (msg.kind === 'CUSTOM_PINS_SCAN') {
+    (async () => {
+      const tab = await findPinSourceTab(msg.provider);
+      if (!tab) return { ok: false, noTab: true, pins: [], error: 'No open supported map tab found' };
+      return { ...(await runCustomPins(tab.id, 'scan', null)), tabId: tab.id };
+    })().then(sendResponse).catch((err) => {
+      sendResponse({ ok: false, pins: [], error: (err && err.message) ? err.message : 'Failed to read custom pins' });
+    });
+    return true;
+  }
+
+  if (msg.kind === 'CUSTOM_PINS_DETAILS') {
+    const refs = (Array.isArray(msg.refs) ? msg.refs : [])
+      .map((r) => ({ id: String((r && r.id) || ''), map_id: Number(r && r.map_id) || 0 }))
+      .filter((r) => r.id && r.map_id > 0);
+    runCustomPins(Number(msg.tabId), 'details', refs).then(sendResponse).catch((err) => {
+      sendResponse({ ok: false, error: (err && err.message) ? err.message : 'Failed to read pin details' });
     });
     return true;
   }

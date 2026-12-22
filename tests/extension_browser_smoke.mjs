@@ -1002,6 +1002,39 @@ async function main() {
       { extAdminRes, extLaunchReq }
     );
 
+    // 10. Player-created pins: custom_pins.js is injected on demand through the real background worker.
+    const askBg = (msg) => ext.eval(`new Promise((r) => chrome.runtime.sendMessage(${JSON.stringify(msg)}, r))`);
+    const guestScan = await askBg({ kind: 'CUSTOM_PINS_SCAN', provider: 'hoyolab' });
+    check(
+      'Custom pins scan on the live HoYoLAB API reports a signed-out account (not an empty list)',
+      Boolean(guestScan && guestScan.ok === false && guestScan.authRequired === true),
+      guestScan
+    );
+    await page.eval(`(() => {
+      const real = window.fetch;
+      window.__ghRestoreFetch = () => { window.fetch = real; };
+      window.fetch = (url, init) => {
+        const u = String(url);
+        const reply = (data) => Promise.resolve(new Response(JSON.stringify({ retcode: 0, message: 'OK', data })));
+        if (u.includes('/spot_kind/get_spot_kinds')) return reply({ list: u.includes('map_id=2&') ? [{ id: 5, name: 'Chests', is_game: 1 }] : [] });
+        if (u.includes('/spot/get_map_spots_by_kinds')) {
+          return reply({ spots: { 5: { list: Array.from({ length: 700 }, (_, i) => ({ id: i + 1, x_pos: i, y_pos: -i, content: 'c', spot_icon: '' })) } } });
+        }
+        return real(url, init);
+      };
+    })()`);
+    const signedScan = await askBg({ kind: 'CUSTOM_PINS_SCAN', provider: 'hoyolab' });
+    const signedRoute = await askBg({ kind: 'READ_MAP_TAB_PINS', provider: 'hoyolab', mode: 'custom' });
+    await page.eval('window.__ghRestoreFetch()');
+    check(
+      'Custom pins scan and route builder read every pin of a 700-pin group through the extension',
+      Boolean(
+        signedScan?.ok && signedScan.pins.length === 700 && signedScan.maps.length === 7 &&
+        signedRoute?.ok && signedRoute.pins.length === 700 && signedRoute.truncated === false && signedRoute.pins[0].is_custom === true
+      ),
+      { scan: { ...signedScan, pins: signedScan?.pins?.length }, route: { ...signedRoute, pins: signedRoute?.pins?.length } }
+    );
+
     const statusHdrs = swRequests.find((r) => r.path === '/status')?.headers || {};
     const postHdrs = swRequests.find((r) => r.path === '/action_feedback' || r.path === '/launch_borderless')?.headers || {};
     const normHdrs = (h) => Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), String(v).toLowerCase()]));

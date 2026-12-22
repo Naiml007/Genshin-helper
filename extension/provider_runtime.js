@@ -6566,89 +6566,30 @@
     syncInitialRouteState();
   });
 
-  function readProviderPinsForRoute(mode = 'visible') {
+  // Pins shown on the map. The player's own pins are read by custom_pins.js (injected on demand).
+  function readProviderPinsForRoute(maxPins = 5000) {
     const ctx = getLiveContext();
     if (!ctx) return { ok: false, provider: activeAdapter.id, error: 'Map context not ready', pins: [] };
     ensureCalibrated(ctx, false);
     const mapId = activeAdapter.getCurrentMapId(ctx);
     const tf = CT.getTransform(activeAdapter.id, mapId);
     if (!tf) return { ok: false, provider: activeAdapter.id, map_id: mapId, error: 'Map transform not calibrated', pins: [] };
-    const normMode = String(mode || 'visible').trim().toLowerCase() === 'custom' ? 'custom' : 'visible';
-
-    if (activeAdapter.id === 'appsample') {
-      if (normMode === 'custom') {
-        const st = ctx.store && typeof ctx.store.getState === 'function' ? (ctx.store.getState() || {}) : {};
-        const mineList = Array.isArray(st.mine) ? st.mine : [];
-        const pins = [];
-        for (const m of mineList) {
-          if (!m || m.id === undefined || m.type === 'route') continue;
-          if (m.mapId !== undefined && Number(m.mapId) !== mapId) continue;
-          const x = m.position && Number(m.position.x);
-          const y = m.position && Number(m.position.y);
-          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-          const canon = CT.leafletToCanonical(tf, y, x);
-          if (!canon) continue;
-          const rawId = String(m.id);
-          const ugFloor = (m.layer && typeof m.layer === 'object' && Number(m.layer.floorId) > 0) ? Number(m.layer.floorId) : 0;
-          pins.push({
-            id: `appsample:${rawId}`,
-            lat: canon.lat,
-            lng: canon.lng,
-            name: String(m.title || m.name || 'Custom Pin').trim(),
-            note: typeof m.description === 'string' ? m.description.trim() : '',
-            label_id: appsampleParseLabelId(String(m.type || '')) || 0,
-            floor_id: ugFloor > 0 ? String(ugFloor) : null,
-            floor_name: ugFloor > 0 ? 'B1' : '',
-            is_underground: ugFloor > 0,
-            img_url: '',
-            icon_url: '',
-            is_custom: true
-          });
-          if (pins.length >= 500) break;
-        }
-        return { ok: true, provider: 'appsample', map_id: mapId, mode: 'custom', pins };
-      }
-      const visible = activeAdapter.collectVisiblePins(ctx, tf)
-        .filter((p) => !p.marked)
-        .slice(0, 500)
-        .map((p) => ({
-          id: p.id,
-          lat: p.lat,
-          lng: p.lng,
-          name: p.name,
-          note: p.description || '',
-          label_id: Number(p.label_id || 0),
-          floor_id: p.floor_id || null,
-          floor_name: p.floor_name || '',
-          is_underground: Boolean(p.is_underground),
-          img_url: p.image_url || '',
-          icon_url: p.icon_url || '',
-          is_custom: false
-        }));
-      return { ok: true, provider: 'appsample', map_id: mapId, mode: 'visible', pins: visible };
-    }
-
-    if (normMode === 'custom') {
-      return { ok: true, provider: activeAdapter.id, map_id: mapId, mode: 'custom', pins: [] };
-    }
-    const visible = activeAdapter.collectVisiblePins(ctx, tf)
-      .filter((p) => !p.marked)
-      .slice(0, 500)
-      .map((p) => ({
-        id: p.id,
-        lat: p.lat,
-        lng: p.lng,
-        name: p.name,
-        note: p.description || '',
-        label_id: Number(p.label_id || 0),
-        floor_id: p.floor_id || null,
-        floor_name: p.floor_name || '',
-        is_underground: Boolean(p.is_underground),
-        img_url: p.image_url || '',
-        icon_url: p.icon_url || '',
-        is_custom: false
-      }));
-    return { ok: true, provider: activeAdapter.id, map_id: mapId, mode: 'visible', pins: visible };
+    const all = activeAdapter.collectVisiblePins(ctx, tf).filter((p) => !p.marked);
+    const pins = all.slice(0, maxPins).map((p) => ({
+      id: p.id,
+      lat: p.lat,
+      lng: p.lng,
+      name: p.name,
+      note: p.description || '',
+      label_id: Number(p.label_id || 0),
+      floor_id: p.floor_id || null,
+      floor_name: p.floor_name || '',
+      is_underground: Boolean(p.is_underground),
+      img_url: p.image_url || '',
+      icon_url: p.icon_url || '',
+      is_custom: false
+    }));
+    return { ok: true, provider: activeAdapter.id, map_id: mapId, mode: 'visible', pins, truncated: all.length > maxPins };
   }
 
   // Expose diagnostic & E2E verification bridge (mirrors HoYoLAB window.__GH_BRIDGE__)
@@ -6674,7 +6615,7 @@
       const tf = CT.getTransform(activeAdapter.id, activeAdapter.getCurrentMapId(ctx));
       return tf ? activeAdapter.collectVisiblePins(ctx, tf).filter((p) => !p.marked) : [];
     },
-    readRoutePins: (mode = 'visible') => readProviderPinsForRoute(mode),
+    readRoutePins: (maxPins) => readProviderPinsForRoute(maxPins),
     getActiveRoute: () => activeWebRoute,
     getActiveTarget: () => (activeNavTarget ? { ...activeNavTarget } : null),
     isRouteInspecting: () => routeInspecting,
