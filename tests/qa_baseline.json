@@ -31,16 +31,16 @@
             "tracking_frames": 1149
         },
         "sess_20261127_011544": {
-            "blessed_poses_sha256": "7739cf1a4f00f0a225cf5ed40946824c0a64468232a07c0569b93f74abc583b3",
+            "blessed_poses_sha256": "b75c92444a619969ab5517620a8e8c463ae6a2cbedc8f16ba87d39568dbc6e77",
             "codec": "libx265",
             "color_safe": false,
             "frames": 832,
             "map_m_synced_count": 6,
             "meta_ref_max_pos_delta_w": 14292.749,
-            "meta_ref_over_threshold": 276,
+            "meta_ref_over_threshold": 324,
             "meta_ref_p95_pos_delta_w": 14276.252,
             "mmap_view_acquired": 146,
-            "mmap_view_drawer_open": 12,
+            "mmap_view_drawer_open": 11,
             "mmap_view_frames": 160,
             "tracking_frames": 617
         },
@@ -185,15 +185,15 @@
             "tracking_frames": 180
         },
         "sess_20261127_210311": {
-            "blessed_poses_sha256": "d79c0f774a2c72dede1b9069e58c3874afd50a92063907c84a9b312bd2081973",
+            "blessed_poses_sha256": "9800fd61410987f9859d3e694733395ec8d56fa896a15ca20bfcb43846a4888f",
             "codec": "libx264rgb",
             "color_safe": true,
             "frames": 389,
             "map_m_synced_count": 4,
-            "meta_ref_max_pos_delta_w": 215.222,
-            "meta_ref_over_threshold": 109,
-            "meta_ref_p95_pos_delta_w": 215.222,
-            "mmap_view_acquired": 71,
+            "meta_ref_max_pos_delta_w": 219.931,
+            "meta_ref_over_threshold": 105,
+            "meta_ref_p95_pos_delta_w": 219.931,
+            "mmap_view_acquired": 70,
             "mmap_view_drawer_open": 0,
             "mmap_view_frames": 95,
             "tracking_frames": 229
@@ -241,14 +241,14 @@
             "tracking_frames": 632
         },
         "sess_20261127_211043": {
-            "blessed_poses_sha256": "4dc244592cf05202bd270a33118c9095d302f65c8113c03ed266015a9919f171",
+            "blessed_poses_sha256": "11b5b3fb6c774719aa49cb06b19b3a3ae36aa7c2dd3be46bc2015b1f1b87032a",
             "codec": "libx264rgb",
             "color_safe": true,
             "frames": 1654,
             "map_m_synced_count": 14,
             "meta_ref_max_pos_delta_w": 6555.954,
-            "meta_ref_over_threshold": 14,
-            "meta_ref_p95_pos_delta_w": 5.968,
+            "meta_ref_over_threshold": 56,
+            "meta_ref_p95_pos_delta_w": 14.453,
             "mmap_view_acquired": 422,
             "mmap_view_drawer_open": 45,
             "mmap_view_frames": 446,
