@@ -31,8 +31,17 @@ manifest to `~/.mozilla/native-messaging-hosts/com.genshinhelper.host.json`. Whe
 quit Genshin Helper first or restart it afterwards: until it restarts, the browser bridge refuses
 the running instance, because its binary file has been replaced. The installer also adds a
 Genshin-Helper launcher to the user's desktop applications menu and search. Tagged releases also
-publish prebuilt Linux x86_64 archives for generic Linux and Fedora 45, each containing
-`GenshinHelper` and `GenshinHelperHost`.
+publish prebuilt Linux x86_64 archives for generic Linux and Fedora 45, plus a Fedora 45 RPM.
+
+On Fedora 45, install the RPM from a tagged release with:
+
+```sh
+sudo dnf install ./genshin-helper-*.rpm
+```
+
+The RPM installs the binaries under `/usr/bin`, a desktop launcher, and system-wide native
+messaging manifests for Firefox, Chrome and Chromium. Other detected browser profiles can be
+registered by running `scripts/install_linux.sh` from a source checkout.
 
 Start the app with:
 
