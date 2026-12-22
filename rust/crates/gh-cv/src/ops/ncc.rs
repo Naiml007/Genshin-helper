@@ -221,7 +221,10 @@ pub(crate) fn process_rows_fft_with_scratch<T: FftNum + Send>(
         return;
     }
     let scratch_len = fft.get_inplace_scratch_len();
-    if buf.len() >= 32_768 && buf.len() / row_len >= 8 {
+    // Callers hold thread-local scratch while this runs. On a rayon worker a nested parallel loop
+    // could steal another such caller onto the same thread and borrow that scratch twice.
+    let nested = rayon::current_thread_index().is_some();
+    if !nested && buf.len() >= 32_768 && buf.len() / row_len >= 8 {
         buf.par_chunks_mut(row_len).for_each_init(
             || vec![Complex::new(T::zero(), T::zero()); scratch_len],
             |scratch, row| {
@@ -468,6 +471,37 @@ fn xcorr_valid_pair_img_fft_f64(
     })
 }
 
+/// Horizontal template positions summed together by [`match_template_f32`].
+const NCC_LANES: usize = 4;
+
+/// `[Σ i, Σ i², Σ i·t]` of the template windows at `(oy, ox)`, `(oy, ox + 1)`, ... (`L` of them).
+///
+/// Each window adds its pixels in row-major order whatever `L` is, so grouping never changes a bit.
+#[inline]
+fn ncc_window_sums<const L: usize>(
+    img: &[f64],
+    iw: usize,
+    oy: usize,
+    ox: usize,
+    tpl: &[f64],
+    kw: usize,
+) -> [[f64; 3]; L] {
+    let (mut sum_i, mut sum_i2, mut dot) = ([0.0f64; L], [0.0f64; L], [0.0f64; L]);
+    for (ky, t_row) in tpl.chunks_exact(kw).enumerate() {
+        let start = (oy + ky) * iw + ox;
+        let i_row = &img[start..start + kw + L - 1];
+        for (i_win, &tv) in i_row.windows(L).zip(t_row) {
+            for k in 0..L {
+                let iv = i_win[k];
+                sum_i[k] += iv;
+                sum_i2[k] += iv * iv;
+                dot[k] += iv * tv;
+            }
+        }
+    }
+    std::array::from_fn(|k| [sum_i[k], sum_i2[k], dot[k]])
+}
+
 /// Unmasked 1-channel `match_template` on `f32` images (`CcoeffNormed`, `CcorrNormed`, `SqdiffNormed`).
 pub fn match_template_f32(
     img: ArrayView2<'_, f32>,
@@ -577,7 +611,24 @@ pub fn match_template_f32(
         };
 
         let is_sqdiff = matches!(mode, TemplateMatchMode::SqdiffNormed);
-        if let Some(img_s) = img.as_slice() {
+        if !is_sqdiff && let Some(img_s) = img.as_slice() {
+            let shifted: Vec<f64> = img_s.iter().map(|&v| f64::from(v) - mean_shift).collect();
+            for (oy, dst_row) in out_s.chunks_exact_mut(ow).enumerate() {
+                let (blocks, rest) = dst_row.as_chunks_mut::<NCC_LANES>();
+                let done = blocks.len() * NCC_LANES;
+                for (b, dst) in blocks.iter_mut().enumerate() {
+                    let sums = ncc_window_sums::<NCC_LANES>(&shifted, iw, oy, b * NCC_LANES, &t_vec, kw);
+                    for (dst, [sum_i, sum_i2, dot]) in dst.iter_mut().zip(sums) {
+                        *dst = finish_val(sum_i, sum_i2, dot, 0.0);
+                    }
+                }
+                for (r, dst) in rest.iter_mut().enumerate() {
+                    let [[sum_i, sum_i2, dot]] =
+                        ncc_window_sums(&shifted, iw, oy, done + r, &t_vec, kw);
+                    *dst = finish_val(sum_i, sum_i2, dot, 0.0);
+                }
+            }
+        } else if let Some(img_s) = img.as_slice() {
             for oy in 0..oh {
                 let dst_row = &mut out_s[oy * ow..(oy + 1) * ow];
                 for (ox, dst) in dst_row.iter_mut().enumerate() {
@@ -2001,5 +2052,43 @@ mod tests {
             assert_eq!(sc.int_i2.capacity(), 0);
             assert_eq!(sc.fft_scratch.capacity(), 0);
         });
+    }
+
+    #[test]
+    fn grouped_ncc_windows_are_bit_exact_with_single_windows() {
+        let (ih, iw, kh, kw) = (23usize, 29usize, 9usize, 7usize);
+        let img: Vec<f64> = (0..ih * iw)
+            .map(|i| f64::from(((i * 7919) % 1013) as f32 * 0.137) - 61.3)
+            .collect();
+        let tpl: Vec<f64> = (0..kh * kw).map(|i| ((i * 104_729) % 509) as f64 * 0.11 - 27.9).collect();
+        for oy in 0..=ih - kh {
+            for ox in 0..=iw - kw - (NCC_LANES - 1) {
+                let grouped = ncc_window_sums::<NCC_LANES>(&img, iw, oy, ox, &tpl, kw);
+                for (k, got) in grouped.iter().enumerate() {
+                    let mut want = [0.0f64; 3];
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            let iv = img[(oy + ky) * iw + ox + k + kx];
+                            want[0] += iv;
+                            want[1] += iv * iv;
+                            want[2] += iv * tpl[ky * kw + kx];
+                        }
+                    }
+                    assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "({oy}, {ox}+{k})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_ncc_can_run_inside_a_parallel_loop() {
+        let img = Array2::from_shape_fn((212, 212), |(y, x)| ((x * 31 + y * 57 + x * y) % 211) as f32);
+        let tpl = img.slice(ndarray::s![20..200, 14..194]).to_owned();
+        let one = || match_template_f32(img.view(), tpl.view(), TemplateMatchMode::CcoeffNormed).unwrap();
+        let want = one();
+        let all: Vec<Array2<f32>> = (0..64).into_par_iter().map(|_| one()).collect();
+        for got in &all {
+            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
     }
 }

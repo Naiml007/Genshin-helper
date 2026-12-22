@@ -119,6 +119,11 @@ enum Cmd {
         /// Bypass reading/writing the `.ghfc` decoded-frame cache for this replay.
         #[arg(long)]
         no_frame_cache: bool,
+
+        /// Timing only: also run N 60 Hz heading ticks after each tracked frame, as the live loop
+        /// does (3 is typical). Poses then differ from a normal replay.
+        #[arg(long, default_value_t = 0)]
+        heading_ticks: usize,
     },
 
     /// Copy an Alt+F12 diagnostic folder into scratch/diagnostics/ and record human-verified GT in tests/verified_gt.json.
@@ -445,6 +450,7 @@ fn main() {
             video_icons,
             out,
             no_frame_cache,
+            heading_ticks,
         } => {
             let layout = match video_config
                 .as_deref()
@@ -468,6 +474,7 @@ fn main() {
                 icons: video_icons,
             });
             let res = run_replay(&ReplayOptions {
+                heading_ticks,
                 source_dir: source,
                 data_dir,
                 gt_file,
