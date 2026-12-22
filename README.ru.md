@@ -6,21 +6,21 @@
     <a href="README.md">English</a> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.ja.md">日本語</a> | <strong>Русский</strong>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.13.0-38bdf8?style=flat-square" alt="Релиз v5.13.0"></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.14.0-38bdf8?style=flat-square" alt="Релиз v5.14.0"></a>
     <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="Лицензия MIT"></a>
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-%D0%A3%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D1%89%D0%B8%D0%BA%20(%E2%89%889%20%D0%9C%D0%91)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Скачать установщик v5.13.0 (~9.3 МБ)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-%D0%A3%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D1%89%D0%B8%D0%BA%20(%E2%89%889%20%D0%9C%D0%91)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Скачать установщик v5.14.0 (~9.3 МБ)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=ru"><img src="https://img.shields.io/badge/%D0%AD%D0%BD%D1%86%D0%B8%D0%BA%D0%BB%D0%BE%D0%BF%D0%B5%D0%B4%D0%B8%D1%8F-13%20%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE%D0%B3%D0%B8%D0%B4%D0%BE%D0%B2-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Иллюстрированная Энциклопедия — 13 видеогидов" /></a>
     &nbsp;
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-%D0%A1%D0%BE%D0%BE%D0%B1%D1%89%D0%B5%D1%81%D1%82%D0%B2%D0%BE-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Сообщество Discord" /></a>
   </p>
   <p>
-    <img src="docs/media/demo-v57-en.gif" alt="Демо Genshin-Helper v5.13.0: синхронизация веб-карты 60 Гц, оверлей маршрутов на карте M, живой радар + карточка-гид, мобильный LAN-компаньон и 100% пассивное CV" width="800" />
+    <img src="docs/media/demo-v57-en.gif" alt="Демо Genshin-Helper v5.14.0: синхронизация веб-карты 60 Гц, оверлей маршрутов на карте M, живой радар + карточка-гид, мобильный LAN-компаньон и 100% пассивное CV" width="800" />
     <br/>
     <sub><em>Синхр. веб-карты 60 Гц · Оверлей маршрута (M) · Радар и карточка-гид · LAN-компаньон на телефоне · ~2% CPU, 100% пассивное CV</em></sub>
   </p>
@@ -70,14 +70,14 @@
 
 ---
 
-## Ключевые возможности (`v5.13.0`)
+## Ключевые возможности (`v5.14.0`)
 
 **Genshin-Helper** — полностью локальный помощник на базе **100% пассивного компьютерного зрения** для **Genshin Impact (Windows 10/11 x64)** на чистом Rust (`0` сторонних DLL, `~2%` CPU, `0%` в режиме ожидания): не читает память игры, не внедряет DLL и не отправляет фальшивый ввод.
 
-- **Мультикарточная синхронизация (`VI / EN / JA / RU`), Храм пространства и ручной этаж:** HoYoLAB, AppSample и Kongying (включая Храм пространства / Карту 37), плавный трекинг 60 fps + HDR, автовосстановление данных карт и **`Alt + B`** / **`Shift + ПКМ`** для фиксации этажа.
+- **Мультикарточная синхронизация (`VI / EN / JA / RU`), Храм пространства и ручной этаж:** HoYoLAB, AppSample и Kongying (включая Храм пространства / Карту 37), плавный трекинг 60 fps + HDR, автовосстановление данных карт, распознавание выбранного телепорта (веб-карта переключается ещё на экране загрузки) и **`Alt + B`** / **`Shift + ПКМ`** для фиксации этажа.
 - **Режим фокуса (звёзды `★`) и 4K живой радар (``Alt + ` ``):** Отметьте звёздочкой `★` категории в фильтрах веб-карты, чтобы Мини-HUD и Радар вели только к ним (остальные метки доступны через `Alt + V`); радар 60 fps по умолчанию ВЫКЛ (`0%`), масштабируется для 4K/HiDPI с контрастной обводкой, официальными иконками, стрелками этажей `▲`/`▼`/`↕` и маршрутом на карте `M`.
-- **Центр маршрутов (16 паков окулов и поиск по персонажам), импорт 6 направлений и Paimon.moe:** 16 авто-маршрутов окулов и подношений (пропуск отмеченных меток, превью поверхности/подземелий), расширенный BetterGI (ингредиенты, дерево, рыбалка + 6 подборок), поиск по именам персонажей (`Furina`, `Mavuika`, `Neuvillette`…), пагинация, умные таймеры респавна (`12ч`/`24ч`/`48ч`/`72ч`), перенос 6 направлений (+ Overwolf Travel Guide) и импорт Молитв без PowerShell.
-- **Новый Popup, тёмный трей, приватность уведомлений и геймпады:** Панель без прокрутки с 4 кнопками `VI/EN/JA/RU` и автосохранением клавиш клавиатуры и геймпада, тёмное меню трея по ЛКМ (HUD/Радар, язык, прогресс обновления), уведомления с учётом захвата OBS и выход из `Alt + F3` по `Esc`, предпросмотр миникарты в баг-репорте, `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
+- **Центр маршрутов (16 паков окулов и поиск по персонажам), импорт 6 направлений и Paimon.moe:** 16 авто-маршрутов окулов и подношений (пропуск отмеченных меток, превью поверхности/подземелий), расширенный BetterGI (ингредиенты, дерево, рыбалка + 6 подборок), поиск по именам персонажей (`Furina`, `Mavuika`, `Neuvillette`…), пагинация, умные таймеры респавна (`12ч`/`24ч`/`48ч`/`72ч`), перенос 6 направлений (+ Overwolf Travel Guide), экспорт всех своих меток HoYoLAB / AppSample (`.ghpins.json`) и импорт Молитв без PowerShell.
+- **Новый Popup, тёмный трей, приватность уведомлений и геймпады:** Панель без прокрутки с 4 кнопками `VI/EN/JA/RU` и автосохранением клавиш клавиатуры и геймпада, тёмное меню трея по ЛКМ (HUD/Радар, язык, прогресс обновления), уведомления с учётом захвата OBS и выход из `Alt + F3` по `Esc`, размер Мини-HUD колесом мыши (80–200%), предпросмотр миникарты в баг-репорте, `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
 - **Мобильный LAN (`:8766`), подписанный `.xpi` и SHA-256 автообновление:** Автоотправка 6-значного PIN, нижний выбор этажа и панель под большой палец на телефоне, Firefox `.xpi` с подписью Mozilla, проверка `SHA256SUMS.txt` + GitHub provenance и запуск без UAC.
 
 > Подробный разбор и видео каждой функции — в **[Иллюстрированной Энциклопедии](https://tuanminh26596.github.io/Genshin-helper/?lang=ru#sec-popup)**.
@@ -109,10 +109,10 @@
 
 > ▶ **Удобнее по видео?** Откройте **[пошаговую видеоинструкцию по установке от А до Я](https://tuanminh26596.github.io/Genshin-helper/?lang=ru#sec-install)** (с кнопками копирования `chrome://extensions` / `about:addons`).
 
-1. **Установите приложение:** Скачайте **`GenshinHelper-Setup-v5.13.0.exe`** (`~9.3 МБ`) с [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) и запустите от имени **Администратора** *(без главного окна — тихо висит в трее `^` и при первом запуске загружает ~15 МБ публичных данных карт)*.
+1. **Установите приложение:** Скачайте **`GenshinHelper-Setup-v5.14.0.exe`** (`~9.3 МБ`) с [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) и запустите от имени **Администратора** *(без главного окна — тихо висит в трее `^` и при первом запуске загружает ~15 МБ публичных данных карт)*.
 2. **Подключите расширение (1 раз):** Мастер откроет страницу настройки автоматически:
    - **Chrome / Edge / Brave:** `chrome://extensions` → **Режим разработчика** → **Загрузить распакованное расширение** → выберите саму **папку `extension`** (`C:\Program Files\Genshin Helper\extension`, НЕ `manifest.json`) → закрепите значок.
-   - **Firefox 140+:** Перетащите подписанный **`GenshinHelper-Firefox-v5.13.0.xpi`** из Releases в окно Firefox / `about:addons`.
+   - **Firefox 140+:** Перетащите подписанный **`GenshinHelper-Firefox-v5.14.0.xpi`** из Releases в окно Firefox / `about:addons`.
 3. **Откройте карту и проверьте `ON`:** Откройте **HoYoLAB**, **AppSample** или **Kongying v3** (`F5` при необходимости) и убедитесь, что горит зелёный **`ON`**.
 4. **Без рамок + клавиша `M`:** Выберите **В окне без рамки** *(или **Запуск без рамок** в Tab 2)* → нажмите **`M`** в игре (~1с) → готово! *(При обновлении поверх запустите новый Setup EXE и нажмите **Обновить ↻** в `chrome://extensions`.)*
 
@@ -134,10 +134,12 @@ cargo run --manifest-path rust/Cargo.toml --release -p gh-app -- --sync-data
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.ps1
 ```
 
-Запускайте `GenshinHelper.exe` напрямую (сам запросит UAC; передайте `--no-elevate` или `GH_NO_ELEVATE=1` для пропуска; запустите `installer/build_release.ps1` с Inno Setup 6 для сборки `dist/installer/GenshinHelper-Setup-v5.13.0.exe`).
+Запускайте `GenshinHelper.exe` напрямую (сам запросит UAC; передайте `--no-elevate` или `GH_NO_ELEVATE=1` для пропуска; запустите `installer/build_release.ps1` с Inno Setup 6 для сборки `dist/installer/GenshinHelper-Setup-v5.14.0.exe`).
 
 - **Флаги CLI:** `--sync-data`, `--no-tray`, `--standby`, `--minimized`, `--record-minimap <SECONDS>`, `--port <PORT>`, `--lan-port <LAN_PORT>`, `--config <PATH>`, `--no-mutex`, `--no-elevate`.
 - **`hoyolab_sync` (`config.json`):** Автопроверка `map_version` при запуске (`"auto_check_on_startup": true`, `"auto_update_mode": "notify_only"` | `"auto_download"` | `"off"`).
+
+> 🐧 **Linux (экспериментально, поддерживает сообщество; автор тестирует только на Windows):** Приложение работает и на Linux, если игра запущена через Proton/Wine (XWayland) в Wayland-композиторе с layer-shell (проверено на Hyprland с Firefox). Сборка и установка: `scripts/install_linux.sh`; настройка и ограничения: [**docs/linux.md**](docs/linux.md) (на английском).
 
 </details>
 
@@ -145,7 +147,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 
 <a id="hotkeys"></a>
 
-## Горячие клавиши по умолчанию (`v5.13.0`)
+## Горячие клавиши по умолчанию (`v5.14.0`)
 
 Леворучные комбинации `Alt` без `Shift/Ctrl` — полностью настраиваются (плюс комбинации **Геймпада**) в **Окно расширения → Клавиши (Tab 4)**:
 
@@ -157,7 +159,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 | **Пред. / След. этап маршрута** | `Alt + F5` / `Alt + F6` | Переключает предыдущий или следующий этап активного маршрута фарма (по кругу). |
 | **Крюк к метке / Стоп маршрут** | `Alt + V` / `Alt + F7` | Временно наводится на близкие сундуки или окулы вне маршрута, не сбивая прогресс / сразу останавливает маршрут. |
 | **Радар-карта / Мини-HUD** | ``Alt + ` `` / `Alt + X` | Включает/выключает живой радар 60 fps (по умолчанию ВЫКЛ) / скрывает или показывает Мини-HUD. |
-| **Двигать HUD / Смена окна** | `Alt + F3` / `Alt + Q` | Перемещение и размер Мини-HUD и Радара (работает даже до первой синхронизации) / переключение Игра ↔ Карта. |
+| **Двигать HUD / Смена окна** | `Alt + F3` / `Alt + Q` | Перетаскивание Мини-HUD и Радара; колесо над Мини-HUD меняет его размер (80–200%), края Радара — размер Радара (работает даже до первой синхронизации) / переключение Игра ↔ Карта. |
 | **Этаж пещеры / Баг-репорт (`.zip`)** | `Alt + B` / `Alt + F12` | Переключает перекрывающиеся этажи пещер → Поверхность (`G`) → Авто без Alt-Tab / создаёт диагностический архив `.zip` со скрытым UID для тикета Discord `#report-a-bug`. (Карта `M` синхронизирует позицию автоматически.) |
 
 - **Все 16 клавиш, пресет геймпада и детектор конфликтов:** см. **[Энциклопедию §9](https://tuanminh26596.github.io/Genshin-helper/?lang=ru#sec-hotkeys)** (`M` только синхронизирует позицию — `Alt + F` отмечает метки).
