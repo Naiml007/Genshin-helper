@@ -3654,13 +3654,17 @@ impl AppState {
         cleared
     }
 
+    /// Labels for the Mini-HUD hints: controller buttons while the game shows its controller
+    /// HUD, keys otherwise. A controller can stay plugged in while the player uses the keyboard.
     pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
+        let use_gamepad = self.nav_hud.is_gamepad_mode();
         let gp_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).gamepad.clone();
         let snap = self.gamepad_mgr.telemetry_snapshot();
         let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
 
         let resolve = |act: &str| -> String {
-            if gp_cfg.enabled
+            if use_gamepad
+                && gp_cfg.enabled
                 && let Some(raw) = gp_cfg.bindings.get(act)
                 && !raw.trim().is_empty()
             {
@@ -3678,6 +3682,12 @@ impl AppState {
             resolve("nav_layout"),
             resolve("nav_guide_next"),
         )
+    }
+
+    /// Follows the game when it switches between its keyboard and controller HUD.
+    pub fn set_game_gamepad_hud(&self, gamepad: bool) {
+        self.nav_hud.set_gamepad_mode(gamepad);
+        self.refresh_nav_hud_labels();
     }
 
     pub fn refresh_nav_hud_labels(&self) -> CachedHudLabels {
@@ -4456,9 +4466,13 @@ impl AppState {
         status_json
     }
 
-    pub fn maybe_auto_enable_gamepad_on_controller_connect(self: &Arc<Self>) -> bool {
+    /// Runs when a controller connects or leaves. The Mini-HUD button names depend on the
+    /// controller family, which is unknown until the controller is detected after startup.
+    pub fn handle_controllers_changed(self: &Arc<Self>) {
         let count = self.gamepad_mgr.telemetry_snapshot().connected_controllers.len();
-        self.maybe_auto_enable_gamepad_with_count(count)
+        if !self.maybe_auto_enable_gamepad_with_count(count) {
+            self.refresh_nav_hud_labels();
+        }
     }
 
     pub fn maybe_auto_enable_gamepad_with_count(
@@ -8767,7 +8781,8 @@ mod tests {
             .unwrap();
         assert_eq!(conf["actions"]["nav_mark"]["ok"], false);
 
-        // Mini-HUD labels prefer gamepad glyphs when enabled, and revert to KB when disabled.
+        // Mini-HUD labels name controller buttons while the game shows its controller HUD.
+        state.nav_hud.set_gamepad_mode(true);
         state
             .set_gamepad(&json!({
                 "enabled": true,
@@ -8779,6 +8794,19 @@ mod tests {
         assert_eq!(gp_mark, "R3 + □");
         assert_eq!(gp_guide, "R3 + △");
         assert_eq!(gp_guide_next, "R3 + ✕");
+
+        // Labels cached before the controller was detected switch to its button names.
+        state
+            .set_gamepad(&json!({ "enabled": true, "glyph_style": "xbox" }))
+            .unwrap();
+        assert_eq!(state.cached_nav_hud_labels().1, "R3 + Y");
+        let mut detected = state.config.read().unwrap().gamepad.clone();
+        detected.glyph_style = "playstation".to_owned();
+        state.gamepad_mgr.update_config(detected);
+        state.handle_controllers_changed();
+        let (mark, guide, _, guide_next) = state.cached_nav_hud_labels();
+        assert_eq!((mark.as_str(), guide.as_str()), ("R3 + □", "R3 + △"));
+        assert_eq!(guide_next, "R3 + ✕");
 
         state.set_gamepad(&json!({ "enabled": false })).unwrap();
         let (kb_mark, _, _, _) = state.resolve_nav_hud_labels();

@@ -1557,16 +1557,17 @@ fn apply_tick_output_inner(
         TickMode::Minimap | TickMode::MinimapFast => {
             rt.reset_mmap_overlay_state();
             on_hide_mmap_overlay();
+            // Saving gamepad settings also sets the HUD mode, so compare with the HUD itself too.
             if let Some(eff_gp) = tick_out.active_gamepad_hud
-                && rt.last_nav_hud_gamepad_mode != Some(eff_gp)
+                && (rt.last_nav_hud_gamepad_mode != Some(eff_gp)
+                    || (emit_ui && state.nav_hud.is_gamepad_mode() != eff_gp))
             {
-                let prev_known = rt.last_nav_hud_gamepad_mode.is_some();
-                rt.last_nav_hud_gamepad_mode = Some(eff_gp);
+                let prev = rt.last_nav_hud_gamepad_mode.replace(eff_gp);
                 if emit_ui {
-                    state.nav_hud.set_gamepad_mode(eff_gp);
+                    state.set_game_gamepad_hud(eff_gp);
                 }
                 rt.last_hud_sig = None;
-                if prev_known || eff_gp {
+                if prev != Some(eff_gp) && (prev.is_some() || eff_gp) {
                     let layout_lbl = if eff_gp { "gamepad" } else { "desktop" };
                     tracing::info!("[HUD] Effective CV HUD layout: {layout_lbl}");
                     state.record_diag_event("hud_layout", layout_lbl);
@@ -4808,6 +4809,59 @@ mod tests {
         );
         assert!(s3.broadcast_minimap_pos);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Ticket 7: a DualSense was plugged in but the player used the keyboard (the game showed
+    /// `1 2 3 4` and `Z`), and the Mini-HUD still told them to press `R3 + X`.
+    #[test]
+    fn hud_hints_name_the_input_the_game_shows() {
+        let tmp = std::env::temp_dir().join(format!("gh_hud_input_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let state = crate::state::make_test_state(&tmp);
+        state
+            .set_gamepad(&json!({"enabled": true, "glyph_style": "playstation", "preset": "safe"}))
+            .expect("enable gamepad");
+        let cfg = state.config.read().expect("config lock poisoned").clone();
+        let ctx = PostTickContext {
+            game_rect: RectI32 { x: 0, y: 0, width: 3840, height: 1200 },
+            route_needs_mmap: false,
+            overlay_mode: MMapOverlayMode::Off,
+            session_rec_active: false,
+            enable_ui_side_effects: true,
+        };
+        let step = |rt: &mut LoopRuntimeState, gamepad_hud: bool| {
+            let out = TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: None,
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 1.0,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(gamepad_hud),
+            };
+            apply_tick_output(&state, rt, &cfg, &ctx, out, None, &mut || {});
+            let (mark, guide, _, _) = state.cached_nav_hud_labels();
+            (mark, guide)
+        };
+        let keys = (
+            state.hotkey_mgr.get_display_name("nav_mark"),
+            state.hotkey_mgr.get_display_name("nav_guide"),
+        );
+        let buttons = ("R3 + □".to_owned(), "R3 + △".to_owned());
+        let mut rt = LoopRuntimeState::new();
+        assert_eq!(step(&mut rt, false), keys, "controller plugged in, keyboard in use");
+        assert_eq!(step(&mut rt, true), buttons, "player picked up the controller");
+        // Saving the settings resets the HUD mode; the next tick restores it.
+        state.nav_hud.set_gamepad_mode(false);
+        state.refresh_nav_hud_labels();
+        assert_eq!(step(&mut rt, true), buttons, "after saving the settings");
+        assert_eq!(step(&mut rt, false), keys, "back to the keyboard");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -5591,6 +5591,10 @@ impl NavMiniHud {
         g.state_version += 1;
     }
 
+    pub fn is_gamepad_mode(&self) -> bool {
+        self.shared.lock().expect("nav hud shared lock poisoned").gamepad_mode
+    }
+
     pub fn set_language(&self, lang: Option<&str>) {
         {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
