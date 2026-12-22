@@ -647,7 +647,7 @@ pub struct LocateInlierDebug {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct LocateResult {
     pub detected: bool,
     pub has_world_coords: bool,

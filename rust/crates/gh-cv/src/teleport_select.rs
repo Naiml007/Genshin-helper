@@ -75,6 +75,8 @@ pub struct TeleportSelection {
     pub certain: bool,
     /// Frame pixels of the ring, to notice cheaply when another point gets selected.
     pub ring_px: Option<(f64, f64)>,
+    /// What the reading rests on, for the app log.
+    pub how: String,
 }
 
 fn sample_fraction(
@@ -242,12 +244,17 @@ pub fn read_teleport_selection(
     }
     let text = locator.read_teleport_panel_text(bgr).unwrap_or_default();
     let is_cave = has_layer_badge(bgr);
-    let named = if is_cave { points_of_named_cave(locator, &text) } else { Vec::new() };
-    if named.len() == 1 {
+    let (named, exact) = if is_cave {
+        points_of_named_cave(locator, &text)
+    } else {
+        (Vec::new(), false)
+    };
+    if named.len() == 1 && exact {
         return Some(TeleportSelection {
             candidates: named,
             certain: true,
             ring_px: None,
+            how: format!("name \"{text}\""),
         });
     }
     let hints: Vec<ViewHint> = match named.first() {
@@ -265,12 +272,17 @@ pub fn read_teleport_selection(
     let from_view = locator
         .locate_view_first_confident(bgr, slider, &hints, opts)
         .filter(ViewRegistration::is_confident)
-        .and_then(|v| select_from_view(locator, bgr, &v, is_cave, &named));
+        .and_then(|v| select_from_view(locator, bgr, &v, is_cave, &named))
+        .map(|sel| TeleportSelection {
+            how: format!("{}, text \"{text}\"", sel.how),
+            ..sel
+        });
     from_view.or_else(|| {
         (1..=MAX_UNCONFIRMED).contains(&named.len()).then_some(TeleportSelection {
             candidates: named,
             certain: false,
             ring_px: None,
+            how: format!("similar name \"{text}\""),
         })
     })
 }
@@ -330,6 +342,9 @@ fn select_from_view(
                 certain: inside.len() == 1,
                 candidates: inside.into_iter().map(|(_, c)| c).collect(),
                 ring_px: Some((rx, ry)),
+                how: format!(
+                    "ring {score:.2} (next {runner_up:.2}) at ({rx:.0}, {ry:.0}), map {map_id} scale {scale:.3}"
+                ),
             });
         }
     }
@@ -347,6 +362,7 @@ fn select_from_view(
         candidates,
         certain: false,
         ring_px: None,
+        how: format!("no clear ring, map {map_id} scale {scale:.3}"),
     })
 }
 
@@ -372,38 +388,46 @@ fn has_layer_badge(bgr: ArrayView3<'_, u8>) -> bool {
 }
 
 /// The panel often names the cave floor itself, which settles map and floor without reading the
-/// map behind it. Returns the teleport points on that floor.
-fn points_of_named_cave(locator: &MapLocator, text: &str) -> Vec<TeleportCandidate> {
+/// map behind it. Returns the teleport points on that floor, and whether no other floor fits the
+/// name better. Only floors with a teleport point count: the panel shortens "Hall - Front" to
+/// "Hall", which then looks more like "Hall - Back", where nobody can teleport.
+fn points_of_named_cave(locator: &MapLocator, text: &str) -> (Vec<TeleportCandidate>, bool) {
     // "Region - Place"
     let place = text
         .split_once(['-', '\u{2013}', '\u{2014}'])
         .map_or(text, |(_, place)| place);
     let want = bigrams(place);
-    let mut best = 0.0;
+    let points_on = |map_id: i32, floor_id: i32| {
+        locator
+            .waypoints_for_map(map_id)
+            .iter()
+            .map(move |wp| TeleportCandidate::from_waypoint(map_id, wp))
+            .filter(move |c| c.floor_id == Some(floor_id))
+    };
+    let (mut best, mut best_any) = (0.0, 0.0_f64);
     let mut floors: Vec<(i32, i32)> = Vec::new();
     for (map_id, floor_id, name, name_en) in locator.floor_names() {
         let sim = std::iter::once(name)
             .chain(name_en)
             .map(|n| similarity(&want, &bigrams(n)))
             .fold(0.0, f64::max);
+        best_any = best_any.max(sim);
+        if sim < FLOOR_NAME_MIN_SIMILARITY || points_on(map_id, floor_id).next().is_none() {
+            continue;
+        }
         if sim > best + 1e-9 {
             best = sim;
             floors.clear();
         }
-        if sim >= FLOOR_NAME_MIN_SIMILARITY && (sim - best).abs() <= 1e-9 {
+        if (sim - best).abs() <= 1e-9 {
             floors.push((map_id, floor_id));
         }
     }
-    floors
+    let points = floors
         .iter()
-        .flat_map(|&(map_id, floor_id)| {
-            locator
-                .waypoints_for_map(map_id)
-                .iter()
-                .map(move |wp| TeleportCandidate::from_waypoint(map_id, wp))
-                .filter(move |c| c.floor_id == Some(floor_id))
-        })
-        .collect()
+        .flat_map(|&(map_id, floor_id)| points_on(map_id, floor_id))
+        .collect();
+    (points, best + 1e-9 >= best_any)
 }
 
 /// Letter pairs of `s` without case, diacritics and punctuation, sorted.
@@ -468,10 +492,14 @@ mod tests {
     }"#;
 
     fn locator(tag: &str) -> MapLocator {
+        locator_with(tag, DB)
+    }
+
+    fn locator_with(tag: &str, json: &str) -> MapLocator {
         let dir = std::env::temp_dir().join(format!("gh_tpsel_{tag}_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("multimap.json");
-        std::fs::write(&db, DB).unwrap();
+        std::fs::write(&db, json).unwrap();
         let missing = |n: &str| Some(dir.join(n));
         let loc = MapLocator::with_paths(
             LocatorPaths {
@@ -585,7 +613,7 @@ mod tests {
     fn garbled_cave_names_still_find_their_floor() {
         let loc = locator("name");
         let find = |t: &str| -> Vec<i64> {
-            points_of_named_cave(&loc, t).iter().map(|c| c.waypoint_id).collect()
+            points_of_named_cave(&loc, t).0.iter().map(|c| c.waypoint_id).collect()
         };
         assert_eq!(find("Snezhnaya - Hang Déng Cäy Tinh Thé"), [4]);
         assert_eq!(find("Snezhnaya \u{2014} Crystal Tree Grotto"), [4]);
@@ -593,5 +621,32 @@ mod tests {
         for t in ["", "Liyue - Män Läm", "Fontaine - Döi Capitolinus", "-"] {
             assert_eq!(find(t), [0i64; 0], "{t}");
         }
+    }
+
+    #[test]
+    fn shortened_cave_name_points_to_the_floor_one_can_teleport_to() {
+        let floor = |id: i32, name: &str| {
+            format!(
+                r#"{{"id": {id}, "floor_name": "{name}", "floor_short": "B1", "index": 0,
+                "overlay": {{"url": "https://x/{id}.png", "l_x": 0, "l_y": 0, "r_x": 9, "r_y": 9}}}}"#
+            )
+        };
+        let json = format!(
+            r#"{{"version": "4.0.0", "maps": {{"37": {{"id": 37, "name": "Temple",
+                "point_groups": [{{"id": 199, "map_id": 37, "name": "", "floors": [{}, {}]}}],
+                "waypoints": [{{"id": 96380, "label_id": 3, "is_primary": true, "x_pos": 93, "y_pos": 416,
+                    "area_id": 0, "map_id": 37, "z_level": 0, "icon_sign": 1,
+                    "point_group": {{"group_id": 199, "floor_id": 284}}}}]}}}}}}"#,
+            floor(285, "Dien Tru Khong Gian - Sanh Sau"),
+            floor(284, "Dien Tru Khong Gian - Sanh Truoc"),
+        );
+        let loc = locator_with("short", &json);
+        let find = |t: &str| {
+            let (points, exact) = points_of_named_cave(&loc, t);
+            (points.iter().map(|c| c.waypoint_id).collect::<Vec<_>>(), exact)
+        };
+        assert_eq!(find("Temple - Dien Tru Khong Gian - Sanh Truoc"), (vec![96380], true));
+        // Reads more like the rear hall, which has no teleport point: likely, but to be checked.
+        assert_eq!(find("Temple - Dien Tru Khong Gian"), (vec![96380], false));
     }
 }

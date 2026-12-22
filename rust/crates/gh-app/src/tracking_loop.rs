@@ -60,6 +60,21 @@ fn minimap_loop_target_interval_s(
     }
 }
 
+/// How long a lost tracker searches at full loop speed before it settles into the normal step pace.
+/// Long enough for a teleport or loading screen to recover without any added delay.
+const LOST_FULL_SPEED_S: f64 = 2.0;
+
+/// Loop interval while the minimap is visible but the position is unknown. Every such tick is a
+/// full search, so without a pace a long loss keeps a whole core busy exactly on slow machines.
+#[inline]
+fn lost_loop_interval_s(lost_for_s: f64, full_step_s: f64, compute_s: f64) -> f64 {
+    if lost_for_s < LOST_FULL_SPEED_S {
+        MINIMAP_TICK_S
+    } else {
+        full_step_s.max(compute_s * 1.5)
+    }
+}
+
 #[inline]
 fn angle_diff_deg(a: Option<f64>, b: Option<f64>) -> f64 {
     match (a, b) {
@@ -313,6 +328,8 @@ pub struct LoopRuntimeState {
     hdr_warned: bool,
     last_wgc_win_status: String,
     map_m_synced_chimed: bool,
+    /// Map the web page was last sent to, by an M sync or by following the player.
+    web_map_id: Option<i32>,
 }
 
 impl LoopRuntimeState {
@@ -389,6 +406,10 @@ pub struct TickPostSummary {
     pub pending_verify_scheduled: bool,
     pub pending_verify_corrected: bool,
     pub broadcast_minimap_pos: bool,
+    /// Sync sent because the player reached another map than the web page shows.
+    pub web_follow_payload: Option<Value>,
+    /// Sync sent during a teleport's loading screen, before the player arrives.
+    pub web_ahead_payload: Option<Value>,
     pub nav_state: Option<String>,
     pub gate_reject_streak: usize,
     pub hdr_clip_streak: usize,
@@ -435,6 +456,85 @@ pub fn build_sync_position_only_payload_with_catalog(
     Value::Object(bcast)
 }
 
+/// A place to show on the web page without an opened M-Map to locate the player on.
+struct WebPlace {
+    map_id: i32,
+    area_id: Option<i32>,
+    area_name: Option<String>,
+    x: f64,
+    y: f64,
+    heading: f64,
+    /// `(floor_id, group_id, short name)` when underground.
+    floor: Option<(Option<i32>, Option<i32>, String)>,
+}
+
+/// The same `SYNC_POSITION_ONLY` message an M-Map sync sends.
+fn web_sync_payload(state: &AppState, lang: &str, place: &WebPlace) -> Value {
+    let underground = place.floor.is_some();
+    let (floor_id, group_id, floor) =
+        place.floor.clone().unwrap_or_else(|| (None, None, "G".to_owned()));
+    let res = LocateResult {
+        detected: true,
+        has_world_coords: true,
+        map_id: Some(place.map_id),
+        area_id: place.area_id,
+        area_name: place.area_name.clone(),
+        world_x: Some(place.x),
+        world_y: Some(place.y),
+        lat: Some(place.y),
+        lng: Some(place.x),
+        heading: place.heading,
+        is_underground: underground,
+        floor_name: floor.clone(),
+        floor_short: floor,
+        group_id,
+        floor_id,
+        has_layers: underground,
+        ..LocateResult::default()
+    };
+    build_sync_position_only_payload_with_catalog(&res, lang, &state.maps_db(), &state.label_catalog)
+}
+
+/// While the loading screen of a teleport is up, sends the web page to the destination read off the
+/// teleport panel. The page needs a while to load another map; this way it is done on arrival.
+fn send_web_ahead(state: &AppState, rt: &mut LoopRuntimeState, ts: f64, emit_ui: bool) -> Option<Value> {
+    let dest = {
+        let mut tracker = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.as_mut()?.0.take_departure(ts)?
+    };
+    let lang = get_language();
+    let maps_db = state.maps_db();
+    let (area_id, area_name) = {
+        let assets = state.live_assets();
+        resolve_minimap_area(&assets.maps_db, assets.locator.as_deref(), dest.map_id, dest.x, dest.y)
+    };
+    let floor = dest.floor_id.map(|fid| {
+        let short = state.localize_floor(dest.map_id, Some(fid), "", None, true, &lang).short;
+        (Some(fid), maps_db.resolve_floor_group_id(dest.map_id, fid), short)
+    });
+    let payload = web_sync_payload(
+        state,
+        &lang,
+        &WebPlace {
+            map_id: dest.map_id,
+            area_id,
+            area_name,
+            x: dest.x,
+            y: dest.y,
+            heading: 0.0,
+            floor,
+        },
+    );
+    if emit_ui {
+        // Marked as handled: the player has not arrived, so no "synced" toast or sound yet.
+        state.server.broadcast(payload.clone(), true, false);
+    }
+    rt.web_map_id = Some(dest.map_id);
+    tracing::info!("[Web] Loading screen: opening map {} ahead of arrival", dest.map_id);
+    tracing::debug!("[Web] departure ts={ts:.2} map={} wp={}", dest.map_id, dest.waypoint_id);
+    Some(payload)
+}
+
 #[derive(Debug, Clone)]
 pub struct TickParams {
     pub game_hwnd: isize,
@@ -470,6 +570,8 @@ struct TickCaptureScratch {
     mm_fast: FrameBuf,
     probe_roi: FrameBuf,
     hud_bgra: FrameBuf,
+    /// Time this tick spent waiting for screen captures, which is not CPU load.
+    capture_ms: f64,
 }
 
 impl Default for TickCaptureScratch {
@@ -478,6 +580,7 @@ impl Default for TickCaptureScratch {
             mm_fast: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgra8),
             probe_roi: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8),
             hud_bgra: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgra8),
+            capture_ms: 0.0,
         }
     }
 }
@@ -648,6 +751,26 @@ fn capture_map_frame_into(
     }
 }
 
+/// Top-left `(width, height)` crop the tracker needs, or `None` when the layout is unsupported.
+fn tracker_hud_capture_size(
+    state: &AppState,
+    cw: i32,
+    ch: i32,
+    gamepad_safe: bool,
+) -> Option<(i32, i32)> {
+    let (mut hud_w, mut hud_h) = compute_tracker_hud_crop_union(cw as u32, ch as u32).ok()?;
+    if let Some((bw, bh)) = state.capturer.top_left_hud_bounds()
+        && let Ok(base_lay) = compute_ui_layout(cw as u32, ch as u32, gamepad_safe)
+    {
+        let (base_w, base_h) = compute_tracker_hud_crop(&base_lay);
+        if bw >= base_w && bh >= base_h {
+            hud_w = hud_w.min(bw);
+            hud_h = hud_h.min(bh);
+        }
+    }
+    Some((hud_w, hud_h))
+}
+
 fn run_tick_worker_with_scratch(
     state: &AppState,
     p: TickParams,
@@ -666,6 +789,7 @@ fn run_tick_worker_with_scratch(
         capture_session_frame,
         ..
     } = p;
+    scratch.capture_ms = 0.0;
     if fast_ok && !capture_session_frame {
         let fast_rect_opt = {
             let mut tr_guard = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
@@ -731,40 +855,85 @@ fn run_tick_worker_with_scratch(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .has_anchor_templates();
-        let probe_hit = if has_anchors && !gamepad_hud_active {
-            let pr = MapScreenStateMachine::get_close_probe_rect(cl, ct, cw, ch);
-            if pr.width > 0 && pr.height > 0 {
-                let got_roi = state
-                    .capturer
-                    .capture_region_into(pr.x, pr.y, pr.width, pr.height, &mut scratch.probe_roi);
-                let mut sm = state
-                    .state_machine
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                sm.is_close_x_probe_frame(
-                    got_roi.then(|| scratch.probe_roi.as_view()),
-                    ch as usize,
-                    CLOSE_PROBE_DEFAULT_THRESHOLD,
-                )
-                .0
-            } else {
-                false
-            }
+        let gamepad_safe = state
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .gamepad
+            .hud_safe_area;
+        let use_close_probe = has_anchors && !gamepad_hud_active;
+        let pr = if use_close_probe {
+            MapScreenStateMachine::get_close_probe_rect(cl, ct, cw, ch)
         } else {
-            let pr = MapScreenStateMachine::get_slider_probe_rect(cl, ct, cw, ch);
-            if pr.width > 0 && pr.height > 0 {
-                let got_roi = state
+            MapScreenStateMachine::get_slider_probe_rect(cl, ct, cw, ch)
+        };
+        let hud_size = do_minimap
+            .then(|| tracker_hud_capture_size(state, cw, ch, gamepad_safe))
+            .flatten();
+        // Every GDI capture blocks for about 5 ms on the desktop compositor, so take the HUD first:
+        // while the Paimon badge is on screen the full-screen map cannot be open, and the second
+        // capture and its template search are not needed.
+        let mut hud_ok = false;
+        let mut hud_captured = false;
+        if let Some((hud_w, hud_h)) = hud_size
+            && !capture_session_frame
+        {
+            let t_cap = Instant::now();
+            hud_ok = hud_w > 0
+                && hud_h > 0
+                && state
                     .capturer
-                    .capture_region_into(pr.x, pr.y, pr.width, pr.height, &mut scratch.probe_roi);
-                MapScreenStateMachine::is_slider_probe_frame(
-                    got_roi.then(|| scratch.probe_roi.as_view()),
-                    cw as usize,
-                    ch as usize,
-                )
-                .0
-            } else {
-                false
-            }
+                    .capture_region_bgra_into(cl, ct, hud_w, hud_h, &mut scratch.hud_bgra);
+            scratch.capture_ms += t_cap.elapsed().as_secs_f64() * 1000.0;
+            hud_captured = true;
+        }
+        let map_ruled_out = hud_ok
+            && state
+                .tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .is_some_and(|(tr, _)| {
+                    tr.paimon_badge_visible(
+                        scratch.hud_bgra.as_view(),
+                        cw as u32,
+                        ch as u32,
+                        gamepad_safe,
+                    )
+                });
+        let probe_wanted = !map_ruled_out && pr.width > 0 && pr.height > 0;
+        let mut got_roi = false;
+        if probe_wanted {
+            let t_cap = Instant::now();
+            got_roi = state.capturer.capture_region_into(
+                pr.x,
+                pr.y,
+                pr.width,
+                pr.height,
+                &mut scratch.probe_roi,
+            );
+            scratch.capture_ms += t_cap.elapsed().as_secs_f64() * 1000.0;
+        }
+        let probe_hit = if !probe_wanted {
+            false
+        } else if use_close_probe {
+            let mut sm = state
+                .state_machine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sm.is_close_x_probe_frame(
+                got_roi.then(|| scratch.probe_roi.as_view()),
+                ch as usize,
+                CLOSE_PROBE_DEFAULT_THRESHOLD,
+            )
+            .0
+        } else {
+            MapScreenStateMachine::is_slider_probe_frame(
+                got_roi.then(|| scratch.probe_roi.as_view()),
+                cw as usize,
+                ch as usize,
+            )
+            .0
         };
 
         if probe_hit {
@@ -820,23 +989,7 @@ fn run_tick_worker_with_scratch(
             };
         }
 
-        let gamepad_safe = state
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .gamepad
-            .hud_safe_area;
-
-        if do_minimap && let Ok((mut hud_w, mut hud_h)) = compute_tracker_hud_crop_union(cw as u32, ch as u32) {
-            if let Some((bw, bh)) = state.capturer.top_left_hud_bounds()
-                && let Ok(base_lay) = compute_ui_layout(cw as u32, ch as u32, gamepad_safe)
-            {
-                let (base_w, base_h) = compute_tracker_hud_crop(&base_lay);
-                if bw >= base_w && bh >= base_h {
-                    hud_w = hud_w.min(bw);
-                    hud_h = hud_h.min(bh);
-                }
-            }
+        if let Some((hud_w, hud_h)) = hud_size {
             // Single-capture guarantee when SessionRecorder is active: capture the full client
             // frame once and slice `hud_bgra` from that exact buffer (zero timestamp/pixel skew).
             let (has_hud, session_frame, session_capture_path) = if capture_session_frame {
@@ -866,15 +1019,7 @@ fn run_tick_worker_with_scratch(
                 };
                 (hud_ok, full_bgra.map(Arc::new), cap_path)
             } else {
-                let hud_ok = hud_w > 0
-                    && hud_h > 0
-                    && state.capturer.capture_region_bgra_into(
-                        cl,
-                        ct,
-                        hud_w,
-                        hud_h,
-                        &mut scratch.hud_bgra,
-                    );
+                debug_assert!(hud_captured);
                 (hud_ok, None, None)
             };
             let hud_bgra_ref: Option<&FrameBuf> = has_hud.then_some(&scratch.hud_bgra);
@@ -897,6 +1042,7 @@ fn run_tick_worker_with_scratch(
                     if state.teleport_intent.has_result() {
                         state.teleport_intent.sync_tracker(tr);
                     }
+                    tr.set_live_clock(p.now_s.is_none());
                     let was_locked = tr.manual_floor_locked();
                     let pose = tr
                         .step_from_hud(
@@ -1217,6 +1363,7 @@ fn apply_tick_output_inner(
                                     });
                                 }
                                 state.apply_map_m_anchor_at(&res, tick_out.tick_ts);
+                                rt.web_map_id = Some(mid);
                                 if let Some(engine) = state.mmap_view.as_ref() {
                                     engine.seed_from_locate(&res, false);
                                 }
@@ -1301,6 +1448,7 @@ fn apply_tick_output_inner(
                                         });
                                     }
                                     state.apply_map_m_anchor_at(&v_res, tick_out.tick_ts);
+                                    rt.web_map_id = Some(mid);
                                     if let Some(engine) = state.mmap_view.as_ref() {
                                         engine.seed_from_locate(&v_res, true);
                                     }
@@ -1674,6 +1822,33 @@ fn apply_tick_output_inner(
                                 floor_id: eff_fid,
                             });
                             summary.broadcast_minimap_pos = true;
+                            // Live positions only move the marker on the map the page already shows.
+                            // Teleporting to another map needs the sync an opened M-Map would send.
+                            if should_bc_pos {
+                                let left_web_map = rt.web_map_id.is_some_and(|m| m != eff_mid);
+                                rt.web_map_id = Some(eff_mid);
+                                if left_web_map && cfg_snap.auto_sync_m {
+                                    let payload = web_sync_payload(
+                                        state,
+                                        &lang,
+                                        &WebPlace {
+                                            map_id: eff_mid,
+                                            area_id: eff_area_id,
+                                            area_name: raw_area_name.clone(),
+                                            x: eff_wx,
+                                            y: eff_wy,
+                                            heading: heading_val.unwrap_or(0.0),
+                                            floor: eff_ug.then(|| (eff_fid, eff_group_id, eff_fname.clone())),
+                                        },
+                                    );
+                                    if emit_ui {
+                                        let seq = state.server.broadcast(payload.clone(), false, false);
+                                        state.record_engine_sync_chime(seq);
+                                    }
+                                    tracing::info!("[Web] Following the player to map {eff_mid}");
+                                    summary.web_follow_payload = Some(payload);
+                                }
+                            }
                             if emit_ui {
                                 let conf_r = (pose.confidence * 1000.0).round() / 1000.0;
                                 let eff_map_name = HoYoLABLabelCatalog::get_map_name(
@@ -1728,6 +1903,10 @@ fn apply_tick_output_inner(
                         rt.hide_nav_hud(state, emit_ui);
                     }
                     rt.gate_reject_streak += 1;
+                    if cfg_snap.auto_sync_m && pose.match_method == "paimon_pause" {
+                        summary.web_ahead_payload =
+                            send_web_ahead(state, rt, tick_out.tick_ts, emit_ui);
+                    }
                     if rt.gate_reject_streak >= 3 {
                         rt.hide_nav_hud(state, emit_ui);
                         if emit_ui {
@@ -2129,7 +2308,8 @@ enum TrackCmd {
         state: Arc<AppState>,
         params: TickParams,
         recycled_mmap: Option<FrameBuf>,
-        reply: tokio::sync::oneshot::Sender<TickOutput>,
+        /// Tick result and the part of it spent waiting for captures (ms).
+        reply: tokio::sync::oneshot::Sender<(TickOutput, f64)>,
     },
     LocatePlayer {
         locator: Arc<gh_cv::locator::MapLocator>,
@@ -2166,7 +2346,7 @@ impl TrackingWorker {
                                 &mut scratch,
                                 recycled_mmap,
                             );
-                            let _ = reply.send(out);
+                            let _ = reply.send((out, scratch.capture_ms));
                         }
                         TrackCmd::LocatePlayer {
                             locator,
@@ -2203,7 +2383,7 @@ impl TrackingWorker {
         state: Arc<AppState>,
         params: TickParams,
         recycled_mmap: Option<FrameBuf>,
-    ) -> Option<TickOutput> {
+    ) -> Option<(TickOutput, f64)> {
         let tx = self.tx.as_ref()?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if tx
@@ -2270,6 +2450,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let mut was_game_fg = false;
     let mut was_paused_or_cutscene = false;
     let mut paused_minimap_streak: usize = 0;
+    let mut lost_since: Option<Instant> = None;
     let mut last_res: Option<(i32, i32)> = None;
     let mut uipi_checked_hwnd: Option<isize> = None;
     let mut last_full_step_mono: Option<Instant> = None;
@@ -2773,7 +2954,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         idle_capture_since = None;
         captures_released_idle = false;
         let mmap_scratch_in = recycled_mmap.take();
-        let mut tick_out = if let Some(ref w) = worker {
+        let (mut tick_out, capture_ms) = if let Some(ref w) = worker {
             match w
                 .run_tick(Arc::clone(&state), tick_params, mmap_scratch_in)
                 .await
@@ -2785,12 +2966,13 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             let st_for_worker = Arc::clone(&state);
             match tokio::task::spawn_blocking(move || {
                 let mut local_scratch = TickCaptureScratch::default();
-                run_tick_worker_with_scratch(
+                let out = run_tick_worker_with_scratch(
                     &st_for_worker,
                     tick_params,
                     &mut local_scratch,
                     mmap_scratch_in,
-                )
+                );
+                (out, local_scratch.capture_ms)
             })
             .await
             {
@@ -2848,7 +3030,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 let work_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
                 last_full_step_mono = Some(Instant::now());
                 if !recorder_active && !want_session_frame {
-                    step_pacer.record_full_step_ms(work_ms);
+                    step_pacer.record_full_step_ms(work_ms, work_ms - capture_ms);
                 }
                 if rate_win_start.is_none() {
                     rate_win_start = Some(tick_start);
@@ -2963,6 +3145,14 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             &mut hide_mmap_overlay,
             Some(&mut recycled_mmap),
         );
+        let tick_is_lost_minimap = rec_tick_mode == TickMode::Minimap
+            && !tick_is_paused_minimap
+            && !rt.last_pose_tracking();
+        if tick_is_lost_minimap {
+            lost_since.get_or_insert(tick_start);
+        } else {
+            lost_since = None;
+        }
         if tick_is_paused_minimap {
             paused_minimap_streak = paused_minimap_streak.saturating_add(1);
         } else {
@@ -3052,8 +3242,15 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         } else if cur_state == MapState::Settling {
             Duration::from_millis(25)
         } else if live_minimap {
-            let target_s = minimap_loop_target_interval_s(session_rec_active, paused_minimap_streak);
             let elapsed = tick_start.elapsed().as_secs_f64();
+            let target_s = match lost_since {
+                Some(t0) if !session_rec_active && !recorder_active => lost_loop_interval_s(
+                    t0.elapsed().as_secs_f64(),
+                    full_step_budget_s,
+                    elapsed - capture_ms / 1000.0,
+                ),
+                _ => minimap_loop_target_interval_s(session_rec_active, paused_minimap_streak),
+            };
             let rem = target_s - elapsed;
             if rem > 0.001 {
                 Duration::from_secs_f64(rem)
@@ -3103,6 +3300,8 @@ impl PacingTier {
 #[derive(Debug, Clone)]
 struct AdaptiveStepPacer {
     ewma_work_ms: Option<f64>,
+    /// Same average without the capture wait: the real CPU load of a step.
+    ewma_compute_ms: f64,
     tier: PacingTier,
     pending_tier: Option<PacingTier>,
     pending_streak: u8,
@@ -3112,6 +3311,7 @@ impl Default for AdaptiveStepPacer {
     fn default() -> Self {
         Self {
             ewma_work_ms: None,
+            ewma_compute_ms: 0.0,
             tier: PacingTier::Normal,
             pending_tier: None,
             pending_streak: 0,
@@ -3135,37 +3335,39 @@ impl AdaptiveStepPacer {
         }
     }
 
-    fn desired_tier(current: PacingTier, ewma: f64) -> PacingTier {
+    /// `wall` is the whole step, `compute` leaves out the capture wait. Only `compute` may slow
+    /// tracking down: a screen capture blocks for 5 ms or more whatever the CPU can do.
+    fn desired_tier(current: PacingTier, wall: f64, compute: f64) -> PacingTier {
         match current {
             PacingTier::Fast => {
-                if ewma >= 22.0 {
+                if compute >= 22.0 {
                     PacingTier::Eco1
-                } else if ewma >= 12.0 {
+                } else if wall >= 12.0 {
                     PacingTier::Normal
                 } else {
                     PacingTier::Fast
                 }
             }
             PacingTier::Normal => {
-                if ewma <= 8.0 {
+                if wall <= 8.0 {
                     PacingTier::Fast
-                } else if ewma >= 22.0 {
+                } else if compute >= 22.0 {
                     PacingTier::Eco1
                 } else {
                     PacingTier::Normal
                 }
             }
             PacingTier::Eco1 => {
-                if ewma >= 35.0 {
+                if compute >= 35.0 {
                     PacingTier::Eco2
-                } else if ewma <= 16.0 {
+                } else if compute <= 16.0 {
                     PacingTier::Normal
                 } else {
                     PacingTier::Eco1
                 }
             }
             PacingTier::Eco2 => {
-                if ewma <= 26.0 {
+                if compute <= 26.0 {
                     PacingTier::Eco1
                 } else {
                     PacingTier::Eco2
@@ -3174,16 +3376,19 @@ impl AdaptiveStepPacer {
         }
     }
 
-    fn record_full_step_ms(&mut self, work_ms: f64) {
-        if !work_ms.is_finite() || work_ms < 0.0 {
+    fn record_full_step_ms(&mut self, work_ms: f64, compute_ms: f64) {
+        if !work_ms.is_finite() || work_ms < 0.0 || !compute_ms.is_finite() {
             return;
         }
-        let ewma = match self.ewma_work_ms {
-            Some(prev) => prev * (1.0 - Self::EWMA_ALPHA) + work_ms * Self::EWMA_ALPHA,
-            None => work_ms,
+        let compute_ms = compute_ms.clamp(0.0, work_ms);
+        let mix = |prev: f64, new: f64| prev * (1.0 - Self::EWMA_ALPHA) + new * Self::EWMA_ALPHA;
+        let (wall, compute) = match self.ewma_work_ms {
+            Some(prev) => (mix(prev, work_ms), mix(self.ewma_compute_ms, compute_ms)),
+            None => (work_ms, compute_ms),
         };
-        self.ewma_work_ms = Some(ewma);
-        let desired = Self::desired_tier(self.tier, ewma);
+        self.ewma_work_ms = Some(wall);
+        self.ewma_compute_ms = compute;
+        let desired = Self::desired_tier(self.tier, wall, compute);
         if desired == self.tier {
             self.pending_tier = None;
             self.pending_streak = 0;
@@ -3231,14 +3436,14 @@ mod tests {
         assert_eq!(p.target_full_step_s(false), MINIMAP_FULL_STEP_S);
 
         // Single fast or slow spike must not switch tier.
-        p.record_full_step_ms(2.0);
+        p.record_full_step_ms(2.0, 2.0);
         assert_eq!(p.tier, PacingTier::Normal);
-        p.record_full_step_ms(60.0);
+        p.record_full_step_ms(60.0, 60.0);
         assert_eq!(p.tier, PacingTier::Normal);
 
         // Sustained fast work drops to Fast (35ms).
         for _ in 0..20 {
-            p.record_full_step_ms(4.0);
+            p.record_full_step_ms(4.0, 4.0);
         }
         assert_eq!(p.tier, PacingTier::Fast);
         assert!((p.target_full_step_s(false) - 0.035).abs() < 1e-9);
@@ -3247,28 +3452,50 @@ mod tests {
 
         // Hysteresis keeps Fast at 10ms (between 8ms and 12ms).
         for _ in 0..20 {
-            p.record_full_step_ms(10.0);
+            p.record_full_step_ms(10.0, 10.0);
         }
         assert_eq!(p.tier, PacingTier::Fast);
 
         // Sustained heavy load transitions up to Eco1 (67ms) then Eco2 (100ms).
         for _ in 0..25 {
-            p.record_full_step_ms(28.0);
+            p.record_full_step_ms(28.0, 28.0);
         }
         assert_eq!(p.tier, PacingTier::Eco1);
         for _ in 0..30 {
-            p.record_full_step_ms(45.0);
+            p.record_full_step_ms(45.0, 45.0);
         }
         assert_eq!(p.tier, PacingTier::Eco2);
         assert!((p.target_full_step_s(false) - 0.100).abs() < 1e-9);
 
         // Recovery below 26ms steps back to Eco1, and reset restores Normal.
         for _ in 0..30 {
-            p.record_full_step_ms(20.0);
+            p.record_full_step_ms(20.0, 20.0);
         }
         assert_eq!(p.tier, PacingTier::Eco1);
         p.reset();
         assert_eq!(p.tier, PacingTier::Normal);
+
+        // A long capture wait with light CV work is not a slow CPU.
+        for _ in 0..60 {
+            p.record_full_step_ms(39.0, 5.0);
+        }
+        assert_eq!(p.tier, PacingTier::Normal);
+        // The same wall time spent computing is.
+        for _ in 0..60 {
+            p.record_full_step_ms(39.0, 38.0);
+        }
+        assert_eq!(p.tier, PacingTier::Eco2);
+    }
+
+    #[test]
+    fn lost_loop_searches_at_full_speed_first_then_keeps_the_core_partly_free() {
+        // A teleport or loading screen recovers at full loop speed.
+        assert_eq!(lost_loop_interval_s(0.0, 0.05, 0.04), MINIMAP_TICK_S);
+        assert_eq!(lost_loop_interval_s(1.9, 0.05, 0.04), MINIMAP_TICK_S);
+        // Afterwards it follows the full-step pace, the cadence every QA session is recorded at.
+        assert_eq!(lost_loop_interval_s(2.0, 0.05, 0.02), 0.05);
+        // On a machine where one search outlasts the pace, a third of the time stays idle.
+        assert!((lost_loop_interval_s(9.0, 0.10, 0.12) - 0.18).abs() < 1e-9);
     }
 
     #[test]
@@ -4581,6 +4808,87 @@ mod tests {
         );
         assert!(s3.broadcast_minimap_pos);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Report 2026-12-22 20:10: after a teleport the radar moved to the new map at once, but the
+    /// web page stayed on the old one until the player opened the M-Map.
+    #[test]
+    fn web_page_follows_a_teleport_to_another_map_once() {
+        use gh_cv::minimap_tracker::{MinimapMode, MinimapPose, TrackerState, ZoomRegime};
+
+        let tmp = std::env::temp_dir().join(format!("gh_web_follow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let state = crate::state::make_test_state(&tmp);
+        let ctx = PostTickContext {
+            game_rect: RectI32 { x: 0, y: 0, width: 1920, height: 1080 },
+            route_needs_mmap: false,
+            overlay_mode: MMapOverlayMode::Off,
+            session_rec_active: false,
+            enable_ui_side_effects: false,
+        };
+        let step = |rt: &mut LoopRuntimeState, cfg: &AppConfig, map: i32, x: f64, ts: f64| {
+            let pose = MinimapPose {
+                state: TrackerState::Tracking,
+                map_id: Some(map),
+                world_x: Some(x),
+                world_y: Some(416.0),
+                lat: Some(416.0),
+                lng: Some(x),
+                confidence: 0.9,
+                timestamp: ts,
+                hdr_clipped: false,
+                is_underground: map == 37,
+                floor_id: (map == 37).then_some(284),
+                floor_name: if map == 37 { "B2" } else { "G" }.to_owned(),
+                camera_heading: Some(10.0),
+                body_heading: Some(10.0),
+                view_heading: Some(10.0),
+                minimap_mode: MinimapMode::LockDirection,
+                zoom_regime: ZoomRegime::OpenWorld,
+                span_world: 180.0,
+                map_rotation_deg: 0.0,
+                match_method: "teleport_target".to_owned(),
+                reason: None,
+                paimon_score: 1.0,
+                sift_inliers: 0,
+                zoom_tier: -1,
+                cal_dx_px: 0,
+                cal_dy_px: 0,
+                stationary: false,
+                should_broadcast_web: true,
+            };
+            let out = TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(pose),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: ts,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            };
+            apply_tick_output(&state, rt, cfg, &ctx, out, None, &mut || {}).web_follow_payload
+        };
+        let mut cfg = state.config.read().expect("config lock poisoned").clone();
+        cfg.auto_sync_m = true;
+        let mut rt = LoopRuntimeState::new();
+        assert!(step(&mut rt, &cfg, 40, 10.0, 1.0).is_none(), "nothing known about the page yet");
+        assert!(step(&mut rt, &cfg, 40, 20.0, 1.2).is_none(), "same map: live positions suffice");
+        let sync = step(&mut rt, &cfg, 37, 102.0, 1.4).expect("another map must be synced");
+        assert_eq!(sync["type"], "SYNC_POSITION_ONLY");
+        assert_eq!((&sync["map_id"], &sync["floor_id"]), (&json!(37), &json!(284)));
+        assert_eq!((&sync["lat"], &sync["lng"]), (&json!(416.0), &json!(102.0)));
+        assert_eq!(sync["is_underground"], true);
+        assert!(step(&mut rt, &cfg, 37, 110.0, 1.6).is_none(), "one sync per change of map");
+
+        // Whoever turned off syncing from the game keeps control of the page.
+        cfg.auto_sync_m = false;
+        assert!(step(&mut rt, &cfg, 34, 50.0, 1.8).is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

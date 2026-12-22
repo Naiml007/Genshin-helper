@@ -165,13 +165,14 @@ impl TeleportIntent {
                 }
             }
             tracing::info!(
-                "[Teleport] destination {}: {}",
+                "[Teleport] destination {}: {} ({})",
                 if sel.certain { "read" } else { "narrowed" },
                 sel.candidates
                     .iter()
                     .map(|c| format!("{}/{}", c.map_id, c.waypoint_id))
                     .collect::<Vec<_>>()
                     .join(", "),
+                sel.how,
             );
             tracker.set_teleport_target(&sel, ts);
         }

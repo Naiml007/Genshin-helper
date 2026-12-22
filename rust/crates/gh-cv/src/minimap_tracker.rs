@@ -3,8 +3,8 @@
 
 use crate::global_relocator::{TeyvatGlobalRelocator, VoteBins};
 use crate::heading360::{
-    CONE_STATIC_SECTOR_TOP3_THRESH, CameraHeadingFuser, CircularAngleSmoother, FuserSource,
-    InnerConeSectorGrid, extract_camera_view_cone_with_prior_with_alpha, extract_player_arrow_360,
+    ArrowDetection, CONE_STATIC_SECTOR_TOP3_THRESH, CameraHeadingFuser, CircularAngleSmoother,
+    ConeDetection, FuserSource, InnerConeSectorGrid, extract_camera_view_cone_with_prior_with_alpha, extract_player_arrow_360,
     has_non_opaque_alpha, inner_cone_sector_profile, inner_cone_sector_top3_diff,
     shortest_angle_delta, wrap_angle_360,
 };
@@ -40,6 +40,7 @@ use gh_core::frame::{FrameView, PixelFormat, RectI32};
 use gh_core::multimap::{FloorOverlayRecord, MultimapDb};
 use gh_core::npz::{NpyArray, NpyData, NpzArchive};
 use gh_core::traits::UndergroundOverlaySource;
+use rayon::prelude::*;
 use gh_core::ui_layout::{GAMEPAD_HUD_SCALE, UiLayout, compute_ui_layout, detect_hdr_clipping};
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3, ShapeBuilder, s};
 use rustfft::num_complex::Complex;
@@ -2170,6 +2171,8 @@ const LAYER_HIT_RADIUS_W: f64 = 12.0;
 /// The teleport panel closes, then the map: a longer gap means the player picked a point and then
 /// did something else.
 const TELEPORT_PANEL_MAX_AGE_S: f64 = 1.5;
+/// A blank screen this long is a loading screen, not a flash while the map fades out.
+const DEPARTURE_BLANK_S: f64 = 0.15;
 const TELEPORT_TARGET_TIMEOUT_S: f64 = 6.0;
 const TELEPORT_TARGET_RETRY_S: f64 = 0.1;
 /// Players appear up to ~33w from the waypoint.
@@ -2189,6 +2192,8 @@ struct TeleportTarget {
     /// First minimap frame after the loading screen.
     live_since: Option<f64>,
     next_ts: f64,
+    /// Already handed out by [`HybridMinimapTracker::take_departure`].
+    departed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2198,6 +2203,112 @@ struct UgLandingWatch {
     y: f64,
     until_ts: f64,
     next_ts: f64,
+}
+
+/// One waypoint crop of one cave floor at one template size.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct UgWpPatchKey {
+    map_id: i32,
+    group_id: Option<i32>,
+    floor_id: i32,
+    wx_bits: u64,
+    wy_bits: u64,
+    tpl_sz: usize,
+}
+
+/// Grayscale crop and its placement, or `None` where the floor has nothing to match there.
+type UgWpPatch = Option<(Array2<u8>, crate::tile_cache::PatchMeta)>;
+
+/// Smallest share of a waypoint crop (1/N) a floor must cover to be compared with the minimap.
+/// Halls floating in the void cover little: 9 % for the Temple of Space front hall, 3 % for its
+/// smallest rooms. The match itself still has to pass every correlation test.
+const UG_WP_MIN_COVER_DIV: usize = 50;
+/// Waypoints matched side by side before their results are judged in priority order.
+const UG_WP_BATCH: usize = 16;
+/// Live only: longest time one tick may spend decoding low-priority floors.
+const UG_WP_PREP_BUDGET_S: f64 = 0.150;
+
+/// Last arrow and cone detections, reused only when the input pixels are byte-for-byte the same.
+///
+/// The heading loop samples at 60 Hz, so a game running at 30 fps shows it every frame twice, and
+/// a player standing still often leaves the arrow untouched. Both detectors are pure functions of
+/// their input, so a hit returns exactly what a fresh run would.
+#[derive(Default)]
+struct HeadingMemo {
+    arrow: Option<(PixelKey, ArrowDetection)>,
+    cone: Option<(PixelKey, Option<u64>, bool, ConeDetection)>,
+}
+
+/// Exact copy of the pixels a detection was computed from.
+#[derive(Default)]
+struct PixelKey {
+    /// Size of the whole minimap crop, which may be larger than the kept region.
+    full: (usize, usize, usize),
+    dim: (usize, usize, usize),
+    bytes: Vec<u8>,
+}
+
+impl PixelKey {
+    fn matches(&self, full: (usize, usize, usize), img: ArrayView3<'_, u8>) -> bool {
+        let row_len = self.dim.1 * self.dim.2;
+        self.full == full
+            && self.dim == img.dim()
+            && row_len > 0
+            && self
+                .bytes
+                .chunks_exact(row_len)
+                .zip(img.outer_iter())
+                .all(|(kept, row)| row.as_slice() == Some(kept))
+    }
+
+    /// Stores `img`; a layout without contiguous rows leaves a key that never matches.
+    fn store(mut self, full: (usize, usize, usize), img: ArrayView3<'_, u8>) -> Self {
+        self.full = full;
+        self.dim = img.dim();
+        self.bytes.clear();
+        for row in img.outer_iter() {
+            match row.as_slice() {
+                Some(r) => self.bytes.extend_from_slice(r),
+                None => {
+                    self.dim = (0, 0, 0);
+                    break;
+                }
+            }
+        }
+        self
+    }
+}
+
+impl HeadingMemo {
+    fn arrow(&mut self, mm: ArrayView3<'_, u8>) -> ArrowDetection {
+        // `extract_player_arrow_360` reads the centre 40..60 % only; keep a margin around it.
+        let (h, w, _) = mm.dim();
+        let centre = mm.slice(s![h * 3 / 10..h - h * 3 / 10, w * 3 / 10..w - w * 3 / 10, ..]);
+        if let Some((key, det)) = &self.arrow
+            && key.matches(mm.dim(), centre)
+        {
+            return *det;
+        }
+        let det = extract_player_arrow_360(mm);
+        let key = self.arrow.take().map(|(k, _)| k).unwrap_or_default();
+        self.arrow = Some((key.store(mm.dim(), centre), det));
+        det
+    }
+
+    fn cone(&mut self, mm: ArrayView3<'_, u8>, prior: Option<f64>, live_alpha: bool) -> ConeDetection {
+        let prior_bits = prior.map(f64::to_bits);
+        if let Some((key, p, a, det)) = &self.cone
+            && *p == prior_bits
+            && *a == live_alpha
+            && key.matches(mm.dim(), mm)
+        {
+            return *det;
+        }
+        let det = extract_camera_view_cone_with_prior_with_alpha(mm, prior, live_alpha);
+        let key = self.cone.take().map(|(k, ..)| k).unwrap_or_default();
+        self.cone = Some((key.store(mm.dim(), mm), prior_bits, live_alpha, det));
+        det
+    }
 }
 
 pub struct HybridMinimapTracker {
@@ -2224,6 +2335,7 @@ pub struct HybridMinimapTracker {
     cone_sector_ref: Option<InnerConeSectorGrid>,
     cone_sector_prev: Option<InnerConeSectorGrid>,
     cone_static_streak: usize,
+    heading_memo: HeadingMemo,
     pending_body_heading: Option<(f64, f64)>,
 
     minimap_mode: MinimapMode,
@@ -2248,6 +2360,8 @@ pub struct HybridMinimapTracker {
     anchored_while_map_m_open: bool,
     last_map_m_open_ts: Option<f64>,
     loading_flash_since_map_m: bool,
+    /// Start of the blank (loading) screen shown right now.
+    blank_since_ts: Option<f64>,
     /// Tracking from a fresh M-Map anchor that no minimap match has confirmed yet.
     map_m_anchor_unconfirmed: bool,
     /// Landed next to an underground waypoint while the minimap still showed the surface.
@@ -2331,6 +2445,10 @@ pub struct HybridMinimapTracker {
     cell_cache: VecDeque<(RefCellKey, RefCellRecord)>,
     max_cells: usize,
     ug_overlay_cache: VecDeque<(UgOverlayKey, CachedUgOverlay)>,
+    /// Floor crops around underground waypoints, reused by every waypoint relocation attempt.
+    ug_wp_patches: HashMap<UgWpPatchKey, UgWpPatch>,
+    /// `true` when timestamps come from the running game loop, `false` in replays and tests.
+    live_clock: bool,
     max_ug_overlays: usize,
     ug_overlay_load_seq: u64,
     surface_only_since_s: Option<f64>,
@@ -2403,6 +2521,7 @@ impl HybridMinimapTracker {
             cone_sector_ref: None,
             cone_sector_prev: None,
             cone_static_streak: 0,
+            heading_memo: HeadingMemo::default(),
             pending_body_heading: None,
             minimap_mode: MinimapMode::LockDirection,
             map_rotation_deg: 0.0,
@@ -2423,6 +2542,7 @@ impl HybridMinimapTracker {
             anchored_while_map_m_open: false,
             last_map_m_open_ts: None,
             loading_flash_since_map_m: false,
+            blank_since_ts: None,
             map_m_anchor_unconfirmed: false,
             ug_landing_watch: None,
             teleport_target: None,
@@ -2499,6 +2619,8 @@ impl HybridMinimapTracker {
             cell_cache: VecDeque::with_capacity(18),
             max_cells: 18,
             ug_overlay_cache: VecDeque::with_capacity(12),
+            ug_wp_patches: HashMap::new(),
+            live_clock: false,
             max_ug_overlays: 12,
             ug_overlay_load_seq: 0,
             surface_only_since_s: None,
@@ -3127,15 +3249,40 @@ impl HybridMinimapTracker {
         None
     }
 
-    fn check_paimon_for_mode(
+    /// `true` if the Paimon badge sits at its last known spot in this HUD crop, for the layout the
+    /// tracker is using now. `false` means "not confirmed", not "absent"; tracking state is untouched.
+    ///
+    /// The badge and the full-screen map are never on screen together.
+    pub fn paimon_badge_visible(
         &mut self,
-        hud_view: FrameView<'_>,
+        hud: FrameView<'_>,
+        frame_w: u32,
+        frame_h: u32,
+        gamepad_mode: bool,
+    ) -> bool {
+        let gp = self.active_gamepad_hud;
+        if !self.has_paimon_tpl
+            || self.last_gamepad_hint != Some(gamepad_mode)
+            || self.hud_frame_size != Some((frame_w, frame_h, gp))
+        {
+            return false;
+        }
+        let Ok(lay) = self.get_layout(frame_w, frame_h, gp) else {
+            return false;
+        };
+        let (rect, eff_scale) =
+            Self::paimon_search_area(&lay, gp, hud.width as usize, hud.height as usize);
+        self.try_paimon_cached_hit_from_hud(hud, rect, eff_scale, gp)
+            .is_some_and(|(score, _)| score >= self.config.paimon_thresh)
+    }
+
+    /// Physical `[x, y, w, h]` of the badge search region and the scale of the badge in it.
+    fn paimon_search_area(
         lay: &UiLayout,
         is_gamepad: bool,
-        commit_cache: bool,
-    ) -> PaimonModeCheck {
-        let hud_hw = hud_view.width as usize;
-        let hud_hh = hud_view.height as usize;
+        hud_hw: usize,
+        hud_hh: usize,
+    ) -> ([usize; 4], f64) {
         let pmx = lay.paimon_maybe_rect.x.max(0) as usize;
         let pmy = lay.paimon_maybe_rect.y.max(0) as usize;
         let (pmw, pmh) = if is_gamepad {
@@ -3161,6 +3308,20 @@ impl HybridMinimapTracker {
         } else {
             lay.scale_ui
         };
+        ([pmx, pmy, pmw, pmh], eff_scale)
+    }
+
+    fn check_paimon_for_mode(
+        &mut self,
+        hud_view: FrameView<'_>,
+        lay: &UiLayout,
+        is_gamepad: bool,
+        commit_cache: bool,
+    ) -> PaimonModeCheck {
+        let hud_hw = hud_view.width as usize;
+        let hud_hh = hud_view.height as usize;
+        let ([pmx, pmy, pmw, pmh], eff_scale) =
+            Self::paimon_search_area(lay, is_gamepad, hud_hw, hud_hh);
         if let Some((hit_score, hit_xy)) =
             self.try_paimon_cached_hit_from_hud(hud_view, [pmx, pmy, pmw, pmh], eff_scale, is_gamepad)
         {
@@ -3724,6 +3885,7 @@ impl HybridMinimapTracker {
         self.resume_frames_left = 8;
         self.map_m_anchor_unconfirmed = false;
         if reason == "map_m_open" {
+            self.blank_since_ts = None;
             self.last_map_m_open_ts = Some(ts);
             self.loading_flash_since_map_m = false;
         }
@@ -4460,7 +4622,7 @@ impl HybridMinimapTracker {
         let arrow_may_have_changed =
             self.body_heading.is_none() || center_diff >= arrow_diff_thresh;
         if arrow_may_have_changed && let Some(mm) = minimap_bgr_or_bgra {
-            let det = extract_player_arrow_360(mm);
+            let det = self.heading_memo.arrow(mm);
             if let Some(deg) = det.heading_deg
                 && det.confidence >= BODY_MIN_CONF
             {
@@ -4528,7 +4690,7 @@ impl HybridMinimapTracker {
             } else {
                 None
             };
-            let det = extract_camera_view_cone_with_prior_with_alpha(mm, cone_prior, has_live_alpha);
+            let det = self.heading_memo.cone(mm, cone_prior, has_live_alpha);
             if let Some(deg) = det.heading_deg
                 && det.confidence > 0.0
             {
@@ -4843,6 +5005,22 @@ impl HybridMinimapTracker {
         while self.ug_overlay_cache.len() > keep_max {
             self.ug_overlay_cache.pop_front();
         }
+        if keep_max == 0 {
+            self.ug_wp_patches = HashMap::new();
+        }
+    }
+
+    /// Tells the tracker whether `now` follows the wall clock. Live, a retry pause starts when a
+    /// slow search ends, not when it began: otherwise a search longer than its own pause repeats on
+    /// every tick. Replays keep pure timestamp arithmetic so their results never depend on speed.
+    pub fn set_live_clock(&mut self, live: bool) {
+        self.live_clock = live;
+    }
+
+    /// Earliest time for the next attempt of a search that began at `ts` / `started`.
+    fn retry_at(&self, ts: f64, started: Instant, pause_s: f64) -> f64 {
+        let spent = if self.live_clock { started.elapsed().as_secs_f64() } else { 0.0 };
+        ts + spent + pause_s
     }
 
     fn maintain_ug_overlay_cache(&mut self, ts: f64) {
@@ -4852,6 +5030,7 @@ impl HybridMinimapTracker {
                     && self.ug_last_trimmed_map_id != Some(mid)
                 {
                     self.ug_overlay_cache.retain(|(k, _)| k.map_id == mid);
+                    self.ug_wp_patches.retain(|k, _| k.map_id == mid);
                     self.ug_last_trimmed_map_id = Some(mid);
                 }
                 if self.fsm.is_underground {
@@ -7650,12 +7829,13 @@ impl HybridMinimapTracker {
             self.global_vote_map_id = Some(target_map_id);
         }
 
+        let query_start = Instant::now();
         let record_miss = |this: &mut Self| {
             this.global_consec_fails = this.global_consec_fails.saturating_add(1);
             if this.global_consec_fails >= 3 && ts > 0.0 {
                 let tier = ((this.global_consec_fails - 3) / 3 + 1) as f64;
                 let backoff_s = (tier * 0.15).min(1.0);
-                this.global_next_allowed_ts = ts + backoff_s;
+                this.global_next_allowed_ts = this.retry_at(ts, query_start, backoff_s);
             }
         };
 
@@ -7836,6 +8016,7 @@ impl HybridMinimapTracker {
             seen_ts: ts,
             live_since: None,
             next_ts: 0.0,
+            departed: false,
         });
     }
 
@@ -7844,6 +8025,29 @@ impl HybridMinimapTracker {
         if let Some(t) = self.teleport_target.as_mut() {
             t.seen_ts = ts;
         }
+    }
+
+    /// Where the player is heading, reported once while the loading screen of a teleport is up, so
+    /// slow followers (the web page loads a whole map) can get there first. `None` unless the panel
+    /// was open right up to the map closing and the destination, or at least its map, is known.
+    pub fn take_departure(&mut self, ts: f64) -> Option<TeleportCandidate> {
+        let blank_since = self.blank_since_ts?;
+        let closed_ts = self.last_map_m_open_ts?;
+        let cur_map = self.fsm.map_id;
+        let target = self.teleport_target.as_mut()?;
+        let first = target.candidates.first()?;
+        let one_map = target.candidates.iter().all(|c| c.map_id == first.map_id);
+        if target.departed
+            || target.live_since.is_some()
+            || ts - blank_since < DEPARTURE_BLANK_S
+            || closed_ts - target.seen_ts > TELEPORT_PANEL_MAX_AGE_S
+            || !one_map
+            || !(target.certain || cur_map != Some(first.map_id))
+        {
+            return None;
+        }
+        target.departed = true;
+        Some(first.clone())
     }
 
     /// The destination is known for sure, so searching whole maps for it would be wasted work.
@@ -7924,6 +8128,19 @@ impl HybridMinimapTracker {
             && ts - live_since >= TELEPORT_TRUST_AFTER_S
             && let [c] = target.candidates.as_slice()
         {
+            // The panel may have been misread. Before taking its word, see whether the minimap fits
+            // another place on that map. The target is taken, so nothing holds these searches back.
+            self.ug_wp_reloc_next_ts = 0.0;
+            if let Some(pose) = self.try_ug_waypoint_relocate(
+                c.map_id, None, mm_gray, mm_bgr, ts, p_score, cone_excl, t_start,
+            ) {
+                return Some(pose);
+            }
+            if self.ug_wp_reloc_next_ts <= ts && self.ug_wp_reloc_next_ts > 0.0 {
+                // Floors are still being decoded (live only): finish looking first.
+                self.teleport_target = Some(target);
+                return None;
+            }
             self.land_at(c.map_id, (c.x, c.y), c.floor_id, ts);
             self.map_m_anchor_unconfirmed = true;
             self.map_m_floor_grace_until_ts = Some(ts + 2.5);
@@ -8081,6 +8298,7 @@ impl HybridMinimapTracker {
         if !self.config.enable_global_relocate || (near.is_none() && self.awaits_certain_target()) {
             return None;
         }
+        let attempt_start = Instant::now();
         let db = self.multimap_db.as_ref().map(Arc::clone)?;
         let _ = self.ug_provider.as_ref()?;
         if near.is_none()
@@ -8278,7 +8496,7 @@ impl HybridMinimapTracker {
         }
 
         if cands.is_empty() {
-            self.ug_wp_reloc_next_ts = ts + retry_cooldown_s;
+            self.ug_wp_reloc_next_ts = self.retry_at(ts, attempt_start, retry_cooldown_s);
             return None;
         }
 
@@ -8287,7 +8505,7 @@ impl HybridMinimapTracker {
         let mm_rot_owned;
         let mm_work = if pre_rot.abs() > 0.25 {
             let Some(rot) = Self::pre_rotate_minimap_cw(mm_gray, pre_rot) else {
-                self.ug_wp_reloc_next_ts = ts + retry_cooldown_s;
+                self.ug_wp_reloc_next_ts = self.retry_at(ts, attempt_start, retry_cooldown_s);
                 return None;
             };
             mm_rot_owned = rot;
@@ -8332,7 +8550,7 @@ impl HybridMinimapTracker {
             }
         }
         if prep_spans.is_empty() {
-            self.ug_wp_reloc_next_ts = ts + retry_cooldown_s;
+            self.ug_wp_reloc_next_ts = self.retry_at(ts, attempt_start, retry_cooldown_s);
             return None;
         }
 
@@ -8349,58 +8567,108 @@ impl HybridMinimapTracker {
         }
         let mut best: Option<UgBestMatch> = None;
 
-        for cand in cands {
-            if !cand.fetch_allowed
-                && best
-                    .as_ref()
-                    .is_some_and(|b| b.corr >= 0.62 && b.full_zncc >= 0.60)
-            {
-                break;
+        // Floors not yet decoded that this tick had no time for (live only).
+        let mut postponed = false;
+        'search: for batch in cands.chunks(UG_WP_BATCH) {
+            let mut keys: Vec<Vec<UgWpPatchKey>> = Vec::with_capacity(batch.len());
+            for cand in batch {
+                let cand_keys: Vec<UgWpPatchKey> = prep_spans
+                    .iter()
+                    .map(|&(_, tpl_sz, _, _)| UgWpPatchKey {
+                        map_id: target_map_id,
+                        group_id: cand.group_id,
+                        floor_id: cand.floor_id,
+                        wx_bits: cand.wx.to_bits(),
+                        wy_bits: cand.wy.to_bits(),
+                        tpl_sz,
+                    })
+                    .collect();
+                if cand_keys.iter().all(|k| self.ug_wp_patches.contains_key(k)) {
+                    keys.push(cand_keys);
+                    continue;
+                }
+                if self.live_clock
+                    && !cand.fetch_allowed
+                    && attempt_start.elapsed().as_secs_f64() > UG_WP_PREP_BUDGET_S
+                {
+                    postponed = true;
+                    keys.push(Vec::new());
+                    continue;
+                }
+                let ov_res = if cand.fetch_allowed {
+                    self.load_ug_overlay_cached(target_map_id, cand.floor_id, cand.group_id)
+                } else {
+                    self.load_ug_overlay_local_only(target_map_id, cand.floor_id, cand.group_id)
+                };
+                let UgOverlayLoad::Ready(ov_idx) = ov_res else {
+                    keys.push(Vec::new());
+                    continue;
+                };
+                for key in &cand_keys {
+                    let half_ext = 0.5 * (key.tpl_sz as f64) / ppu + 28.0 + 4.0;
+                    let (patch_opt, meta) = {
+                        let ov = &self.ug_overlay_cache[ov_idx].1;
+                        extract_underground_patch_gray_and_alpha(
+                            ov.gray.view(),
+                            ov.alpha.view(),
+                            &ov.bounds,
+                            cand.wx,
+                            cand.wy,
+                            half_ext,
+                            ppu,
+                            None,
+                        )
+                    };
+                    let usable = patch_opt.and_then(|(fg, fa)| {
+                        let opaque_cnt =
+                            fa.iter().filter(|&&a| a >= ALPHA_TRANSPARENT_CUTOFF).count();
+                        let textured =
+                            fg.as_slice().is_some_and(|sl| std_f64_u8(sl) >= 3.0);
+                        (opaque_cnt * UG_WP_MIN_COVER_DIV >= fa.len() && textured).then_some((fg, meta))
+                    });
+                    self.ug_wp_patches.insert(*key, usable);
+                }
+                keys.push(cand_keys);
             }
-            let ov_res = if cand.fetch_allowed {
-                self.load_ug_overlay_cached(target_map_id, cand.floor_id, cand.group_id)
-            } else {
-                self.load_ug_overlay_local_only(target_map_id, cand.floor_id, cand.group_id)
-            };
-            let UgOverlayLoad::Ready(ov_idx) = ov_res else {
-                continue;
-            };
-            for (span_w, tpl_sz, tpl_zm, scale_c) in &prep_spans {
-                let half_ext = 0.5 * (*tpl_sz as f64) / ppu + 28.0 + 4.0;
-                let (patch_opt, meta) = {
-                    let ov = &self.ug_overlay_cache[ov_idx].1;
-                    extract_underground_patch_gray_and_alpha(
-                        ov.gray.view(),
-                        ov.alpha.view(),
-                        &ov.bounds,
-                        cand.wx,
-                        cand.wy,
-                        half_ext,
-                        ppu,
-                        None,
+
+            let jobs: Vec<(usize, usize, UgWpPatchKey)> = keys
+                .iter()
+                .enumerate()
+                .flat_map(|(c, ks)| ks.iter().enumerate().map(move |(sp, k)| (c, sp, *k)))
+                .collect();
+            let patches = &self.ug_wp_patches;
+            let matches: Vec<Option<(f64, f64, f64, f64)>> = jobs
+                .par_iter()
+                .map(|(_, sp, key)| {
+                    let (fg, meta) = patches.get(key)?.as_ref()?;
+                    let (_, _, tpl_zm, scale_c) = &prep_spans[*sp];
+                    let roi_edge = sobel_magnitude_u8_f32(fg.view()).ok()?;
+                    Self::match_sobel_template_roi(
+                        tpl_zm.view(),
+                        *scale_c,
+                        roi_edge.view(),
+                        meta.origin_wx,
+                        meta.origin_wy,
+                        meta.px_per_unit,
                     )
-                };
-                let Some((fg, fa)) = patch_opt else {
-                    continue;
-                };
-                let opaque_cnt = fa.iter().filter(|&&a| a >= ALPHA_TRANSPARENT_CUTOFF).count();
-                if opaque_cnt * 10 < fa.len() {
-                    continue;
+                })
+                .collect();
+
+            let mut judged: Option<usize> = None;
+            for (&(c, sp, _), found) in jobs.iter().zip(matches) {
+                let cand = &batch[c];
+                if judged != Some(c) {
+                    judged = Some(c);
+                    if !cand.fetch_allowed
+                        && best
+                            .as_ref()
+                            .is_some_and(|b| b.corr >= 0.62 && b.full_zncc >= 0.60)
+                    {
+                        break 'search;
+                    }
                 }
-                if fg.as_slice().is_none_or(|sl| std_f64_u8(sl) < 3.0) {
-                    continue;
-                }
-                let Ok(roi_edge) = sobel_magnitude_u8_f32(fg.view()) else {
-                    continue;
-                };
-                let Some((raw_wx, raw_wy, corr, _)) = Self::match_sobel_template_roi(
-                    tpl_zm.view(),
-                    *scale_c,
-                    roi_edge.view(),
-                    meta.origin_wx,
-                    meta.origin_wy,
-                    meta.px_per_unit,
-                ) else {
+                let span_w = &prep_spans[sp].0;
+                let Some((raw_wx, raw_wy, corr, _)) = found else {
                     continue;
                 };
                 if corr < 0.45 {
@@ -8456,8 +8724,17 @@ impl HybridMinimapTracker {
             }
         }
 
+        if postponed {
+            // Some floors have not been looked at yet, so only a match strong enough to end the
+            // search anyway may win now. The rest follow on the next tick.
+            best = best.filter(|b| b.corr >= 0.62 && b.full_zncc >= 0.60);
+            if best.is_none() {
+                self.ug_wp_reloc_next_ts = ts;
+                return None;
+            }
+        }
         let Some(winner) = best else {
-            self.ug_wp_reloc_next_ts = ts + retry_cooldown_s;
+            self.ug_wp_reloc_next_ts = self.retry_at(ts, attempt_start, retry_cooldown_s);
             return None;
         };
 
@@ -8881,6 +9158,7 @@ impl HybridMinimapTracker {
             if self.has_paimon_tpl && p_score < self.config.paimon_thresh {
                 let is_blank = mm_gray_opt.is_some_and(is_strided_blank_or_flash_gray);
                 if is_blank {
+                    self.blank_since_ts.get_or_insert(ts);
                     self.long_pause_pending = true;
                     self.relocate_tier2_left = 2;
                     self.loading_flash_since_map_m = true;
@@ -8888,6 +9166,7 @@ impl HybridMinimapTracker {
                     self.paimon_hidden_live_since_ts = None;
                     return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false));
                 }
+                self.blank_since_ts = None;
                 let live_mm = mm_bgr_opt
                     .is_some_and(|bgr| self.is_live_minimap_without_paimon(bgr));
                 if live_mm {
@@ -11834,6 +12113,25 @@ mod tests {
             .unwrap();
         assert_eq!(pause_pose.match_method, "paimon_pause");
         assert!(!pause_pose.should_broadcast_web);
+
+        // Only a badge at its known spot, in the layout being tracked, rules the full map out.
+        let mut hud_pm = hud_no_pm.clone();
+        let (px, py) = (lay.paimon_rect.x as usize, lay.paimon_rect.y as usize);
+        hud_pm.slice_mut(s![py..py + 77, px..px + 68, ..]).assign(&badge);
+        let mut visible = |hud: &Array3<u8>, w, h, gamepad| {
+            let view = FrameView {
+                width: hud_w as u32,
+                height: hud_h as u32,
+                stride: hud_w * 3,
+                format: PixelFormat::Bgr8,
+                data: hud.as_slice().unwrap(),
+            };
+            tracker.paimon_badge_visible(view, w, h, gamepad)
+        };
+        assert!(visible(&hud_pm, 1920, 1080, false));
+        assert!(!visible(&hud_no_pm, 1920, 1080, false), "no badge: the map probe must run");
+        assert!(!visible(&hud_pm, 2560, 1440, false), "resized window: not confirmed yet");
+        assert!(!visible(&hud_pm, 1920, 1080, true), "layout hint changed: not confirmed yet");
     }
 
     #[test]
@@ -14160,6 +14458,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeated_cave_waypoint_search_decodes_each_floor_once() {
+        let tmp = TempDirGuard::new("gh_mt_ug_wp_patches");
+        let mut tracker = make_cave_waypoint_tracker(&tmp);
+        tracker
+            .set_map_m_anchor(2, 900.0, 900.0, false, None, "G", Some(10.0))
+            .unwrap();
+        // Texture found on no floor, so every attempt runs to the end without a winner.
+        let gray = build_textured_gray(218, 218, 0.45, 0.02, 2.2);
+        let mm = make_circular_minimap_from_gray(gray.view());
+        let search = |tracker: &mut HybridMinimapTracker, ts: f64| {
+            // Other searches evict decoded floors all the time (12 fit, a map has far more).
+            tracker.ug_overlay_cache.clear();
+            let pose = tracker.try_ug_waypoint_relocate(
+                2,
+                None,
+                gray.view(),
+                Some(mm.view()),
+                ts,
+                1.0,
+                0.0,
+                Instant::now(),
+            );
+            assert!(pose.is_none());
+            (tracker.ug_overlay_load_seq, tracker.ug_wp_reloc_next_ts)
+        };
+        let (decoded_first, next) = search(&mut tracker, 20.0);
+        assert!(decoded_first > 0 && !tracker.ug_wp_patches.is_empty());
+        assert!(next > 20.0);
+        let (decoded_again, _) = search(&mut tracker, 21.0);
+        assert_eq!(decoded_again, decoded_first, "a repeat must reuse the kept crops");
+        tracker.trim_ug_overlay_cache(0);
+        assert!(tracker.ug_wp_patches.is_empty(), "standby must free the crops");
+    }
+
+    #[test]
+    fn retry_pause_starts_after_a_slow_live_search_but_ignores_speed_in_replays() {
+        let tmp = TempDirGuard::new("gh_mt_retry_at");
+        let mut tracker = make_cave_waypoint_tracker(&tmp);
+        let began = Instant::now() - Duration::from_millis(700);
+        assert_eq!(tracker.retry_at(50.0, began, 0.55), 50.55);
+        tracker.set_live_clock(true);
+        // The next live tick comes at 50.7 s: with 50.55 the 0.7 s search would run on every tick.
+        assert!(tracker.retry_at(50.0, began, 0.55) >= 51.25);
+    }
+
     fn cave_selection(certain: bool) -> TeleportSelection {
         TeleportSelection {
             candidates: vec![TeleportCandidate {
@@ -14171,6 +14515,7 @@ mod tests {
             }],
             certain,
             ring_px: None,
+            how: String::new(),
         }
     }
 
@@ -14217,6 +14562,35 @@ mod tests {
                 .unwrap();
             assert_eq!(pose.map_id, Some(7), "closed {closed} back {back}");
             assert!(tracker.teleport_target.is_none());
+        }
+    }
+
+    #[test]
+    fn departure_is_reported_once_and_only_during_the_loading_screen_of_a_teleport() {
+        let tmp = TempDirGuard::new("gh_mt_tp_departure");
+        // The player is on map 7, the picked waypoint on map 2.
+        let (mut tracker, _) = after_picking_cave(&tmp, false, 14.2);
+        assert!(tracker.take_departure(14.3).is_none(), "map closed, nothing loading");
+        tracker.blank_since_ts = Some(14.4);
+        assert!(tracker.take_departure(14.45).is_none(), "could be a flash");
+        let dest = tracker.take_departure(14.6).expect("loading another map");
+        assert_eq!((dest.map_id, dest.waypoint_id, dest.floor_id), (2, 106195, Some(356)));
+        assert!(tracker.take_departure(14.7).is_none(), "once per teleport");
+
+        // Panel closed long before the map: the loading screen belongs to something else.
+        let (mut tracker, _) = after_picking_cave(&tmp, true, 18.0);
+        tracker.blank_since_ts = Some(18.1);
+        assert!(tracker.take_departure(19.0).is_none());
+
+        // Same map: only a destination the game itself singled out is worth moving the page for.
+        for certain in [false, true] {
+            let mut tracker = make_cave_waypoint_tracker(&tmp);
+            tracker.set_map_m_anchor(2, 200.0, 200.0, false, None, "G", Some(10.0)).unwrap();
+            let _ = tracker.pause(Some(10.1), "map_m_open", 0.0).unwrap();
+            tracker.set_teleport_target(&cave_selection(certain), 14.0);
+            let _ = tracker.pause(Some(14.2), "map_m_open", 0.0).unwrap();
+            tracker.blank_since_ts = Some(14.3);
+            assert_eq!(tracker.take_departure(15.0).is_some(), certain);
         }
     }
 
@@ -16666,5 +17040,131 @@ mod tests {
             (rx - 2.0).hypot(ry - 212.0) <= 35.0,
             "relocated pos=({rx:.1},{ry:.1}) too far from (2.0, 212.0)"
         );
+    }
+
+    #[test]
+    fn heading_memo_reuses_only_byte_identical_pixels() {
+        // Cyan arrow pointing up on a textured disc, so both detectors have something to find.
+        let draw = |tip: usize| {
+            Array3::<u8>::from_shape_fn((120, 120, 4), |(y, x, c)| {
+                let dx = (x as i32 - 60).unsigned_abs() as usize;
+                if (tip..70).contains(&y) && dx <= (y - tip) / 3 {
+                    [255, 220, 10, 255][c]
+                } else {
+                    [(x * 3 % 97 + 60) as u8, (y * 5 % 89 + 60) as u8, 90, 255][c]
+                }
+            })
+        };
+        let (a, b) = (draw(50), draw(53));
+        let mut far = a.clone();
+        far[[2, 2, 0]] ^= 1; // outside the arrow region, inside the cone input
+
+        let mut memo = HeadingMemo::default();
+        for img in [&a, &a, &b, &a, &far, &far] {
+            assert_eq!(memo.arrow(img.view()), extract_player_arrow_360(img.view()));
+            for prior in [None, Some(10.0), Some(10.0)] {
+                assert_eq!(
+                    memo.cone(img.view(), prior, false),
+                    extract_camera_view_cone_with_prior_with_alpha(img.view(), prior, false)
+                );
+            }
+        }
+        let arrow_hit = |m: &HeadingMemo, img: &Array3<u8>| {
+            let centre = img.slice(s![36..84, 36..84, ..]);
+            m.arrow.as_ref().is_some_and(|(k, _)| k.matches(img.dim(), centre))
+        };
+        let cone_hit = |m: &HeadingMemo, img: &Array3<u8>| {
+            m.cone.as_ref().is_some_and(|(k, ..)| k.matches(img.dim(), img.view()))
+        };
+        assert!(arrow_hit(&memo, &far) && cone_hit(&memo, &far));
+        assert!(arrow_hit(&memo, &a), "a pixel outside the arrow region must not cause a miss");
+        assert!(!cone_hit(&memo, &a), "any changed pixel must miss the cone memo");
+        assert!(!arrow_hit(&memo, &b));
+    }
+
+    /// Floor pictures of real maps kept next to the frame fixtures.
+    struct FixtureFloors(std::path::PathBuf);
+    impl UndergroundOverlaySource for FixtureFloors {
+        fn get_overlay_bytes(&self, map_id: i32, spec: &str, _: bool) -> Option<Vec<u8>> {
+            let (g, f) = spec.split_once(':')?;
+            std::fs::read(self.0.join(format!("ug_{map_id}_g{g}_f{f}.png"))).ok()
+        }
+        fn get_cached_overlay_bytes(&self, map_id: i32, spec: &str) -> Option<Vec<u8>> {
+            self.get_overlay_bytes(map_id, spec, false)
+        }
+    }
+
+    /// Report 2026-12-22 20:11: teleported to the Temple of Space front hall (waypoint 96380), the
+    /// panel was misread as 96564, and the app trusted it although the minimap showed the hall.
+    #[test]
+    fn map37_small_hall_is_recognized_even_when_the_destination_was_misread() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let fixtures = root.join("scratch/frame_fixtures");
+        let hud_png = fixtures.join("map37_20261222_201147_f284_hud.png");
+        let (mm_json, npz) = (root.join("data/multimap_v4.json"), root.join("data/terrain_n2_v4.npz"));
+        if !hud_png.is_file() || !mm_json.is_file() || !npz.is_file() {
+            return;
+        }
+        let db = Arc::new(gh_core::multimap::load_multimap_db(&mm_json).expect("multimap db"));
+        let hud = crate::image_io::read_image_bgr(&hud_png).expect("hud crop");
+        let mut terrain = BTreeMap::new();
+        for m in [37, 40] {
+            terrain.insert(m, crate::global_relocator::load_map_raster_from_npz(&npz, m).expect("raster"));
+        }
+        let tmp = TempDirGuard::new("gh_mt_m37_hall");
+        for (waypoint, certain, live) in
+            [(96380, false, false), (96380, true, false), (96564, true, false), (96564, true, true)]
+        {
+            let tiles = LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 32,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain.clone(),
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap();
+            let mut tracker =
+                HybridMinimapTracker::new(Arc::new(tiles), MinimapTrackerConfig::production_defaults())
+                    .unwrap()
+                    .with_multimap_db(Arc::clone(&db))
+                    .with_ug_provider(Arc::new(FixtureFloors(fixtures.clone())));
+            tracker.set_live_clock(live);
+            tracker
+                .set_map_m_anchor(40, 5508.2, 487.7, true, Some(306), "B1", Some(10.0))
+                .unwrap();
+            let _ = tracker.pause(Some(20.0), "map_m_open", 0.0).unwrap();
+            let wp = db.waypoints_for_map(37).iter().find(|w| w.id == waypoint).expect("waypoint");
+            let selection = TeleportSelection {
+                candidates: vec![TeleportCandidate {
+                    waypoint_id: waypoint,
+                    map_id: 37,
+                    x: wp.x_pos,
+                    y: wp.y_pos,
+                    floor_id: wp.point_group.as_ref().and_then(|g| g.floor_id),
+                }],
+                certain,
+                ring_px: None,
+                how: String::new(),
+            };
+            tracker.set_teleport_target(&selection, 20.0);
+            let _ = tracker.pause(Some(20.1), "map_m_open", 0.0).unwrap();
+            let _ = tracker.pause(Some(23.0), "loading_screen", 0.0).unwrap();
+            let mut pose = None;
+            for k in 0..60 {
+                let p = tracker
+                    .step_from_hud_array3(Some(hud.view()), 2560, 1440, Some(24.0 + 0.05 * k as f64), false, None)
+                    .unwrap();
+                assert_ne!(p.floor_id, Some(289), "must never land in the room that was misread");
+                pose = Some(p);
+            }
+            let p = pose.unwrap();
+            let case = format!("waypoint {waypoint} certain={certain} live={live}: {}", p.match_method);
+            assert_eq!((p.map_id, p.floor_id), (Some(37), Some(284)), "{case}");
+            let err = (p.world_x.unwrap() - 102.0).hypot(p.world_y.unwrap() - 416.0);
+            assert!(err < 5.0, "{case}: {err:.1} w off");
+        }
     }
 }
