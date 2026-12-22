@@ -62,6 +62,7 @@ pub struct VideoRenderOptions {
 pub struct VideoLayout {
     pub nav_hud_position: String,
     pub nav_hud_custom_pos: Option<[f64; 2]>,
+    pub nav_hud_scale: f64,
     /// `None` when the Radar is off.
     pub radar: Option<RadarLayout>,
 }
@@ -79,6 +80,7 @@ impl VideoLayout {
         Self {
             nav_hud_position: cfg.nav_hud_position.clone(),
             nav_hud_custom_pos: cfg.nav_hud_custom_pos,
+            nav_hud_scale: cfg.nav_hud_scale,
             radar: cfg.radar_enabled.then_some(RadarLayout {
                 rect: cfg.radar_rect,
                 zoom: cfg.radar_zoom,
@@ -107,6 +109,7 @@ pub fn apply_layout(
         let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
         cfg.nav_hud_position = layout.nav_hud_position.clone();
         cfg.nav_hud_custom_pos = layout.nav_hud_custom_pos;
+        cfg.nav_hud_scale = layout.nav_hud_scale;
         if let Some(r) = layout.radar {
             cfg.radar_enabled = true;
             cfg.radar_rect = r.rect;
@@ -118,6 +121,7 @@ pub fn apply_layout(
     state
         .nav_hud
         .set_position_mode(&layout.nav_hud_position, layout.nav_hud_custom_pos);
+    state.nav_hud.set_user_scale(layout.nav_hud_scale);
     if let Some(r) = layout.radar {
         *state.radar_map.lock().unwrap_or_else(|e| e.into_inner()) = Some(
             RadarMapController::new_headless(radar_assets, r.rect, r.zoom, r.opacity),
@@ -865,6 +869,7 @@ mod tests {
         let raw = r#"{
             "nav_hud_position": "custom",
             "nav_hud_custom_pos": [0.4195, 0.0208],
+            "nav_hud_scale": 1.3,
             "radar_enabled": true,
             "radar_rect": [0.0059, 0.5556, 0.216, 0.3861],
             "radar_zoom": 0.24,
@@ -877,6 +882,7 @@ mod tests {
             VideoLayout {
                 nav_hud_position: "custom".to_owned(),
                 nav_hud_custom_pos: Some([0.4195, 0.0208]),
+                nav_hud_scale: 1.3,
                 radar: Some(RadarLayout {
                     rect: Some([0.0059, 0.5556, 0.216, 0.3861]),
                     zoom: 0.24,

@@ -9,6 +9,7 @@ use crate::layered::{
 use crate::toast::build_rounded_rect_path;
 use crate::{HudError, HudResult};
 use cosmic_text::{Ellipsize, Wrap};
+use gh_core::config::clamp_nav_hud_scale;
 use gh_core::frame::RectI32;
 use gh_core::i18n::{get_language, t_lang};
 use gh_core::nav_controller::{NavGuidance, NavState};
@@ -50,6 +51,14 @@ pub const MAX_GUIDE_ANIM_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_GUIDE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RADAR_CACHE_ENTRIES: usize = 16;
 pub const THUMB_SIZE: (u32, u32) = (72, 54);
+/// Cached thumbnails are this many times larger than [`THUMB_SIZE`], so an enlarged Spot Card
+/// stays sharp.
+const THUMB_OVERSAMPLE: u32 = 3;
+/// Limits of the total render scale: window scale (`0.85..=1.6`) times the player's own size.
+const RENDER_SCALE_MIN: f32 = 0.68;
+const RENDER_SCALE_MAX: f32 = 3.2;
+const USER_SCALE_WHEEL_STEP: f64 = 0.05;
+const USER_SCALE_PERSIST_DEBOUNCE_MS: u32 = 300;
 pub const GUIDE_IMAGE_MAX: (u32, u32) = (960, 600);
 
 pub const POSITION_MODES: [&str; 5] = [
@@ -68,6 +77,7 @@ pub const WM_APP_EDIT: u32 = WM_APP + 0x14; // 0x8014
 
 pub const TIMER_RENDER: usize = 101;
 pub const TIMER_GUIDE_ANIM: usize = 103;
+const TIMER_USER_SCALE_PERSIST: usize = 104;
 pub const RENDER_TICK_MS: u32 = 16;
 const IDLE_HOVER_TICK_MS: u32 = 125;
 pub const EDIT_TIMEOUT_S: f64 = 120.0;
@@ -936,7 +946,7 @@ fn normalize_thumbnail_rgba(src: &RgbaImage) -> Option<Pixmap> {
     if sw == 0 || sh == 0 {
         return None;
     }
-    let (tw, th) = THUMB_SIZE;
+    let (tw, th) = (THUMB_SIZE.0 * THUMB_OVERSAMPLE, THUMB_SIZE.1 * THUMB_OVERSAMPLE);
     // Aspect-preserving center-crop (ImageOps.fit equivalent)
     let target_ratio = tw as f64 / th as f64;
     let src_ratio = sw as f64 / sh as f64;
@@ -953,7 +963,13 @@ fn normalize_thumbnail_rgba(src: &RgbaImage) -> Option<Pixmap> {
     // Mask to rounded rectangle while preserving interior opacity
     let src_pm = rgba_image_to_premultiplied_pixmap(&fitted)?;
     let mut out = Pixmap::new(tw, th)?;
-    let path = build_rounded_rect_path(0.0, 0.0, tw as f32, th as f32, 6.0)?;
+    let path = build_rounded_rect_path(
+        0.0,
+        0.0,
+        tw as f32,
+        th as f32,
+        6.0 * THUMB_OVERSAMPLE as f32,
+    )?;
     let mut mask = tiny_skia::Mask::new(tw, th)?;
     mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
     out.draw_pixmap(
@@ -965,6 +981,13 @@ fn normalize_thumbnail_rgba(src: &RgbaImage) -> Option<Pixmap> {
         Some(&mask),
     );
     Some(out)
+}
+
+/// Area-averaging resize; the source stays premultiplied, which is what averaging needs.
+fn resize_premultiplied(src: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
+    let img = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(src.width(), src.height(), src.data())?;
+    let out = image::imageops::resize(&img, w, h, FilterType::Triangle);
+    Pixmap::from_vec(out.into_raw(), tiny_skia::IntSize::from_wh(w, h)?)
 }
 
 fn contain_guide_rgba(src: &RgbaImage) -> Option<RgbaImage> {
@@ -2782,7 +2805,7 @@ impl NavHudRenderer {
                 "badge scale must be finite, got {scale}"
             )));
         }
-        let s = scale.clamp(0.85, 1.8);
+        let s = scale.clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX);
         let badge_px = (36.0 * s).round().max(24.0) as u32;
         let bucket = if directional {
             Self::quantize_angle_bucket(angle_deg)
@@ -2920,7 +2943,7 @@ impl NavHudRenderer {
                 "radar scale must be finite, got {scale}"
             )));
         }
-        let s = scale.clamp(0.85, 1.8);
+        let s = scale.clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX);
         let badge_px = (36.0 * s).round().max(24.0) as u32;
         let base_key = RadarKey::Base(palette, badge_px);
         let dot_key = RadarKey::Dot(palette, badge_px);
@@ -3009,9 +3032,9 @@ impl NavHudRenderer {
         guide_zoomed: bool,
         max_guide_w: Option<u32>,
         max_guide_h: Option<u32>,
-        guide_gen_id: Option<u64>,
+        image_gen_id: Option<u64>,
     ) -> HudResult<CachedCard> {
-        let s = scale.clamp(0.85, 1.8);
+        let s = scale.clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX);
         let pal = palette.colors();
 
         let title_px = (14.0 * s).round().max(10.0);
@@ -3175,8 +3198,7 @@ impl NavHudRenderer {
                     .max((312.0 * s).round() as i32);
                 total_w = pill_w.max(zoom_w);
                 let gh_cap = ((410.0 * s).round() as i32)
-                    .min(h_cap)
-                    .max((196.0 * s).round() as i32);
+                    .min(h_cap);
                 (gh_cap, 8usize)
             } else {
                 total_w = pill_w.max((312.0 * s).round() as i32);
@@ -3198,7 +3220,7 @@ impl NavHudRenderer {
                 let gh_u = gh.max(1) as u32;
                 guide_img_layout = Some((gw_u as i32, gh_u as i32));
                 if let Some(src_large) = media.as_static() {
-                    if let Some(cached) = guide_gen_id
+                    if let Some(cached) = image_gen_id
                         .and_then(|gid| self.guide_resized_cache.get(&(gid, gw_u, gh_u)))
                     {
                         guide_pixmap = Some(Arc::clone(cached));
@@ -3210,7 +3232,7 @@ impl NavHudRenderer {
                         };
                         if let Some(pm) = rgba_image_to_premultiplied_pixmap(&resized) {
                             let arc_pm = Arc::new(pm);
-                            if let Some(gid) = guide_gen_id {
+                            if let Some(gid) = image_gen_id {
                                 self.guide_resized_cache
                                     .insert((gid, gw_u, gh_u), Arc::clone(&arc_pm));
                             }
@@ -3610,20 +3632,27 @@ impl NavHudRenderer {
             let mut cur_x = spot_pad_x;
             if let Some(thumb) = spot_thumb {
                 let thumb_y = spot_top + (spot_h - thumb_h) / 2;
-                let paint = PixmapPaint {
-                    quality: FilterQuality::Bilinear,
-                    ..Default::default()
-                };
-                let sx = thumb_w as f32 / thumb.width().max(1) as f32;
-                let sy = thumb_h as f32 / thumb.height().max(1) as f32;
-                pixmap.draw_pixmap(
-                    0,
-                    0,
-                    thumb.as_ref(),
-                    &paint,
-                    Transform::from_scale(sx, sy).post_translate(cur_x as f32, thumb_y as f32),
-                    None,
-                );
+                let (tw, th) = (thumb_w.max(1) as u32, thumb_h.max(1) as u32);
+                // Kept between builds: the card is redrawn at every metre walked.
+                let cached = image_gen_id
+                    .and_then(|gid| self.guide_resized_cache.get(&(gid, tw, th)).map(Arc::clone));
+                let fitted = cached.or_else(|| {
+                    let pm = Arc::new(resize_premultiplied(thumb, tw, th)?);
+                    if let Some(gid) = image_gen_id {
+                        self.guide_resized_cache.insert((gid, tw, th), Arc::clone(&pm));
+                    }
+                    Some(pm)
+                });
+                if let Some(fitted) = fitted {
+                    pixmap.draw_pixmap(
+                        cur_x,
+                        thumb_y,
+                        (*fitted).as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
+                }
                 cur_x += thumb_w + thumb_gap;
             }
             if !spot_lines.is_empty() {
@@ -3767,7 +3796,7 @@ impl NavHudRenderer {
             .filter(|d| d.is_finite())
             .map(|d| d.max(0.0));
 
-        let s = opts.scale.clamp(0.85, 1.8);
+        let s = opts.scale.clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX);
         let scale_q = (s * 100.0).round() as i32;
         let scale_f = scale_q as f32 / 100.0;
 
@@ -3805,7 +3834,7 @@ impl NavHudRenderer {
             subtitle_text = if !opts.edit_hint.is_empty() {
                 opts.edit_hint.to_owned()
             } else {
-                t_lang("hud.edit.hint", Some(&eff_lang), &[("hotkey", "")])
+                t_lang("hud.edit.hint", Some(&eff_lang), &[("size", ""), ("hotkey", "")])
             };
             expanded = true;
             palette = HudPalette::Edit;
@@ -3950,7 +3979,7 @@ impl NavHudRenderer {
             max_guide_h: san_guide_h,
         };
 
-        let guide_gen_id = thumb_token.and_then(|(is_g, gid)| is_g.then_some(gid));
+        let image_gen_id = thumb_token.map(|(_, gid)| gid);
         let (base_card, badge_xy, badge_px, has_spot, guide_rect, card_hit) =
             if let Some(hit) = self.card_cache.get(&card_key) {
                 (
@@ -3982,7 +4011,7 @@ impl NavHudRenderer {
                     eff_guide_zoomed,
                     san_guide_w,
                     san_guide_h,
-                    guide_gen_id,
+                    image_gen_id,
                 )?;
                 let res = (
                     Arc::clone(&built.pixmap),
@@ -4269,11 +4298,14 @@ pub fn finish_drag_to_custom(
 // ---------------------------------------------------------------------------
 
 pub type PositionChangedCallback = Arc<dyn Fn(PositionMode, Option<[f64; 2]>) + Send + Sync>;
+pub type ScaleChangedCallback = Arc<dyn Fn(f64) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct NavHudConfig {
     pub position_mode: PositionMode,
     pub custom_pos: Option<[f64; 2]>,
+    /// Player's own size on top of the window scale (`0.8..=2.0`).
+    pub user_scale: f64,
     pub gamepad_mode: bool,
     pub lang: Option<String>,
     pub hotkey_label: String,
@@ -4289,6 +4321,7 @@ impl Default for NavHudConfig {
         Self {
             position_mode: PositionMode::UnderMinimap,
             custom_pos: None,
+            user_scale: 1.0,
             gamepad_mode: false,
             lang: None,
             hotkey_label: "Alt+F".to_owned(),
@@ -4342,6 +4375,7 @@ struct UploadedSig {
 struct NavHudShared {
     position_mode: PositionMode,
     custom_pos: Option<[f64; 2]>,
+    user_scale: f64,
     gamepad_mode: bool,
     lang: Option<String>,
     hotkey_label: String,
@@ -4369,6 +4403,7 @@ struct NavHudShared {
     auto_fade_enabled: bool,
     closed: bool,
     on_position_changed: Option<PositionChangedCallback>,
+    on_scale_changed: Option<ScaleChangedCallback>,
     label_resolver: Option<LabelResolver>,
     resolver_version: u64,
     last_render_meta: HudRenderMeta,
@@ -4406,9 +4441,18 @@ fn smooth_hud_motion(
     (dist, delta)
 }
 
+fn edit_hint_text(lang: Option<&str>, user_scale: f64, layout_hotkey: &str) -> String {
+    let size = format!("{:.0}%", user_scale * 100.0);
+    t_lang("hud.edit.hint", lang, &[("size", &size), ("hotkey", layout_hotkey)])
+}
+
 /// HUD scale and guide-image limits `(scale, max_w, max_h)` for the game window, or for `screen`
 /// (width, height) when the window is unknown or tiny.
-fn hud_scale_and_guide_limits(win_rect: Option<RectI32>, screen: (i32, i32)) -> (f32, u32, u32) {
+fn hud_scale_and_guide_limits(
+    win_rect: Option<RectI32>,
+    screen: (i32, i32),
+    user_scale: f64,
+) -> (f32, u32, u32) {
     let (sw, sh) = screen;
     let win_w = match win_rect {
         Some(r) if r.width > 200 => r.width,
@@ -4430,9 +4474,17 @@ fn hud_scale_and_guide_limits(win_rect: Option<RectI32>, screen: (i32, i32)) -> 
             }
         }
     };
-    let scale = crate::layered::compute_dpi_scale(win_h, 1080.0, 0.85, 1.6);
+    let scale = crate::layered::compute_dpi_scale(win_h, 1080.0, 0.85, 1.6)
+        * clamp_nav_hud_scale(user_scale) as f32;
     let max_guide_w = ((win_w as f64 * 0.70) as u32).max(340);
-    let max_guide_h = ((win_h as f64 * 0.60) as u32).max(240);
+    // The pill, notes and hints around the picture need up to `GUIDE_TEXT_H`; an enlarged card
+    // shrinks the picture so all of it still fits in the window.
+    const GUIDE_TEXT_H: f64 = 285.0;
+    const GUIDE_PICTURE_MIN_H: f64 = 120.0;
+    let around_picture = GUIDE_TEXT_H * f64::from(scale);
+    let max_guide_h = (win_h as f64 * 0.60)
+        .min(win_h as f64 - around_picture)
+        .max(GUIDE_PICTURE_MIN_H) as u32;
     (scale, max_guide_w, max_guide_h)
 }
 
@@ -4463,6 +4515,7 @@ struct OffscreenInputs {
     work_area: Option<(i32, i32, i32, i32)>,
     pos_mode: PositionMode,
     custom_pos: Option<[f64; 2]>,
+    user_scale: f64,
     gamepad_mode: bool,
     lang: Option<String>,
     hotkey_label: String,
@@ -4587,13 +4640,9 @@ impl NavHudOffscreen {
             }
         };
         self.last_motion_s = Some(now_s);
-        let (scale, max_guide_w, max_guide_h) = hud_scale_and_guide_limits(s.win_rect, screen);
+        let (scale, max_guide_w, max_guide_h) = hud_scale_and_guide_limits(s.win_rect, screen, s.user_scale);
         let edit_hint = if s.edit_mode {
-            t_lang(
-                "hud.edit.hint",
-                s.lang.as_deref(),
-                &[("hotkey", s.layout_label.as_str())],
-            )
+            edit_hint_text(s.lang.as_deref(), s.user_scale, &s.layout_label)
         } else {
             String::new()
         };
@@ -4654,6 +4703,7 @@ struct CachedNavSnapshot {
     work_area: Option<(i32, i32, i32, i32)>,
     position_mode: PositionMode,
     custom_pos: Option<[f64; 2]>,
+    user_scale: f64,
     gamepad_mode: bool,
     lang: Option<String>,
     hotkey_label: String,
@@ -4693,6 +4743,7 @@ struct NavHandler {
     anim_timer_active: bool,
     frame_pm_rgba: Vec<u8>,
     origin: Instant,
+    user_scale_unsaved: bool,
 }
 
 impl NavHandler {
@@ -4833,6 +4884,22 @@ impl NavHandler {
         self.anim_frame_index
     }
 
+    fn flush_user_scale(&mut self, ctx: &LayeredWindowCtx<'_>) {
+        ctx.kill_timer(TIMER_USER_SCALE_PERSIST);
+        if !std::mem::take(&mut self.user_scale_unsaved) {
+            return;
+        }
+        let (scale, cb) = {
+            let g = self.shared.lock().expect("nav hud shared lock poisoned");
+            (g.user_scale, g.on_scale_changed.clone())
+        };
+        if let Some(cb) = cb {
+            let _ = thread::Builder::new()
+                .name("GH_NavHudScaleCb".to_owned())
+                .spawn(move || cb(scale));
+        }
+    }
+
     fn render_tick(&mut self, ctx: &mut LayeredWindowCtx<'_>, force: bool, from_render_timer: bool) {
         let now = Instant::now();
         let now_s = self.origin.elapsed().as_secs_f64();
@@ -4865,6 +4932,7 @@ impl NavHandler {
                     work_area: g.work_area,
                     position_mode: g.position_mode,
                     custom_pos: g.custom_pos,
+                    user_scale: g.user_scale,
                     gamepad_mode: g.gamepad_mode,
                     lang: g.lang.clone(),
                     hotkey_label: g.hotkey_label.clone(),
@@ -4977,7 +5045,11 @@ impl NavHandler {
         };
 
         let (scale, max_guide_w, max_guide_h) =
-            hud_scale_and_guide_limits(snap.window_rect, WindowFinder::get_screen_dimensions());
+            hud_scale_and_guide_limits(
+                snap.window_rect,
+                WindowFinder::get_screen_dimensions(),
+                snap.user_scale,
+            );
 
         let guide_frame_index = self.sync_guide_anim(ctx, now, snap.guide_open, guidance);
 
@@ -5026,11 +5098,7 @@ impl NavHandler {
         }
 
         let edit_hint = if snap.edit_mode {
-            t_lang(
-                "hud.edit.hint",
-                snap.lang.as_deref(),
-                &[("hotkey", snap.layout_label.as_str())],
-            )
+            edit_hint_text(snap.lang.as_deref(), snap.user_scale, &snap.layout_label)
         } else {
             String::new()
         };
@@ -5179,7 +5247,31 @@ impl LayeredHandler for NavHandler {
             self.render_tick(ctx, false, true);
         } else if timer_id == TIMER_GUIDE_ANIM {
             self.render_tick(ctx, false, false);
+        } else if timer_id == TIMER_USER_SCALE_PERSIST {
+            self.flush_user_scale(ctx);
         }
+    }
+
+    /// Edit mode only: the wheel resizes the Mini-HUD together with its cards.
+    fn on_wheel(&mut self, ctx: &mut LayeredWindowCtx<'_>, delta: i16, _ctrl_held: bool) {
+        if delta == 0 {
+            return;
+        }
+        let raw = (f64::from(delta) / 120.0).clamp(-3.0, 3.0);
+        let notches = if raw.abs() < 0.25 { 0.25_f64.copysign(raw) } else { raw };
+        {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.edit_started = Instant::now();
+            let next = clamp_nav_hud_scale(g.user_scale + notches * USER_SCALE_WHEEL_STEP);
+            if next == g.user_scale {
+                return;
+            }
+            g.user_scale = next;
+            g.state_version += 1;
+        }
+        self.user_scale_unsaved = true;
+        ctx.set_timer(TIMER_USER_SCALE_PERSIST, USER_SCALE_PERSIST_DEBOUNCE_MS);
+        self.render_tick(ctx, true, false);
     }
 
     fn on_drag_end(&mut self, ctx: &mut LayeredWindowCtx<'_>, window_rect: RectI32) {
@@ -5211,6 +5303,7 @@ impl LayeredHandler for NavHandler {
     }
 
     fn on_destroy(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
+        self.flush_user_scale(ctx);
         self.set_render_timer(ctx, 0);
         self.cached_snap = None;
         self.stop_guide_anim(ctx);
@@ -5246,6 +5339,7 @@ impl NavMiniHud {
         let shared = Arc::new(Mutex::new(NavHudShared {
             position_mode: config.position_mode,
             custom_pos: norm_custom_pos(config.custom_pos),
+            user_scale: clamp_nav_hud_scale(config.user_scale),
             gamepad_mode: config.gamepad_mode,
             lang: config.lang,
             hotkey_label: if config.hotkey_label.is_empty() {
@@ -5276,6 +5370,7 @@ impl NavMiniHud {
             auto_fade_enabled: true,
             closed: false,
             on_position_changed: None,
+            on_scale_changed: None,
             label_resolver: None,
             resolver_version: 0,
             last_render_meta: HudRenderMeta::default(),
@@ -5296,6 +5391,15 @@ impl NavMiniHud {
             .lock()
             .expect("nav hud shared lock poisoned")
             .on_position_changed = Some(cb);
+        self
+    }
+
+    /// Called off the UI thread once the player stops turning the wheel over the HUD.
+    pub fn with_scale_callback(self, cb: ScaleChangedCallback) -> Self {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .on_scale_changed = Some(cb);
         self
     }
 
@@ -5365,6 +5469,7 @@ impl NavMiniHud {
             anim_timer_active: false,
             frame_pm_rgba: Vec::new(),
             origin: Instant::now(),
+            user_scale_unsaved: false,
         })
     }
 
@@ -5591,6 +5696,19 @@ impl NavMiniHud {
         g.state_version += 1;
     }
 
+    pub fn user_scale(&self) -> f64 {
+        self.shared.lock().expect("nav hud shared lock poisoned").user_scale
+    }
+
+    pub fn set_user_scale(&self, scale: f64) {
+        {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.user_scale = clamp_nav_hud_scale(scale);
+            g.state_version += 1;
+        }
+        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+    }
+
     pub fn is_gamepad_mode(&self) -> bool {
         self.shared.lock().expect("nav hud shared lock poisoned").gamepad_mode
     }
@@ -5761,6 +5879,7 @@ impl NavMiniHud {
                 work_area: g.work_area,
                 pos_mode: g.position_mode,
                 custom_pos: g.custom_pos,
+                user_scale: g.user_scale,
                 gamepad_mode: g.gamepad_mode,
                 lang: g.lang.clone(),
                 hotkey_label: g.hotkey_label.clone(),
@@ -8347,6 +8466,7 @@ mod tests {
             work_area: Some((0, 0, 2560, 1440)),
             pos_mode: PositionMode::UnderMinimap,
             custom_pos: None,
+            user_scale: 1.0,
             gamepad_mode: false,
             lang: Some("vi".to_owned()),
             hotkey_label: "Alt+F".to_owned(),
@@ -8467,6 +8587,102 @@ mod tests {
         let cleared = hud.shared.lock().unwrap().flash_request.clone();
         assert_eq!(cleared.seq, 3);
         assert_eq!(off.track_flash(&cleared, 14.1), None);
+    }
+
+    /// Ticket 7: the Spot Card looked small on a 3840x1200 screen and could not be resized.
+    #[test]
+    fn player_size_scales_every_card_and_keeps_it_inside_the_window() {
+        let png = encode_synthetic_png(64, 40, [48, 96, 160, 255]);
+        let mut guidance = tracking_to("101", 8.0);
+        guidance.show_spot_card = true;
+        if let Some(t) = guidance.target.as_mut() {
+            t.image_url = "https://example.invalid/size.png".into();
+            t.description = "Above the pipes, on the ceiling, behind the third statue. ".repeat(14);
+        }
+        let new_render = || {
+            let mut off = new_offscreen();
+            assert!(off.renderer.put_guide_image("https://example.invalid/size.png", &png));
+            off.last_target_id = Some("101".to_owned());
+            let guidance = &guidance;
+            move |(w, h): (i32, i32), user_scale: f64, guide: Option<bool>| {
+                let mut inputs = offscreen_inputs(Some(guidance.clone()));
+                inputs.win_rect = Some(RectI32 { x: 0, y: 0, width: w, height: h });
+                inputs.work_area = Some((0, 0, w, h));
+                inputs.user_scale = user_scale;
+                inputs.guide_open = guide.is_some();
+                inputs.guide_zoomed = guide == Some(true);
+                inputs.guide_label = "Alt+H".to_owned();
+                inputs.guide_next_label = "Alt+N".to_owned();
+                inputs.guide_suggestion = Some(("101".to_owned(), 1, 4));
+                off.render(inputs, 1.0, (w, h)).expect("frame")
+            }
+        };
+        let cards = [None, Some(false), Some(true)];
+        std::thread::scope(|scope| {
+            for win in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 1200), (3840, 2160)] {
+                let new_render = &new_render;
+                scope.spawn(move || {
+                    let mut render = new_render();
+                    for guide in cards {
+                        let f = render(win, 2.0, guide);
+                        let (right, bottom) = (f.x + f.width as i32, f.y + f.height as i32);
+                        assert!(
+                            f.x >= 0 && f.y >= 0 && right <= win.0 && bottom <= win.1,
+                            "{win:?} {guide:?}: {}x{} at {},{}",
+                            f.width,
+                            f.height,
+                            f.x,
+                            f.y
+                        );
+                    }
+                });
+            }
+        });
+        let mut render = new_render();
+        for guide in cards {
+            let normal = render((3840, 1200), 1.0, guide).width;
+            for size in [0.8, 1.5] {
+                let ratio = f64::from(render((3840, 1200), size, guide).width) / f64::from(normal);
+                assert!((ratio - size).abs() < 0.02, "{guide:?}: {ratio}x instead of {size}x");
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_resizes_the_hud_only_in_edit_mode_and_reports_the_final_size_once() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hud = NavMiniHud::new(NavHudConfig {
+            user_scale: 1.2,
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        })
+        .with_scale_callback(Arc::new(move |scale| {
+            let _ = tx.send(scale);
+        }));
+        let wheel = |notches: i32| {
+            hud.host
+                .post_message(WM_MOUSEWHEEL, ((notches * 120) as u16 as usize) << 16, 0)
+        };
+        hud.set_edit_mode(true);
+        wait_render(&hud, || hud.is_visible(), "edit mode HUD");
+        for _ in 0..3 {
+            assert!(wheel(1));
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).ok(), Some(1.35));
+        assert_eq!(hud.user_scale(), 1.35);
+        for _ in 0..12 {
+            assert!(wheel(-3));
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).ok(), Some(0.8), "lower limit");
+
+        hud.set_edit_mode(false);
+        wait_until(Duration::from_secs(15), || !hud.is_visible(), "HUD hidden after editing");
+        assert!(wheel(1));
+        hud.set_edit_mode(true);
+        wait_render(&hud, || hud.is_visible(), "edit mode again");
+        assert_eq!(hud.user_scale(), 0.8, "the wheel must do nothing outside edit mode");
+        assert!(rx.try_recv().is_err(), "one report per change");
     }
 
     #[test]

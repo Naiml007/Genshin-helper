@@ -3850,6 +3850,7 @@ mod tests {
         crate::video::VideoLayout {
             nav_hud_position: "custom".to_owned(),
             nav_hud_custom_pos: Some([0.4195, 0.0208]),
+            nav_hud_scale: 1.0,
             radar: Some(crate::video::RadarLayout {
                 rect: Some([0.0059, 0.5556, 0.216, 0.3861]),
                 zoom: 0.24,

@@ -40,6 +40,17 @@ pub const DEFAULT_HOTKEY_NAV_FLOOR: &str = "alt+b";
 pub const DEFAULT_RADAR_ZOOM: f64 = -0.45;
 pub const RADAR_ZOOM_MIN: f64 = -1.2;
 pub const RADAR_ZOOM_MAX: f64 = 2.8;
+pub const NAV_HUD_SCALE_MIN: f64 = 0.8;
+pub const NAV_HUD_SCALE_MAX: f64 = 2.0;
+
+/// Mini-HUD size chosen by the player, on top of the automatic scaling with the game window.
+pub fn clamp_nav_hud_scale(scale: f64) -> f64 {
+    if scale.is_finite() {
+        (scale.clamp(NAV_HUD_SCALE_MIN, NAV_HUD_SCALE_MAX) * 100.0).round() / 100.0
+    } else {
+        1.0
+    }
+}
 pub const DEFAULT_RADAR_OPACITY: f64 = 0.94;
 pub const RADAR_OPACITY_MIN: f64 = 0.45;
 pub const RADAR_OPACITY_MAX: f64 = 1.0;
@@ -410,6 +421,8 @@ pub struct AppConfig {
     pub nav_hud_capture_visible: bool,
     pub nav_hud_position: String,
     pub nav_hud_custom_pos: Option<[f64; 2]>,
+    /// Size of the Mini-HUD and its cards (`0.8..=2.0`, default `1.0`).
+    pub nav_hud_scale: f64,
     pub nav_hud_guide_zoom_mode: String,
     pub mmap_overlay_mode: String,
     /// Opt-in Native Floating Live Radar Map (`false` by default = strict zero-overhead).
@@ -472,6 +485,7 @@ impl Default for AppConfig {
             nav_hud_capture_visible: false,
             nav_hud_position: "under_minimap".to_owned(),
             nav_hud_custom_pos: None,
+            nav_hud_scale: 1.0,
             nav_hud_guide_zoom_mode: "cycle".to_owned(),
             mmap_overlay_mode: "full".to_owned(),
             radar_enabled: false,
@@ -621,6 +635,7 @@ impl AppConfig {
         );
         cfg.nav_hud_position = parse_string_or(map.get("nav_hud_position"), &cfg.nav_hud_position);
         cfg.nav_hud_custom_pos = parse_custom_pos(map.get("nav_hud_custom_pos"));
+        cfg.nav_hud_scale = parse_f64_or(map.get("nav_hud_scale"), cfg.nav_hud_scale);
         cfg.nav_hud_guide_zoom_mode = parse_string_or(
             map.get("nav_hud_guide_zoom_mode"),
             &cfg.nav_hud_guide_zoom_mode,
@@ -735,6 +750,8 @@ impl AppConfig {
                 None
             }
         });
+
+        self.nav_hud_scale = clamp_nav_hud_scale(self.nav_hud_scale);
 
         let gzm = self.nav_hud_guide_zoom_mode.trim().to_ascii_lowercase();
         self.nav_hud_guide_zoom_mode = if VALID_GUIDE_ZOOM_MODES.contains(&gzm.as_str()) {
@@ -1358,6 +1375,18 @@ mod tests {
         let serialized = with_gp.to_json_pretty().expect("serialize");
         let reparsed = AppConfig::from_json_str(&serialized).expect("reparse");
         assert_eq!(with_gp.gamepad, reparsed.gamepad);
+    }
+
+    #[test]
+    fn nav_hud_scale_defaults_clamps_and_survives_saving() {
+        let scale = |raw: &str| AppConfig::from_json_str(raw).expect("config").nav_hud_scale;
+        assert_eq!(scale("{}"), 1.0);
+        assert_eq!(scale(r#"{"nav_hud_scale": 1.35}"#), 1.35);
+        assert_eq!(scale(r#"{"nav_hud_scale": 9.0}"#), NAV_HUD_SCALE_MAX);
+        assert_eq!(scale(r#"{"nav_hud_scale": 0.1}"#), NAV_HUD_SCALE_MIN);
+        assert_eq!(scale(r#"{"nav_hud_scale": "big"}"#), 1.0);
+        let cfg = AppConfig { nav_hud_scale: 1.6, ..AppConfig::default() };
+        assert_eq!(scale(&serde_json::to_string(&cfg).expect("json")), 1.6);
     }
 
     #[test]

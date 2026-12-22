@@ -489,11 +489,13 @@ async fn async_main() {
     ));
 
     let state_slot_pos = Arc::clone(&state_slot);
+    let state_slot_scale = Arc::clone(&state_slot);
     let catalog_for_hud = label_catalog.clone();
     let nav_hud = Arc::new(
         NavMiniHud::new(NavHudConfig {
             position_mode: PositionMode::from_str_lossy(&cfg.nav_hud_position),
             custom_pos: cfg.nav_hud_custom_pos,
+            user_scale: cfg.nav_hud_scale,
             gamepad_mode: cfg.gamepad.hud_safe_area,
             lang: Some(get_language()),
             hotkey_label: hotkey_mgr.get_display_name("nav_mark"),
@@ -510,6 +512,15 @@ async fn async_main() {
                 .clone()
             {
                 st.on_hud_position_changed(mode, pos);
+            }
+        }))
+        .with_scale_callback(Arc::new(move |scale| {
+            if let Some(st) = state_slot_scale
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                st.on_hud_scale_changed(scale);
             }
         }))
         .with_label_resolver(Arc::new(move |mid, lid, lang| {

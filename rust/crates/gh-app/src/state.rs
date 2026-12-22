@@ -4876,12 +4876,12 @@ impl AppState {
 
     /// Keeps top-center toast notifications clear of the Mini-HUD when positioned at `top_center`.
     pub fn sync_toast_top_clearance(&self) {
-        let (enabled, pos) = {
+        let (enabled, pos, scale) = {
             let g = self.config.read().unwrap_or_else(|e| e.into_inner());
-            (g.nav_hud_enabled, g.nav_hud_position.clone())
+            (g.nav_hud_enabled, g.nav_hud_position.clone(), g.nav_hud_scale)
         };
         let clearance = if enabled && pos.eq_ignore_ascii_case("top_center") {
-            108
+            (108.0 * scale).round() as i32
         } else {
             0
         };
@@ -6689,6 +6689,11 @@ impl AppState {
             false,
             false,
         );
+    }
+
+    pub fn on_hud_scale_changed(&self, scale: f64) {
+        let _ = self.mutate_and_save_config(|cfg| cfg.nav_hud_scale = scale);
+        self.sync_toast_top_clearance();
     }
 
     pub fn current_sync_url(&self) -> String {
@@ -8812,6 +8817,18 @@ mod tests {
         let (kb_mark, _, _, _) = state.resolve_nav_hud_labels();
         assert_ne!(kb_mark, "R3 + □");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hud_size_chosen_with_the_wheel_is_saved_for_the_next_start() {
+        let root = std::env::temp_dir().join(format!("gh_app_hud_scale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state(&root);
+        state.on_hud_scale_changed(1.45);
+        let saved = AppConfig::load_from_file(&state.config_path).unwrap();
+        assert_eq!(saved.nav_hud_scale, 1.45);
         let _ = std::fs::remove_dir_all(&root);
     }
 

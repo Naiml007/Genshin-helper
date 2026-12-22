@@ -207,6 +207,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     let hud_changed = new_cfg.nav_hud_enabled != old_cfg.nav_hud_enabled
         || new_cfg.nav_hud_position != old_cfg.nav_hud_position
         || new_cfg.nav_hud_custom_pos != old_cfg.nav_hud_custom_pos
+        || new_cfg.nav_hud_scale != old_cfg.nav_hud_scale
         || new_cfg.nav_hud_capture_visible != old_cfg.nav_hud_capture_visible
         || new_cfg.nav_hud_guide_zoom_mode != old_cfg.nav_hud_guide_zoom_mode
         || new_cfg.mmap_overlay_mode != old_cfg.mmap_overlay_mode;
@@ -216,6 +217,9 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
             state
                 .nav_hud
                 .set_custom_position(new_cfg.nav_hud_custom_pos);
+        }
+        if new_cfg.nav_hud_scale != old_cfg.nav_hud_scale {
+            state.nav_hud.set_user_scale(new_cfg.nav_hud_scale);
         }
         if new_cfg.nav_hud_position != old_cfg.nav_hud_position {
             state
