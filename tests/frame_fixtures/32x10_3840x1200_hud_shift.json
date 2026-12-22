@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "name": "32x10_3840x1200_hud_shift",
+  "description": "3840x1200 (32:10) borderless gameplay capture showing the same +72 canvas px (+80 phys px) HUD shift as 21:9.",
+  "notes": "From a bug report (diag_20261221_174447). Only the top-left 620x330 HUD area is kept; the rest is blacked out for privacy. A Sobel radial-gradient circle fit run identically on the 2560x1080, 3440x1440 and 3840x1200 captures gives the same canvas-space centre within 1 px, so the 2560x1080 reference circle (241.0, 124.0, r=106.5) is scaled by 10/9. A linear inset (173 canvas px) put the crop ~112 px too far right.",
+  "image": "scratch/frame_fixtures/ultrawide_32x10_3840x1200_hud.png",
+  "width": 3840,
+  "height": 1200,
+  "is_gamepad": false,
+  "expected_minimap_rect": {
+    "x": 146,
+    "y": 17,
+    "width": 242,
+    "height": 242
+  },
+  "expected_paimon_rect": {
+    "x": 108,
+    "y": 13,
+    "width": 76,
+    "height": 86
+  },
+  "tolerance_px": 4,
+  "true_minimap_circle": {
+    "cx": 267.8,
+    "cy": 137.8,
+    "radius": 118.3
+  },
+  "expect_circle_in_crop": true
+}

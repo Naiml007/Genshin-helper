@@ -913,8 +913,8 @@
       const provider = builderProvider ? builderProvider.value : 'auto';
       const mode = builderMode ? builderMode.value : 'custom';
       const res = await sendBg({ kind: 'READ_MAP_TAB_PINS', provider, mode });
-      btnReadPins.disabled = false;
       if (res && res.ok && Array.isArray(res.pins)) {
+        const unread = mode === 'custom' ? await fetchPinDetails(res.tabId, res.pins) : 0;
         loadedPins = res.pins;
         loadedPinMapId = Number(res.map_id || 2);
         loadedPinProvider = String(res.provider || provider || 'hoyolab');
@@ -924,14 +924,189 @@
         renderBuilderPins();
         if (loadedPins.length === 0) {
           showBanner(t('routes.builder.zero_pins'), 'warn');
+        } else if (res.truncated) {
+          showBanner(t('routes.builder.truncated', { count: loadedPins.length }), 'warn');
+        } else if (unread > 0) {
+          showBanner(t('routes.pins.details_missing', { count: unread }), 'warn');
         } else {
           showBanner(t('routes.builder.read_ok', { count: loadedPins.length }), 'ok');
         }
-      } else if (res && res.authRequired) {
-        showBanner(t('routes.builder.auth_required'), 'warn');
       } else {
-        showBanner((res && res.error) || t('routes.err.no_map_tab'), 'err');
+        showPinReadError(res, provider);
       }
+      btnReadPins.disabled = false;
+    });
+  }
+
+  // The banner sits at the top of the page and the pin export at the bottom: say it in both places.
+  function notify(msg, level) {
+    showBanner(msg, level);
+    showToast(msg, level, level === 'ok' ? 3600 : 10000);
+  }
+
+  function showPinReadError(res, provider) {
+    if (res && res.noTab) notify(t('routes.err.no_map_tab'), 'err');
+    else if (res && res.unsupported) notify(t('routes.pins.unsupported'), 'warn');
+    else if (res && res.authRequired) {
+      const site = (res.provider || provider) === 'appsample' ? 'AppSample' : 'HoYoLAB';
+      notify(t('routes.pins.auth_required', { site }), 'warn');
+    } else notify((res && res.error) || t('routes.err.no_map_tab'), 'err');
+  }
+
+  // Fills in the notes and pictures HoYoLAB leaves out of its pin list, a small batch at a time so
+  // the banner shows progress. Stops after a batch where every pin failed (the site is refusing) and
+  // returns how many pins still lack them.
+  async function fetchPinDetails(tabId, pins, onProgress = () => {}) {
+    const todo = pins.filter((p) => p.needs_detail);
+    const size = 40;
+    for (let i = 0; i < todo.length; i += size) {
+      const progress = t('routes.pins.details_progress', { done: i, total: todo.length });
+      showBanner(progress, 'info', { done: i, total: todo.length });
+      onProgress(progress);
+      const batch = todo.slice(i, i + size);
+      const res = await sendBg({ kind: 'CUSTOM_PINS_DETAILS', tabId, refs: batch.map((p) => ({ id: p.id, map_id: p.map_id })) });
+      const items = (res && res.ok && res.items) || {};
+      let read = 0;
+      for (const p of batch) {
+        const d = items[p.id];
+        if (!d) continue;
+        p.name = d.name || p.name;
+        p.note = d.note;
+        p.img_url = d.img_url;
+        p.needs_detail = false;
+        read += 1;
+      }
+      if (read === 0) break;
+    }
+    return todo.filter((p) => p.needs_detail).length;
+  }
+
+  // Raw export of every pin the player created (all maps, no route)
+  const pinsProvider = document.getElementById('pins-provider');
+  const btnPinsScan = document.getElementById('btn-pins-scan');
+  const btnPinsExport = document.getElementById('btn-pins-export');
+  const pinsSummary = document.getElementById('pins-summary');
+  const pinsGroups = document.getElementById('pins-groups');
+  let pinScan = null;
+
+  function selectedPins() {
+    return pinScan ? pinScan.pins.filter((p) => pinScan.selected.has(p.group)) : [];
+  }
+
+  function pinGroupName(g) {
+    const name = g.name || t('routes.pins.unnamed_group');
+    return g.in_game ? `${name} (${t('routes.pins.in_game')})` : name;
+  }
+
+  function renderPinScan() {
+    const count = selectedPins().length;
+    if (pinsSummary) {
+      pinsSummary.textContent = pinScan
+        ? t('routes.pins.summary', { count, total: pinScan.pins.length })
+        : '';
+    }
+    if (btnPinsExport) btnPinsExport.disabled = count === 0;
+    if (!pinsGroups) return;
+    pinsGroups.hidden = !pinScan || pinScan.groups.length === 0;
+    pinsGroups.replaceChildren(...(pinScan ? pinScan.groups : []).map((g) => {
+      const row = el('div', 'pin-preview-row pin-group-row');
+      const label = el('label', 'chk-label');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = pinScan.selected.has(g.key);
+      box.disabled = g.count === 0;
+      box.addEventListener('change', () => {
+        if (box.checked) pinScan.selected.add(g.key);
+        else pinScan.selected.delete(g.key);
+        pinsSummary.textContent = t('routes.pins.summary', { count: selectedPins().length, total: pinScan.pins.length });
+        btnPinsExport.disabled = selectedPins().length === 0;
+      });
+      label.append(box);
+      // HoYoLAB groups have no name of their own: the icon is what tells them apart.
+      if (g.icon_url) {
+        const icon = el('img', 'pin-group-icon');
+        icon.src = g.icon_url;
+        icon.alt = '';
+        label.append(icon);
+      }
+      label.append(el('span', '', `${mapLabel(g.map_id)} · ${pinGroupName(g)}`));
+      row.append(label, el('span', '', String(g.count)));
+      return row;
+    }));
+  }
+
+  function pinScanProblems(scan) {
+    const out = scan.maps.filter((m) => m.error)
+      .map((m) => t('routes.pins.map_failed', { map: mapLabel(m.map_id), error: m.error }));
+    const unplaced = scan.maps.reduce((n, m) => n + m.unplaced, 0);
+    if (unplaced > 0) out.push(t('routes.pins.unplaced', { count: unplaced }));
+    if (scan.skipped_routes > 0) out.push(t('routes.pins.skipped_routes', { count: scan.skipped_routes }));
+    return out;
+  }
+
+  if (btnPinsScan) {
+    btnPinsScan.addEventListener('click', async () => {
+      const provider = pinsProvider.value;
+      btnPinsScan.disabled = true;
+      pinScan = null;
+      renderPinScan();
+      showBanner(t('routes.pins.scanning'));
+      pinsSummary.textContent = t('routes.pins.scanning');
+      const res = await sendBg({ kind: 'CUSTOM_PINS_SCAN', provider });
+      pinsSummary.textContent = '';
+      btnPinsScan.disabled = false;
+      if (!res || !res.ok) {
+        showPinReadError(res, provider);
+        return;
+      }
+      pinScan = {
+        ...res,
+        selected: new Set(res.groups.filter((g) => !g.in_game && g.count > 0).map((g) => g.key))
+      };
+      renderPinScan();
+      const problems = pinScanProblems(res);
+      if (problems.length > 0) notify(problems.join(' '), 'warn');
+      else if (res.pins.length === 0) notify(t('routes.pins.none'), 'warn');
+      else notify(t('routes.pins.scan_ok', { count: res.pins.length }), 'ok');
+    });
+  }
+
+  if (btnPinsExport) {
+    btnPinsExport.addEventListener('click', async () => {
+      const scan = pinScan;
+      const pins = selectedPins();
+      if (pins.length === 0) return;
+      btnPinsScan.disabled = true;
+      btnPinsExport.disabled = true;
+      const unread = await fetchPinDetails(scan.tabId, pins, (msg) => { pinsSummary.textContent = msg; });
+      pinsSummary.textContent = t('routes.pins.summary', { count: pins.length, total: scan.pins.length });
+      const groups = scan.groups.filter((g) => scan.selected.has(g.key));
+      const now = new Date();
+      const doc = {
+        format: 'genshin-helper-custom-pins',
+        version: 1,
+        exported_at: now.toISOString(),
+        provider: scan.provider,
+        coordinates: 'hoyolab',
+        maps: scan.maps.map((m) => ({
+          map_id: m.map_id,
+          name: mapLabel(m.map_id),
+          count: pins.filter((p) => p.map_id === m.map_id).length,
+          ...(m.error ? { error: m.error } : {}),
+          ...(m.unplaced > 0 ? { unplaced: m.unplaced } : {})
+        })),
+        groups,
+        pins: pins.map(({ needs_detail: missing, ...p }) => (missing ? { ...p, details_missing: true } : p))
+      };
+      const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const fname = `custom-pins_${scan.provider}_${stamp}.ghpins.json`;
+      downloadJsonFile(fname, doc);
+      btnPinsScan.disabled = false;
+      btnPinsExport.disabled = false;
+      const problems = pinScanProblems(scan);
+      if (unread > 0) problems.unshift(t('routes.pins.details_missing', { count: unread }));
+      const done = t('routes.pins.exported', { count: pins.length, file: fname });
+      notify([done, ...problems].join(' '), problems.length > 0 ? 'warn' : 'ok');
     });
   }
 
@@ -1656,6 +1831,7 @@
       await apiRequest('/set_language', 'POST', { language: next }).catch(() => null);
       renderSavedLibrary();
       renderBuilderPins();
+      renderPinScan();
       renderCommunityCatalog();
       refreshStatus();
       if (communityFetchedOnce) {

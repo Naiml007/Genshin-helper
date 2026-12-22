@@ -364,9 +364,24 @@ async fn async_main() {
         64,
         Duration::from_secs(10),
     )));
+    let foreign_peer_cache: Mutex<Option<(u32, Instant, bool)>> = Mutex::new(None);
     let peer_inspector: gh_net::sync_server::LoopbackPeerInspector = std::sync::Arc::new(move |pid| {
         let now = Instant::now();
-        let ct = gh_win32::peer_auth::query_process_creation_time(pid)?;
+        let Some(ct) = gh_win32::peer_auth::query_process_creation_time(pid) else {
+            // Windows denies opening processes of another account (standard user + separate admin
+            // account at the UAC prompt). Only the logon session can be read; the short cache
+            // keeps polling cheap without a creation time to detect PID reuse.
+            let mut cached = foreign_peer_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let same_session = match *cached {
+                Some((p, ts, s)) if p == pid && now.duration_since(ts) < FOREIGN_PEER_TTL => s,
+                _ => {
+                    let s = gh_win32::peer_auth::is_process_in_current_session(pid);
+                    *cached = Some((pid, now, s));
+                    s
+                }
+            };
+            return Some(foreign_account_verdict(pid, same_session, server_is_elevated));
+        };
         {
             let guard = peer_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(verdict) = guard.get_valid(pid, ct, now) {
@@ -395,6 +410,8 @@ async fn async_main() {
             pid,
             same_pid: pid == self_pid,
             same_user_sid: info.same_user_sid,
+            same_session: info.same_user_sid
+                || gh_win32::peer_auth::is_process_in_current_session(pid),
             is_app_container: info.is_app_container,
             is_low_integrity: info.is_low_integrity,
             peer_is_elevated: info.is_elevated,
@@ -472,11 +489,13 @@ async fn async_main() {
     ));
 
     let state_slot_pos = Arc::clone(&state_slot);
+    let state_slot_scale = Arc::clone(&state_slot);
     let catalog_for_hud = label_catalog.clone();
     let nav_hud = Arc::new(
         NavMiniHud::new(NavHudConfig {
             position_mode: PositionMode::from_str_lossy(&cfg.nav_hud_position),
             custom_pos: cfg.nav_hud_custom_pos,
+            user_scale: cfg.nav_hud_scale,
             gamepad_mode: cfg.gamepad.hud_safe_area,
             lang: Some(get_language()),
             hotkey_label: hotkey_mgr.get_display_name("nav_mark"),
@@ -493,6 +512,15 @@ async fn async_main() {
                 .clone()
             {
                 st.on_hud_position_changed(mode, pos);
+            }
+        }))
+        .with_scale_callback(Arc::new(move |scale| {
+            if let Some(st) = state_slot_scale
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                st.on_hud_scale_changed(scale);
             }
         }))
         .with_label_resolver(Arc::new(move |mid, lid, lang| {
@@ -617,6 +645,7 @@ async fn async_main() {
         mmap_overlay: Arc::new(MMapOverlayController::new()),
         mmap_view: Some(mmap_view),
         mmap_registrar: Some(mmap_registrar),
+        teleport_intent: gh_app::teleport_intent::TeleportIntent::new(),
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
@@ -715,8 +744,8 @@ async fn async_main() {
     let st_gp_fg = Arc::clone(&state);
     gamepad_mgr.set_foreground_check(Arc::new(move || st_gp_fg.is_foreground_for_gamepad()));
     let st_gp_conn = Arc::clone(&state);
-    gamepad_mgr.set_on_controller_connected(Arc::new(move || {
-        let _ = st_gp_conn.maybe_auto_enable_gamepad_on_controller_connect();
+    gamepad_mgr.set_on_controllers_changed(Arc::new(move || {
+        st_gp_conn.handle_controllers_changed();
     }));
     gamepad_mgr.start();
     state.refresh_nav_hud_labels();
@@ -1484,6 +1513,29 @@ async fn run_data_hydration_retry_loop(
     }
 }
 
+const FOREIGN_PEER_TTL: Duration = Duration::from_secs(2);
+
+/// Verdict for a peer whose process cannot be opened because another Windows account owns it.
+/// AppContainer and integrity level are unknown here, so `same_user_sid: false` must keep it
+/// limited to the few read-only extension routes in `gh-net::sync_server`.
+fn foreign_account_verdict(
+    pid: u32,
+    same_session: bool,
+    server_is_elevated: bool,
+) -> gh_net::sync_server::LoopbackPeerVerdict {
+    gh_net::sync_server::LoopbackPeerVerdict {
+        pid,
+        same_pid: false,
+        same_user_sid: false,
+        same_session,
+        is_app_container: false,
+        is_low_integrity: false,
+        peer_is_elevated: false,
+        server_is_elevated,
+        peer_is_sibling_host_exe: false,
+    }
+}
+
 struct PeerInspectorCache {
     cap: usize,
     ttl: Duration,
@@ -1652,6 +1704,7 @@ mod tests {
             pid,
             same_pid,
             same_user_sid: true,
+            same_session: true,
             is_app_container: false,
             is_low_integrity: false,
             peer_is_elevated: false,

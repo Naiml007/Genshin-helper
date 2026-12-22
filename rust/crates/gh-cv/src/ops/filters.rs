@@ -52,6 +52,56 @@ pub fn gaussian_kernel_1d(ksize: usize, sigma: f64) -> CvResult<Vec<f64>> {
     Ok(k)
 }
 
+/// Largest intermediate row buffer kept per thread (4 MiB; a tracking patch needs 1.2 MiB).
+const BLUR_TMP_MAX_KEPT: usize = 1 << 20;
+
+thread_local! {
+    static BLUR_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `dst[i] = center[i]*kc + (a1[i]+b1[i])*k1 + (a2[i]+b2[i])*k2 + ...`, summed left to right, where
+/// `side(d)` returns the rows `d` taps away. Up to four taps share one pass over the row: the same
+/// sums in the same order as one tap per pass, with a quarter of the loads and stores of `dst`.
+#[inline]
+fn symmetric_taps<'a>(
+    dst: &mut [f32],
+    center: &[f32],
+    kc: f32,
+    right_k: &[f32],
+    side: impl Fn(usize) -> (&'a [f32], &'a [f32]),
+) {
+    let n = dst.len();
+    for (d, &v) in dst.iter_mut().zip(&center[..n]) {
+        *d = v * kc;
+    }
+    let row = |dist: usize| {
+        let (a, b) = side(dist);
+        (&a[..n], &b[..n])
+    };
+    let mut dist = 1;
+    let (groups, rest) = right_k.as_chunks::<4>();
+    for k in groups {
+        let [(a0, b0), (a1, b1), (a2, b2), (a3, b3)] =
+            [row(dist), row(dist + 1), row(dist + 2), row(dist + 3)];
+        let dst = &mut dst[..n];
+        for i in 0..n {
+            dst[i] = dst[i]
+                + (a0[i] + b0[i]) * k[0]
+                + (a1[i] + b1[i]) * k[1]
+                + (a2[i] + b2[i]) * k[2]
+                + (a3[i] + b3[i]) * k[3];
+        }
+        dist += 4;
+    }
+    for &k in rest {
+        let (a, b) = row(dist);
+        for ((d, &a), &b) in dst.iter_mut().zip(a).zip(b) {
+            *d += (a + b) * k;
+        }
+        dist += 1;
+    }
+}
+
 /// Separable 2D Gaussian blur on 2D `f32` array (`BORDER_REFLECT_101`).
 pub fn gaussian_blur_f32(
     src: ArrayView2<'_, f32>,
@@ -85,7 +135,9 @@ pub fn gaussian_blur_f32(
         src_contig.as_slice().unwrap()
     };
 
-    let mut tmp = vec![0.0f32; h * w];
+    // Every value is overwritten below, so the buffer is reused as is.
+    let mut tmp = BLUR_TMP.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    tmp.resize(h * w, 0.0);
     let right_kx = &kern_x[rx_u + 1..];
     let kc_x = kern_x[rx_u];
     let blur_horiz_row = |y: usize, trow: &mut [f32]| {
@@ -98,14 +150,9 @@ pub fn gaussian_blur_f32(
                 }
                 *dst = acc;
             }
-            for x in rx_u..(w - rx_u) {
-                let mut acc = srow[x] * kc_x;
-                for (d, &kd) in right_kx.iter().enumerate() {
-                    let dist = d + 1;
-                    acc += (srow[x - dist] + srow[x + dist]) * kd;
-                }
-                trow[x] = acc;
-            }
+            symmetric_taps(&mut trow[rx_u..w - rx_u], &srow[rx_u..], kc_x, right_kx, |dist| {
+                (&srow[rx_u - dist..], &srow[rx_u + dist..])
+            });
             for x in (w - rx_u)..w {
                 let mut acc = 0.0f32;
                 for (i, &kv) in kern_x.iter().enumerate() {
@@ -139,18 +186,9 @@ pub fn gaussian_blur_f32(
     let kc_y = kern_y[ry_u];
     let blur_vert_row = |y: usize, out_row: &mut [f32]| {
         if y >= ry_u && y + ry_u < h {
-            let r_mid = &tmp[y * w..(y + 1) * w];
-            for (dst, &v) in out_row.iter_mut().zip(r_mid.iter()) {
-                *dst = v * kc_y;
-            }
-            for (d, &kd) in right_ky.iter().enumerate() {
-                let dist = d + 1;
-                let r_up = &tmp[(y - dist) * w..(y - dist + 1) * w];
-                let r_dn = &tmp[(y + dist) * w..(y + dist + 1) * w];
-                for ((dst, &u), &b) in out_row.iter_mut().zip(r_up.iter()).zip(r_dn.iter()) {
-                    *dst += (u + b) * kd;
-                }
-            }
+            symmetric_taps(out_row, &tmp[y * w..], kc_y, right_ky, |dist| {
+                (&tmp[(y - dist) * w..], &tmp[(y + dist) * w..])
+            });
         } else {
             for (j, &kv) in kern_y.iter().enumerate() {
                 let sy = border_reflect_101(y as isize + j as isize - ry, h);
@@ -169,6 +207,9 @@ pub fn gaussian_blur_f32(
         for (y, out_row) in out_s.chunks_exact_mut(w).enumerate() {
             blur_vert_row(y, out_row);
         }
+    }
+    if tmp.capacity() <= BLUR_TMP_MAX_KEPT {
+        BLUR_TMP.with(|b| *b.borrow_mut() = tmp);
     }
     Ok(out)
 }
@@ -589,6 +630,29 @@ mod tests {
                 }
             }
             assert!(max_d < 1e-5, "shape ({h},{w}) k=({kx},{ky}) max_d={max_d}");
+        }
+    }
+
+    #[test]
+    fn symmetric_taps_is_bit_exact_with_one_tap_per_pass() {
+        let row = |seed: usize| -> Vec<f32> {
+            (0..67).map(|x| ((x * 31 + seed * 17) % 251) as f32 / 255.0).collect()
+        };
+        let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..12).map(|d| (row(d), row(d + 40))).collect();
+        // Every group remainder, including none and only a remainder.
+        for taps in 0..=11usize {
+            let k: Vec<f32> = (0..taps).map(|d| 0.2 / (d as f32 + 1.7)).collect();
+            let center = row(99);
+            let mut want: Vec<f32> = center.iter().map(|v| v * 0.31).collect();
+            for (d, &kd) in k.iter().enumerate() {
+                for (i, w) in want.iter_mut().enumerate() {
+                    *w += (rows[d + 1].0[i] + rows[d + 1].1[i]) * kd;
+                }
+            }
+            let mut got = vec![f32::NAN; 67];
+            symmetric_taps(&mut got, &center, 0.31, &k, |d| (&rows[d].0, &rows[d].1));
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "taps={taps}");
         }
     }
 }

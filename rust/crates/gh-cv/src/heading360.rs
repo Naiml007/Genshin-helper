@@ -1810,28 +1810,49 @@ fn extract_tail_jewel_prior(
     Some((nose_deg, strength))
 }
 
+/// Circular correlation of `obs` against `tmpl` for every angular shift.
+///
+/// Several shifts advance together, one per lane. Each lane still adds its products in plain
+/// row-by-row order, so the result has the same bits as computing the shifts one at a time.
+fn circular_arrow_corr(
+    obs: &ArrowPolarTemplate,
+    tmpl: &ArrowPolarTemplate,
+) -> [f32; ARROW_POLAR_BINS] {
+    const LANES: usize = 16;
+    const { assert!(ARROW_POLAR_BINS.is_multiple_of(LANES)) };
+    // `cols[r][b]` = `obs[b % BINS][r]`, long enough that no shift has to wrap.
+    let mut cols = [[0.0f32; ARROW_POLAR_BINS * 2]; ARROW_RAD_PAD];
+    for (r, col) in cols.iter_mut().enumerate() {
+        let (first, second) = col.split_at_mut(ARROW_POLAR_BINS);
+        for ((a, b), row) in first.iter_mut().zip(second).zip(obs) {
+            *a = row[r];
+            *b = row[r];
+        }
+    }
+    let mut corr = [0.0f32; ARROW_POLAR_BINS];
+    for (block, acc) in corr.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+        let mut sums = [0.0f32; LANES];
+        for (t, t_row) in tmpl.iter().enumerate() {
+            let at = block * LANES + t;
+            for (col, &tv) in cols.iter().zip(t_row) {
+                let lanes: &[f32; LANES] = col[at..at + LANES].try_into().expect("lane width");
+                for (sum, &ov) in sums.iter_mut().zip(lanes) {
+                    *sum += ov * tv;
+                }
+            }
+        }
+        *acc = sums;
+    }
+    corr
+}
+
 fn score_arrow_polar_template(
     obs: &ArrowPolarTemplate,
     tmpl: &ArrowPolarTemplate,
     conf_scale: f64,
     jewel_bonus: Option<&[f64; ARROW_POLAR_BINS]>,
 ) -> Option<(f64, f64, f64)> {
-    let mut corr = [0.0f32; ARROW_POLAR_BINS];
-    for (shift, slot) in corr.iter_mut().enumerate() {
-        let mut acc = 0.0f32;
-        let split = ARROW_POLAR_BINS - shift;
-        for (t_row, o_row) in tmpl[..split].iter().zip(obs[shift..].iter()) {
-            for r in 0..ARROW_RAD_PAD {
-                acc += o_row[r] * t_row[r];
-            }
-        }
-        for (t_row, o_row) in tmpl[split..].iter().zip(obs[..shift].iter()) {
-            for r in 0..ARROW_RAD_PAD {
-                acc += o_row[r] * t_row[r];
-            }
-        }
-        *slot = acc;
-    }
+    let corr = circular_arrow_corr(obs, tmpl);
 
     let mut scored = [0.0f64; ARROW_POLAR_BINS];
     if let Some(jb) = jewel_bonus {
@@ -3650,5 +3671,29 @@ mod tests {
             "cone should track 268 deg near prior 275 instead of jumping to 33 deg distractor: got {:?} (err={err_b:.2})",
             det_b
         );
+    }
+
+    #[test]
+    fn circular_arrow_corr_is_bit_exact_with_one_shift_at_a_time() {
+        let fill = |seed: u32| -> ArrowPolarTemplate {
+            let mut state = seed;
+            std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 8) as f32 / 16_777_216.0 - 0.5
+                })
+            })
+        };
+        let (obs, tmpl) = (fill(7), fill(99));
+        let got = circular_arrow_corr(&obs, &tmpl);
+        for (shift, g) in got.iter().enumerate() {
+            let mut acc = 0.0f32;
+            for (t, t_row) in tmpl.iter().enumerate() {
+                for (r, tv) in t_row.iter().enumerate() {
+                    acc += obs[(shift + t) % ARROW_POLAR_BINS][r] * tv;
+                }
+            }
+            assert_eq!(g.to_bits(), acc.to_bits(), "shift {shift}");
+        }
     }
 }

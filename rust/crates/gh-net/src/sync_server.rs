@@ -106,6 +106,8 @@ pub struct LoopbackPeerVerdict {
     pub pid: u32,
     pub same_pid: bool,
     pub same_user_sid: bool,
+    /// Peer runs in the same interactive logon session (same desktop), whichever account owns it.
+    pub same_session: bool,
     pub is_app_container: bool,
     pub is_low_integrity: bool,
     pub peer_is_elevated: bool,
@@ -2341,6 +2343,27 @@ fn is_dual_method_route(path: &str) -> bool {
     )
 }
 
+/// Read-only routes a Chromium extension may `GET` from another Windows account on the same
+/// desktop. This happens when a standard user starts the app through a separate admin account:
+/// the browser and the app then run as different users. Chromium omits `Origin` on `GET`, so
+/// without this the extension could send commands but never read `/status`, and showed Offline.
+fn is_cross_account_read_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/status" | "/poll" | "/route" | "/app_update" | "/gamepad/record/status"
+    )
+}
+
+/// `GET` with the exact Fetch Metadata of an MV3 extension service worker (`none`/`cors`/`empty`).
+fn is_extension_worker_get(input: &RequestAccessInput<'_>) -> bool {
+    let is = |v: Option<&str>, want: &str| v.is_some_and(|s| s.trim().eq_ignore_ascii_case(want));
+    !input.is_options
+        && *input.method == Method::GET
+        && is(input.sec_fetch_site, "none")
+        && is(input.sec_fetch_mode, "cors")
+        && is(input.sec_fetch_dest, "empty")
+}
+
 fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, ()> {
     if input.host_count != 1
         || input.origin_count > 1
@@ -2368,10 +2391,21 @@ fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, (
         OriginPolicy::Rejected => Err(()),
         OriginPolicy::ChromeExtension(orig) => {
             if input.path == "/internal/firefox_token" {
-                Err(())
-            } else {
-                Ok(CorsGrant::Extension(orig))
+                return Err(());
             }
+            // The `Origin` header alone proves nothing: any native program can send it. Require a
+            // normal process on this desktop, so other logon sessions and sandboxed (AppContainer /
+            // Low-IL) programs cannot pose as the extension. The account may differ (see
+            // `is_cross_account_read_route`).
+            if !input.is_options
+                && input.has_peer_inspector
+                && !input
+                    .peer_verdict
+                    .is_some_and(|v| v.same_session && !v.is_app_container && !v.is_low_integrity)
+            {
+                return Err(());
+            }
+            Ok(CorsGrant::Extension(orig))
         }
         OriginPolicy::FirefoxExtension(orig) => {
             if input.path == "/internal/firefox_token" {
@@ -2419,8 +2453,18 @@ fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, (
                 let Some(v) = input.peer_verdict else {
                     return Err(());
                 };
-                if !v.same_user_sid || v.is_app_container || v.is_low_integrity {
+                if v.is_app_container || v.is_low_integrity {
                     return Err(());
+                }
+                if !v.same_user_sid {
+                    return if v.same_session
+                        && is_cross_account_read_route(input.path)
+                        && is_extension_worker_get(&input)
+                    {
+                        Ok(CorsGrant::None)
+                    } else {
+                        Err(())
+                    };
                 }
                 if v.server_is_elevated {
                     let full_privilege = v.same_pid || v.peer_is_elevated;
@@ -2565,7 +2609,12 @@ async fn cors_pna_middleware(
     );
 
     let has_peer_inspector = inner.peer_inspector.is_some();
-    let peer_verdict = if origin.is_none() && has_peer_inspector {
+    let inspect_peer = match classify_origin(origin) {
+        OriginPolicy::NoOrigin => true,
+        OriginPolicy::ChromeExtension(_) => !is_options,
+        _ => false,
+    };
+    let peer_verdict = if inspect_peer && has_peer_inspector {
         peer_addr.and_then(|addr| inner.resolve_peer_verdict(addr, expected_port))
     } else {
         None
@@ -10076,6 +10125,90 @@ mod tests {
         srv.stop().await;
     }
 
+    /// Browser as a standard user, app elevated through a separate admin account.
+    #[tokio::test]
+    async fn cross_account_extension_can_read_status_but_nothing_sensitive() {
+        let foreign = LoopbackPeerVerdict {
+            pid: 4242,
+            same_pid: false,
+            same_user_sid: false,
+            same_session: true,
+            is_app_container: false,
+            is_low_integrity: false,
+            peer_is_elevated: false,
+            server_is_elevated: true,
+            peer_is_sibling_host_exe: false,
+        };
+        let slot = Arc::new(Mutex::new(foreign));
+        let slot_ref = Arc::clone(&slot);
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            peer_inspector: Some(Arc::new(move |_| Some(*slot_ref.lock().unwrap()))),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+        let worker_get = |path: &str| {
+            cli.get(format!("{base}{path}"))
+                .header("Sec-Fetch-Site", "none")
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Dest", "empty")
+        };
+
+        for path in [
+            "/status",
+            "/poll?since=-1",
+            "/route",
+            "/app_update",
+            "/gamepad/record/status",
+        ] {
+            let st = worker_get(path).send().await.unwrap().status();
+            assert_ne!(st, 403, "extension must be able to read {path}");
+        }
+        for path in [
+            "/internal/firefox_token",
+            "/minimap_preview",
+            "/browser_state",
+            "/cross_map_import_history",
+        ] {
+            let st = worker_get(path).send().await.unwrap().status();
+            assert_eq!(st, 403, "{path} must stay blocked across accounts");
+        }
+
+        // A plain native client (no Fetch Metadata) and Origin-less writes stay blocked.
+        let st = cli.get(format!("{base}/status")).send().await.unwrap().status();
+        assert_eq!(st, 403);
+        for path in ["/set_engine_state", "/shutdown", "/wish_url"] {
+            let st = cli.post(format!("{base}{path}")).body("{}").send().await.unwrap().status();
+            assert_eq!(st, 403, "POST {path} without Origin must stay blocked");
+        }
+
+        // The extension itself (with its Origin) can still send commands across accounts.
+        let ext_origin = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
+        let ext_post = || {
+            cli.post(format!("{base}/set_engine_state"))
+                .header("Origin", &ext_origin)
+                .json(&json!({"active": true}))
+        };
+        assert_eq!(ext_post().send().await.unwrap().status(), 200);
+
+        // Another logon session (fast user switching), AppContainer and Low-IL peers stay blocked,
+        // even when they forge the extension's Origin header.
+        for blocked in [
+            LoopbackPeerVerdict { same_session: false, ..foreign },
+            LoopbackPeerVerdict { is_app_container: true, ..foreign },
+            LoopbackPeerVerdict { is_low_integrity: true, ..foreign },
+        ] {
+            *slot.lock().unwrap() = blocked;
+            let st = worker_get("/status").send().await.unwrap().status();
+            assert_eq!(st, 403, "{blocked:?}");
+            let st = ext_post().send().await.unwrap().status();
+            assert_eq!(st, 403, "forged Origin: {blocked:?}");
+        }
+        srv.stop().await;
+    }
+
     #[tokio::test]
     async fn wave2_security_cross_il_map_tab_diag_token_and_path_scrub() {
         // 1. LoopbackPeerVerdict matrix in `evaluate_request_access`
@@ -10089,6 +10222,7 @@ mod tests {
             pid: 4242,
             same_pid,
             same_user_sid,
+            same_session: true,
             is_app_container,
             is_low_integrity,
             peer_is_elevated,

@@ -3,12 +3,12 @@
 //! shortcut: no controller backend on Linux yet (evdev/SDL later); the manager accepts config
 //! and reports no connected controllers.
 
-use gh_core::gamepad::GamepadConfig;
+use gh_core::gamepad::{GamepadConfig, GamepadGlyphStyle};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 pub type GamepadActionCallback = Arc<dyn Fn(&str) + Send + Sync>;
-pub type GamepadControllerConnectedCallback = Arc<dyn Fn() + Send + Sync>;
+pub type GamepadControllersChangedCallback = Arc<dyn Fn() + Send + Sync>;
 pub type GamepadForegroundCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,7 +55,7 @@ impl GamepadManager {
     pub fn new(config: GamepadConfig, _on_action: GamepadActionCallback) -> Arc<Self> {
         Arc::new(Self { config: Mutex::new(config) })
     }
-    pub fn set_on_controller_connected(&self, _cb: GamepadControllerConnectedCallback) {}
+    pub fn set_on_controllers_changed(&self, _cb: GamepadControllersChangedCallback) {}
     pub fn set_foreground_check(&self, _check: GamepadForegroundCheck) {}
     pub fn update_config(&self, config: GamepadConfig) {
         *self.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
@@ -77,11 +77,16 @@ impl GamepadManager {
     }
     pub fn telemetry_snapshot(&self) -> GamepadTelemetrySnapshot {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        // Same rule as Windows: the chosen button names win, `auto` without a controller is Xbox.
+        let style = match GamepadGlyphStyle::from_str_lossy(&cfg.glyph_style) {
+            GamepadGlyphStyle::Auto => GamepadGlyphStyle::Xbox,
+            chosen => chosen,
+        };
         GamepadTelemetrySnapshot {
             enabled: cfg.enabled,
             hud_safe_area: false,
-            glyph_style: String::new(),
-            detected_glyph_style: String::new(),
+            glyph_style: cfg.glyph_style.clone(),
+            detected_glyph_style: style.as_str().to_owned(),
             trigger_threshold: 0.0,
             stick_deadzone: 0.0,
             poll_hz: 0,

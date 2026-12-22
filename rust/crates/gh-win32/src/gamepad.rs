@@ -33,7 +33,7 @@ use crate::gamepad_hid::{
 };
 
 pub type GamepadActionCallback = Arc<dyn Fn(&str) + Send + Sync>;
-pub type GamepadControllerConnectedCallback = Arc<dyn Fn() + Send + Sync>;
+pub type GamepadControllersChangedCallback = Arc<dyn Fn() + Send + Sync>;
 pub type GamepadForegroundCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 const ACTION_RETRIGGER_GUARD_MS: u64 = 120;
@@ -917,14 +917,14 @@ impl Drop for OverlappedHidReader {
 
 enum GamepadDispatchEvent {
     Action(String),
-    ControllerConnected,
+    ControllersChanged,
 }
 
 /// Thread-safe Win32 controller hotkey manager.
 pub struct GamepadManager {
     core: Arc<Mutex<GamepadEngineCore>>,
     on_action: GamepadActionCallback,
-    on_controller_connected: Mutex<Option<GamepadControllerConnectedCallback>>,
+    on_controllers_changed: Mutex<Option<GamepadControllersChangedCallback>>,
     foreground_check: Mutex<Option<GamepadForegroundCheck>>,
     running: Arc<AtomicBool>,
     epoch: Arc<Instant>,
@@ -939,7 +939,7 @@ impl GamepadManager {
         Arc::new(Self {
             core: Arc::new(Mutex::new(GamepadEngineCore::new(config))),
             on_action,
-            on_controller_connected: Mutex::new(None),
+            on_controllers_changed: Mutex::new(None),
             foreground_check: Mutex::new(None),
             running: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(Instant::now()),
@@ -950,8 +950,8 @@ impl GamepadManager {
         })
     }
 
-    pub fn set_on_controller_connected(&self, cb: GamepadControllerConnectedCallback) {
-        if let Ok(mut guard) = self.on_controller_connected.lock() {
+    pub fn set_on_controllers_changed(&self, cb: GamepadControllersChangedCallback) {
+        if let Ok(mut guard) = self.on_controllers_changed.lock() {
             *guard = Some(cb);
         }
     }
@@ -1096,10 +1096,10 @@ impl GamepadManager {
                     }
                     match evt {
                         GamepadDispatchEvent::Action(act) => on_action_disp(&act),
-                        GamepadDispatchEvent::ControllerConnected => {
+                        GamepadDispatchEvent::ControllersChanged => {
                             if let Some(mgr) = me_disp.upgrade()
                                 && let Some(cb) = mgr
-                                    .on_controller_connected
+                                    .on_controllers_changed
                                     .lock()
                                     .ok()
                                     .and_then(|g| g.clone())
@@ -1158,13 +1158,27 @@ impl GamepadManager {
         }
     }
 
-    fn notify_connected_transition(self: &Arc<Self>, prev_count: usize, new_count: usize) {
-        if prev_count == 0
+    /// Tells the app when a controller joins or leaves while at least one is connected, because
+    /// the button names to show (`R3 + □` or `R3 + X`) can change. When the last one leaves,
+    /// the labels keep the names of the controller the player just used.
+    fn notify_controllers_changed(self: &Arc<Self>, prev_count: usize, new_count: usize) {
+        if prev_count != new_count
             && new_count > 0
             && let Some(tx) = self.ensure_dispatcher_tx()
         {
-            let _ = tx.send(GamepadDispatchEvent::ControllerConnected);
+            let _ = tx.send(GamepadDispatchEvent::ControllersChanged);
         }
+    }
+
+    fn remove_device(self: &Arc<Self>, key: DeviceKey, now_ms: u64) {
+        let mut prev_count = 0usize;
+        let mut new_count = 0usize;
+        if let Ok(mut core) = self.core.lock() {
+            prev_count = core.connected_count();
+            core.remove_device(key, now_ms);
+            new_count = core.connected_count();
+        }
+        self.notify_controllers_changed(prev_count, new_count);
     }
 
     fn register_raw_hid_entry(self: &Arc<Self>, handle_key: usize, entry: &RawHidDeviceEntry, now_ms: u64) {
@@ -1183,7 +1197,7 @@ impl GamepadManager {
             );
             new_count = core.connected_count();
         }
-        self.notify_connected_transition(prev_count, new_count);
+        self.notify_controllers_changed(prev_count, new_count);
     }
 
     fn try_register_vacant_raw_hid(
@@ -1262,7 +1276,7 @@ impl GamepadManager {
                     out
                 })
                 .unwrap_or_default();
-            self.notify_connected_transition(prev_count, new_count);
+            self.notify_controllers_changed(prev_count, new_count);
             self.dispatch_actions(actions);
         }
     }
@@ -1423,9 +1437,7 @@ impl GamepadManager {
                                 GIDC_REMOVAL => {
                                     rejected_raw_handles.remove(&handle_key);
                                     raw_devices.remove(&handle_key);
-                                    if let Ok(mut core) = self.core.lock() {
-                                        core.remove_device(DeviceKey::RawHid(handle_key), now_ms);
-                                    }
+                                    self.remove_device(DeviceKey::RawHid(handle_key), now_ms);
                                 }
                                 _ => {}
                             }
@@ -1619,9 +1631,7 @@ impl GamepadManager {
                 }
                 for handle_key in disconnected_raw.drain(..) {
                     raw_devices.remove(&handle_key);
-                    if let Ok(mut core) = self.core.lock() {
-                        core.remove_device(DeviceKey::RawHid(handle_key), now_ms);
-                    }
+                    self.remove_device(DeviceKey::RawHid(handle_key), now_ms);
                 }
             }
 
@@ -1688,15 +1698,13 @@ impl GamepadManager {
                                 out
                             })
                             .unwrap_or_default();
-                        self.notify_connected_transition(prev_count, new_count);
+                        self.notify_controllers_changed(prev_count, new_count);
                         self.dispatch_actions(actions);
                     } else if *was_connected {
                         *was_connected = false;
                         xinput_prev_packet[slot_idx] = None;
                         xinput_prev_fg[slot_idx] = false;
-                        if let Ok(mut core) = self.core.lock() {
-                            core.remove_device(DeviceKey::XInput(slot_idx as u8), now_ms);
-                        }
+                        self.remove_device(DeviceKey::XInput(slot_idx as u8), now_ms);
                     }
                 }
             }
@@ -2314,6 +2322,47 @@ mod tests {
         assert_eq!(done.combo.as_deref(), Some("r3+dpad_up"));
         assert_eq!(done.display.as_deref(), Some("R3 + D-Up"));
         assert_eq!(done.detected_glyph_style, "playstation");
+    }
+
+    /// Every connect and disconnect that leaves a controller must reach the app, or its cached
+    /// button names keep the wrong family (ticket 7: a DualSense shown as `R3 + X`).
+    #[test]
+    fn controller_changes_notify_beyond_the_first_connect() {
+        let mgr = GamepadManager::new(GamepadConfig::default(), Arc::new(|_: &str| {}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mgr_cb = Arc::downgrade(&mgr);
+        mgr.set_on_controllers_changed(Arc::new(move || {
+            if let Some(m) = mgr_cb.upgrade() {
+                let _ = tx.send(m.telemetry_snapshot().detected_glyph_style);
+            }
+        }));
+        mgr.running.store(true, Ordering::SeqCst);
+        let entry = |vid: u16, pid: u16| RawHidDeviceEntry {
+            vid,
+            pid,
+            vid_pid: format!("{vid:04X}:{pid:04X}"),
+            glyph: crate::gamepad_hid::infer_glyph_family(vid, pid),
+            is_bluetooth: false,
+            device_path: None,
+            report_len: 64,
+            generic_desc: None,
+            reader_open_attempted: false,
+            reader: None,
+        };
+        let next = || rx.recv_timeout(Duration::from_secs(5)).ok();
+
+        mgr.register_raw_hid_entry(1, &entry(0x045E, 0x028E), 0);
+        assert_eq!(next().as_deref(), Some("xbox"));
+        mgr.register_raw_hid_entry(2, &entry(0x054C, 0x0CE6), 10);
+        assert_eq!(next().as_deref(), Some("playstation"), "second controller");
+        mgr.remove_device(DeviceKey::RawHid(2), 20);
+        assert_eq!(next().as_deref(), Some("xbox"), "PlayStation pad unplugged");
+
+        // Registering a known device again and losing the last one stay silent.
+        mgr.register_raw_hid_entry(1, &entry(0x045E, 0x028E), 30);
+        mgr.remove_device(DeviceKey::RawHid(1), 40);
+        mgr.stop();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -102,6 +102,7 @@ pub fn run_web_scenario(opts: &WebScenarioOptions) -> Result<WebScenarioFile, St
             .unwrap_or("session")
             .to_owned();
         let replay_opts = ReplayOptions {
+            heading_ticks: 0,
             source_dir: sdir.clone(),
             data_dir: opts.data_dir.clone(),
             gt_file: PathBuf::from("tests/verified_gt.json"),

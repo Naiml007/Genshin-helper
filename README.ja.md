@@ -6,21 +6,21 @@
     <a href="README.md">English</a> | <a href="README.vi.md">Tiếng Việt</a> | <strong>日本語</strong> | <a href="README.ru.md">Русский</a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.13.0-38bdf8?style=flat-square" alt="リリース v5.13.0"></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.14.0-38bdf8?style=flat-square" alt="リリース v5.14.0"></a>
     <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="セットアップ v5.13.0 (~9.3 MB)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%20(%E2%89%889%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="セットアップ v5.14.0 (~9.3 MB)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=ja"><img src="https://img.shields.io/badge/%E5%9B%B3%E8%A7%A3%E3%82%AC%E3%82%A4%E3%83%89%E3%83%96%E3%83%83%E3%82%AF-%E5%8B%95%E7%94%BB13%E6%9C%AC-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="図解ガイドブック — 動画13本" /></a>
     &nbsp;
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-%E3%82%B3%E3%83%9F%E3%83%A5%E3%83%8B%E3%83%86%E3%82%A3-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord コミュニティ" /></a>
   </p>
   <p>
-    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.13.0 デモ: 60Hz Webマップ同期、Mマップルート重ね合わせ、ライブレーダー＆ガイドカード、スマホLANコンパニオン、100%受動CVの実証" width="800" />
+    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.14.0 デモ: 60Hz Webマップ同期、Mマップルート重ね合わせ、ライブレーダー＆ガイドカード、スマホLANコンパニオン、100%受動CVの実証" width="800" />
     <br/>
     <sub><em>60 Hz Webマップ同期 · Mマップ ルート重畳表示 · ライブレーダー＆ガイドカード · スマホ LANコンパニオン · CPU約2% 100%受動CV</em></sub>
   </p>
@@ -70,14 +70,14 @@
 
 ---
 
-## 主な特徴 (`v5.13.0`)
+## 主な特徴 (`v5.14.0`)
 
 **Genshin-Helper** は、**原神 (Windows 10/11 64-bit)** 向けのローカル完結・**100%受動型コンピュータビジョン (CV)** コンパニオンです。Pure Rust 製（外部DLL `0` 個、CPU負荷約 `2%`、待機時 `0%`）で画面ピクセルのみを参照し、ゲームメモリの読み書き、DLLインジェクション、偽装キー送信 (`SendInput`) を一切行いません。
 
-- **マルチマップ 60Hz 同期 (`VI / EN / JA / RU`)・空間の神殿 & 手動階層ロック:** HoYoLAB・AppSample・Kongying に対応（空間の神殿 / Map 37 含む）、滑らかな 60fps 追従＆HDR・自動データ復旧、`Alt + B` / `Shift + 右クリック` で階層を即固定。
+- **マルチマップ 60Hz 同期 (`VI / EN / JA / RU`)・空間の神殿 & 手動階層ロック:** HoYoLAB・AppSample・Kongying に対応（空間の神殿 / Map 37 含む）、滑らかな 60fps 追従＆HDR・自動データ復旧、`M` で選んだワープ先の認識（ロード中に Web マップも切替）、`Alt + B` / `Shift + 右クリック` で階層を即固定。
 - **フォーカスモード (`★` 星印) & 4K ライブレーダー (``Alt + ` ``):** マップのフィルター内で `★` を付けた種類のみミニHUD＆レーダーが案内（他は `Alt + V` で即寄り道）。既定 OFF の 60fps レーダーは 4K/HiDPI スケーリング・雪地高コントラスト縁取り・公式アイコン・`▲/▼/↕` 階層バッジ・全体マップ (`M`) ルート重畳に対応。
-- **ルートセンター（神の瞳16種＆キャラ名検索）・6方向同期 & Paimon.moe:** 既取得除外・地上/地下プレビュー付きの瞳・奉納16種自動TSPパック、BetterGI 拡張（食材・木材・釣り＋厳選6パック）、キャラ名検索（フリーナ・マーヴィカ等）、ページング、種別復活タイマー（`12h`/`24h`/`48h`/`72h`）、6方向同期（Overwolf Travel Guide 対応）、PowerShell 不要の祈願取込。
-- **新Popup・ダークトレイ・OBS配慮通知 & パッド:** 4ボタン `VI/EN/JA/RU` 切替＆キーボード／パッド自動保存、左クリック対応のダークタスクトレイ（HUD/レーダー切替・言語・更新進捗）、OBS非表示連動トースト＆`Esc` で `Alt + F3` 配置編集終了、不具合報告のミニマップ切抜プレビュー、`XInput`＋HID (`DualSense` / `Switch Pro`)。
+- **ルートセンター（神の瞳16種＆キャラ名検索）・6方向同期 & Paimon.moe:** 既取得除外・地上/地下プレビュー付きの瞳・奉納16種自動TSPパック、BetterGI 拡張（食材・木材・釣り＋厳選6パック）、キャラ名検索（フリーナ・マーヴィカ等）、ページング、種別復活タイマー（`12h`/`24h`/`48h`/`72h`）、6方向同期（Overwolf Travel Guide 対応）、HoYoLAB / AppSample の自作ピン一括書き出し（`.ghpins.json`）、PowerShell 不要の祈願取込。
+- **新Popup・ダークトレイ・OBS配慮通知 & パッド:** 4ボタン `VI/EN/JA/RU` 切替＆キーボード／パッド自動保存、左クリック対応のダークタスクトレイ（HUD/レーダー切替・言語・更新進捗）、OBS非表示連動トースト＆`Esc` で `Alt + F3` 配置編集終了、ホイールでミニHUD のサイズ変更（80～200%）、不具合報告のミニマップ切抜プレビュー、`XInput`＋HID (`DualSense` / `Switch Pro`)。
 - **モバイル LAN (`:8766`)・署名済み `.xpi` & SHA-256 自動更新:** 6桁PIN自動送信・ボトムシート階層選択・下部操作バー付きスマホマップ、Mozilla 署名済み `.xpi`、`SHA256SUMS.txt`＋GitHub来歴検証、UACなし昇格タスクを搭載。
 
 > 各機能の詳しい操作例・画像は **[図解ガイドブック](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-popup)** をご覧ください。
@@ -109,10 +109,10 @@
 
 > ▶ **動画で見るほうが早い方へ:** **[A–Z導入解説動画ガイド](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-install)**（`chrome://extensions` 1クリックコピー付き）をご覧ください。
 
-1. **アプリを導入:** [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) から **`GenshinHelper-Setup-v5.13.0.exe`** (`~9.3 MB`) を落とし **管理者として実行** *(メイン画面はなくタスクトレイ `^` で常駐し、初回起動時のみ公開マップデータ ~15 MB を保存)*。
+1. **アプリを導入:** [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) から **`GenshinHelper-Setup-v5.14.0.exe`** (`~9.3 MB`) を落とし **管理者として実行** *(メイン画面はなくタスクトレイ `^` で常駐し、初回起動時のみ公開マップデータ ~15 MB を保存)*。
 2. **拡張機能を追加 (初回のみ):** 完了後にセットアップガイドが自動で開きます:
    - **Chrome / Edge / Brave:** `chrome://extensions` → **デベロッパーモード** ON → **パッケージ化されていない拡張機能を読み込む** → インストール先内の **`extension` フォルダ自体** (`C:\Program Files\Genshin Helper\extension`、中の `manifest.json` は選ばない) → ツールバーへピン留め。
-   - **Firefox 140+:** Releases の Mozilla 署名済み **`GenshinHelper-Firefox-v5.13.0.xpi`** を Firefox / `about:addons` へドロップ。
+   - **Firefox 140+:** Releases の Mozilla 署名済み **`GenshinHelper-Firefox-v5.14.0.xpi`** を Firefox / `about:addons` へドロップ。
 3. **対応マップを開いて `ON` を確認:** **HoYoLAB**・**AppSample**・**Kongying v3** を開き (`F5` 更新)、Popup の緑の **`ON`** を確認。
 4. **ボーダレス + `M` キー:** 原神を **ボーダレス** *(または Popup Tab 2 の **ボーダレス起動**)* にしてゲーム内で **`M`** を約1秒押せば同期完了です！ *(更新時は Setup 上書き後に `chrome://extensions` で **再読み込み ↻**)*
 
@@ -134,10 +134,12 @@ cargo run --manifest-path rust/Cargo.toml --release -p gh-app -- --sync-data
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.ps1
 ```
 
-`GenshinHelper.exe` を直接起動（UAC確認、スキップ時は `--no-elevate` または `GH_NO_ELEVATE=1`；Inno Setup 6 環境で `installer/build_release.ps1` を実行すると `dist/installer/GenshinHelper-Setup-v5.13.0.exe` を生成します）。
+`GenshinHelper.exe` を直接起動（UAC確認、スキップ時は `--no-elevate` または `GH_NO_ELEVATE=1`；Inno Setup 6 環境で `installer/build_release.ps1` を実行すると `dist/installer/GenshinHelper-Setup-v5.14.0.exe` を生成します）。
 
 - **CLI フラグ:** `--sync-data`, `--no-tray`, `--standby`, `--minimized`, `--record-minimap <SECONDS>`, `--port <PORT>`, `--lan-port <LAN_PORT>`, `--config <PATH>`, `--no-mutex`, `--no-elevate`.
 - **`hoyolab_sync` (`config.json`):** 起動時に HoYoLAB `map_version` を自動確認 (`"auto_check_on_startup": true`, `"auto_update_mode": "notify_only"` | `"auto_download"` | `"off"`).
+
+> 🐧 **Linux（実験的・コミュニティ保守・ベストエフォート。作者の動作確認は Windows のみ）:** Proton/Wine (XWayland) と layer-shell 対応 Wayland コンポジタ（Hyprland＋Firefox で確認）でデスクトップアプリも動作します。`scripts/install_linux.sh` でビルド・導入し、設定と制限は [**docs/linux.md**](docs/linux.md)（英語）を参照してください。
 
 </details>
 
@@ -145,7 +147,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 
 <a id="hotkeys"></a>
 
-## 既定のホットキー (`v5.13.0`)
+## 既定のホットキー (`v5.14.0`)
 
 Shift/Ctrl 不要・左手中心の `Alt` コンボ（**拡張機能ポップアップ → Tab 4 (ホットキー)** でキーボード＆コントローラーともに自由に変更可能）：
 
@@ -157,7 +159,7 @@ Shift/Ctrl 不要・左手中心の `Alt` コンボ（**拡張機能ポップア
 | **前 / 次のルート区間** | `Alt + F5` / `Alt + F6` | 進行中ルートの前の区間・次の区間へ即切り替え（端でループ）。 |
 | **近くのピンへ寄り道 / ルート停止** | `Alt + V` / `Alt + F7` | ルート進捗を保ったまま周辺のルート外ピンへ一時誘導 / 進行中ルートを即座に終了・クリア。 |
 | **ライブレーダー / ミニHUD** | ``Alt + ` `` / `Alt + X` | 60fps ライブレーダー表示切替 (既定OFF) / ミニHUDの表示/非表示。 |
-| **HUD配置変更 / 画面切替** | `Alt + F3` / `Alt + Q` | ミニHUD＆レーダーのドラッグ移動・拡大縮小 / 原神 ↔ Webマップのフォーカス切替。 |
+| **HUD配置変更 / 画面切替** | `Alt + F3` / `Alt + Q` | ミニHUD＆レーダーをドラッグ移動。ミニHUD上でホイールを回すとサイズ変更（80～200%）、レーダーは端をドラッグ / 原神 ↔ Webマップのフォーカス切替。 |
 | **地下階層切替 / 不具合報告 (`.zip`)** | `Alt + B` / `Alt + F12` | Alt-Tab なしで重なった地下階層 → 地上 (`G`) → 自動判定を循環切替 / UIDぼかし済み診断 `.zip` を作成して Discord `#report-a-bug` へ送信。（マップ `M` を開くと位置と階層を自動同期します。） |
 
 - **全16ホットキー・パッド安全プリセット＆競合アドバイザ:** 詳細は **[ガイドブック §9](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-hotkeys)** へ（`M` は位置同期のみ — ピン標記は `Alt + F`）。

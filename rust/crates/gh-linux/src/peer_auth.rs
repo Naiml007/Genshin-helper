@@ -45,6 +45,11 @@ pub fn inspect_process_identity(pid: u32) -> Option<LoopbackPeerInfo> {
     })
 }
 
+/// Cross-account peers are not supported on Linux: the app never runs elevated there.
+pub fn is_process_in_current_session(_pid: u32) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -790,6 +790,8 @@ pub struct AppState {
     pub mmap_view: Option<Arc<MMapViewEngine>>,
     /// Shared locator registrar backing `mmap_view` for hot-reloading map datasets (`None` in tests).
     pub mmap_registrar: Option<Arc<crate::mmap_view::LocatorRegistrar>>,
+    /// Reads the teleport destination selected on the M-Map.
+    pub teleport_intent: crate::teleport_intent::TeleportIntent,
     /// Opt-in Native Floating Live Radar Map (`None` when disabled = strict zero-overhead).
     pub radar_map: Mutex<Option<RadarMapController>>,
     pub radar_active: AtomicBool,
@@ -3652,13 +3654,17 @@ impl AppState {
         cleared
     }
 
+    /// Labels for the Mini-HUD hints: controller buttons while the game shows its controller
+    /// HUD, keys otherwise. A controller can stay plugged in while the player uses the keyboard.
     pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
+        let use_gamepad = self.nav_hud.is_gamepad_mode();
         let gp_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).gamepad.clone();
         let snap = self.gamepad_mgr.telemetry_snapshot();
         let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
 
         let resolve = |act: &str| -> String {
-            if gp_cfg.enabled
+            if use_gamepad
+                && gp_cfg.enabled
                 && let Some(raw) = gp_cfg.bindings.get(act)
                 && !raw.trim().is_empty()
             {
@@ -3676,6 +3682,12 @@ impl AppState {
             resolve("nav_layout"),
             resolve("nav_guide_next"),
         )
+    }
+
+    /// Follows the game when it switches between its keyboard and controller HUD.
+    pub fn set_game_gamepad_hud(&self, gamepad: bool) {
+        self.nav_hud.set_gamepad_mode(gamepad);
+        self.refresh_nav_hud_labels();
     }
 
     pub fn refresh_nav_hud_labels(&self) -> CachedHudLabels {
@@ -4454,9 +4466,13 @@ impl AppState {
         status_json
     }
 
-    pub fn maybe_auto_enable_gamepad_on_controller_connect(self: &Arc<Self>) -> bool {
+    /// Runs when a controller connects or leaves. The Mini-HUD button names depend on the
+    /// controller family, which is unknown until the controller is detected after startup.
+    pub fn handle_controllers_changed(self: &Arc<Self>) {
         let count = self.gamepad_mgr.telemetry_snapshot().connected_controllers.len();
-        self.maybe_auto_enable_gamepad_with_count(count)
+        if !self.maybe_auto_enable_gamepad_with_count(count) {
+            self.refresh_nav_hud_labels();
+        }
     }
 
     pub fn maybe_auto_enable_gamepad_with_count(
@@ -4860,12 +4876,12 @@ impl AppState {
 
     /// Keeps top-center toast notifications clear of the Mini-HUD when positioned at `top_center`.
     pub fn sync_toast_top_clearance(&self) {
-        let (enabled, pos) = {
+        let (enabled, pos, scale) = {
             let g = self.config.read().unwrap_or_else(|e| e.into_inner());
-            (g.nav_hud_enabled, g.nav_hud_position.clone())
+            (g.nav_hud_enabled, g.nav_hud_position.clone(), g.nav_hud_scale)
         };
         let clearance = if enabled && pos.eq_ignore_ascii_case("top_center") {
-            108
+            (108.0 * scale).round() as i32
         } else {
             0
         };
@@ -6675,6 +6691,11 @@ impl AppState {
         );
     }
 
+    pub fn on_hud_scale_changed(&self, scale: f64) {
+        let _ = self.mutate_and_save_config(|cfg| cfg.nav_hud_scale = scale);
+        self.sync_toast_top_clearance();
+    }
+
     pub fn current_sync_url(&self) -> String {
         format!("http://{}:{}", DEFAULT_SYNC_HOST, self.server.port())
     }
@@ -6875,6 +6896,7 @@ fn make_test_state_full(
         )),
         mmap_view: None,
         mmap_registrar: None,
+        teleport_intent: crate::teleport_intent::TeleportIntent::new_inline(),
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
@@ -8764,7 +8786,8 @@ mod tests {
             .unwrap();
         assert_eq!(conf["actions"]["nav_mark"]["ok"], false);
 
-        // Mini-HUD labels prefer gamepad glyphs when enabled, and revert to KB when disabled.
+        // Mini-HUD labels name controller buttons while the game shows its controller HUD.
+        state.nav_hud.set_gamepad_mode(true);
         state
             .set_gamepad(&json!({
                 "enabled": true,
@@ -8777,10 +8800,35 @@ mod tests {
         assert_eq!(gp_guide, "R3 + △");
         assert_eq!(gp_guide_next, "R3 + ✕");
 
+        // Labels cached before the controller was detected switch to its button names.
+        state
+            .set_gamepad(&json!({ "enabled": true, "glyph_style": "xbox" }))
+            .unwrap();
+        assert_eq!(state.cached_nav_hud_labels().1, "R3 + Y");
+        let mut detected = state.config.read().unwrap().gamepad.clone();
+        detected.glyph_style = "playstation".to_owned();
+        state.gamepad_mgr.update_config(detected);
+        state.handle_controllers_changed();
+        let (mark, guide, _, guide_next) = state.cached_nav_hud_labels();
+        assert_eq!((mark.as_str(), guide.as_str()), ("R3 + □", "R3 + △"));
+        assert_eq!(guide_next, "R3 + ✕");
+
         state.set_gamepad(&json!({ "enabled": false })).unwrap();
         let (kb_mark, _, _, _) = state.resolve_nav_hud_labels();
         assert_ne!(kb_mark, "R3 + □");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hud_size_chosen_with_the_wheel_is_saved_for_the_next_start() {
+        let root = std::env::temp_dir().join(format!("gh_app_hud_scale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state(&root);
+        state.on_hud_scale_changed(1.45);
+        let saved = AppConfig::load_from_file(&state.config_path).unwrap();
+        assert_eq!(saved.nav_hud_scale, 1.45);
         let _ = std::fs::remove_dir_all(&root);
     }
 
