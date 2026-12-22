@@ -13,6 +13,9 @@ use windows::Win32::Security::{
     IsValidSid, PSID, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     TokenElevation, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
 };
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -252,9 +255,60 @@ pub fn inspect_process_identity(pid: u32) -> Option<LoopbackPeerInfo> {
     })
 }
 
+/// Logon session ids of `pids`, in the same order (`None` when a process is not listed).
+///
+/// Unlike `OpenProcess`, this also works for processes of another Windows account, which deny
+/// `PROCESS_QUERY_LIMITED_INFORMATION` even to an elevated administrator without `SeDebugPrivilege`.
+fn process_session_ids<const N: usize>(pids: [u32; N]) -> [Option<u32>; N] {
+    let mut out = [None; N];
+    let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: On success `info` points to `count` entries owned by us until `WTSFreeMemory`.
+    unsafe {
+        if WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
+            .is_err()
+            || info.is_null()
+        {
+            return out;
+        }
+        for entry in std::slice::from_raw_parts(info, count as usize) {
+            for (slot, &pid) in out.iter_mut().zip(pids.iter()) {
+                if entry.ProcessId == pid {
+                    *slot = Some(entry.SessionId);
+                }
+            }
+        }
+        WTSFreeMemory(info.cast());
+    }
+    out
+}
+
+/// True when `pid` runs in the same interactive logon session (same desktop) as this process,
+/// whichever Windows account owns it.
+pub fn is_process_in_current_session(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let [peer, own] = process_session_ids([pid, std::process::id()]);
+    peer.is_some() && peer == own
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_lookup_covers_own_foreign_and_missing_processes() {
+        let self_pid = std::process::id();
+        assert!(is_process_in_current_session(self_pid));
+        assert!(!is_process_in_current_session(0));
+        assert!(!is_process_in_current_session(u32::MAX));
+
+        // The System process (PID 4) belongs to another account and always lives in session 0.
+        let [system, own] = process_session_ids([4, self_pid]);
+        assert_eq!(system, Some(0));
+        assert_eq!(is_process_in_current_session(4), own == Some(0));
+    }
 
     #[test]
     fn inspect_self_and_invalid_pids() {
