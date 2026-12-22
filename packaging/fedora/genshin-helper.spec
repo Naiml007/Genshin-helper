@@ -1,3 +1,9 @@
+# This package repacks prebuilt release binaries, so %build is empty and there
+# is no debuginfo/debugsource to generate. Without this, rpmbuild fails on
+# Fedora 45 with "Empty %files file .../debugsourcefiles.list".
+%global debug_package %{nil}
+%global _enable_debug_packages 0
+
 Name:           genshin-helper
 Version:        %{pkg_version}
 Release:        1%{?dist}
