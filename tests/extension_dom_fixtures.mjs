@@ -776,13 +776,13 @@ async function main() {
         const r = $('panel-builder').getBoundingClientRect();
         const overflow = Array.from($('panel-builder').querySelectorAll('.pin-export *')).some((e) => e.getBoundingClientRect().right > r.right + 1);
         return { initial, icons, scanBanner, summary, doc: { format: doc.format, maps: doc.maps, groups: doc.groups.map((g) => g.key), n: doc.pins.length, c0: doc.pins[0], c49: doc.pins[49] },
-          banner: $('global-banner').textContent, calls: window.__ghDetailCalls, overflow, kyDisabled: $('pins-provider').querySelector('[value="kongying"]').disabled, errors: window.__ghMockErrors };
+          banner: $('global-banner').textContent, toast: Array.from(document.querySelectorAll('#toast-container .toast-item')).pop()?.textContent || '', calls: window.__ghDetailCalls, overflow, kyDisabled: $('pins-provider').querySelector('[value="kongying"]').disabled, errors: window.__ghMockErrors };
       })()`);
       const d = res.doc;
       const ok = JSON.stringify(res.initial) === '[true,true,false]' && JSON.stringify(res.icons) === '["","https://webstatic.hoyoverse.com/x.png",""]' && res.scanBanner.includes('Nod-Krai') && res.summary.includes('600 of 602') &&
         d.format === 'genshin-helper-custom-pins' && d.n === 600 && JSON.stringify(d.groups) === '["2:1"]' && d.maps[1].error === 'HTTP 500' &&
         d.c0.note === 'detail' && !('needs_detail' in d.c0) && !d.c0.details_missing && d.c49.details_missing === true &&
-        JSON.stringify(res.calls) === '[{"tabId":7,"n":40},{"tabId":7,"n":10}]' && res.banner.includes('1 pins could not') &&
+        JSON.stringify(res.calls) === '[{"tabId":7,"n":40},{"tabId":7,"n":10}]' && res.banner.includes('1 pins could not') && res.toast === res.banner &&
         !res.overflow && res.kyDisabled && res.errors.length === 0;
       if (!ok) throw new Error('Custom pins export: ' + JSON.stringify(res));
     });

@@ -938,23 +938,31 @@
     });
   }
 
+  // The banner sits at the top of the page and the pin export at the bottom: say it in both places.
+  function notify(msg, level) {
+    showBanner(msg, level);
+    showToast(msg, level, level === 'ok' ? 3600 : 10000);
+  }
+
   function showPinReadError(res, provider) {
-    if (res && res.noTab) showBanner(t('routes.err.no_map_tab'), 'err');
-    else if (res && res.unsupported) showBanner(t('routes.pins.unsupported'), 'warn');
+    if (res && res.noTab) notify(t('routes.err.no_map_tab'), 'err');
+    else if (res && res.unsupported) notify(t('routes.pins.unsupported'), 'warn');
     else if (res && res.authRequired) {
       const site = (res.provider || provider) === 'appsample' ? 'AppSample' : 'HoYoLAB';
-      showBanner(t('routes.pins.auth_required', { site }), 'warn');
-    } else showBanner((res && res.error) || t('routes.err.no_map_tab'), 'err');
+      notify(t('routes.pins.auth_required', { site }), 'warn');
+    } else notify((res && res.error) || t('routes.err.no_map_tab'), 'err');
   }
 
   // Fills in the notes and pictures HoYoLAB leaves out of its pin list, a small batch at a time so
   // the banner shows progress. Stops after a batch where every pin failed (the site is refusing) and
   // returns how many pins still lack them.
-  async function fetchPinDetails(tabId, pins) {
+  async function fetchPinDetails(tabId, pins, onProgress = () => {}) {
     const todo = pins.filter((p) => p.needs_detail);
     const size = 40;
     for (let i = 0; i < todo.length; i += size) {
-      showBanner(t('routes.pins.details_progress', { done: i, total: todo.length }), 'info', { done: i, total: todo.length });
+      const progress = t('routes.pins.details_progress', { done: i, total: todo.length });
+      showBanner(progress, 'info', { done: i, total: todo.length });
+      onProgress(progress);
       const batch = todo.slice(i, i + size);
       const res = await sendBg({ kind: 'CUSTOM_PINS_DETAILS', tabId, refs: batch.map((p) => ({ id: p.id, map_id: p.map_id })) });
       const items = (res && res.ok && res.items) || {};
@@ -1043,7 +1051,9 @@
       pinScan = null;
       renderPinScan();
       showBanner(t('routes.pins.scanning'));
+      pinsSummary.textContent = t('routes.pins.scanning');
       const res = await sendBg({ kind: 'CUSTOM_PINS_SCAN', provider });
+      pinsSummary.textContent = '';
       btnPinsScan.disabled = false;
       if (!res || !res.ok) {
         showPinReadError(res, provider);
@@ -1055,9 +1065,9 @@
       };
       renderPinScan();
       const problems = pinScanProblems(res);
-      if (problems.length > 0) showBanner(problems.join(' '), 'warn');
-      else if (res.pins.length === 0) showBanner(t('routes.pins.none'), 'warn');
-      else showBanner(t('routes.pins.scan_ok', { count: res.pins.length }), 'ok');
+      if (problems.length > 0) notify(problems.join(' '), 'warn');
+      else if (res.pins.length === 0) notify(t('routes.pins.none'), 'warn');
+      else notify(t('routes.pins.scan_ok', { count: res.pins.length }), 'ok');
     });
   }
 
@@ -1068,7 +1078,8 @@
       if (pins.length === 0) return;
       btnPinsScan.disabled = true;
       btnPinsExport.disabled = true;
-      const unread = await fetchPinDetails(scan.tabId, pins);
+      const unread = await fetchPinDetails(scan.tabId, pins, (msg) => { pinsSummary.textContent = msg; });
+      pinsSummary.textContent = t('routes.pins.summary', { count: pins.length, total: scan.pins.length });
       const groups = scan.groups.filter((g) => scan.selected.has(g.key));
       const now = new Date();
       const doc = {
@@ -1095,7 +1106,7 @@
       const problems = pinScanProblems(scan);
       if (unread > 0) problems.unshift(t('routes.pins.details_missing', { count: unread }));
       const done = t('routes.pins.exported', { count: pins.length, file: fname });
-      showBanner([done, ...problems].join(' '), problems.length > 0 ? 'warn' : 'ok');
+      notify([done, ...problems].join(' '), problems.length > 0 ? 'warn' : 'ok');
     });
   }
 
