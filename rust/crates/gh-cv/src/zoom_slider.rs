@@ -10,7 +10,9 @@ use crate::ops::ncc::{
 use crate::ops::resize::resize_u8_hwc;
 use crate::ops::{Interpolation, Point2i};
 use gh_core::frame::FrameView;
-use gh_core::ui_layout::{inv_map_scale_1440, ui_scale_1440, ultrawide_hud_inset_x_px};
+use gh_core::ui_layout::{
+    GAMEPAD_HUD_SCALE, inv_map_scale_1440, ui_scale_1440, ultrawide_hud_inset_x_px,
+};
 use ndarray::{Array2, Array3, ArrayView3, Axis, s};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -28,6 +30,13 @@ pub const MODEL_B: f64 = -1.6056;
 pub const MODEL_C: f64 = 1.9242;
 
 pub const SLIDER_MIN_CCORR: f64 = 0.88;
+
+/// With a controller the slider stands at this x (@2560x1440; 63.5 with a keyboard) and the game
+/// shortens its track like the rest of its HUD. Game versions with another x did not shorten it.
+const CONTROLLER_TRACK_X_1440P: f64 = 143.3;
+const CONTROLLER_TRACK_X_TOL_1440P: f64 = 4.0;
+/// Being at that very x says a lot, so the thumb may look less clear than for opening the map.
+const CONTROLLER_TRACK_MIN_CCOEFF: f64 = 0.50;
 
 /// Map 40 (Nod-Krai / Frost Moon) linear scale law @2560x1440 (`s_40(t) = MID - SLOPE * (t - 0.50)`).
 /// Calibrated via OLS across 7 distinct zoom levels (11 frames from `sess_20261127_210311`,
@@ -98,6 +107,24 @@ pub struct ZoomSliderResult {
     pub x_track: f64,
     pub y_thumb_global: f64,
     pub total_span: f64,
+}
+
+impl ZoomSliderResult {
+    /// Size of the M-Map's icons, arrow and slider relative to the keyboard layout.
+    pub fn hud_scale(&self, frame_w: usize, frame_h: usize) -> f64 {
+        hud_scale_for_track(self.x_track, self.ccoeff, frame_w, frame_h)
+    }
+}
+
+fn hud_scale_for_track(x_track: f64, ccoeff: f64, frame_w: usize, frame_h: usize) -> f64 {
+    let x = (x_track - ultrawide_hud_inset_x_px(frame_w, frame_h)) / ui_scale_1440(frame_w, frame_h);
+    if ccoeff >= CONTROLLER_TRACK_MIN_CCOEFF
+        && (x - CONTROLLER_TRACK_X_1440P).abs() <= CONTROLLER_TRACK_X_TOL_1440P
+    {
+        GAMEPAD_HUD_SCALE
+    } else {
+        1.0
+    }
 }
 
 type PreparedFftCache = Arc<Mutex<HashMap<(usize, usize), Arc<PreparedTemplateFft>>>>;
@@ -440,6 +467,7 @@ impl ZoomSliderDetector {
         let thumb_cy = py0 as f64 + (tpl_h as f64 / 2.0);
         let y_thumb_global = y_start as f64 + thumb_cy;
 
+        let scale_ui = scale_ui * hud_scale_for_track(thumb_cx, ccoeff, full_w, full_h);
         // MidLeft-anchored slider vertical center (`0.5 * h + 127.5 * scale_ui`), exact match at 16:9.
         let y_minus_global = 0.5 * full_h as f64 + 127.5 * scale_ui;
         let total_span = 256.0 * scale_ui;
@@ -613,6 +641,22 @@ mod tests {
         assert!(res.match_score > 0.999);
         assert!(res.ccoeff > 0.999);
         assert!((res.y_thumb_global - (y0 as f64 + 15.5)).abs() < 1e-6);
+    }
+
+    /// Thumb positions measured on 1080p controller recordings, with the zoom they stand for. The
+    /// thumb itself keeps its keyboard size there; only the track is shorter.
+    #[test]
+    fn controller_slider_is_read_on_its_own_shorter_track() {
+        let tpl = crate::ops::resize::resize_u8_hwc(base_template().view(), 23, 23, Interpolation::Area)
+            .unwrap();
+        for (cy, t) in [(479.5, 1.0), (527.5, 0.60), (599.5, 0.0)] {
+            let mut frame = Array3::<u8>::from_elem((1080, 1920, 3), 30u8);
+            let (x0, y0) = (96, (cy - 11.5) as usize);
+            frame.slice_mut(s![y0..y0 + 23, x0..x0 + 23, ..]).assign(&tpl);
+            let res = ZoomSliderDetector::detect_slider(frame.view()).expect("controller slider");
+            assert!((res.ratio_t - t).abs() < 0.02, "thumb at {cy}: {} instead of {t}", res.ratio_t);
+            assert_eq!(res.hud_scale(1920, 1080), GAMEPAD_HUD_SCALE);
+        }
     }
 
     #[test]

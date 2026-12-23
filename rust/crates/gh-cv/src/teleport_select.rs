@@ -4,10 +4,12 @@
 //! Nothing here runs until the panel is seen, and the panel test only samples a few hundred pixels
 //! of the frame the tracking loop captured anyway.
 
-use crate::locator::{MapLocator, ViewHint, ViewOptions, ViewRegistration};
+use crate::locator::{
+    MapLocator, ViewHint, ViewOptions, ViewRegistration, WORLD_ANCHOR_MAP_IDS, WORLD_ANCHOR_Y_OFFSET,
+};
 use crate::zoom_slider::ZoomSliderResult;
 use gh_core::multimap::WaypointEntry;
-use gh_core::ui_layout::{Anchor9, ReferenceRect, ui_scale_1440};
+use gh_core::ui_layout::{Anchor9, GAMEPAD_HUD_SCALE, ReferenceRect, ui_scale_1440};
 use ndarray::ArrayView3;
 use std::sync::OnceLock;
 
@@ -22,8 +24,41 @@ const HEADER_TOL: i16 = 12;
 const BODY_BGR: [i16; 3] = [202, 214, 218];
 const BODY_TOL: i16 = 18;
 
+/// Where the panel is drawn. Every rectangle below is given for the keyboard layout.
+#[derive(Clone, Copy)]
+struct PanelLayout {
+    x: f64,
+    y: f64,
+    scale: f64,
+}
+
+const KEYBOARD: PanelLayout = PanelLayout {
+    x: PANEL_X,
+    y: 0.0,
+    scale: 1.0,
+};
+/// With a controller the game shrinks the panel (and the ring) like the rest of its HUD and moves it
+/// in from the corner. Measured on 1080p recordings of game version 7.x, all within 2 reference px.
+const CONTROLLER: PanelLayout = PanelLayout {
+    x: 1924.0,
+    y: 43.5,
+    scale: GAMEPAD_HUD_SCALE,
+};
+
+impl PanelLayout {
+    fn place(self, r: ReferenceRect) -> ReferenceRect {
+        ReferenceRect {
+            x: self.x + (r.x - PANEL_X) * self.scale,
+            y: self.y + r.y * self.scale,
+            width: r.width * self.scale,
+            height: r.height * self.scale,
+            anchor: r.anchor,
+        }
+    }
+}
+
 /// "Region - Place" under the panel title.
-pub(crate) const DESTINATION_LINE: ReferenceRect = ReferenceRect {
+const DESTINATION_LINE: ReferenceRect = ReferenceRect {
     x: 1980.0,
     y: 128.0,
     width: 560.0,
@@ -34,8 +69,11 @@ pub(crate) const DESTINATION_LINE: ReferenceRect = ReferenceRect {
 /// Ring geometry at half reference resolution: a thin circle with four diagonal nubs.
 const RING_R: f64 = 21.0;
 const RING_HALF: i32 = 28;
-/// Search radius around the projected waypoint, half reference px.
-const RING_SEARCH: i32 = 6;
+/// Search radius around the place the icon should be at, half reference px. A statue's icon stands
+/// about 9 reference px higher than a waypoint's, and the view may be a few px off.
+const RING_SEARCH: i32 = 10;
+/// Points this close to the ring's centre can share it, reference px.
+const STACKED_R: f64 = 18.0;
 /// On recorded frames plain ground scores up to 0.23, a ring 0.5-0.9, or 0.32 on pale ground.
 const RING_MIN_SCORE: f32 = 0.30;
 /// The runner-up waypoint must score at least this much lower.
@@ -104,9 +142,14 @@ fn sample_fraction(
 
 /// `true` while the fully faded-in "Teleport Waypoint" panel is on screen.
 pub fn is_teleport_panel_open(bgr: ArrayView3<'_, u8>) -> bool {
+    panel_layout(bgr).is_some()
+}
+
+/// The layout of the panel on screen, if there is one.
+fn panel_layout(bgr: ArrayView3<'_, u8>) -> Option<PanelLayout> {
     let (h, w, c) = bgr.dim();
     if c < 3 || w < 640 || h < 360 {
-        return false;
+        return None;
     }
     let rect = |x, y, width, height| ReferenceRect {
         x,
@@ -115,16 +158,35 @@ pub fn is_teleport_panel_open(bgr: ArrayView3<'_, u8>) -> bool {
         height,
         anchor: Anchor9::TopRight,
     };
-    // Above the title text, then the plain lower half of the panel.
-    sample_fraction(bgr, rect(PANEL_X + 20.0, 6.0, 600.0, 12.0), (16, 2), HEADER_BGR, HEADER_TOL) >= 0.8
-        && sample_fraction(bgr, rect(PANEL_X + 20.0, 760.0, 610.0, 480.0), (16, 10), BODY_BGR, BODY_TOL)
-            >= 0.85
+    // Above the title text, which may take two lines, then the plain lower half of the panel.
+    let (header, body) = (
+        rect(PANEL_X + 20.0, 2.0, 600.0, 4.0),
+        rect(PANEL_X + 20.0, 760.0, 610.0, 480.0),
+    );
+    [KEYBOARD, CONTROLLER].into_iter().find(|l| {
+        sample_fraction(bgr, l.place(header), (16, 2), HEADER_BGR, HEADER_TOL) >= 0.8
+            && sample_fraction(bgr, l.place(body), (16, 10), BODY_BGR, BODY_TOL) >= 0.85
+    })
+}
+
+/// Pixels `(x0, y0, x1, y1)` of the line that names the destination.
+pub(crate) fn destination_line_px(bgr: ArrayView3<'_, u8>) -> (usize, usize, usize, usize) {
+    let (h, w, _) = bgr.dim();
+    panel_layout(bgr)
+        .unwrap_or(KEYBOARD)
+        .place(DESTINATION_LINE)
+        .resolve_in_frame(w, h, REF_W, REF_H)
+}
+
+/// Screen px per reference px of the ring.
+fn ring_ui(bgr: ArrayView3<'_, u8>) -> f64 {
+    let (h, w, _) = bgr.dim();
+    ui_scale_1440(w, h) * panel_layout(bgr).unwrap_or(KEYBOARD).scale
 }
 
 /// Coarse brightness grid of the destination line, to notice when the panel shows another place.
 pub fn destination_signature(bgr: ArrayView3<'_, u8>) -> Vec<u8> {
-    let (h, w, _) = bgr.dim();
-    let (x0, y0, x1, y1) = DESTINATION_LINE.resolve_in_frame(w, h, REF_W, REF_H);
+    let (x0, y0, x1, y1) = destination_line_px(bgr);
     let (nx, ny) = (120, 8);
     (0..nx * ny)
         .map(|i| {
@@ -228,8 +290,7 @@ fn ring_score(bgr: ArrayView3<'_, u8>, cx: f64, cy: f64, ui: f64) -> (f32, f64, 
 
 /// `true` while the ring found earlier is still at `px`, i.e. the selection has not changed.
 pub fn is_ring_still_at(bgr: ArrayView3<'_, u8>, px: (f64, f64)) -> bool {
-    let (h, w, c) = bgr.dim();
-    c >= 3 && ring_score(bgr, px.0, px.1, ui_scale_1440(w, h)).0 >= RING_MIN_SCORE
+    bgr.dim().2 >= 3 && ring_score(bgr, px.0, px.1, ring_ui(bgr)).0 >= RING_MIN_SCORE
 }
 
 /// Finds the selected teleport point on a frame where [`is_teleport_panel_open`] holds.
@@ -272,7 +333,17 @@ pub fn read_teleport_selection(
     let from_view = locator
         .locate_view_first_confident(bgr, slider, &hints, opts)
         .filter(ViewRegistration::is_confident)
-        .and_then(|v| select_from_view(locator, bgr, &v, is_cave, &named))
+        .and_then(|v| {
+            let found = select_from_view(locator, bgr, &v, is_cave, &named);
+            if found.as_ref().is_some_and(|s| s.ring_px.is_some()) || !named.is_empty() {
+                return found;
+            }
+            // Some points the game shows with (or without) a layer are listed the other way round.
+            select_from_view(locator, bgr, &v, !is_cave, &named)
+                .filter(|s| s.ring_px.is_some())
+                .map(|s| TeleportSelection { certain: false, ..s })
+                .or(found)
+        })
         .map(|sel| TeleportSelection {
             how: format!("{}, text \"{text}\"", sel.how),
             ..sel
@@ -295,17 +366,21 @@ fn select_from_view(
     named: &[TeleportCandidate],
 ) -> Option<TeleportSelection> {
     let (h, w, _) = bgr.dim();
-    let ui = ui_scale_1440(w, h);
+    let ui = ring_ui(bgr);
     let (map_id, scale, tx, ty) = (view.map_id, view.scale, view.tx, view.ty);
-    let panel_x = w as f64 - (REF_W - PANEL_X) * ui;
+    let panel_x =
+        w as f64 - (REF_W - panel_layout(bgr).unwrap_or(KEYBOARD).x) * ui_scale_1440(w, h);
     if !(scale.is_finite() && scale > 0.0) {
         return None;
     }
+    // The game draws icons above the spot they stand for, the more so the further the map is zoomed
+    // in: with a close zoom the ring is far outside the search radius of the spot itself.
+    let raise_w = if WORLD_ANCHOR_MAP_IDS.contains(&map_id) { WORLD_ANCHOR_Y_OFFSET } else { 0.0 };
     // (score, ring x, ring y, projected x, projected y, point)
     let mut scored: Vec<(f32, f64, f64, f64, f64, TeleportCandidate)> = Vec::new();
     let mut hidden = Vec::new();
     for wp in locator.waypoints_for_map(map_id) {
-        let (px, py) = ((wp.x_pos - tx) / scale, (wp.y_pos - ty) / scale);
+        let (px, py) = ((wp.x_pos - tx) / scale, (wp.y_pos + raise_w - ty) / scale);
         let cand = TeleportCandidate::from_waypoint(map_id, wp);
         if !(px >= 0.0 && py >= 0.0 && px < w as f64 && py < h as f64)
             || cand.floor_id.is_some() != is_cave
@@ -331,13 +406,13 @@ fn select_from_view(
             .fold(f32::MIN, f32::max);
         if score - runner_up >= RING_MIN_MARGIN {
             // Stacked points (surface above cave) can share one ring: keep them all, nearest first.
-            let reach = 2.0 * f64::from(RING_SEARCH) * ui;
             let mut inside: Vec<(f64, TeleportCandidate)> = scored
                 .into_iter()
                 .map(|s| ((s.3 - rx).hypot(s.4 - ry), s.5))
-                .filter(|(d, _)| *d <= 1.5 * reach)
                 .collect();
             inside.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let near = inside[0].0.max(STACKED_R * ui);
+            inside.retain(|(d, _)| *d <= near);
             return Some(TeleportSelection {
                 certain: inside.len() == 1,
                 candidates: inside.into_iter().map(|(_, c)| c).collect(),
@@ -369,14 +444,16 @@ fn select_from_view(
 /// Blue layers badge beside the panel title: the destination lies underground.
 fn has_layer_badge(bgr: ArrayView3<'_, u8>) -> bool {
     let (h, w, _) = bgr.dim();
-    let (x0, y0, x1, y1) = ReferenceRect {
-        x: 1951.0,
-        y: 47.0,
-        width: 40.0,
-        height: 40.0,
-        anchor: Anchor9::TopRight,
-    }
-    .resolve_in_frame(w, h, REF_W, REF_H);
+    let (x0, y0, x1, y1) = panel_layout(bgr)
+        .unwrap_or(KEYBOARD)
+        .place(ReferenceRect {
+            x: 1951.0,
+            y: 47.0,
+            width: 40.0,
+            height: 40.0,
+            anchor: Anchor9::TopRight,
+        })
+        .resolve_in_frame(w, h, REF_W, REF_H);
     let blue = (y0..y1)
         .flat_map(|y| (x0..x1).map(move |x| (y, x)))
         .filter(|&(y, x)| {
@@ -517,12 +594,18 @@ mod tests {
 
     /// Map frame of the given size (screen px = world units at 1440p) with the panel open.
     fn frame(w: usize, h: usize, badge: bool, ring: Option<(f64, f64)>) -> Array3<u8> {
+        frame_in(KEYBOARD, w, h, badge, ring)
+    }
+
+    fn frame_in(l: PanelLayout, w: usize, h: usize, badge: bool, ring: Option<(f64, f64)>) -> Array3<u8> {
         let ui = ui_scale_1440(w, h);
-        let panel_x = w as f64 - (REF_W - PANEL_X) * ui;
         Array3::from_shape_fn((h, w, 3), |(y, x, k)| {
             let (fx, fy) = (x as f64, y as f64);
-            if fx >= panel_x {
-                let (u, v) = ((fx - w as f64) / ui + REF_W, fy / ui);
+            // Position on the panel, in keyboard-layout px.
+            let u = ((fx - w as f64) / ui + REF_W - l.x) / l.scale + PANEL_X;
+            let v = (fy / ui - l.y) / l.scale;
+            let inside = l.scale == 1.0 || (u < 2565.0 && (0.0..1493.0).contains(&v));
+            if u >= PANEL_X && inside {
                 if badge && (u - 1971.0).hypot(v - 67.0) <= 13.0 {
                     return [230, 150, 20][k];
                 }
@@ -531,7 +614,7 @@ mod tests {
             // Uneven ground, so the ring has something to stand out from.
             let ground = 90.0 + 25.0 * (fx * 0.05).sin() + 20.0 * (fy * 0.07).cos();
             let on_ring = ring.is_some_and(|(cx, cy)| {
-                ((fx - cx).hypot(fy - cy) / ui - 2.0 * RING_R).abs() <= 2.5
+                ((fx - cx).hypot(fy - cy) / (ui * l.scale) - 2.0 * RING_R).abs() <= 2.5
             });
             if on_ring { 250 } else { ground as u8 }
         })
@@ -588,6 +671,68 @@ mod tests {
             assert!(is_ring_still_at(f.view(), px));
             assert!(!is_ring_still_at(frame(w, h, false, None).view(), px));
         }
+    }
+
+    /// GitHub issue #13: with a controller the destination was never read.
+    #[test]
+    fn controller_panel_is_read_like_the_keyboard_one() {
+        let loc = locator("controller");
+        for (w, h) in [(2560, 1440), (1920, 1080), (3440, 1440)] {
+            let ui = ui_scale_1440(w, h);
+            for (badge, want) in [(false, 2), (true, 4)] {
+                let f = frame_in(CONTROLLER, w, h, badge, Some((900.0 * ui + 2.0, 700.0 * ui - 3.0)));
+                assert!(is_teleport_panel_open(f.view()), "{w}x{h}");
+                assert!(!is_teleport_panel_open(f.mapv(|v| v / 2 + 40).view()), "{w}x{h} faded");
+                assert_eq!(has_layer_badge(f.view()), badge, "{w}x{h}");
+                let sel = select_from_view(&loc, f.view(), &view(1.0 / ui), badge, &[]).unwrap();
+                assert_eq!((ids(&sel), sel.certain), (vec![want], true), "{w}x{h}: {sel:?}");
+                assert!(is_ring_still_at(f.view(), sel.ring_px.unwrap()));
+            }
+        }
+    }
+
+    /// Real 7.x frames played with a controller (15940 on a PC, the others on a PS5); 12 and 50054 are
+    /// statues. Four of the five were confirmed by where the player landed.
+    #[test]
+    fn real_controller_frames_name_their_destination() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let (db, npz) = (root.join("data/multimap_v4.json"), root.join("data/terrain_n2_v4.npz"));
+        if !db.is_file() || !npz.is_file() {
+            return;
+        }
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(db),
+                terrain_npz_path: Some(npz),
+                cave_masks_npz_path: Some("missing.npz".into()),
+                ui_anchors_npz_path: Some("missing.npz".into()),
+                legacy_underground_db_path: Some("missing.json".into()),
+            },
+            None,
+        );
+        for want in [15940, 12, 50054, 53863, 88128] {
+            let png = root.join(format!("scratch/frame_fixtures/controller_mmap_{want}.png"));
+            if !png.is_file() {
+                continue;
+            }
+            let img = crate::image_io::read_image_bgr(&png).expect("frame");
+            assert!(is_teleport_panel_open(img.view()), "{want}");
+            let opts = ViewOptions { allow_terrain_only: false, translation_votes: true };
+            let v = loc.locate_view_first_confident(img.view(), None, &[ViewHint::Map(2)], opts).unwrap();
+            let sel = select_from_view(&loc, img.view(), &v, false, &[]).unwrap();
+            assert_eq!((ids(&sel), sel.certain), (vec![want], true), "{sel:?}");
+        }
+    }
+
+    /// Icons stand 8.5 world units above their spot, which is many pixels on a map zoomed in close.
+    #[test]
+    fn ring_is_found_above_the_spot_on_a_close_zoom() {
+        let loc = locator("close");
+        let mut v = view(0.35);
+        (v.tx, v.ty) = (900.0 - 0.35 * 900.0, 700.0 - 0.35 * 700.0);
+        let f = frame(2560, 1440, false, Some((900.0, 700.0 - 8.5 / 0.35)));
+        let sel = select_from_view(&loc, f.view(), &v, false, &[]).unwrap();
+        assert_eq!((ids(&sel), sel.certain), (vec![2], true), "{sel:?}");
     }
 
     #[test]

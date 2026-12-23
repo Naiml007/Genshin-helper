@@ -132,6 +132,8 @@ impl TeleportIntent {
             if let Some(sel) = sel {
                 *lock(&idle.0.result) = Some((ts, sel));
                 idle.0.has_result.store(true, Ordering::Release);
+            } else {
+                tracing::info!("[Teleport] panel open, destination not readable on this frame");
             }
         };
         if self.inline {

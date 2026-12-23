@@ -1962,11 +1962,9 @@ impl MapLocator {
 
     /// Destination line of the open "Teleport Waypoint" panel.
     pub(crate) fn read_teleport_panel_text(&self, frame_bgr: ArrayView3<'_, u8>) -> Option<String> {
-        let (h, w, c) = frame_bgr.dim();
         let ocr = self.ocr.as_ref()?;
-        let (x0, y0, x1, y1) =
-            crate::teleport_select::DESTINATION_LINE.resolve_in_frame(w, h, 2560.0, 1440.0);
-        if c < 3 || y1 <= y0 || x1 <= x0 {
+        let (x0, y0, x1, y1) = crate::teleport_select::destination_line_px(frame_bgr);
+        if frame_bgr.dim().2 < 3 || y1 <= y0 || x1 <= x0 {
             return None;
         }
         let mut buf = FrameBuf::new_zeroed((x1 - x0) as u32, (y1 - y0) as u32, PixelFormat::Bgr8);
@@ -2559,11 +2557,21 @@ impl MapLocator {
         frame_bgr: ArrayView3<'_, u8>,
         hsv_opt: Option<ArrayView3<'_, u8>>,
     ) -> Option<(f64, f64, f64)> {
+        self.detect_player_arrow_sized(frame_bgr, hsv_opt, 1.0)
+    }
+
+    /// `hud_scale`: size of the arrow relative to the keyboard layout.
+    pub(crate) fn detect_player_arrow_sized(
+        &self,
+        frame_bgr: ArrayView3<'_, u8>,
+        hsv_opt: Option<ArrayView3<'_, u8>>,
+        hud_scale: f64,
+    ) -> Option<(f64, f64, f64)> {
         let (h, w, c) = frame_bgr.dim();
         if h == 0 || w == 0 || c < 3 {
             return None;
         }
-        let su = ui_scale_1440(w, h);
+        let su = ui_scale_1440(w, h) * hud_scale;
         let sf = su * su;
         let min_area = 550.0 * sf;
         let max_area = 1650.0 * sf;
@@ -3717,7 +3725,7 @@ impl MapLocator {
         arrow_pos: Option<(f64, f64)>,
         hsv_opt: Option<ArrayView3<'_, u8>>,
     ) -> Vec<(f64, f64, i32)> {
-        self.detect_waypoint_candidates_with_gray(frame_bgr, arrow_pos, hsv_opt, None)
+        self.detect_waypoint_candidates_with_gray(frame_bgr, arrow_pos, hsv_opt, None, 1.0)
     }
 
     fn detect_waypoint_candidates_with_gray(
@@ -3726,6 +3734,7 @@ impl MapLocator {
         arrow_pos: Option<(f64, f64)>,
         hsv_opt: Option<ArrayView3<'_, u8>>,
         gray_opt: Option<ArrayView2<'_, u8>>,
+        hud_scale: f64,
     ) -> Vec<(f64, f64, i32)> {
         let (h, w, c) = frame_bgr.dim();
         if h == 0 || w == 0 || c < 3 {
@@ -3767,7 +3776,7 @@ impl MapLocator {
             }
         }
 
-        let scale_ui = ui_scale_1440(w, h);
+        let scale_ui = ui_scale_1440(w, h) * hud_scale;
         let scale_factor = scale_ui * scale_ui;
         let min_area = 6.0f64.max(14.0 * scale_factor);
         let max_area = 110.0f64.max(1450.0 * scale_factor);
@@ -6726,7 +6735,16 @@ impl MapLocator {
             frame_bgr
         };
         let n_px = h * w;
-        let Some((px, py, angle)) = self.detect_player_arrow(frame_bgr, None) else {
+        let owned_slider;
+        let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
+            Some(s) => Some(s),
+            None => {
+                owned_slider = ZoomSliderDetector::detect_slider(frame_bgr);
+                owned_slider.as_ref()
+            }
+        };
+        let hud_scale = slider_res.map_or(1.0, |s| s.hud_scale(w, h));
+        let Some((px, py, angle)) = self.detect_player_arrow_sized(frame_bgr, None, hud_scale) else {
             if debug {
                 return Some(LocateResult {
                     detected: false,
@@ -6777,14 +6795,6 @@ impl MapLocator {
         };
 
         let layer_info = self.detect_layers_universal(bgr3);
-        let owned_slider;
-        let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
-            Some(s) => Some(s),
-            None => {
-                owned_slider = ZoomSliderDetector::detect_slider(frame_bgr);
-                owned_slider.as_ref()
-            }
-        };
         let zoom_t = slider_res.map(|s| s.ratio_t);
         let known_scale_m2 = ZoomSliderDetector::get_map_scale_for_dims(slider_res, 2, w, h);
 
@@ -6793,6 +6803,7 @@ impl MapLocator {
             Some((px, py)),
             None,
             None,
+            hud_scale,
         );
         if self.db.maps.is_empty() {
             return Some(LocateResult {
@@ -10652,6 +10663,43 @@ mod tests {
                     img[[y, x, 2]] = 15;
                 }
             }
+        }
+    }
+
+    /// GitHub issue #13: with a controller the map's own arrow is smaller, and was never found.
+    #[test]
+    fn arrow_size_follows_the_layout_told_by_the_zoom_slider() {
+        let missing = |n: &str| Some(std::path::PathBuf::from(n));
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: missing("missing.json"),
+                terrain_npz_path: missing("missing.npz"),
+                cave_masks_npz_path: missing("missing.npz"),
+                ui_anchors_npz_path: missing("missing.npz"),
+                legacy_underground_db_path: missing("missing.json"),
+            },
+            None,
+        );
+        let mut slider = ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: 0.5,
+            rho: 0.5,
+            scale: 1.0,
+            match_score: 1.0,
+            score: 1.0,
+            ccoeff: 1.0,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        for (x_track, size, found) in [(63.5, 27.0, true), (63.5, 19.5, false), (143.3, 19.5, true)] {
+            let mut img = Array3::<u8>::from_elem((1440, 2560, 3), 90);
+            paint_player_arrow_bgr(&mut img, 1280.0, 720.0, size);
+            slider.x_track = x_track;
+            let got = loc.locate_player(img.view(), false, Some(&slider));
+            assert_eq!(got.is_some_and(|r| r.detected), found, "slider x {x_track}, arrow {size}");
         }
     }
 

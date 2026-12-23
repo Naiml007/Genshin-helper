@@ -214,7 +214,13 @@ impl MapLocator {
         let zoom_t = slider_res.map(|s| s.ratio_t);
         let known_scale_m2 = ZoomSliderDetector::get_map_scale_for_dims(slider_res, 2, w, h);
 
-        let candidates = self.detect_waypoint_candidates_with_gray(raw_src, None, None, None);
+        let candidates = self.detect_waypoint_candidates_with_gray(
+            raw_src,
+            None,
+            None,
+            None,
+            slider_res.map_or(1.0, |s| s.hud_scale(w, h)),
+        );
         if candidates.len() < 2 && !allow_terrain_only {
             return None;
         }
