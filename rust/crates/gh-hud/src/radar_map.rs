@@ -1372,7 +1372,6 @@ impl RadarUiState {
             if !edit_mode
                 && let Some(rect) = ctx.end_direct_drag()
             {
-                self.live_interaction_rect = None;
                 if self.pending_persist {
                     ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
                     self.pending_persist = false;
@@ -1380,6 +1379,9 @@ impl RadarUiState {
                 if rect.width > 0 && rect.height > 0 {
                     self.persist_layout(Some(rect));
                 }
+            }
+            if !edit_mode {
+                self.live_interaction_rect = None;
             }
             ctx.set_edit_mode(edit_mode);
         }
@@ -2853,7 +2855,6 @@ impl LayeredHandler for RadarUiState {
                 if !want
                     && let Some(rect) = ctx.end_direct_drag()
                 {
-                    self.live_interaction_rect = None;
                     if self.pending_persist {
                         ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
                         self.pending_persist = false;
@@ -2861,6 +2862,9 @@ impl LayeredHandler for RadarUiState {
                     if rect.width > 0 && rect.height > 0 {
                         self.persist_layout(Some(rect));
                     }
+                }
+                if !want {
+                    self.live_interaction_rect = None;
                 }
                 ctx.set_edit_mode(want);
                 self.step_and_render(ctx, true);
