@@ -132,13 +132,7 @@ impl Presenter {
         };
         // Learn the monitors' layout before the first frame is placed.
         queue.roundtrip(&mut state).ok()?;
-        Some(Self {
-            conn,
-            queue,
-            qh,
-            state,
-            namespace: namespace.to_owned(),
-        })
+        Some(Self { conn, queue, qh, state, namespace: namespace.to_owned() })
     }
 
     /// Handles events that already arrived (configures, buffer releases) without blocking.
@@ -171,12 +165,7 @@ impl Presenter {
         };
         let size = (frame.width, frame.height);
         let margin = (frame.position.0 - origin.0, frame.position.1 - origin.1);
-        if self
-            .state
-            .placed
-            .as_ref()
-            .is_some_and(|p| p.output != output)
-        {
+        if self.state.placed.as_ref().is_some_and(|p| p.output != output) {
             self.hide();
         }
         if self.state.placed.is_none()
@@ -184,9 +173,7 @@ impl Presenter {
         {
             return;
         }
-        let Some(placed) = self.state.placed.as_mut() else {
-            return;
-        };
+        let Some(placed) = self.state.placed.as_mut() else { return };
         if placed.size != size {
             placed.layer.set_size(size.0 as u32, size.1 as u32);
             placed.size = size;
@@ -212,12 +199,9 @@ impl Presenter {
             placed.margin = margin;
         }
         let stride = frame.width * 4;
-        let Ok((buffer, canvas)) = self.state.pool.create_buffer(
-            frame.width,
-            frame.height,
-            stride,
-            wl_shm::Format::Argb8888,
-        ) else {
+        let Ok((buffer, canvas)) =
+            self.state.pool.create_buffer(frame.width, frame.height, stride, wl_shm::Format::Argb8888)
+        else {
             return;
         };
         write_argb8888(frame.pm_rgba, frame.alpha, canvas);
@@ -231,13 +215,7 @@ impl Presenter {
         let _ = self.conn.flush();
     }
 
-    fn create_surface(
-        &mut self,
-        output: &wl_output::WlOutput,
-        size: (i32, i32),
-        margin: (i32, i32),
-        edit_mode: bool,
-    ) -> bool {
+    fn create_surface(&mut self, output: &wl_output::WlOutput, size: (i32, i32), margin: (i32, i32), edit_mode: bool) -> bool {
         let surface = self.state.compositor.create_surface(&self.qh);
         let layer = self.state.layer_shell.create_layer_surface(
             &self.qh,
@@ -257,18 +235,10 @@ impl Presenter {
         }
         layer.commit();
         self.state.configured = false;
-        self.state.placed = Some(Placed {
-            layer,
-            output: output.clone(),
-            size,
-            margin,
-            edit_mode,
-            _buffer: None,
-        });
+        self.state.placed = Some(Placed { layer, output: output.clone(), size, margin, edit_mode, _buffer: None });
         // The first buffer may only be attached after the compositor's first configure.
         while !self.state.configured {
-            if self.queue.blocking_dispatch(&mut self.state).is_err() || self.state.placed.is_none()
-            {
+            if self.queue.blocking_dispatch(&mut self.state).is_err() || self.state.placed.is_none() {
                 self.state.placed = None;
                 return false;
             }
@@ -317,9 +287,9 @@ impl Presenter {
         self.state.outputs.outputs().find_map(|output| {
             let info = self.state.outputs.info(&output)?;
             let (x, y) = info.logical_position.unwrap_or(info.location);
-            let (w, h) = info
-                .logical_size
-                .or_else(|| info.modes.iter().find(|m| m.current).map(|m| m.dimensions))?;
+            let (w, h) = info.logical_size.or_else(|| {
+                info.modes.iter().find(|m| m.current).map(|m| m.dimensions)
+            })?;
             rect_contains((x, y, w, h), point).then_some((output, (x, y)))
         })
     }
@@ -346,14 +316,7 @@ fn write_argb8888(pm_rgba: &[u8], alpha: u8, out: &mut [u8]) {
 }
 
 impl CompositorHandler for State {
-    fn scale_factor_changed(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: i32,
-    ) {
-    }
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(
         &mut self,
         _: &Connection,
@@ -363,22 +326,8 @@ impl CompositorHandler for State {
     ) {
     }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: &wl_output::WlOutput,
-    ) {
-    }
-    fn surface_leave(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: &wl_output::WlOutput,
-    ) {
-    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
 impl OutputHandler for State {
@@ -387,12 +336,7 @@ impl OutputHandler for State {
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
-    ) {
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         if self.placed.as_ref().is_some_and(|p| p.output == output) {
             self.placed = None;
             self.configured = false;
@@ -601,10 +545,7 @@ mod tests {
         assert!(rect_contains(monitor, (0, 0)));
         assert!(rect_contains(monitor, (1919, 1079)));
         assert!(!rect_contains(monitor, (1920, 0)));
-        assert!(!rect_contains(
-            monitor,
-            crate::layered::OFFSCREEN_TEST_OFFSET
-        ));
+        assert!(!rect_contains(monitor, crate::layered::OFFSCREEN_TEST_OFFSET));
     }
 
     #[test]

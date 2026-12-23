@@ -10,14 +10,10 @@ version="$(cargo metadata --format-version 1 --no-deps --manifest-path "$repo/ru
     python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "gh-app"))')"
 payload_dir="$(mktemp -d "$dist_dir/.rpm-payload.XXXXXX")"
 rpmbuild_dir="$(mktemp -d "$dist_dir/.rpmbuild.XXXXXX")"
-trap 'rm -rf -- "$payload_dir" "$rpmbuild_dir"' EXIT
+audit_dir="$(mktemp -d "$dist_dir/.rpm-audit.XXXXXX")"
+trap 'rm -rf -- "$payload_dir" "$rpmbuild_dir" "$audit_dir"' EXIT
 
 cargo build --locked --release --manifest-path "$repo/rust/Cargo.toml" -p gh-app -p gh-host
-
-mkdir -p "$dist_dir/package"
-install -m 755 "$target_dir/release/GenshinHelper" "$dist_dir/package/GenshinHelper"
-install -m 755 "$target_dir/release/GenshinHelperHost" "$dist_dir/package/GenshinHelperHost"
-tar -C "$dist_dir/package" -czf "$dist_dir/GenshinHelper-fedora45-x86_64-v${version}.tar.gz" .
 
 install -Dm755 "$target_dir/release/GenshinHelper" "$payload_dir/usr/bin/GenshinHelper"
 install -Dm755 "$target_dir/release/GenshinHelperHost" "$payload_dir/usr/bin/GenshinHelperHost"
@@ -27,6 +23,8 @@ install -Dm644 "$repo/assets/icons/app_compass_origin.png" \
     "$payload_dir/usr/share/icons/hicolor/256x256/apps/genshin-helper.png"
 install -Dm644 "$repo/LICENSE" \
     "$payload_dir/usr/share/licenses/genshin-helper/LICENSE"
+install -Dm644 "$repo/THIRD_PARTY_NOTICES.md" \
+    "$payload_dir/usr/share/licenses/genshin-helper/THIRD_PARTY_NOTICES.md"
 python3 "$repo/scripts/collect_licenses.py" \
     --cargo-manifest "$repo/rust/Cargo.toml" \
     --target x86_64-unknown-linux-gnu \
@@ -78,6 +76,8 @@ for source, directories in destinations:
         target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 
+python3 "$repo/scripts/audit_release.py" --strict-ip --dir "$payload_dir"
+
 mkdir -p "$rpmbuild_dir"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 tar -C "$payload_dir" -czf "$rpmbuild_dir/SOURCES/genshin-helper-payload.tar.gz" .
 cp "$repo/packaging/fedora/genshin-helper.spec" "$rpmbuild_dir/SPECS/genshin-helper.spec"
@@ -94,3 +94,6 @@ if [[ -z "$rpm_file" ]]; then
     exit 1
 fi
 install -m 644 "$rpm_file" "$dist_dir/"
+
+rpm2cpio "$dist_dir/$(basename "$rpm_file")" | (cd "$audit_dir" && cpio -idmu --quiet)
+python3 "$repo/scripts/audit_release.py" --strict-ip --artifact "$audit_dir"

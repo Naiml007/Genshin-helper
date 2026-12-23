@@ -71,37 +71,6 @@ register_gecko_browser "$HOME/.waterfox" waterfox
 register_gecko_browser "$HOME/.zen" zen-browser zen
 register_gecko_browser "$HOME/.floorp" floorp
 
-flatpak_app_installed() {
-    local app_id="$1"
-    [[ -d "$HOME/.var/app/$app_id" ]] ||
-        { command -v flatpak >/dev/null 2>&1 && flatpak info "$app_id" >/dev/null 2>&1; }
-}
-
-register_flatpak_browser() {
-    local app_id="$1"
-    local manifest_dir="$2"
-    if flatpak_app_installed "$app_id"; then
-        if [[ "$manifest_dir" == */native-messaging-hosts ]]; then
-            add_browser_manifest_dir "$manifest_dir" gecko_nm_dirs
-        else
-            add_browser_manifest_dir "$manifest_dir" chromium_nm_dirs
-        fi
-    fi
-}
-
-register_flatpak_browser org.mozilla.firefox \
-    "$HOME/.var/app/org.mozilla.firefox/.mozilla/native-messaging-hosts"
-register_flatpak_browser io.gitlab.librewolf-community \
-    "$HOME/.var/app/io.gitlab.librewolf-community/.librewolf/native-messaging-hosts"
-register_flatpak_browser app.zen_browser.zen \
-    "$HOME/.var/app/app.zen_browser.zen/.zen/native-messaging-hosts"
-register_flatpak_browser org.chromium.Chromium \
-    "$HOME/.var/app/org.chromium.Chromium/config/chromium/NativeMessagingHosts"
-register_flatpak_browser com.google.Chrome \
-    "$HOME/.var/app/com.google.Chrome/config/google-chrome/NativeMessagingHosts"
-register_flatpak_browser com.brave.Browser \
-    "$HOME/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
-
 cargo build --release --manifest-path "$repo/rust/Cargo.toml" -p gh-app -p gh-host
 target_dir="$(cargo metadata --format-version 1 --no-deps --manifest-path "$repo/rust/Cargo.toml" |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
@@ -191,6 +160,9 @@ if (("${#chromium_nm_dirs[@]}" > 0)); then
     done
 else
     echo "No Chromium-family browser detected; skipped Chromium native host registration."
+fi
+if [[ -d "$HOME/.var/app" ]]; then
+    echo "Flatpak browsers are not supported by this installer; use a native browser package."
 fi
 echo "Start the app with: $lib_dir/GenshinHelper"
 if pgrep -x GenshinHelper >/dev/null 2>&1; then

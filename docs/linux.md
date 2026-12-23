@@ -31,7 +31,8 @@ manifest to `~/.mozilla/native-messaging-hosts/com.genshinhelper.host.json`. Whe
 quit Genshin Helper first or restart it afterwards: until it restarts, the browser bridge refuses
 the running instance, because its binary file has been replaced. The installer also adds a
 Genshin-Helper launcher to the user's desktop applications menu and search. Tagged releases also
-publish prebuilt Linux x86_64 archives for generic Linux and Fedora 45, plus a Fedora 45 RPM.
+publish a generic Linux x86_64 archive and a Fedora 45 RPM. The generic archive needs glibc 2.35
+or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+).
 
 On Fedora 45, install the RPM from a tagged release with:
 
@@ -42,6 +43,9 @@ sudo dnf install ./genshin-helper-*.rpm
 The RPM installs the binaries under `/usr/bin`, a desktop launcher, and system-wide native
 messaging manifests for Firefox, Chrome and Chromium. Other detected browser profiles can be
 registered by running `scripts/install_linux.sh` from a source checkout.
+
+The generic Linux archive contains `GenshinHelper`, `GenshinHelperHost`, `LICENSE`,
+`THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES.md` and the `licenses/` directory.
 
 Start the app with:
 
@@ -65,6 +69,10 @@ LibreWolf, Waterfox, Zen and Floorp installations.
 Firefox-family browsers can use separate profile directories; the installer writes their native
 host manifests there when it detects the browser. If a browser installed through a custom package
 manager still cannot connect, check that browser's native-messaging manifest directory.
+
+Flatpak browsers are not supported. A Flatpak sandbox cannot launch the host binary under
+`~/.local/lib/genshin-helper/` without extra filesystem permissions, so `install_linux.sh` does
+not register Flatpak browser profiles. Install a native browser package to use the extension.
 
 ## Hotkeys
 

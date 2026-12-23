@@ -32,8 +32,13 @@ tar -xzf %{SOURCE0} -C %{buildroot}
 %{_datadir}/applications/genshin-helper.desktop
 %{_datadir}/icons/hicolor/256x256/apps/genshin-helper.png
 %license %{_datadir}/licenses/genshin-helper/LICENSE
+%license %{_datadir}/licenses/genshin-helper/THIRD_PARTY_NOTICES.md
 %license %{_datadir}/licenses/genshin-helper/THIRD_PARTY_LICENSES.md
 %license %{_datadir}/licenses/genshin-helper/licenses/
+%dir /usr/lib/mozilla/native-messaging-hosts
+%dir /usr/lib64/mozilla/native-messaging-hosts
+%dir /etc/opt/chrome/native-messaging-hosts
+%dir /etc/chromium/native-messaging-hosts
 %config(noreplace) /usr/lib/mozilla/native-messaging-hosts/com.genshinhelper.host.json
 %config(noreplace) /usr/lib64/mozilla/native-messaging-hosts/com.genshinhelper.host.json
 %config(noreplace) /etc/opt/chrome/native-messaging-hosts/com.genshinhelper.host.json

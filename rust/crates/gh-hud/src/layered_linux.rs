@@ -39,12 +39,7 @@ const HTBOTTOMRIGHT: u32 = 17;
 static INSTANCE_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 fn env_flag_truthy(val: Option<&str>) -> bool {
-    val.is_some_and(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    val.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// Returns true when `GH_HUD_OFFSCREEN` asks overlays to shift offscreen during tests.
@@ -140,26 +135,11 @@ pub trait LayeredHandler: Send + 'static {
 
     fn on_drag_start(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {}
 
-    fn on_moving(
-        &mut self,
-        _ctx: &mut LayeredWindowCtx<'_>,
-        _window_rect: gh_core::frame::RectI32,
-    ) {
-    }
+    fn on_moving(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _window_rect: gh_core::frame::RectI32) {}
 
-    fn on_sizing(
-        &mut self,
-        _ctx: &mut LayeredWindowCtx<'_>,
-        _window_rect: gh_core::frame::RectI32,
-    ) {
-    }
+    fn on_sizing(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _window_rect: gh_core::frame::RectI32) {}
 
-    fn on_drag_end(
-        &mut self,
-        _ctx: &mut LayeredWindowCtx<'_>,
-        _window_rect: gh_core::frame::RectI32,
-    ) {
-    }
+    fn on_drag_end(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _window_rect: gh_core::frame::RectI32) {}
 
     fn on_wheel(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _delta: i16, _ctrl_held: bool) {}
 
@@ -285,6 +265,15 @@ impl LayeredWindowCtx<'_> {
         self.inner.dragging.get()
     }
 
+    /// Ends an in-flight direct drag/resize (if any), clearing pointer state and
+    /// returning the last rect. Mirrors the Windows helper so edit-mode-off can
+    /// end a drag instead of leaving it stuck.
+    pub fn end_direct_drag(&mut self) -> Option<gh_core::frame::RectI32> {
+        let drag = self.inner.pointer_drag.take()?;
+        self.inner.dragging.set(false);
+        Some(drag.last_rect)
+    }
+
     pub fn is_edit_mode(&self) -> bool {
         self.inner.edit_mode.get()
     }
@@ -303,12 +292,7 @@ impl LayeredWindowCtx<'_> {
     }
 
     pub fn screen_offset(&self) -> (i32, i32) {
-        self.inner
-            .shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .screen_offset
+        self.inner.shared.state.lock().expect("layered host lock poisoned").screen_offset
     }
 
     fn sync_shared_flags(&self) {
@@ -317,12 +301,7 @@ impl LayeredWindowCtx<'_> {
             ((f.width, f.height), f.realloc_count)
         };
         self.inner.dirty.set(true);
-        let mut guard = self
-            .inner
-            .shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned");
+        let mut guard = self.inner.shared.state.lock().expect("layered host lock poisoned");
         guard.visible = self.inner.visible.get();
         guard.edit_mode = self.inner.edit_mode.get();
         guard.surface_size = size;
@@ -341,17 +320,11 @@ impl LayeredWindowCtx<'_> {
     }
 
     pub fn set_capture_visible(&mut self, visible: bool) {
-        self.inner
-            .shared
-            .capture_visible
-            .store(visible, Ordering::Release);
+        self.inner.shared.capture_visible.store(visible, Ordering::Release);
     }
 
     fn store_frame(&mut self, w: i32, h: i32, pm_rgba: Vec<u8>) -> HudResult<()> {
-        let expected = usize::try_from(w)
-            .ok()
-            .zip(usize::try_from(h).ok())
-            .map(|(w, h)| w * h * 4);
+        let expected = usize::try_from(w).ok().zip(usize::try_from(h).ok()).map(|(w, h)| w * h * 4);
         if w <= 0 || h <= 0 || expected != Some(pm_rgba.len()) {
             return Err(HudError::InvalidBuffer(format!(
                 "{w}x{h} frame needs {expected:?} bytes, got {}",
@@ -453,10 +426,7 @@ impl LayeredWindowCtx<'_> {
 
     pub fn hide_and_release_surface(&mut self) {
         let mut f = self.inner.frame.borrow_mut();
-        *f = Frame {
-            realloc_count: f.realloc_count,
-            ..Frame::default()
-        };
+        *f = Frame { realloc_count: f.realloc_count, ..Frame::default() };
         drop(f);
         self.inner.visible.set(false);
         self.sync_shared_flags();
@@ -464,10 +434,7 @@ impl LayeredWindowCtx<'_> {
 
     pub fn set_timer(&self, id: usize, interval_ms: u32) {
         let interval = Duration::from_millis(u64::from(interval_ms.max(1)));
-        self.inner
-            .timers
-            .borrow_mut()
-            .insert(id, (interval, Instant::now() + interval));
+        self.inner.timers.borrow_mut().insert(id, (interval, Instant::now() + interval));
     }
 
     pub fn kill_timer(&self, id: usize) {
@@ -520,11 +487,7 @@ impl LayeredWindowHost {
     {
         let mut thread_guard = self.thread.lock().expect("layered thread lock poisoned");
         {
-            let guard = self
-                .shared
-                .state
-                .lock()
-                .expect("layered host lock poisoned");
+            let guard = self.shared.state.lock().expect("layered host lock poisoned");
             if guard.closed {
                 return None;
             }
@@ -536,11 +499,7 @@ impl LayeredWindowHost {
             if let Some(old) = thread_guard.take() {
                 let _ = old.join();
             }
-            self.shared
-                .state
-                .lock()
-                .expect("layered host lock poisoned")
-                .ready_done = false;
+            self.shared.state.lock().expect("layered host lock poisoned").ready_done = false;
             let shared = Arc::clone(&self.shared);
             let handle = thread::Builder::new()
                 .name(self.shared.config.thread_name.to_owned())
@@ -550,11 +509,7 @@ impl LayeredWindowHost {
         }
         drop(thread_guard);
 
-        let guard = self
-            .shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned");
+        let guard = self.shared.state.lock().expect("layered host lock poisoned");
         let (guard, _) = self
             .shared
             .ready_cv
@@ -569,12 +524,7 @@ impl LayeredWindowHost {
     {
         let deadline = Instant::now() + timeout;
         loop {
-            let seq = self
-                .shared
-                .state
-                .lock()
-                .expect("layered host lock poisoned")
-                .state_seq;
+            let seq = self.shared.state.lock().expect("layered host lock poisoned").state_seq;
             if pred() {
                 return true;
             }
@@ -582,11 +532,7 @@ impl LayeredWindowHost {
             if remaining.is_zero() {
                 return false;
             }
-            let guard = self
-                .shared
-                .state
-                .lock()
-                .expect("layered host lock poisoned");
+            let guard = self.shared.state.lock().expect("layered host lock poisoned");
             if guard.state_seq != seq {
                 continue;
             }
@@ -600,11 +546,7 @@ impl LayeredWindowHost {
 
     pub fn post_message(&self, msg: u32, wparam: usize, lparam: isize) -> bool {
         {
-            let guard = self
-                .shared
-                .state
-                .lock()
-                .expect("layered host lock poisoned");
+            let guard = self.shared.state.lock().expect("layered host lock poisoned");
             if guard.closed || guard.hwnd == 0 {
                 return false;
             }
@@ -613,9 +555,7 @@ impl LayeredWindowHost {
     }
 
     pub fn set_capture_visible(&self, visible: bool) -> bool {
-        self.shared
-            .capture_visible
-            .store(visible, Ordering::Release);
+        self.shared.capture_visible.store(visible, Ordering::Release);
         if self.raw_hwnd().is_some() {
             self.post_message(WM_APP_CAPTURE_AFFINITY, 0, 0)
         } else {
@@ -637,19 +577,11 @@ impl LayeredWindowHost {
     }
 
     pub fn is_visible(&self) -> bool {
-        self.shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .visible
+        self.shared.state.lock().expect("layered host lock poisoned").visible
     }
 
     pub fn is_edit_mode(&self) -> bool {
-        self.shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .edit_mode
+        self.shared.state.lock().expect("layered host lock poisoned").edit_mode
     }
 
     pub fn is_thread_running(&self) -> bool {
@@ -658,59 +590,31 @@ impl LayeredWindowHost {
     }
 
     pub fn set_screen_offset(&self, offset: (i32, i32)) {
-        self.shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .screen_offset = offset;
+        self.shared.state.lock().expect("layered host lock poisoned").screen_offset = offset;
     }
 
     pub fn screen_offset(&self) -> (i32, i32) {
-        self.shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .screen_offset
+        self.shared.state.lock().expect("layered host lock poisoned").screen_offset
     }
 
     pub fn surface_size(&self) -> (i32, i32) {
-        self.shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .surface_size
+        self.shared.state.lock().expect("layered host lock poisoned").surface_size
     }
 
     pub fn surface_realloc_count(&self) -> usize {
-        self.shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .surface_realloc_count
+        self.shared.state.lock().expect("layered host lock poisoned").surface_realloc_count
     }
 
     pub fn close(&self) {
         self.shared.closed_atomic.store(true, Ordering::Release);
-        self.shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .closed = true;
+        self.shared.state.lock().expect("layered host lock poisoned").closed = true;
         self.shared.post((WM_APP_HOST_CLOSE, 0, 0));
-        let handle = self
-            .thread
-            .lock()
-            .expect("layered thread lock poisoned")
-            .take();
+        let handle = self.thread.lock().expect("layered thread lock poisoned").take();
         if let Some(h) = handle {
             join_with_timeout(h, Duration::from_millis(1500));
         }
         self.shared.hwnd_atomic.store(0, Ordering::Release);
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned");
+        let mut guard = self.shared.state.lock().expect("layered host lock poisoned");
         guard.hwnd = 0;
         guard.visible = false;
     }
@@ -757,10 +661,7 @@ where
 
     if !closed_during_startup {
         run_event_loop(&inner, &mut handler, hwnd, &rx);
-        let mut ctx = LayeredWindowCtx {
-            hwnd,
-            inner: &inner,
-        };
+        let mut ctx = LayeredWindowCtx { hwnd, inner: &inner };
         handler.on_destroy(&mut ctx);
     }
 
@@ -812,16 +713,11 @@ fn run_event_loop<H: LayeredHandler>(
         } else {
             Duration::from_secs(3600)
         };
-        let wait = next_due.map_or(idle, |d| {
-            d.saturating_duration_since(Instant::now()).min(idle)
-        });
+        let wait = next_due.map_or(idle, |d| d.saturating_duration_since(Instant::now()).min(idle));
         match rx.recv_timeout(wait) {
             Ok((WM_APP_HOST_CLOSE, _, _)) | Err(RecvTimeoutError::Disconnected) => return,
             Ok((WM_APP_CAPTURE_AFFINITY, _, _)) => {
-                inner
-                    .shared
-                    .wda_refresh_count
-                    .fetch_add(1, Ordering::AcqRel);
+                inner.shared.wda_refresh_count.fetch_add(1, Ordering::AcqRel);
             }
             Ok((msg, wparam, lparam)) if (WM_APP..=WM_APP_LAST).contains(&msg) => {
                 let mut ctx = LayeredWindowCtx { hwnd, inner };
@@ -851,10 +747,7 @@ fn run_event_loop<H: LayeredHandler>(
 }
 
 fn shared_namespace(inner: &WindowInner) -> String {
-    format!(
-        "genshin-helper-{}",
-        inner.shared.config.thread_name.to_ascii_lowercase()
-    )
+    format!("genshin-helper-{}", inner.shared.config.thread_name.to_ascii_lowercase())
 }
 
 /// Pushes the current frame (or its absence) to the Wayland surface, or just handles events.
@@ -876,9 +769,7 @@ fn sync_presenter(inner: &WindowInner, namespace: &str) -> Vec<PointerInput> {
             None => PresenterSlot::Unavailable,
         };
     }
-    let PresenterSlot::Ready(p) = &mut *slot else {
-        return Vec::new();
-    };
+    let PresenterSlot::Ready(p) = &mut *slot else { return Vec::new() };
     if showing {
         p.show(&FrameRef {
             width: frame.width,
@@ -1211,17 +1102,10 @@ mod tests {
     }
 
     impl LayeredHandler for Probe {
-        fn on_app_message(
-            &mut self,
-            ctx: &mut LayeredWindowCtx<'_>,
-            msg: u32,
-            _w: usize,
-            _l: isize,
-        ) -> Option<isize> {
+        fn on_app_message(&mut self, ctx: &mut LayeredWindowCtx<'_>, msg: u32, _w: usize, _l: isize) -> Option<isize> {
             if msg == WM_APP + 1 {
                 self.msgs.fetch_add(1, Ordering::SeqCst);
-                ctx.present_premultiplied_rgba(0, 0, 2, 1, &[0; 8], 255, false)
-                    .unwrap();
+                ctx.present_premultiplied_rgba(0, 0, 2, 1, &[0; 8], 255, false).unwrap();
                 ctx.set_timer(7, 5);
             }
             Some(0)
@@ -1239,11 +1123,7 @@ mod tests {
     #[test]
     fn host_dispatches_messages_timers_and_closes() {
         let probe = Probe::default();
-        let (msgs, ticks, destroyed) = (
-            probe.msgs.clone(),
-            probe.ticks.clone(),
-            probe.destroyed.clone(),
-        );
+        let (msgs, ticks, destroyed) = (probe.msgs.clone(), probe.ticks.clone(), probe.destroyed.clone());
         let host = LayeredWindowHost::new(LayeredWindowConfig::default());
         assert!(!host.post_message(WM_APP + 1, 0, 0), "not started yet");
         let id = host.ensure_started(move || probe).expect("window id");
@@ -1251,23 +1131,14 @@ mod tests {
         assert!(host.post_message(WM_APP + 1, 0, 0));
         assert!(host.wait_until_state(Duration::from_secs(2), || host.is_visible()));
         assert_eq!(host.surface_size(), (2, 1));
-        assert!(
-            host.wait_until_state(Duration::from_secs(2), || ticks.load(Ordering::SeqCst) >= 3)
-        );
+        assert!(host.wait_until_state(Duration::from_secs(2), || ticks.load(Ordering::SeqCst) >= 3));
         thread::sleep(Duration::from_millis(30));
-        assert_eq!(
-            ticks.load(Ordering::SeqCst),
-            3,
-            "killed timer must stop firing"
-        );
+        assert_eq!(ticks.load(Ordering::SeqCst), 3, "killed timer must stop firing");
         assert_eq!(msgs.load(Ordering::SeqCst), 1);
         host.close();
         assert!(destroyed.load(Ordering::SeqCst));
         assert!(!host.is_thread_running() && host.raw_hwnd().is_none());
-        assert!(
-            host.ensure_started(Probe::default).is_none(),
-            "closed host never restarts"
-        );
+        assert!(host.ensure_started(Probe::default).is_none(), "closed host never restarts");
     }
 
     #[test]
@@ -1275,16 +1146,8 @@ mod tests {
         let host = LayeredWindowHost::new(LayeredWindowConfig::default());
         struct Bad(Arc<AtomicBool>);
         impl LayeredHandler for Bad {
-            fn on_app_message(
-                &mut self,
-                ctx: &mut LayeredWindowCtx<'_>,
-                _m: u32,
-                _w: usize,
-                _l: isize,
-            ) -> Option<isize> {
-                let err = ctx
-                    .present_premultiplied_rgba(0, 0, 4, 4, &[0; 8], 255, false)
-                    .is_err();
+            fn on_app_message(&mut self, ctx: &mut LayeredWindowCtx<'_>, _m: u32, _w: usize, _l: isize) -> Option<isize> {
+                let err = ctx.present_premultiplied_rgba(0, 0, 4, 4, &[0; 8], 255, false).is_err();
                 self.0.store(err, Ordering::SeqCst);
                 Some(0)
             }
@@ -1308,17 +1171,9 @@ mod tests {
         let host = LayeredWindowHost::new(LayeredWindowConfig::default());
         struct All(Arc<AtomicBool>);
         impl LayeredHandler for All {
-            fn on_app_message(
-                &mut self,
-                ctx: &mut LayeredWindowCtx<'_>,
-                _m: u32,
-                _w: usize,
-                _l: isize,
-            ) -> Option<isize> {
-                ctx.present_premultiplied_rgba(0, 0, 2, 2, &[255; 16], 255, false)
-                    .unwrap();
-                ctx.present_straight_rgba(0, 0, 2, 1, &[255; 8], 200, true)
-                    .unwrap();
+            fn on_app_message(&mut self, ctx: &mut LayeredWindowCtx<'_>, _m: u32, _w: usize, _l: isize) -> Option<isize> {
+                ctx.present_premultiplied_rgba(0, 0, 2, 2, &[255; 16], 255, false).unwrap();
+                ctx.present_straight_rgba(0, 0, 2, 1, &[255; 8], 200, true).unwrap();
                 assert!(ctx.present_alpha(128));
                 assert!(ctx.present_position(5, 5, 255));
                 ctx.set_edit_mode(true);
@@ -1339,10 +1194,7 @@ mod tests {
         while !flag.load(Ordering::SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            flag.load(Ordering::SeqCst),
-            "UI thread must survive every call"
-        );
+        assert!(flag.load(Ordering::SeqCst), "UI thread must survive every call");
         assert!(host.is_thread_running());
     }
 
