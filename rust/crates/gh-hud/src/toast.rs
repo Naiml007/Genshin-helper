@@ -763,6 +763,12 @@ impl HudToastOverlay {
         (guard.seq(), guard.active_request().map(|r| r.title.clone()))
     }
 
+    /// Second line of the latest toast request, for tests.
+    pub fn last_subtitle(&self) -> Option<String> {
+        let guard = self.pending.lock().expect("toast state lock poisoned");
+        guard.active_request().map(|r| r.subtitle.clone())
+    }
+
     pub fn is_thread_spawned(&self) -> bool {
         self.host.is_thread_running()
     }

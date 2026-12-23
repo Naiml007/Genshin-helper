@@ -114,6 +114,7 @@
   "toast.diagnostic_failed": "Не удалось сохранить диагностику: {error}",
   "toast.hud_shown": "Мини-HUD показан",
   "toast.hud_hidden": "Мини-HUD скрыт",
+  "toast.hud_tracking_off.body": "«Мини-карта 360°» выключена, поэтому HUD скрыт. Включите её в окне расширения",
   "toast.radar_shown": "Live-радар включён",
   "toast.radar_hidden": "Live-радар выключен (0% ЦП/ОЗУ)",
   "radar.edit.hint": "Alt + перетащить/края: размер · Колесо: зум · Esc / {hotkey}: готово",

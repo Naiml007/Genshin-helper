@@ -114,6 +114,7 @@
   "toast.diagnostic_failed": "診断バンドルを保存できませんでした: {error}",
   "toast.hud_shown": "ミニHUDを表示しました",
   "toast.hud_hidden": "ミニHUDを非表示にしました",
+  "toast.hud_tracking_off.body": "「ミニマップ 360°」がオフのためHUDは表示されません。拡張機能のポップアップでオンにしてください",
   "toast.radar_shown": "ライブレーダーを有効化しました",
   "toast.radar_hidden": "ライブレーダーを無効化しました (CPU/RAM 0%)",
   "radar.edit.hint": "Alt+ドラッグで移動/端でサイズ変更 · ホイールでズーム · Esc / {hotkey}: 完了",
