@@ -2182,6 +2182,18 @@ const TELEPORT_SOBEL_RADIUS_W: f64 = 36.0;
 /// the ground there has too little texture to match.
 const TELEPORT_TRUST_AFTER_S: f64 = 1.0;
 
+/// Settlements (e.g. the Natlan tribes) draw the minimap at the city zoom level, which covers too
+/// little ground for the global index. The game only teleports to waypoints, so look around those.
+const CITY_WP_SEARCH_RADIUS_W: f64 = 40.0;
+const CITY_WP_RETRY_S: f64 = 0.2;
+const CITY_WP_MIN_CORR: f64 = 0.55;
+/// The best match elsewhere on the map must score at least this much lower.
+const CITY_WP_MIN_MARGIN: f64 = 0.12;
+/// Matches this close belong to the same place (neighbouring waypoints see the same ground).
+const CITY_WP_SAME_PLACE_W: f64 = 24.0;
+/// Two hits in a row must agree on the place, no further apart than this in time.
+const CITY_WP_CONFIRM_S: f64 = 2.0;
+
 /// Where the player is about to land, read from the M-Map (see [`crate::teleport_select`]).
 #[derive(Debug, Clone)]
 struct TeleportTarget {
@@ -2377,6 +2389,9 @@ pub struct HybridMinimapTracker {
     relocating_hold_since_ts: Option<f64>,
     relocating_hold_frames: usize,
     ug_wp_reloc_next_ts: f64,
+    city_wp_next_ts: f64,
+    /// Place found by the last city-zoom search, waiting for a second look: `(map, x, y, ts)`.
+    city_wp_pending: Option<(i32, f64, f64, f64)>,
     route_ug_anchor_hints: Vec<(i32, f64, f64, Option<i32>)>,
     just_resumed_from_pause: bool,
     resume_frames_left: usize,
@@ -2555,6 +2570,8 @@ impl HybridMinimapTracker {
             relocating_hold_since_ts: None,
             relocating_hold_frames: 0,
             ug_wp_reloc_next_ts: 0.0,
+            city_wp_next_ts: 0.0,
+            city_wp_pending: None,
             route_ug_anchor_hints: Vec::new(),
             just_resumed_from_pause: false,
             resume_frames_left: 0,
@@ -3679,6 +3696,8 @@ impl HybridMinimapTracker {
         self.relocating_hold_since_ts = None;
         self.relocating_hold_frames = 0;
         self.ug_wp_reloc_next_ts = 0.0;
+        self.city_wp_next_ts = 0.0;
+        self.city_wp_pending = None;
     }
 
     pub fn set_route_ug_anchor_hints(&mut self, hints: Vec<(i32, f64, f64, Option<i32>)>) {
@@ -8283,6 +8302,135 @@ impl HybridMinimapTracker {
         Some(pose)
     }
 
+    /// Compares the minimap, taken at the city zoom level, with the surface around every waypoint of
+    /// the map: the best place, its score and the best score elsewhere.
+    fn best_city_waypoint(
+        &mut self,
+        map_id: i32,
+        mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
+    ) -> Option<(f64, f64, f64, f64)> {
+        const PPU: f64 = 0.5;
+        let db = self.multimap_db.as_ref().map(Arc::clone)?;
+        let span_w = self.config.city_span_world * Self::minimap_span_scale(map_id);
+        let follow = self.minimap_mode == MinimapMode::FollowView;
+        let pre_rot = if follow { -self.map_rotation_deg } else { 0.0 };
+        let mm_rot_owned;
+        let mm_work = if pre_rot.abs() > 0.25 {
+            mm_rot_owned = Self::pre_rotate_minimap_cw(mm_gray, pre_rot)?;
+            mm_rot_owned.view()
+        } else {
+            mm_gray
+        };
+        let eff_cone = if follow {
+            Some(wrap_angle_360(pre_rot))
+        } else {
+            self.cone_mask_heading()
+        };
+        let tpl_sz = round_usize_even(span_w * PPU).max(24);
+        let (tpl, scale_c) = self.prepare_sobel_edge_template(
+            mm_work,
+            tpl_sz,
+            eff_cone,
+            mm_bgr.map(|b| (b, pre_rot, false)),
+            SobelConeMask::FullSector50,
+        )?;
+        let half_ext = 0.5 * tpl_sz as f64 / PPU + CITY_WP_SEARCH_RADIUS_W;
+        let tiles = &self.tile_cache;
+        let mut found: Vec<(f64, f64, f64)> = db
+            .waypoints_for_map(map_id)
+            .par_iter()
+            .filter(|wp| wp.x_pos.is_finite() && wp.y_pos.is_finite())
+            .filter_map(|wp| {
+                // Half the matching resolution is the bundled raster on the large maps, so visiting
+                // hundreds of places never downloads tiles.
+                let (patch, meta) =
+                    tiles.extract_local_patch(map_id, wp.x_pos, wp.y_pos, half_ext, 0.5 * PPU);
+                let patch = patch?;
+                let (h, w) = patch.dim();
+                let patch = resize_u8(patch.view(), 2 * w, 2 * h, Interpolation::Linear).ok()?;
+                let edge = sobel_magnitude_u8_f32(patch.view()).ok()?;
+                let (x, y, corr, _) = Self::match_sobel_template_roi(
+                    tpl.view(),
+                    scale_c,
+                    edge.view(),
+                    meta.origin_wx,
+                    meta.origin_wy,
+                    2.0 * meta.px_per_unit,
+                )?;
+                Some((x, y, corr))
+            })
+            .collect();
+        found.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let &(x, y, corr) = found.first()?;
+        let elsewhere = found
+            .iter()
+            .find(|f| (f.0 - x).hypot(f.1 - y) > CITY_WP_SAME_PLACE_W)
+            .map_or(0.0, |f| f.2);
+        let (x, y) = self.apply_pivot_offset(x, y, span_w, -pre_rot);
+        Some((x, y, corr, elsewhere))
+    }
+
+    /// Last resort after a teleport: finds a settlement, where the minimap is zoomed in.
+    #[allow(clippy::too_many_arguments)]
+    fn try_city_waypoint_relocate(
+        &mut self,
+        map_id: i32,
+        mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
+        ts: f64,
+        p_score: f64,
+        cone_excl: f64,
+        t_match_start: Instant,
+    ) -> Option<MinimapPose> {
+        if !self.config.enable_global_relocate
+            || self.awaits_certain_target()
+            || (ts > 0.0 && ts < self.city_wp_next_ts)
+        {
+            return None;
+        }
+        let started = Instant::now();
+        let best = self.best_city_waypoint(map_id, mm_gray, mm_bgr);
+        self.city_wp_next_ts = self.retry_at(ts, started, CITY_WP_RETRY_S);
+        let (x, y, corr, elsewhere) = best?;
+        if corr < CITY_WP_MIN_CORR || corr - elsewhere < CITY_WP_MIN_MARGIN {
+            return None;
+        }
+        let agrees = self.city_wp_pending.is_some_and(|(m, px, py, pts)| {
+            m == map_id
+                && (px - x).hypot(py - y) <= CITY_WP_SAME_PLACE_W
+                && (0.0..=CITY_WP_CONFIRM_S).contains(&(ts - pts))
+        });
+        if !agrees {
+            self.city_wp_pending = Some((map_id, x, y, ts));
+            return None;
+        }
+        self.land_at(map_id, (x, y), None, ts);
+        self.confirmed_span_world = self.config.city_span_world * Self::minimap_span_scale(map_id);
+        self.span_confirmed = true;
+        self.zoom_regime = ZoomRegime::City;
+        self.ug_landing_watch = Some(UgLandingWatch {
+            map_id,
+            x,
+            y,
+            until_ts: ts + UG_LANDING_WATCH_S,
+            next_ts: ts,
+        });
+        self.seed_phase_keyframe_lazy(mm_gray, cone_excl, Some((x, y)));
+        self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
+        let mut pose = self.build_pose(
+            ts,
+            false,
+            "city_wp_relocate",
+            Some("city_wp_relocate".to_owned()),
+            true,
+            p_score,
+            0,
+        );
+        pose.confidence = corr.clamp(0.45, 0.99);
+        Some(pose)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_ug_waypoint_relocate(
         &mut self,
@@ -10444,6 +10592,18 @@ impl HybridMinimapTracker {
                     t_match_start,
                 ) {
                     return Ok(ug_pose);
+                }
+
+                if let Some(city_pose) = self.try_city_waypoint_relocate(
+                    map_id,
+                    mm_gray,
+                    mm_bgr_opt,
+                    ts,
+                    p_score,
+                    cone_excl,
+                    t_match_start,
+                ) {
+                    return Ok(city_pose);
                 }
 
                 let hold_since = *self.relocating_hold_since_ts.get_or_insert(ts);
@@ -17166,5 +17326,106 @@ mod tests {
             let err = (p.world_x.unwrap() - 102.0).hypot(p.world_y.unwrap() - 416.0);
             assert!(err < 5.0, "{case}: {err:.1} w off");
         }
+    }
+
+    /// GitHub issue #13: a Natlan tribe draws the minimap at the city zoom level, so after teleporting
+    /// there from a statue the pose stayed at the statue, hundreds of units away.
+    fn check_settlement_landing(
+        names: [&str; 3],
+        (screen_w, screen_h, gamepad): (u32, u32, bool),
+        statue: (f64, f64),
+        want: [(f64, f64); 2],
+        found_by: &str,
+    ) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let fixtures = root.join("scratch/frame_fixtures");
+        let huds: Vec<_> =
+            names.iter().map(|n| fixtures.join(format!("issue13_{n}_hud.png"))).collect();
+        let (mm_json, npz) = (root.join("data/multimap_v4.json"), root.join("data/terrain_n2_v4.npz"));
+        if !mm_json.is_file() || !npz.is_file() || huds.iter().any(|p| !p.is_file()) {
+            return;
+        }
+        let huds: Vec<_> =
+            huds.iter().map(|p| crate::image_io::read_image_bgr(p).expect("hud crop")).collect();
+        let raster = crate::global_relocator::load_map_raster_from_npz(&npz, 2).expect("raster");
+        let terrain = BTreeMap::from([(2, raster)]);
+        let tmp = TempDirGuard::new(&format!("gh_mt_issue13_{}", names[1]));
+        let tiles = LruTerrainTileCache::from_config(TileCacheConfig {
+            max_tiles: 64,
+            tile_size: 256,
+            npz_path: None,
+            use_default_npz: false,
+            disk_cache_dir: Some(tmp.0.join("tiles")),
+            terrain_data: terrain,
+            tile_provider: None,
+            async_fetch: false,
+        })
+        .unwrap();
+        let db = Arc::new(gh_core::multimap::load_multimap_db(&mm_json).expect("multimap db"));
+        let mut tracker =
+            HybridMinimapTracker::new(Arc::new(tiles), MinimapTrackerConfig::production_defaults())
+                .unwrap()
+                .with_multimap_db(db)
+                .with_ug_provider(Arc::new(FixtureFloors(fixtures.clone())));
+        let step = |t: &mut HybridMinimapTracker, hud: usize, ts: f64| {
+            t.step_from_hud_array3(Some(huds[hud].view()), screen_w, screen_h, Some(ts), gamepad, None)
+                .unwrap()
+        };
+        tracker.set_map_m_anchor(2, statue.0, statue.1, false, None, "G", Some(10.0)).unwrap();
+        let _ = tracker.pause(Some(20.0), "map_m_open", 0.0).unwrap();
+        let _ = tracker.pause(Some(23.0), "loading_screen", 0.0).unwrap();
+
+        // Still at the statue, in the open world: never mistaken for a settlement.
+        for k in 0..10 {
+            let p = step(&mut tracker, 0, 24.0 + 0.25 * k as f64);
+            assert_ne!(p.match_method, found_by);
+        }
+        let _ = tracker.pause(Some(30.0), "map_m_open", 0.0).unwrap();
+        let _ = tracker.pause(Some(33.0), "loading_screen", 0.0).unwrap();
+        let mut landed_by_search = false;
+        for (hud, t0, want) in [(1, 34.0, want[0]), (2, 36.5, want[1])] {
+            let mut last = None;
+            for k in 0..10 {
+                let p = step(&mut tracker, hud, t0 + 0.25 * k as f64);
+                landed_by_search |= p.match_method == found_by;
+                last = Some(p);
+            }
+            let p = last.unwrap();
+            let err = (p.world_x.unwrap() - want.0).hypot(p.world_y.unwrap() - want.1);
+            assert!(err < 8.0, "{}: {err:.1}w off via {}", names[hud], p.match_method);
+            assert!(p.state == TrackerState::Tracking);
+        }
+        assert!(landed_by_search);
+        if found_by == "city_wp_relocate" {
+            assert!(!tracker.fsm.is_underground && tracker.zoom_regime == ZoomRegime::City);
+        }
+    }
+
+    #[test]
+    fn natlan_settlement_is_found_after_a_teleport() {
+        check_settlement_landing(
+            ["statue", "springs_a", "springs_b"],
+            (1920, 1080, true),
+            (-9347.5, 4248.8),
+            [(-9670.0, 4998.8), (-9686.7, 4994.4)],
+            "city_wp_relocate",
+        );
+    }
+
+    /// Children of Echoes is drawn on a floor of its own, so the search over floors finds it. The
+    /// second place agrees with the player arrow read off the M-Map.
+    #[test]
+    fn natlan_settlement_near_its_statue_is_found_after_a_teleport() {
+        let floor = "../../../scratch/frame_fixtures/ug_2_g142_f183.png";
+        if !std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(floor).is_file() {
+            return;
+        }
+        check_settlement_landing(
+            ["echoes_statue", "echoes_a", "echoes_b"],
+            (2560, 1440, false),
+            (-8506.8, 3720.6),
+            [(-8278.7, 3673.4), (-8279.3, 3674.2)],
+            "ug_wp_relocate",
+        );
     }
 }
