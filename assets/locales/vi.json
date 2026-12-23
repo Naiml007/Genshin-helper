@@ -114,6 +114,7 @@
   "toast.diagnostic_failed": "Không lưu được gói chẩn đoán: {error}",
   "toast.hud_shown": "Đã bật Mini-HUD",
   "toast.hud_hidden": "Đã tắt Mini-HUD",
+  "toast.hud_tracking_off.body": "Bám Minimap 360° đang tắt nên HUD không hiện. Bật lại trong bảng extension",
   "toast.radar_shown": "Đã bật Bản đồ nổi Live (Radar)",
   "toast.radar_hidden": "Đã tắt Bản đồ nổi Live (0% CPU/RAM)",
   "radar.edit.hint": "Giữ Alt + kéo di chuyển/cạnh đổi cỡ · Lăn zoom · Esc / {hotkey}: xong",

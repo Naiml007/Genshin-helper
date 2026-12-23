@@ -6641,6 +6641,34 @@ impl AppState {
         );
         self.server.broadcast(Value::Object(bcast), false, false);
 
+        let tracking_off = !self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .minimap_tracking;
+        if tracking_off {
+            // The Mini-HUD stays hidden either way, and with it the notice it would show itself.
+            let rect = self
+                .game_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rect;
+            let title = if final_enabled {
+                "toast.hud_shown"
+            } else {
+                "toast.hud_hidden"
+            };
+            self.hud_toast.show_toast(
+                &t(title, &[]),
+                &t("toast.hud_tracking_off.body", &[]),
+                ToastKind::Info,
+                3500,
+                rect,
+            );
+            self.audio.play_cue(AudioCue::Nav, "info", false);
+            return;
+        }
+
         if final_enabled {
             let has_guidance = self
                 .nav_controller
@@ -8364,6 +8392,48 @@ mod tests {
         state.handle_nav_layout_hotkey();
         assert!(!state.nav_hud.is_edit_mode());
         assert_eq!(state.hud_toast.last_request().0, seq_before);
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With minimap tracking off the Mini-HUD never shows, so Alt+X must say why, both ways.
+    #[test]
+    fn hud_toggle_hotkey_explains_tracking_off() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir()
+            .join(format!("gh_app_state_hud_tracking_off_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+        let why = t("toast.hud_tracking_off.body", &[]);
+        let set = |tracking: bool, hud: bool| {
+            let _ = state.mutate_and_save_config(|cfg| {
+                cfg.minimap_tracking = tracking;
+                cfg.nav_hud_enabled = hud;
+            });
+        };
+
+        set(false, false);
+        for title in ["toast.hud_shown", "toast.hud_hidden"] {
+            let before = state.hud_toast.last_request().0;
+            state.handle_nav_toggle_hotkey();
+            let req = state.hud_toast.last_request();
+            assert!(req.0 > before, "{title}: no notice");
+            assert_eq!(req.1, Some(t(title, &[])));
+            assert_eq!(state.hud_toast.last_subtitle(), Some(why.clone()));
+        }
+
+        // Tracking on: the usual notice, without the reason.
+        set(true, true);
+        state.handle_nav_toggle_hotkey();
+        let req = state.hud_toast.last_request();
+        assert_eq!(req.1, Some(t("toast.hud_hidden", &[])));
+        assert_ne!(state.hud_toast.last_subtitle(), Some(why));
 
         state.nav_hud.close();
         state.hud_toast.close();

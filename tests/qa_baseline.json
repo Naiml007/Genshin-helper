@@ -87,12 +87,12 @@
             "tracking_frames": 971
         },
         "sess_20261127_012515": {
-            "blessed_poses_sha256": "39411b151d2a54e303098d78365819f89e4afff9f79276994968eae119d5acc2",
+            "blessed_poses_sha256": "84edcfdd85cc47d6397613ea02e95556bac55cd475806c3f6d4326c344873b19",
             "codec": "libx264rgb",
             "color_safe": true,
             "frames": 836,
             "map_m_synced_count": 5,
-            "meta_ref_max_pos_delta_w": 7131.566,
+            "meta_ref_max_pos_delta_w": 11048.402,
             "meta_ref_over_threshold": 74,
             "meta_ref_p95_pos_delta_w": 7131.566,
             "mmap_view_acquired": 157,

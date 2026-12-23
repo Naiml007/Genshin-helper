@@ -114,6 +114,7 @@
   "toast.diagnostic_failed": "Could not save the diagnostic bundle: {error}",
   "toast.hud_shown": "Mini-HUD shown",
   "toast.hud_hidden": "Mini-HUD hidden",
+  "toast.hud_tracking_off.body": "Live Minimap 360° is off, so the HUD stays hidden. Turn it on in the extension popup",
   "toast.radar_shown": "Live Radar Map enabled",
   "toast.radar_hidden": "Live Radar Map disabled (0% CPU/RAM)",
   "radar.edit.hint": "Hold Alt + drag/resize edges · Wheel zoom · Esc / {hotkey}: done",
