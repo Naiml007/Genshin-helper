@@ -39,6 +39,18 @@ pub const AUTO_DETOUR_EXIT_M: f64 = 20.0;
 pub const AUTO_DETOUR_ROUTE_CLEARANCE_ENTER_M: f64 = 25.0;
 pub const AUTO_DETOUR_ROUTE_CLEARANCE_EXIT_M: f64 = 22.0;
 pub const AUTO_DETOUR_DISMISS_RESET_M: f64 = 40.0;
+/// Arrival radius of a later `waypoint` / `collectible` stop when a route catches up.
+const ROUTE_CATCH_UP_WAYPOINT_M: f64 = 22.0;
+const ROUTE_CATCH_UP_COLLECTIBLE_M: f64 = 12.0;
+/// A waypoint counts as passed wide when the player came at least this close to it...
+const ROUTE_PASS_WIDE_M: f64 = 50.0;
+/// ...and has since moved this much farther away again.
+const ROUTE_PASS_LEAVE_M: f64 = 8.0;
+/// A stop counts as walked up to when the player got this much closer since the current stop
+/// became the target, or stands on it. Keeps a stop that merely lies nearby (up a cliff, or on
+/// the way back of a loop) from being taken before the player goes there.
+const ROUTE_APPROACH_M: f64 = 6.0;
+const ROUTE_ON_STOP_M: f64 = 3.0;
 pub const MANUAL_DETOUR_RADIUS_M: f64 = 150.0;
 pub const MAX_FOCUS_KEYS: usize = 256;
 pub const MAX_FOCUS_KEY_LEN: usize = 64;
@@ -687,6 +699,19 @@ fn split_numbered_suffix(s: &str) -> (&str, Option<&str>) {
     (trimmed, None)
 }
 
+/// True for the placeholder names route waypoints get when their author named none.
+pub fn is_generic_waypoint_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_lowercase().as_str(),
+        "" | "điểm dẫn hướng"
+            | "path waypoint"
+            | "waypoint"
+            | "経路ポイント"
+            | "путевая точка"
+            | "маршрутная точка"
+    )
+}
+
 /// Resolves the localized display name for a pin using `HoYoLABLabelCatalog` (`localized_label`)
 /// whenever the pin uses a generic/category/official-HoYoLAB/route-landmark label, while
 /// preserving bespoke custom user titles distinct from `category`.
@@ -716,16 +741,8 @@ pub fn resolve_localized_pin_name(
                 | "точка телепортации"
                 | "телепорт"
         );
-    let is_generic_waypoint = pin.stop_kind.as_deref() == Some("waypoint")
-        && matches!(
-            raw_name_l.as_str(),
-            "" | "điểm dẫn hướng"
-                | "path waypoint"
-                | "waypoint"
-                | "経路ポイント"
-                | "путевая точка"
-                | "маршрутная точка"
-        );
+    let is_generic_waypoint =
+        pin.stop_kind.as_deref() == Some("waypoint") && is_generic_waypoint_name(raw_name);
     let should_localize = raw_name_l.is_empty()
         || is_generic_pin_name(raw_name)
         || raw_cat_l.is_empty()
@@ -1566,6 +1583,24 @@ pub enum RouteSectionStepResult {
     },
 }
 
+/// How the player has moved relative to the route's current stop since it became the target.
+#[derive(Debug, Clone, Copy)]
+struct RouteApproach {
+    section_idx: usize,
+    route_index: usize,
+    start_pos: (f64, f64),
+    start_dist: f64,
+    min_dist: f64,
+    last_pos: (f64, f64),
+}
+
+impl RouteApproach {
+    fn walked_up_to(&self, pin: &NavPin, now_dist: f64) -> bool {
+        let start_dist = (pin.lat - self.start_pos.0).hypot(pin.lng - self.start_pos.1);
+        now_dist <= ROUTE_ON_STOP_M || start_dist - now_dist >= ROUTE_APPROACH_M
+    }
+}
+
 type ExcludedIdsCache = ((u64, usize, usize, usize), Arc<HashSet<String>>);
 
 pub struct NavigationController {
@@ -1611,6 +1646,10 @@ pub struct NavigationController {
     auto_detour_pin_id: Option<String>,
     auto_detour_dismissed: HashSet<String>,
     detour_cycle_order: Option<(SpaceKey, Vec<String>)>,
+    route_approach: Option<RouteApproach>,
+    /// Uncollected stop of the active section the player stands at out of order; guidance shows
+    /// it until it is collected or left, then returns to the stop at `route_index`.
+    route_near_stop_id: Option<String>,
 
     history: Vec<HistoryEntry>,
     selection_ready: bool,
@@ -1710,6 +1749,8 @@ impl NavigationController {
             auto_detour_pin_id: None,
             auto_detour_dismissed: HashSet::new(),
             detour_cycle_order: None,
+            route_approach: None,
+            route_near_stop_id: None,
             history: Vec::new(),
             selection_ready: true,
             last_guidance: None,
@@ -2402,6 +2443,8 @@ impl NavigationController {
             .map(NavPin::space_key);
         self.route_queue = Some(queue_ids);
         self.route_index = 0;
+        self.route_approach = None;
+        self.route_near_stop_id = None;
         self.pinned_override_id = None;
         if self.active_space.is_none() {
             self.active_space = first_space;
@@ -2414,6 +2457,8 @@ impl NavigationController {
     pub fn clear_route_queue(&mut self) {
         self.route_queue = None;
         self.route_index = 0;
+        self.route_approach = None;
+        self.route_near_stop_id = None;
         self.resolved_cache_key.clear();
         self.bump_state();
     }
@@ -2558,6 +2603,9 @@ impl NavigationController {
         let cleared_override = self.pinned_override_id.take().is_some();
         let cleared_auto_detour = if let Some(det_id) = self.auto_detour_pin_id.take() {
             self.auto_detour_dismissed.insert(det_id);
+            true
+        } else if let Some(near_id) = self.route_near_stop_id.take() {
+            self.auto_detour_dismissed.insert(near_id);
             true
         } else {
             false
@@ -3518,8 +3566,9 @@ impl NavigationController {
                 .as_ref()
                 .is_some_and(Self::is_repeatable_farm_route);
         let norm_p_floor = norm_floor_id(player_floor_id);
-        let mut passed_stop_id: Option<String> = None;
-        let mut passed_kind: Option<RouteStopKind> = None;
+        let mut passed_stop_id =
+            self.catch_up_route_nav_stops((player_lat, player_lng), norm_p_floor.as_deref());
+        let mut passed_kind = passed_stop_id.is_some().then_some(RouteStopKind::Waypoint);
         for _ in 0..4 {
             let cur_pin = self.current_target().cloned();
             let Some(pin) = cur_pin else {
@@ -3609,6 +3658,177 @@ impl NavigationController {
             snapped_from_section: snapped_from,
             next_target_name: next_name,
         })
+    }
+
+    /// Undone collectible the player stands at out of order, if still valid.
+    fn route_near_stop(&self) -> Option<&NavPin> {
+        let id = self.route_near_stop_id.as_deref()?;
+        if self.is_route_stop_done(id) {
+            return None;
+        }
+        self.pins_by_id.get(id)
+    }
+
+    /// Queue index of the stop guidance shows: the stop under the player, else the current one.
+    fn shown_route_index(&self) -> usize {
+        self.route_near_stop()
+            .and_then(|near| self.route_queue.as_ref()?.iter().position(|id| *id == near.id))
+            .unwrap_or(self.route_index)
+    }
+
+    /// The player deliberately moved guidance off `left_id`: do not snap back to it while they
+    /// still stand next to it.
+    fn leave_route_stop(&mut self, left_id: String) {
+        self.route_near_stop_id = None;
+        self.auto_detour_dismissed.insert(left_id);
+    }
+
+    /// Refreshes [`RouteApproach`] for the stop at `route_index`.
+    fn update_route_approach(&mut self, pos: (f64, f64)) -> Option<RouteApproach> {
+        let cur = self.sync_route_index_forward()?;
+        let dist = (cur.lat - pos.0).hypot(cur.lng - pos.1);
+        let (section_idx, route_index) = (self.active_section_idx, self.route_index);
+        let approach = match self.route_approach {
+            // A teleport is not walking: start over from where the player lands.
+            Some(mut a)
+                if a.section_idx == section_idx
+                    && a.route_index == route_index
+                    && (a.last_pos.0 - pos.0).hypot(a.last_pos.1 - pos.1) <= TELEPORT_JUMP_M =>
+            {
+                a.min_dist = a.min_dist.min(dist);
+                a.last_pos = pos;
+                a
+            }
+            _ => RouteApproach {
+                section_idx,
+                route_index,
+                start_pos: pos,
+                start_dist: dist,
+                min_dist: dist,
+                last_pos: pos,
+            },
+        };
+        self.route_approach = Some(approach);
+        Some(approach)
+    }
+
+    /// Passes nav-only stops the player has already left behind, so a cut corner never leaves
+    /// guidance pointing backwards. Stops are passed when the player walks up to a later stop, or
+    /// goes by the current waypoint at a distance and heads on toward the next stop. Never passes
+    /// an uncollected collectible. Returns the last stop passed.
+    fn catch_up_route_nav_stops(
+        &mut self,
+        pos: (f64, f64),
+        player_floor: Option<&str>,
+    ) -> Option<String> {
+        let mut last_passed: Option<String> = None;
+        loop {
+            let Some(approach) = self.update_route_approach(pos) else {
+                return last_passed;
+            };
+            let rq = self.route_queue.as_ref()?;
+            let dist_to = |pin: &NavPin| (pin.lat - pos.0).hypot(pin.lng - pos.1);
+            let floor_ok = |pin: &NavPin| {
+                let pin_floor = pin.floor_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                player_floor.is_none() || pin_floor.is_none() || player_floor == pin_floor
+            };
+
+            // The nav-only stops from the current one on, up to the next undone collectible.
+            let mut skipped: Vec<&str> = Vec::new();
+            let mut next: Option<&NavPin> = None;
+            let mut reached = 0usize;
+            for id in &rq[self.route_index..] {
+                if self.is_route_stop_done(id) {
+                    continue;
+                }
+                let Some(pin) = self.pins_by_id.get(id) else {
+                    break;
+                };
+                let nav_only = self.is_route_nav_only_pin(id);
+                if !skipped.is_empty() {
+                    next = next.or(Some(pin));
+                    let radius = if nav_only {
+                        ROUTE_CATCH_UP_WAYPOINT_M
+                    } else {
+                        ROUTE_CATCH_UP_COLLECTIBLE_M
+                    };
+                    let d = dist_to(pin);
+                    if d <= radius && floor_ok(pin) && approach.walked_up_to(pin, d) {
+                        reached = skipped.len();
+                    }
+                }
+                if !nav_only {
+                    break;
+                }
+                skipped.push(id);
+            }
+
+            if reached == 0
+                && let Some(cur) = skipped.first().and_then(|id| self.pins_by_id.get(*id))
+                && cur.stop_kind.as_deref() == Some("waypoint")
+                && let Some(next) = next
+                && floor_ok(cur)
+                && approach.min_dist <= ROUTE_PASS_WIDE_M
+                && approach.start_dist - approach.min_dist >= ROUTE_APPROACH_M
+                && dist_to(cur) - approach.min_dist >= ROUTE_PASS_LEAVE_M
+                && dist_to(next) < (next.lat - cur.lat).hypot(next.lng - cur.lng)
+            {
+                reached = 1;
+            }
+            if reached == 0 {
+                return last_passed;
+            }
+            let passed: Vec<String> = skipped[..reached].iter().map(|id| (*id).to_owned()).collect();
+            for id in passed {
+                self.passed_waypoint_ids
+                    .insert((self.active_section_idx, id.clone()));
+                last_passed = Some(id);
+            }
+        }
+    }
+
+    /// Tracks the undone collectible of the active section the player stands at when it is not
+    /// the route's current stop, so `Alt+F` marks the spot under the player.
+    fn update_route_near_stop(&mut self, space_key: &SpaceKey, pos: (f64, f64)) {
+        if self.route_queue.is_none() || self.target_lock_pin.is_some() {
+            self.route_near_stop_id = None;
+            return;
+        }
+        self.forget_left_dismissals(space_key, pos);
+        let dist_to = |pin: &NavPin| (pin.lat - pos.0).hypot(pin.lng - pos.1);
+        let near = self.update_route_approach(pos).and_then(|approach| {
+            let rq = self.route_queue.as_ref()?;
+            let cur_id = rq.get(self.route_index)?;
+            let cur_dist = dist_to(self.pins_by_id.get(cur_id)?);
+            let keep_id = self.route_near_stop_id.as_deref();
+            rq.iter()
+                .filter_map(|id| self.pins_by_id.get(id))
+                .map(|pin| (dist_to(pin), pin))
+                // Distance first: it is cheap and rules out nearly every stop.
+                .filter(|(d, pin)| *d <= AUTO_DETOUR_EXIT_M && pin.id != *cur_id)
+                .filter(|(_, pin)| {
+                    !self.auto_detour_dismissed.contains(&pin.id)
+                        && !self.is_route_nav_only_pin(&pin.id)
+                        && !self.is_route_stop_done(&pin.id)
+                })
+                .filter(|(d, pin)| {
+                    let (enter, margin) = if keep_id == Some(pin.id.as_str()) {
+                        (AUTO_DETOUR_EXIT_M, 0.0)
+                    } else {
+                        (PROXIMITY_TAKEOVER_M, PROXIMITY_TAKEOVER_MARGIN_M)
+                    };
+                    *d <= enter
+                        && cur_dist > d + margin
+                        && is_same_floor_for_space(pin, space_key)
+                        && (margin == 0.0 || approach.walked_up_to(pin, *d))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, pin)| pin.id.clone())
+        });
+        if near != self.route_near_stop_id {
+            self.route_near_stop_id = near;
+            self.bump_state();
+        }
     }
 
     pub fn check_and_advance_completed_section(&mut self) -> Option<SectionCompletedEvent> {
@@ -3892,6 +4112,7 @@ impl NavigationController {
         if rq.is_empty() {
             return None;
         }
+        let route_index = self.shown_route_index();
         let collectible_indices: Vec<usize> = rq
             .iter()
             .enumerate()
@@ -3899,19 +4120,19 @@ impl NavigationController {
             .collect();
         if collectible_indices.is_empty() {
             let total = rq.len();
-            return if self.route_index >= total {
+            return if route_index >= total {
                 Some((total, total))
             } else {
-                Some((self.route_index + 1, total))
+                Some((route_index + 1, total))
             };
         }
         let total_c = collectible_indices.len();
-        if self.route_index >= rq.len() {
+        if route_index >= rq.len() {
             return Some((total_c, total_c));
         }
         if let Some(pos) = collectible_indices
             .iter()
-            .position(|&idx| idx >= self.route_index)
+            .position(|&idx| idx >= route_index)
         {
             Some((pos + 1, total_c))
         } else {
@@ -3977,6 +4198,9 @@ impl NavigationController {
         }
 
         if self.route_queue.is_some() {
+            if let Some(near) = self.route_near_stop().filter(|p| p.map_id == space_key.map_id) {
+                return Some(near.clone());
+            }
             if self.auto_detour_nearby
                 && let Some(ref det_id) = self.auto_detour_pin_id
                 && !self.is_excluded(det_id)
@@ -4137,6 +4361,11 @@ impl NavigationController {
             return self.pins_by_id.get(&locked.id).or(Some(locked));
         }
         if self.route_queue.is_some()
+            && let Some(near) = self.route_near_stop()
+        {
+            return Some(near);
+        }
+        if self.route_queue.is_some()
             && self.auto_detour_nearby
             && let Some(ref det_id) = self.auto_detour_pin_id
             && !self.is_excluded(det_id)
@@ -4183,6 +4412,9 @@ impl NavigationController {
             return self.pins_by_id.get(&locked.id).or(Some(locked));
         }
         if self.route_queue.is_some() {
+            if let Some(near_id) = self.route_near_stop().map(|p| p.id.clone()) {
+                return self.pins_by_id.get(&near_id);
+            }
             if self.auto_detour_nearby
                 && let Some(ref det_id) = self.auto_detour_pin_id
                 && !self.is_excluded(det_id)
@@ -4348,7 +4580,11 @@ impl NavigationController {
         let pin = self.pins_by_id.get(pin_id)?.clone();
         if let Some(ref rq) = self.route_queue {
             let idx = rq.iter().position(|p| p == pin_id)?;
+            let left_id = rq.get(self.shown_route_index()).cloned();
             self.route_index = idx;
+            if let Some(left_id) = left_id.filter(|id| id != pin_id) {
+                self.leave_route_stop(left_id);
+            }
             if let Some(ref active) = self.active_space {
                 self.selected_by_space
                     .insert(active.clone(), pin_id.to_owned());
@@ -4388,7 +4624,8 @@ impl NavigationController {
             if offset == 0 {
                 return self.current_target().map(|p| p.id.clone());
             }
-            let cur_idx = self.route_index.min(total - 1);
+            let cur_idx = self.shown_route_index().min(total - 1);
+            let left_id = rq[cur_idx].clone();
             let has_undone_collectible = rq.iter().any(|pid| {
                 !self.is_route_stop_done(pid)
                     && self.pins_by_id.contains_key(pid)
@@ -4412,6 +4649,7 @@ impl NavigationController {
             if let Some(idx) = picked {
                 let pid_owned = rq[idx].clone();
                 self.route_index = idx;
+                self.leave_route_stop(left_id);
                 if let Some(ref active) = self.active_space {
                     self.selected_by_space
                         .insert(active.clone(), pid_owned.clone());
@@ -4747,15 +4985,8 @@ impl NavigationController {
         DetourLockResult::Locked(locked)
     }
 
-    fn update_auto_detour(&mut self, space_key: &SpaceKey, player_pos: (f64, f64)) {
-        let active_mode = self.route_queue.is_some() || self.has_focus_filter();
-        if !self.auto_detour_nearby || !active_mode || self.target_lock_pin.is_some() {
-            if !self.auto_detour_nearby || !active_mode {
-                self.auto_detour_pin_id = None;
-            }
-            return;
-        }
-        let (plat, plng) = player_pos;
+    /// A dismissed pin may be suggested again once the player has walked away from it.
+    fn forget_left_dismissals(&mut self, space_key: &SpaceKey, (plat, plng): (f64, f64)) {
         let pins_by_id = &self.pins_by_id;
         let collected = &self.collected_ids;
         let skipped = &self.skipped_ids;
@@ -4767,6 +4998,18 @@ impl NavigationController {
                         && (p.lat - plat).hypot(p.lng - plng) <= AUTO_DETOUR_DISMISS_RESET_M
                 })
         });
+    }
+
+    fn update_auto_detour(&mut self, space_key: &SpaceKey, player_pos: (f64, f64)) {
+        let active_mode = self.route_queue.is_some() || self.has_focus_filter();
+        if !self.auto_detour_nearby || !active_mode || self.target_lock_pin.is_some() {
+            if !self.auto_detour_nearby || !active_mode {
+                self.auto_detour_pin_id = None;
+            }
+            return;
+        }
+        let (plat, plng) = player_pos;
+        self.forget_left_dismissals(space_key, player_pos);
 
         let primary_stop: Option<NavPin> = if self.route_queue.is_some() {
             self.sync_route_index_forward()
@@ -5834,6 +6077,7 @@ impl NavigationController {
             eff_heading = self.last_heading_by_space.get(&space_key).copied();
         }
 
+        self.update_route_near_stop(&space_key, player_pos);
         self.update_auto_detour(&space_key, player_pos);
 
         let mut target = self.resolve_target(&space_key, Some(player_pos), eff_heading);
@@ -8840,6 +9084,137 @@ mod tests {
         assert!(!nav.collected_ids().contains("bgi:s0:c1"));
         assert!(!nav.is_route_stop_done_in_section(0, "1748"));
         assert!(nav.collected_ids().contains("bgi:s1:c1"));
+    }
+
+    /// One-section route from `(id, kind, lat, lng)` rows, loaded and ready to run.
+    fn route_nav(stops: &[(&str, RouteStopKind, f64, f64)]) -> NavigationController {
+        use crate::route_doc::{RouteSection, RouteStop};
+        let doc = RouteDocument {
+            title: "Follow Test".to_owned(),
+            map_id: 2,
+            sections: vec![RouteSection {
+                name: "S1".to_owned(),
+                stops: stops
+                    .iter()
+                    .map(|&(id, kind, lat, lng)| RouteStop {
+                        id: id.to_owned(),
+                        kind,
+                        lat,
+                        lng,
+                        name: id.to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut nav = NavigationController::new();
+        assert_eq!(nav.load_route_document(doc, Some(0), &[]), Some(0));
+        nav
+    }
+
+    /// Walks in 2 m steps the way the tracking loop does and returns the target shown at the end.
+    fn walk(nav: &mut NavigationController, from: (f64, f64), to: (f64, f64)) -> String {
+        let steps = ((to.0 - from.0).hypot(to.1 - from.1) / 2.0).ceil().max(1.0) as usize;
+        let mut shown = String::new();
+        for i in 0..=steps {
+            let f = i as f64 / steps as f64;
+            let (lat, lng) = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+            let _ = nav.advance_route_on_position(2, lat, lng);
+            let g = nav.compute_guidance(lat, lng, Some(0.0), 2, None, false, "TRACKING", "");
+            shown = g.target.map(|t| t.id).unwrap_or_default();
+        }
+        shown
+    }
+
+    #[test]
+    fn route_cut_corner_passes_the_waypoint_left_behind() {
+        use RouteStopKind::{Collectible, Waypoint};
+        let mut nav = route_nav(&[
+            ("wp1", Waypoint, 0.0, 100.0),
+            ("wp2", Waypoint, 100.0, 100.0),
+            ("c1", Collectible, 200.0, 100.0),
+        ]);
+        // Goes by wp1 at ~35 m and heads for wp2 without touching wp1's 22 m circle.
+        assert_eq!(walk(&mut nav, (0.0, 0.0), (20.0, 60.0)), "wp1");
+        assert_eq!(walk(&mut nav, (20.0, 60.0), (70.0, 70.0)), "wp2");
+        // Misses wp2 by far as well: walking up to the collectible catches the route up.
+        assert_eq!(walk(&mut nav, (70.0, 70.0), (110.0, 20.0)), "wp2");
+        assert_eq!(walk(&mut nav, (110.0, 20.0), (198.0, 98.0)), "c1");
+        assert!(!nav.collected_ids().contains("c1"), "catching up never marks a collectible");
+    }
+
+    #[test]
+    fn route_loop_waypoint_is_kept_while_the_next_stop_only_lies_nearby() {
+        use RouteStopKind::{Collectible, Waypoint};
+        // c1 sits 10 m from the start (up a cliff); the way there loops through wp1.
+        let mut nav = route_nav(&[("wp1", Waypoint, 0.0, 80.0), ("c1", Collectible, 10.0, 0.0)]);
+        assert_eq!(walk(&mut nav, (0.0, 0.0), (0.0, 0.0)), "wp1");
+        assert_eq!(walk(&mut nav, (0.0, 0.0), (0.0, 50.0)), "wp1");
+        assert_eq!(walk(&mut nav, (0.0, 50.0), (0.0, 70.0)), "c1", "wp1 reached");
+    }
+
+    #[test]
+    fn route_teleport_landing_does_not_count_as_walking_up_to_a_stop() {
+        use RouteStopKind::{Collectible, Teleport, Waypoint};
+        let mut nav = route_nav(&[
+            ("tp", Teleport, 0.0, 0.0),
+            ("wp1", Waypoint, 0.0, 60.0),
+            ("c1", Collectible, 10.0, 0.0),
+        ]);
+        assert_eq!(walk(&mut nav, (900.0, 900.0), (900.0, 910.0)), "tp");
+        assert_eq!(walk(&mut nav, (0.0, 0.0), (0.0, 0.0)), "wp1");
+    }
+
+    #[test]
+    fn route_never_skips_an_uncollected_collectible() {
+        use RouteStopKind::{Collectible, Waypoint};
+        let mut nav = route_nav(&[
+            ("c1", Collectible, 0.0, 0.0),
+            ("wp1", Waypoint, 50.0, 0.0),
+            ("wp2", Waypoint, 100.0, 0.0),
+            ("c2", Collectible, 150.0, 0.0),
+        ]);
+        assert_eq!(walk(&mut nav, (-60.0, 0.0), (120.0, 0.0)), "c1");
+    }
+
+    #[test]
+    fn route_marks_the_stop_under_the_player_then_returns_to_the_one_left_out() {
+        use RouteStopKind::Collectible;
+        let mut nav = route_nav(&[
+            ("c1", Collectible, 0.0, 0.0),
+            ("c2", Collectible, 0.0, 60.0),
+            ("c3", Collectible, 0.0, 120.0),
+        ]);
+        assert_eq!(walk(&mut nav, (0.0, -80.0), (0.0, -60.0)), "c1");
+        // The player goes round c1 straight to c2.
+        assert_eq!(walk(&mut nav, (40.0, 0.0), (2.0, 58.0)), "c2");
+        assert_eq!(nav.route_progress(), Some((2, 3)));
+        nav.mark_collected(None);
+        assert!(nav.collected_ids().contains("c2") && !nav.collected_ids().contains("c1"));
+        assert_eq!(nav.current_target().map(|p| p.id.as_str()), Some("c1"));
+        assert_eq!(nav.undo().map(|p| p.id.clone()).as_deref(), Some("c2"));
+
+        // Only walking past c2 does not change the order once the player leaves it.
+        assert_eq!(walk(&mut nav, (2.0, 58.0), (30.0, 40.0)), "c1");
+    }
+
+    #[test]
+    fn route_alt_e_leaves_the_stop_under_the_player() {
+        use RouteStopKind::Collectible;
+        let mut nav = route_nav(&[
+            ("c1", Collectible, 0.0, 0.0),
+            ("c2", Collectible, 0.0, 60.0),
+            ("c3", Collectible, 0.0, 120.0),
+        ]);
+        assert_eq!(walk(&mut nav, (0.0, -30.0), (0.0, 0.0)), "c1");
+        assert_eq!(nav.lock_or_cycle_target().map(|p| p.id).as_deref(), Some("c2"));
+        assert_eq!(walk(&mut nav, (0.0, 0.0), (0.0, 4.0)), "c2", "must not snap back to c1");
+        // Standing at c2 out of order, Alt+E moves on from the stop shown.
+        assert!(nav.select_target("c1").is_some());
+        assert_eq!(walk(&mut nav, (45.0, 0.0), (0.0, 60.0)), "c2");
+        assert_eq!(nav.lock_or_cycle_target().map(|p| p.id).as_deref(), Some("c3"));
     }
 
     #[test]
