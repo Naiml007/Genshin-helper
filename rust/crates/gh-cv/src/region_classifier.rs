@@ -6,6 +6,7 @@
 
 use crate::global_relocator::terrain_raster_fingerprint;
 use crate::locator::TerrainRaster;
+use crate::minimap_tracker::HybridMinimapTracker;
 use crate::ops::resize::resize_u8;
 use crate::ops::sobel::sobel_magnitude_u8_f32;
 use crate::ops::{CvResult, Interpolation};
@@ -19,11 +20,14 @@ use std::sync::OnceLock;
 /// Descriptor dimensionality: 4 concentric radial rings × 12 rotation-invariant stats.
 pub const REGION_DESC_DIM: usize = 48;
 /// Version tag stored in `.npz` region classifier caches.
-pub const REGION_INDEX_VERSION: i32 = 1;
+pub const REGION_INDEX_VERSION: i32 = 2;
 /// Canonical normalized patch resolution for descriptor extraction.
 pub const REGION_PATCH_SIZE: usize = 96;
-/// World-unit tiling step between spatial region cells.
+/// World-unit tiling step between spatial region cells on Teyvat.
 pub const REGION_CELL_STEP_W: f64 = 480.0;
+/// The same on the other maps. They are small: at Teyvat's step some had a dozen cells, none of
+/// them near the player, and were ranked last on their own ground.
+pub const REGION_SUB_MAP_CELL_STEP_W: f64 = 120.0;
 /// Normal open-world minimap span in world units (`half_span_w = 180.0`).
 pub const REGION_NORMAL_SPAN_W: f64 = 360.0;
 /// Dense / city zoom minimap span in world units (`half_span_w = 70.0`).
@@ -329,11 +333,18 @@ impl MinimapRegionClassifier {
         }
 
         let min_dim = h.min(w);
-        let win_norm = (REGION_NORMAL_SPAN_W * s_src)
+        // The minimap covers less ground on some maps; cells must show as much as it does.
+        let span_scale = HybridMinimapTracker::minimap_span_scale(map_id);
+        let step_w = if map_id == 2 {
+            REGION_CELL_STEP_W
+        } else {
+            REGION_SUB_MAP_CELL_STEP_W
+        };
+        let win_norm = (REGION_NORMAL_SPAN_W * span_scale * s_src)
             .round()
             .clamp(16.0, min_dim as f64) as usize;
-        let win_city = (REGION_CITY_SPAN_W * s_src).round() as usize;
-        let step_px = (REGION_CELL_STEP_W * s_src).round().max(1.0) as usize;
+        let win_city = (REGION_CITY_SPAN_W * span_scale * s_src).round() as usize;
+        let step_px = (step_w * s_src).round().max(1.0) as usize;
 
         let mut ys: Vec<usize> = (0..=h.saturating_sub(win_norm)).step_by(step_px).collect();
         if ys.is_empty() {
@@ -836,6 +847,29 @@ mod tests {
         assert_eq!(clf_reordered.fingerprint(), clf.fingerprint());
         assert_eq!(clf_reordered.cells().len(), clf.cells().len());
         assert_eq!(clf_reordered.cells()[0], clf.cells()[0]);
+    }
+
+    #[test]
+    fn sub_maps_are_sampled_near_every_spot_and_at_their_own_minimap_zoom() {
+        let raster = make_distinct_map_raster(1); // 1440w x 1440w
+        let farthest_cell = |map_id: i32| {
+            let cells = MinimapRegionClassifier::build_cells_for_raster(map_id, &raster);
+            let mut worst = 0.0f32;
+            for y in (200..=1240).step_by(40) {
+                for x in (200..=1240).step_by(40) {
+                    let near = cells
+                        .iter()
+                        .map(|c| (c.center_x - x as f32).hypot(c.center_y - y as f32))
+                        .fold(f32::INFINITY, f32::min);
+                    worst = worst.max(near);
+                }
+            }
+            (worst, cells.iter().map(|c| c.half_span_w).fold(0.0, f32::max))
+        };
+        assert!(farthest_cell(7).0 < 90.0, "Enkanomiya: {:?}", farthest_cell(7));
+        assert_eq!(farthest_cell(7).1, 180.0);
+        // Frost Moon's minimap shows 0.577 of the ground Teyvat's does.
+        assert!((farthest_cell(40).1 - 104.0).abs() < 2.0);
     }
 
     #[test]
