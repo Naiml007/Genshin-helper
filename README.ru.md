@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="extension/icons/icon128.png" alt="Значок Genshin-Helper" width="92" height="92" />
+  <img src="docs/media/logo.png" alt="Значок Genshin-Helper" width="92" height="92" />
   <h1>Genshin-Helper</h1>
   <p><strong>100% пассивное компьютерное зрение для карты, живой радар 60 fps и оверлей 360° для HoYoLAB, AppSample и Kongying Tavern</strong></p>
   <p>

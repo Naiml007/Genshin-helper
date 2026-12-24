@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="extension/icons/icon128.png" alt="Genshin-Helper アイコン" width="92" height="92" />
+  <img src="docs/media/logo.png" alt="Genshin-Helper アイコン" width="92" height="92" />
   <h1>Genshin-Helper</h1>
   <p><strong>HoYoLAB・AppSample・Kongying Tavern 対応 — 100%受動型コンピュータビジョン マップ同期・60fps ライブレーダー・360° ナビゲーションオーバーレイ</strong></p>
   <p>

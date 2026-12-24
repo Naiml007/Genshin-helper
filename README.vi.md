@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="extension/icons/icon128.png" alt="Biểu tượng Genshin-Helper" width="92" height="92" />
+  <img src="docs/media/logo.png" alt="Biểu tượng Genshin-Helper" width="92" height="92" />
   <h1>Genshin-Helper</h1>
   <p><strong>Trợ lý Định vị Thị giác Máy tính Thụ động 100%, Bản đồ Radar 60 fps &amp; Mini-HUD Điều hướng 360° cho HoYoLAB, AppSample &amp; Kongying Tavern</strong></p>
   <p>

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="extension/icons/icon128.png" alt="Genshin-Helper Icon" width="92" height="92" />
+  <img src="docs/media/logo.png" alt="Genshin-Helper Icon" width="92" height="92" />
   <h1>Genshin-Helper</h1>
   <p><strong>100% Passive Computer Vision Map Sync, 60 fps Live Radar &amp; 360° Navigation Overlay for HoYoLAB, AppSample &amp; Kongying Tavern</strong></p>
   <p>

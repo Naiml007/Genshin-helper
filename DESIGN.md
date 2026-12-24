@@ -166,7 +166,7 @@ The palette balances warm dark obsidian surfaces (`#1A1E28` / `#222836`) with an
 **Character:** Compact utility typography locked to lining tabular numerals (`font-variant-numeric: lining-nums tabular-nums`) so numeric coordinates, volume readouts, and client counters never jitter horizontally during live polling.
 
 ### Hierarchy
-- **Display** (`600`, `15px`, `1.25`, `-0.015em`): Extension brand wordmark (`Genshin Helper`) paired with frameless `30×30px` brand emblem (`icons/icon128.png`).
+- **Display** (`600`, `15px`, `1.25`, `-0.015em`): Extension brand wordmark (`Genshin Helper`) paired with frameless `30×30px` brand emblem (`icons/icon48.png`).
 - **Title** (`500`–`600`, `12px`, `1.25`): Navigation tabs, Control Sheet row titles, capsule action buttons, and borderless presence readouts.
 - **Body** (`400`–`500`, `11px`–`12px`, `1.35`): Tool card descriptions, support copy, and toast feedback messages.
 - **Label** (`500`–`600`, `11px`, `1.25`): Concise feature subtitles (`.t3-cell-desc`), HUD tray selects/toggles, switches, chips, compact `3×2` hotkey titles, and footer triggers.
@@ -179,7 +179,7 @@ The palette balances warm dark obsidian surfaces (`#1A1E28` / `#222836`) with an
 ## Layout
 
 The extension popup fixes its root canvas at `520×580px` (`overflow: hidden`) over `icons/backdrop_nebula_dark.webp`, centered Rosette watermark, double inner gold border, and corner filigree brackets:
-1. **Sticky Header (`44px`):** Frameless `30×30px` brand emblem (`icons/icon128.png`), `15px` title (no subtitle) + 3-state `22px` `#version-badge` pill, contextual `Guide` deep-link pill (`#sec-popup`, `#sec-routes`, `#sec-wish`, `#sec-hotkeys`), and accessible 4-button `role="radiogroup"` `VI | EN | JA | RU` switcher on the right.
+1. **Sticky Header (`44px`):** Frameless `30×30px` brand emblem (`icons/icon48.png`), `15px` title (no subtitle) + 3-state `22px` `#version-badge` pill, contextual `Guide` deep-link pill (`#sec-popup`, `#sec-routes`, `#sec-wish`, `#sec-hotkeys`), and accessible 4-button `role="radiogroup"` `VI | EN | JA | RU` switcher on the right.
 2. **Session Band (above tabs):** Full-width surface with corner lattice watermark (`0.065`); left stack pairs borderless 4-point star status + live map/floor/coords telemetry with the visually separated 3-state Engine Power bar (`Bật` / `Nghỉ 0%` | divider | 2-click confirmed `Tắt hẳn`); right stack houses split-pill capsule CTA (`Mở Map` + compact provider select pill over `Chuyển về Game` with dark circular `.pill-disc`). When Desktop App is offline (`.is-desktop-offline`), Desktop-dependent controls dim and disable while browser-only controls remain live.
 3. **Flush Architectural Tab Bar (`32px`):** Equal 4-column grid (`minmax(0, 1fr)`) below the Session Band (`Control` · `Tools` · `Wishes` · `Hotkeys`) with `2px` gold bottom active underline (`::after`), hollow-diamond-to-solid-star icons, and ARIA APG keyboard arrow navigation.
 4. **Flexible Viewport (`flex: 1; min-height: 0; overflow-y: auto;`):**
@@ -214,7 +214,7 @@ Surface hierarchy relies primarily on **obsidian tonal steps, antique-gold perim
 ### Do:
 - **Do** preserve every DOM element ID verified by `tests/verify_i18n_and_ext_v5.py` and keep `i18n` labels wrapped inside `<span class="btn-label" data-i18n="...">` beside inline SVGs so runtime language switches never erase icons.
 - **Do** validate every popup change across all 4 languages (`VI`, `EN`, `JA`, `RU`) at fixed `520×580px`, ensuring zero ellipsis clipping, zero scrollbars at rest across all 4 tabs, and `>= 11px` font sizing everywhere.
-- **Do** keep every visual asset 100% bundled and MV3-CSP compliant (`backdrop_nebula_dark.webp`, inline SVGs, `icon128.png`, `momo_qr.jpg`, system font stack, zero `eval` or `innerHTML`).
+- **Do** keep every visual asset 100% bundled and MV3-CSP compliant (`backdrop_nebula_dark.webp`, inline SVGs, `icon48.png`, `momo_qr.jpg`, system font stack, zero `eval` or `innerHTML`).
 
 ### Don't:
 - **Don't** alter HoYoLAB map tile assets, official HoYoLAB pin sprites, or CV detection ROIs.
