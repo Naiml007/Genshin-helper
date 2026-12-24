@@ -16,7 +16,6 @@ const EXT = (typeof browser !== 'undefined' && browser && browser.tabs) ? browse
 const API_BASE = 'http://127.0.0.1:8765';
 const ALARM_NAME = 'gh-keepalive-poll';
 const GUIDE_VIDEO_IDLE_ALARM = 'gh-guide-video-idle';
-const GUIDE_VIDEO_MAX_BYTES = 262144;
 const MAP_DEFAULT_URL = GHMapProviders.getProvider('hoyolab').defaultUrl;
 const NATIVE_HOST_NAME = 'com.genshinhelper.host';
 
@@ -3739,20 +3738,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // Opt-In In-Game Pin Video Guide (single embedded player + strict URL allowlist)
 // ---------------------------------------------------------------------------
 //
-// Chromium never loads media in a tab that has not been visible yet, so a background tab stays
-// black. The embed player runs in one offscreen document instead: no tab, no window, always
-// "visible", sound allowed. Firefox has neither the offscreen API nor that deferral and uses one
-// managed background tab. Either way guide_video_player.js talks to us over one runtime port.
+// Browsers do not play media in a tab that has not been visible yet, so a background tab stays
+// black. The embed player runs in guide_video_host.html instead: no tab, no window, always
+// "visible". Chromium holds that page in its one offscreen document. Firefox has no offscreen API,
+// but its background script runs in a real page, which holds it as a frame. Either way
+// guide_video_player.js talks to us over one runtime port.
 
 const GUIDE_VIDEO_OFFSCREEN = Boolean(chrome.offscreen && typeof chrome.offscreen.createDocument === 'function');
 const GUIDE_VIDEO_BILIBILI_MATCH = 'https://player.bilibili.com/player.html*';
-const GUIDE_VIDEO_YOUTUBE_MATCH = GUIDE_VIDEO_OFFSCREEN ? 'https://www.youtube.com/embed/*' : 'https://www.youtube.com/watch*';
+const GUIDE_VIDEO_YOUTUBE_MATCH = 'https://www.youtube.com/embed/*';
 const GUIDE_VIDEO_SCRIPT_IDS = ['gh-guide-video-player', 'gh-guide-video-youtube'];
 const GUIDE_VIDEO_REFERER_RULE_ID = 1;
 const GUIDE_VIDEO_REFERER = 'https://tuanminh26596.github.io/Genshin-helper/';
 
 let guideVideoPort = null;
-let guideVideoTabId = null; // Firefox only
+let guideVideoHostFrame = null; // Firefox only
 let guideVideoKey = ''; // "provider:id:page" currently loaded in the player
 let guideVideoUrl = ''; // player URL whose script may connect; '' while the player is being replaced
 let guideVideoStart = null; // what the player does as soon as it connects
@@ -3775,9 +3775,7 @@ function guideVideoPlayerUrl(video, startSecs) {
     const id = video.id.startsWith('BV') ? `bvid=${video.id}` : `aid=${video.id.slice(2)}`;
     return `https://player.bilibili.com/player.html?${id}&p=${video.page}&t=${t}&danmaku=0&high_quality=0&autoplay=1&muted=1`;
   }
-  return GUIDE_VIDEO_OFFSCREEN
-    ? `https://www.youtube.com/embed/${video.id}?autoplay=1&mute=1&playsinline=1&rel=0&start=${t}`
-    : `https://www.youtube.com/watch?v=${video.id}&t=${t}`;
+  return `https://www.youtube.com/embed/${video.id}?autoplay=1&mute=1&playsinline=1&rel=0&start=${t}`;
 }
 
 function hasGuideVideoOriginPermission(originPattern) {
@@ -3797,7 +3795,7 @@ function clearGuideVideoIdleAlarm() {
   try { chrome.alarms.clear(GUIDE_VIDEO_IDLE_ALARM); } catch (e) {}
 }
 
-// Only one offscreen document may exist, so opening and closing the player run strictly in order.
+// Only one player may exist, so opening and closing the player run strictly in order.
 function queueGuideVideoHostOp(fn) {
   guideVideoHostOp = guideVideoHostOp.then(fn).catch(() => {});
   return guideVideoHostOp;
@@ -3808,17 +3806,16 @@ async function closeGuideVideoHost() {
   guideVideoUrl = '';
   if (GUIDE_VIDEO_OFFSCREEN) {
     await chrome.offscreen.closeDocument().catch(() => {});
-  } else if (guideVideoTabId !== null) {
-    const tabId = guideVideoTabId;
-    guideVideoTabId = null;
-    await EXT.tabs.remove(tabId).catch(() => {});
+  } else if (guideVideoHostFrame) {
+    guideVideoHostFrame.remove();
+    guideVideoHostFrame = null;
   }
   await EXT.scripting.unregisterContentScripts({ ids: GUIDE_VIDEO_SCRIPT_IDS }).catch(() => {});
 }
 
 async function openGuideVideoHost(video, startSecs) {
   const url = guideVideoPlayerUrl(video, startSecs);
-  const common = { allFrames: GUIDE_VIDEO_OFFSCREEN, runAt: 'document_start', persistAcrossSessions: false };
+  const common = { allFrames: true, runAt: 'document_start', persistAcrossSessions: false };
   await EXT.scripting.registerContentScripts([
     {
       id: GUIDE_VIDEO_SCRIPT_IDS[0],
@@ -3834,14 +3831,6 @@ async function openGuideVideoHost(video, startSecs) {
       ...common
     }
   ]);
-  if (!GUIDE_VIDEO_OFFSCREEN) {
-    // Know the tab id before the player script can connect from it.
-    const tab = await EXT.tabs.create({ url: 'about:blank', active: false });
-    guideVideoTabId = tab.id;
-    guideVideoUrl = url;
-    await EXT.tabs.update(tab.id, { url });
-    return;
-  }
   if (video.provider === 'youtube') {
     // YouTube refuses embeds without a Referer, and extension pages never send one.
     await chrome.declarativeNetRequest.updateSessionRules({
@@ -3855,14 +3844,21 @@ async function openGuideVideoHost(video, startSecs) {
         condition: {
           urlFilter: '||www.youtube.com/embed/',
           resourceTypes: ['sub_frame'],
-          initiatorDomains: [chrome.runtime.id]
+          initiatorDomains: [location.hostname]
         }
       }]
     });
   }
   guideVideoUrl = url;
+  const hostPage = `guide_video_host.html#${encodeURIComponent(url)}`;
+  if (!GUIDE_VIDEO_OFFSCREEN) {
+    guideVideoHostFrame = document.createElement('iframe');
+    guideVideoHostFrame.src = hostPage;
+    document.body.appendChild(guideVideoHostFrame);
+    return;
+  }
   await chrome.offscreen.createDocument({
-    url: `guide_video_host.html#${encodeURIComponent(url)}`,
+    url: hostPage,
     reasons: ['IFRAME_SCRIPTING'],
     justification: 'Plays the pin video guide the user enabled and sends its frames to the local Genshin Helper app.'
   });
@@ -3964,23 +3960,14 @@ async function handleGuideVideoCommand(cmd) {
 chrome.runtime.onConnect.addListener((port) => {
   if (!port || port.name !== 'gh-guide-video') return;
   const sender = port.sender || {};
-  const ours = GUIDE_VIDEO_OFFSCREEN
-    ? !sender.tab && sender.url === guideVideoUrl
-    : Boolean(sender.tab && guideVideoTabId !== null && sender.tab.id === guideVideoTabId);
-  if (!ours || !guideVideoUrl || sender.id !== chrome.runtime.id) {
+  if (sender.tab || !guideVideoUrl || sender.url !== guideVideoUrl || sender.id !== chrome.runtime.id) {
     port.disconnect();
     return;
   }
   guideVideoPort = port;
-  port.onMessage.addListener((msg) => {
-    if (!msg || msg.type !== 'GH_GV_FRAME' || port !== guideVideoPort) return;
-    postGuideVideoFrame(msg.query, decodeBase64JpegDataUrl(msg.dataUrl)).then(() => {
-      try { port.postMessage({ action: 'ack' }); } catch (e) {}
-    });
-  });
   port.onDisconnect.addListener(() => {
     if (port !== guideVideoPort) return;
-    // The player went away on its own (tab closed, crash): hand the HUD back to the image guide.
+    // The player went away on its own (crash): hand the HUD back to the image guide.
     guideVideoPort = null;
     const sid = activeGuideVideoSessionId;
     closeGuideVideoPlayerNow();
@@ -3993,20 +3980,8 @@ chrome.runtime.onConnect.addListener((port) => {
 // A restarted service worker has lost its session: drop the player the old one left behind.
 if (GUIDE_VIDEO_OFFSCREEN) queueGuideVideoHostOp(closeGuideVideoHost);
 
-function decodeBase64JpegDataUrl(dataUrl) {
-  const prefix = 'data:image/jpeg;base64,';
-  if (typeof dataUrl !== 'string' || !dataUrl.startsWith(prefix)) return new Uint8Array(0);
-  const b64 = dataUrl.slice(prefix.length);
-  if (b64.length > Math.ceil(GUIDE_VIDEO_MAX_BYTES * 4 / 3) + 16) return new Uint8Array(0);
-  try {
-    return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-  } catch (e) {
-    return new Uint8Array(0);
-  }
-}
-
-// Frames of the Firefox player tab, and status reports of this script. The Chromium player sends
-// its frames through guide_video_host.js instead.
+// Status reports of this script and, on Firefox, the pictures too: guide_video_host.js calls this
+// there, because only this script has the app's Firefox token.
 async function postGuideVideoFrame(query, bytes = new Uint8Array(0)) {
   try {
     if (IS_FIREFOX_EXT) {

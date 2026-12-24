@@ -1,5 +1,6 @@
 /*
- * Genshin Helper — Pin Video Guide host (Chromium offscreen document).
+ * Genshin Helper — Pin Video Guide host: Chromium's offscreen document, or on Firefox a frame in
+ * the background page.
  * Embeds exactly one allowlisted player URL, passed by background.js in the location hash, and
  * hands the pictures from guide_video_player.js to the local desktop app.
  */
@@ -23,21 +24,26 @@ window.addEventListener('load', () => {
   document.body.appendChild(frame);
 });
 
+async function postPicture(query, jpeg) {
+  try {
+    await fetch(`${API_BASE}/guide_video_frame?${new URLSearchParams(query)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: jpeg,
+      cache: 'no-store',
+      credentials: 'omit', // own connection, never handed to another request of the extension
+      signal: AbortSignal.timeout(3000)
+    });
+  } catch (e) {}
+}
+
 window.addEventListener('message', (ev) => {
   if (!frame || ev.source !== frame.contentWindow || ev.data !== 'gh-guide-video' || !ev.ports[0]) return;
   const port = ev.ports[0];
+  const post = window.parent === window ? postPicture : window.parent.postGuideVideoFrame;
   port.onmessage = async ({ data }) => {
     const jpeg = data.jpeg instanceof ArrayBuffer && data.jpeg.byteLength <= MAX_JPEG_BYTES ? data.jpeg : new ArrayBuffer(0);
-    try {
-      await fetch(`${API_BASE}/guide_video_frame?${new URLSearchParams(String(data.query))}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'image/jpeg' },
-        body: jpeg,
-        cache: 'no-store',
-        credentials: 'omit', // own connection, never handed to another request of the extension
-        signal: AbortSignal.timeout(3000)
-      });
-    } catch (e) {}
+    await post(String(data.query), jpeg);
     port.postMessage('ack');
   };
 });

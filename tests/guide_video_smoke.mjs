@@ -5,15 +5,16 @@
 // video frames back over POST /guide_video_frame. The Bilibili/YouTube players are replaced by a
 // local clip, so the default run is offline. Checks: allowlist and player URLs, no tab opened,
 // frame rate, seek, scrub, pause, sound, same-video reuse, preload, missing permission and player
-// errors.
+// errors. The same checks run in Chromium and, when it is installed, in Firefox.
 //
-//   node tests/guide_video_smoke.mjs          offline, about 10 s
-//   node tests/guide_video_smoke.mjs --live   real Bilibili + YouTube, prints start-up times.
-//       Runs without a window, headless mode or DevTools: YouTube starves automated browsers.
-// Browser: GH_CHROME=<chrome.exe>, else Playwright's Chromium. Exit code 0 = pass, 1 = fail,
-// 2 = skipped.
+//   node tests/guide_video_smoke.mjs                  offline, about 30 s
+//   node tests/guide_video_smoke.mjs --live           real Bilibili + YouTube, prints start-up times.
+//       Chromium runs without a window, headless mode or DevTools: YouTube starves automated ones.
+//   node tests/guide_video_smoke.mjs --live-firefox   the same in headless Firefox.
+// Browsers: GH_CHROME=<chrome.exe>, else Playwright's Chromium; GH_FIREFOX=<firefox.exe>, else the
+// installed one. Exit code 0 = pass, 1 = fail, 2 = skipped.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -21,7 +22,8 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const EXT_ID = 'nfkijdoblmphmdljfogooajhbldkeojh';
-const LIVE = process.argv.includes('--live');
+const LIVE_FIREFOX = process.argv.includes('--live-firefox');
+const LIVE = LIVE_FIREFOX || process.argv.includes('--live');
 const WATCHDOG_MS = 120000;
 const BILI = 'https://www.bilibili.com/video/BV1bCpKe7EGz';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -40,8 +42,13 @@ function findChrome() {
   return null;
 }
 
+function findFirefox() {
+  const places = [process.env.GH_FIREFOX, 'C:/Program Files/Mozilla Firefox/firefox.exe', '/usr/bin/firefox', '/Applications/Firefox.app/Contents/MacOS/firefox'];
+  return places.find((p) => p && existsSync(p)) || null;
+}
+
 const results = [];
-function check(name, cond, detail) {
+function report(name, cond, detail) {
   results.push(Boolean(cond));
   console.log(`  [${cond ? 'OK' : 'FAIL'}] ${name}${cond ? '' : `  -> ${JSON.stringify(detail)}`}`);
 }
@@ -58,7 +65,7 @@ async function waitFor(pred, timeoutMs = 10000) {
 
 // The mock desktop app: hands out queued events and records every frame.
 async function startMockApp() {
-  const app = { frames: [], queue: [], seq: 0, waiting: null };
+  const app = { frames: [], queue: [], seq: 0, waiting: null, embeds: [] };
   const flush = () => {
     if (!app.waiting || app.queue.length === 0) return;
     const res = app.waiting;
@@ -70,6 +77,13 @@ async function startMockApp() {
     app.sentAt = Date.now();
     flush();
   };
+  // Questions to the Firefox background page, answered by FIREFOX_TEST_HOOK.
+  let onAnswer = null;
+  let askNow = null;
+  app.ask = (what) => new Promise((r) => {
+    onAnswer = r;
+    waitFor(() => askNow).then((ask) => { askNow = null; ask(JSON.stringify(what)); });
+  });
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     res.setHeader('Content-Type', 'application/json');
@@ -87,6 +101,10 @@ async function startMockApp() {
       }, 2000);
       return;
     }
+    if (url.pathname === '/test_question') {
+      askNow = (json) => res.end(json);
+      return;
+    }
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
@@ -102,7 +120,19 @@ async function startMockApp() {
           end: Number(q.get('end')),
           state: q.get('state'),
           jpeg: Buffer.concat(chunks).length,
+          token: req.headers['x-gh-firefox-token'],
         });
+      }
+      if (url.pathname === '/test_answer') onAnswer(JSON.parse(Buffer.concat(chunks).toString()));
+      // Firefox: the player sites live on this server, see makeFirefoxCopy().
+      const site = { '/player.html': 'https://player.bilibili.com', '/embed/': 'https://www.youtube.com' };
+      const at = Object.keys(site).find((p) => url.pathname.startsWith(p));
+      if (at) {
+        const real = site[at] + req.url;
+        app.embeds.push({ url: real, headers: req.headers });
+        res.setHeader('Content-Type', 'text/html');
+        res.end(fakePlayerHtml(real));
+        return;
       }
       res.end(JSON.stringify({
         ok: true, engine_active: true, language: 'vi', latest_seq: app.seq,
@@ -128,14 +158,80 @@ function makeExtensionCopy(dir, appPort, grantOrigins) {
   }
   mf.content_scripts = [];
   writeFileSync(mfPath, JSON.stringify(mf));
-  for (const name of ['background.js', 'guide_video_host.js']) {
-    const src = readFileSync(join(dir, name), 'utf8');
-    const patched = src.replace("const API_BASE = 'http://127.0.0.1:8765';", `const API_BASE = 'http://127.0.0.1:${appPort}';`);
-    if (patched === src) throw new Error(`API_BASE not found in ${name}`);
-    writeFileSync(join(dir, name), patched);
+  const apiBase = ["const API_BASE = 'http://127.0.0.1:8765';", `const API_BASE = 'http://127.0.0.1:${appPort}';`];
+  patchFile(join(dir, 'background.js'), [apiBase]);
+  patchFile(join(dir, 'guide_video_host.js'), [apiBase]);
+  if (LIVE) keepPolling(dir);
+}
+
+function patchFile(path, pairs) {
+  let src = readFileSync(path, 'utf8');
+  for (const [from, to] of pairs) {
+    if (!src.includes(from)) throw new Error(`${from} not found in ${path}`);
+    src = src.replaceAll(from, to);
   }
-  // Stands in for an open map tab, which is what keeps the extension polling.
-  if (LIVE) appendFileSync(join(dir, 'background.js'), '\nports.add({ postMessage() {}, sender: {} });\nensurePolling();\n');
+  writeFileSync(path, src);
+}
+
+// Stands in for an open map tab, which is what keeps the extension polling.
+function keepPolling(dir) {
+  appendFileSync(join(dir, 'background.js'), '\nports.add({ postMessage() {}, sender: {} });\nensurePolling();\n');
+}
+
+// WebDriver may not open or read extension pages, so the background page looks for the test.
+const FIREFOX_TEST_HOOK = `
+(async () => {
+  const look = {
+    tabs: async () => (await browser.tabs.query({})).map((t) => t.url),
+    players: async () => document.querySelectorAll('iframe').length,
+    popup: async () => {
+      const tab = await browser.tabs.create({ url: 'popup.html', active: false });
+      await new Promise((r) => setTimeout(r, 1500));
+      const doc = browser.extension.getViews({ type: 'tab' })[0].document;
+      const state = { on: doc.getElementById('toggle-hud-guide-video').checked,
+        text: doc.getElementById('popup-feedback').textContent.includes('YouTube/Bilibili') };
+      await browser.tabs.remove(tab.id);
+      return state;
+    }
+  };
+  for (;;) {
+    const what = await (await fetch(API_BASE + '/test_question')).json();
+    const answer = await look[what]().catch((e) => String(e));
+    await fetch(API_BASE + '/test_answer', { method: 'POST', body: JSON.stringify(answer) });
+  }
+})();
+`;
+
+// The real Firefox package. Offline, the two player sites are this test's own server: Firefox has
+// no way to answer a request of the background page in their place.
+function makeFirefoxCopy(work, dir, appPort) {
+  const venv = join(ROOT, '.venv', 'Scripts', 'python.exe');
+  const built = spawnSync(existsSync(venv) ? venv : 'python3', [
+    join(ROOT, 'scripts', 'build_firefox_xpi.py'), '--stage-dir', dir, '--out', join(work, 'ext.zip'),
+  ], { encoding: 'utf8' });
+  if (built.status !== 0) throw new Error(`build_firefox_xpi.py failed: ${built.stderr}`);
+  const mfPath = join(dir, 'manifest.json');
+  const mf = JSON.parse(readFileSync(mfPath, 'utf8'));
+  mf.host_permissions.push('http://127.0.0.1/*', ...mf.optional_host_permissions);
+  delete mf.optional_host_permissions;
+  mf.content_scripts = [];
+  writeFileSync(mfPath, JSON.stringify(mf));
+  const here = `http://127.0.0.1:${appPort}`;
+  const apiBase = ["const API_BASE = 'http://127.0.0.1:8765';", `const API_BASE = '${here}';`];
+  // The real token comes from the installed app's native host, which this test must not start.
+  patchFile(join(dir, 'background.js'), [["await sendNativeHostMessage({ cmd: 'ping' })", "{ firefox_token: 'test-token' }"]]);
+  patchFile(join(dir, 'guide_video_host.js'), LIVE ? [apiBase] : [apiBase,
+    ['/^https:\\/\\/(player\\.bilibili\\.com\\/player', '/^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/(player'],
+    ['www\\.youtube\\.com\\/embed', 'embed']]);
+  patchFile(join(dir, 'background.js'), LIVE ? [apiBase] : [apiBase,
+    ["'https://player.bilibili.com/player.html*'", "'http://127.0.0.1/player.html*'"], // no ports in patterns
+    ["'https://www.youtube.com/embed/*'", "'http://127.0.0.1/embed/*'"],
+    ["'https://player.bilibili.com/*' : 'https://www.youtube.com/*'", "'http://127.0.0.1/*' : 'http://127.0.0.1/*'"],
+    ["'||www.youtube.com/embed/'", `'|${here}/embed/'`],
+    ['`https://player.bilibili.com/', `\`${here}/`],
+    ['`https://www.youtube.com/embed/', `\`${here}/embed/`]]);
+  appendFileSync(join(dir, 'background.js'), FIREFOX_TEST_HOOK);
+  keepPolling(dir);
 }
 
 // Part 60 is a made-up route video whose chest count goes from 41 to 42 at 5 s and to 43 at 9 s.
@@ -168,7 +264,7 @@ async function startBrowser(chrome, { grantOrigins }) {
       : ['--headless=new', '--remote-debugging-port=0', 'about:blank']),
   ], { stdio: 'ignore' });
   let ws = null;
-  const stop = async () => {
+  killers.push(async () => {
     if (ws) ws.close();
     app.close();
     if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
@@ -176,8 +272,7 @@ async function startBrowser(chrome, { grantOrigins }) {
     for (let i = 0; i < 20 && existsSync(work); i++) {
       try { rmSync(work, { recursive: true, force: true }); } catch (e) { await sleep(100); }
     }
-  };
-  killers.push(stop);
+  });
   if (LIVE) {
     if (!(await waitFor(() => app.waiting, 15000))) throw new Error('extension did not start polling');
     return { app };
@@ -199,7 +294,7 @@ async function startBrowser(chrome, { grantOrigins }) {
   });
 
   // Serve the fake player for the embed navigation made by the offscreen document.
-  const embeds = [];
+  const { embeds } = app;
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.id) {
@@ -249,7 +344,7 @@ async function startBrowser(chrome, { grantOrigins }) {
   })()`).catch(() => false), 15000);
   if (!connectedOk || !(await waitFor(() => app.waiting, 10000))) throw new Error('extension did not start polling');
   const tabs = () => evalTab('chrome.tabs.query({}).then((l) => l.map((t) => t.pendingUrl || t.url))');
-  const offscreenDocs = () => evalTab("chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] }).then((l) => l.length)");
+  const players = () => evalTab("chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] }).then((l) => l.length)");
   // The popup's "Video guide" switch and its message line.
   const popupState = async () => {
     const popup = await send('Target.createTarget', { url: `chrome-extension://${EXT_ID}/popup.html` });
@@ -263,14 +358,66 @@ async function startBrowser(chrome, { grantOrigins }) {
     await send('Target.closeTarget', { targetId: popup.targetId });
     return r.result && r.result.value;
   };
-  return { app, embeds, tabs, offscreenDocs, popupState, stop };
+  return { app, embeds, tabs, players, popupState };
+}
+
+// Headless Firefox with the packaged extension, driven over WebDriver BiDi.
+async function startFirefox(firefox) {
+  const work = mkdtempSync(join(tmpdir(), 'gh_gv_smoke_fx_'));
+  const app = await startMockApp();
+  const extDir = join(work, 'ext');
+  makeFirefoxCopy(work, extDir, app.port);
+  const profile = join(work, 'profile');
+  mkdirSync(profile);
+  const prefs = {
+    'remote.prefs.recommended': false, // keep Firefox's own media rules
+    'app.update.enabled': false,
+    'datareporting.policy.dataSubmissionEnabled': false,
+    // Offline: everything but this machine goes to a proxy that does not exist.
+    ...(LIVE ? {} : { 'network.proxy.type': 1, 'network.proxy.ssl': '127.0.0.1', 'network.proxy.ssl_port': 9 }),
+  };
+  writeFileSync(join(profile, 'user.js'), Object.entries(prefs).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(''));
+  const proc = spawn(firefox, ['--headless', '--no-remote', '-wait-for-browser', '--profile', profile, '--remote-debugging-port=0', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let ws = null;
+  killers.push(async () => {
+    if (ws) ws.close();
+    app.close();
+    if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+    else proc.kill('SIGKILL');
+    for (let i = 0; i < 20 && existsSync(work); i++) {
+      try { rmSync(work, { recursive: true, force: true }); } catch (e) { await sleep(100); }
+    }
+  });
+  let log = '';
+  proc.stderr.on('data', (d) => { log += d; });
+  const address = await waitFor(() => (log.match(/ws:\/\/\S+/) || [])[0], 20000);
+  if (!address) throw new Error('Firefox did not open its remote port');
+  ws = new WebSocket(`${address}/session`);
+  await new Promise((r, j) => { ws.onopen = r; ws.onerror = () => j(new Error('BiDi socket error')); });
+  let nextId = 0;
+  const pending = new Map();
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (pending.has(m.id)) pending.get(m.id)(m);
+    pending.delete(m.id);
+  };
+  const send = (method, params) => new Promise((r, j) => {
+    const id = ++nextId;
+    const timer = setTimeout(() => { pending.delete(id); j(new Error(`BiDi ${method} timed out`)); }, 15000);
+    pending.set(id, (m) => { clearTimeout(timer); if (m.type === 'error') j(new Error(`${method}: ${m.message}`)); else r(m.result); });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  await send('session.new', { capabilities: {} });
+  await send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
+  if (!(await waitFor(() => app.waiting, 15000))) throw new Error('extension did not start polling');
+  return { app, embeds: app.embeds, tabs: () => app.ask('tabs'), players: () => app.ask('players'), popupState: () => app.ask('popup') };
 }
 
 const pic = (app, sid, from = 0) => app.frames.find((f, i) => i >= from && f.sid === sid && f.jpeg > 1500);
 
-async function runOffline(chrome) {
-  const b = await startBrowser(chrome, { grantOrigins: true });
+async function runOffline(name, b) {
   const { app, embeds } = b;
+  const check = (what, cond, detail) => report(`${name}: ${what}`, cond, detail);
   const popup = await b.popupState();
   check('the popup switch is on once the sites are allowed', popup && popup.on && !popup.text, popup);
   const tabsBefore = await b.tabs();
@@ -279,7 +426,7 @@ async function runOffline(chrome) {
   open(1, 'https://evil.example/video/BV1bCpKe7EGz');
   open(1, `${BILI}?p=2&t=1&next=evil`);
   await sleep(400);
-  check('URLs outside the allowlist open nothing', embeds.length === 0 && (await b.offscreenDocs()) === 0, embeds);
+  check('URLs outside the allowlist open nothing', embeds.length === 0 && (await b.players()) === 0, embeds);
 
   // A part without a timestamp (?p=72) used to be rejected.
   open(2, `${BILI}?p=72`, 0);
@@ -292,7 +439,9 @@ async function runOffline(chrome) {
   const n0 = app.frames.length;
   await sleep(2000);
   const fps = app.frames.slice(n0).filter((f) => f.jpeg > 1500).length / 2;
-  check('live pictures arrive at 25 or more per second', fps >= 25, fps);
+  check(`live pictures arrive at 27 or more per second (${fps})`, fps >= 27);
+  // The real app refuses pictures from Firefox without it.
+  if (name === 'Firefox') check("pictures carry the app's Firefox token", app.frames.every((f) => f.token === 'test-token'), app.frames.at(-1));
 
   app.send({ action: 'toggle_mute', session_id: 2 });
   check('sound can be switched on without pausing the video',
@@ -362,9 +511,11 @@ async function runOffline(chrome) {
   const last = embeds.at(-1) || { url: '', headers: {} };
   check('YouTube plays through its embed page',
     yt && last.url === 'https://www.youtube.com/embed/M7lc1UVf-VE?autoplay=1&mute=1&playsinline=1&rel=0&start=4', last.url);
+  // Chromium adds the header after the point where this test answers the request.
+  if (name === 'Firefox') check('YouTube gets the Referer it asks for', last.headers.referer === 'https://tuanminh26596.github.io/Genshin-helper/', last.headers);
   check('no picture of a skipped video is sent',
     !app.frames.some((f) => ((f.sid === 4 || f.sid === 5) && f.jpeg > 0) || (f.sid === 6 && f.jpeg > 0 && Math.abs(f.t - 4) > 3)), app.frames.filter((f) => f.sid === 6)[0]);
-  check('one player at a time', (await b.offscreenDocs()) === 1, await b.offscreenDocs());
+  check('one player at a time', (await b.players()) === 1, await b.players());
 
   open(7, 'https://www.youtube.com/watch?v=BrokenVideo');
   check('a video the site refuses is reported', await waitFor(() => app.frames.some((f) => f.sid === 7 && f.state === 'unavailable'), 5000), app.frames.at(-1));
@@ -374,22 +525,20 @@ async function runOffline(chrome) {
   app.send({ action: 'open_external', session_id: 8, url: `${BILI}?p=3&t=7` });
   const ext = await waitFor(async () => (await b.tabs()).find((u) => u === `${BILI}?p=3&t=7`), 5000);
   check('open in browser opens one normal tab and closes the player',
-    ext && (await waitFor(async () => (await b.offscreenDocs()) === 0, 3000)), await b.tabs());
+    ext && (await waitFor(async () => (await b.players()) === 0, 3000)), await b.tabs());
 }
 
 async function runWithoutPermission(chrome) {
   const b = await startBrowser(chrome, { grantOrigins: false });
   b.app.send({ action: 'open', session_id: 1, url: `${BILI}?p=2&t=1`, start_secs: 1, muted: true });
   const f = await waitFor(() => b.app.frames.find((x) => x.sid === 1), 5000);
-  check('a missing site permission is reported instead of loading forever',
-    f && f.state === 'no_permission' && (await b.offscreenDocs()) === 0, f);
+  report('a missing site permission is reported instead of loading forever',
+    f && f.state === 'no_permission' && (await b.players()) === 0, f);
   const popup = await b.popupState();
-  check('the popup switch is off and asks for the permission', popup && !popup.on && popup.text, popup);
+  report('the popup switch is off and asks for the permission', popup && !popup.on && popup.text, popup);
 }
 
-async function runLive(chrome) {
-  const b = await startBrowser(chrome, { grantOrigins: true });
-  const { app } = b;
+async function runLive({ app }) {
   const cases = [
     ['Bilibili first video', `${BILI}?p=18&t=611`, 611],
     ['Bilibili same video, other pin', `${BILI}?p=18&t=300`, 300],
@@ -397,25 +546,33 @@ async function runLive(chrome) {
     ['YouTube', 'https://www.youtube.com/watch?v=M7lc1UVf-VE&t=20', 20],
     ['YouTube same video, far pin', 'https://www.youtube.com/watch?v=M7lc1UVf-VE&t=600', 600],
   ];
+  if (LIVE_FIREFOX) cases.pop(); // YouTube starves automated browsers after the first minute of a video
   let sid = 0;
   for (const [name, url, start] of cases) {
     app.send({ action: 'open', session_id: ++sid, url, start_secs: start, muted: true });
     const f = await waitFor(() => app.frames.find((x) => x.sid === sid && x.jpeg > 1500 && Math.abs(x.t - start) < 5), 15000);
-    check(`${name}: first picture ${f ? ((f.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, f, app.frames.at(-1));
+    report(`${name}: first picture ${f ? ((f.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, f, app.frames.at(-1));
     await sleep(500);
     const n = app.frames.length;
     await sleep(2000);
     console.log(`       ${app.frames.slice(n).filter((x) => x.jpeg > 1500).length / 2} pictures per second`);
+    if (sid === 1) {
+      app.send({ action: 'toggle_mute', session_id: sid });
+      await sleep(1500);
+      const now = app.frames.at(-1);
+      report(`the video plays on after the sound button (${now.muted ? 'the browser kept it muted' : 'sound on'})`,
+        app.frames.filter((x) => x.at > app.sentAt + 500 && x.jpeg > 1500).length > 20, now);
+    }
     app.send({ action: 'seek_abs', session_id: sid, time_secs: start + 35, final: true });
     const s = await waitFor(() => app.frames.find((x) => x.sid === sid && x.at > app.sentAt && x.jpeg > 1500 && Math.abs(x.t - start - 35) < 3), 10000);
-    check(`${name}: jump ${s ? ((s.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, s, app.frames.at(-1));
+    report(`${name}: jump ${s ? ((s.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, s, app.frames.at(-1));
   }
   app.send({ action: 'close' });
   app.send({ action: 'preload', url: `${BILI}?p=16&t=90`, start_secs: 90 });
   await sleep(4000);
   app.send({ action: 'open', session_id: ++sid, url: `${BILI}?p=16&t=90`, start_secs: 90, muted: true });
   const p = await waitFor(() => app.frames.find((x) => x.sid === sid && x.jpeg > 1500), 10000);
-  check(`Bilibili preloaded next pin: first picture ${p ? ((p.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, p && Math.abs(p.t - 90) < 3, p);
+  report(`Bilibili preloaded next pin: first picture ${p ? ((p.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, p && Math.abs(p.t - 90) < 3, p);
 }
 
 const watchdog = setTimeout(async () => {
@@ -423,15 +580,27 @@ const watchdog = setTimeout(async () => {
   await Promise.all(killers.map((k) => k()));
   process.exit(1);
 }, WATCHDOG_MS);
-const chrome = findChrome();
+const chrome = LIVE_FIREFOX ? null : findChrome();
+const firefox = LIVE && !LIVE_FIREFOX ? null : findFirefox();
 let code = 0;
-if (!chrome) {
+if (!chrome && !LIVE_FIREFOX) {
   console.log('[SKIP] no Chromium found (set GH_CHROME or install Playwright Chromium)');
+  code = 2;
+} else if (LIVE_FIREFOX && !firefox) {
+  console.log('[SKIP] no Firefox found (set GH_FIREFOX)');
   code = 2;
 } else {
   try {
-    if (LIVE) await runLive(chrome);
-    else await Promise.all([runOffline(chrome), runWithoutPermission(chrome)]);
+    if (LIVE_FIREFOX) await runLive(await startFirefox(firefox));
+    else if (LIVE) await runLive(await startBrowser(chrome, { grantOrigins: true }));
+    else {
+      if (!firefox) console.log('  [SKIP] Firefox is not installed (set GH_FIREFOX)');
+      await Promise.all([
+        startBrowser(chrome, { grantOrigins: true }).then((b) => runOffline('Chromium', b)),
+        runWithoutPermission(chrome),
+        firefox && startFirefox(firefox).then((b) => runOffline('Firefox', b)),
+      ]);
+    }
     const failed = results.filter((ok) => !ok).length;
     console.log(failed ? `FAILED ${failed}/${results.length}` : `PASSED ${results.length}/${results.length}`);
     code = failed ? 1 : 0;

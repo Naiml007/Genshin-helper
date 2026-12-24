@@ -1,8 +1,8 @@
 /*
  * Genshin Helper — Pin Video Guide streamer
- * Registered by background.js only while its own player is open: in the embed frame of the
- * offscreen document (Chromium) or in the managed background tab (Firefox). It does nothing until
- * background.js accepts the port and sends 'start' or 'hold'.
+ * Registered by background.js only while its own player is open, for the embed frame inside
+ * guide_video_host.html. It does nothing until background.js accepts the port and sends 'start' or
+ * 'hold'.
  *
  * While the video plays, about 30 pictures per second are sent as small JPEGs, one at a time:
  * the next one waits for the app's answer, so a slow machine gets fewer pictures, never a queue.
@@ -11,9 +11,9 @@
   'use strict';
 
   const EXT_BASE = chrome.runtime.getURL('');
-  const EMBEDDED = window.top !== window;
-  // A player embedded by any other page is not ours.
-  if (EMBEDDED && location.ancestorOrigins && `${location.ancestorOrigins[0]}/` !== EXT_BASE) return;
+  // A player in a tab, or embedded by any other page, is not ours.
+  if (window.top === window) return;
+  if (location.ancestorOrigins && `${location.ancestorOrigins[0]}/` !== EXT_BASE) return;
 
   const ON_YOUTUBE = location.hostname === 'www.youtube.com';
   const CAPTURE_W = 640;
@@ -41,6 +41,8 @@
   let unbindVideo = null;
   let forcePicture = false;
   let lastPictureSlot = -1;
+  let clockSecs = 0; // the last new video.currentTime ...
+  let clockAt = 0; // ... and when it was seen
   let pinSecs = 0; // the player character arrives at the pin
   let endSecs = 0; // the pin's part is over here; 0 = play on
   let lastSecs = 0;
@@ -58,7 +60,6 @@
   let ctx2d = null;
   let canvasTainted = false;
   let tickTimer = null;
-  let tickWorker = null;
 
   function findPrimaryVideo() {
     let best = null;
@@ -150,10 +151,6 @@
     }).toString();
     longestBlockMs = 0;
     inFlightSince = performance.now();
-    if (!EMBEDDED) {
-      port.postMessage({ type: 'GH_GV_FRAME', query, dataUrl: picture });
-      return;
-    }
     let jpeg = null;
     if (picture) {
       const bin = atob(picture.slice(JPEG_PREFIX.length));
@@ -322,6 +319,17 @@
     return blockedAt > runningSince ? now - blockedAt > 150 : now - runningSince > 650;
   }
 
+  // Firefox shows every picture on time but moves currentTime only every 40 ms. Taken from it
+  // alone, 30 pictures per second would become 25 uneven ones.
+  function smoothSecs(now) {
+    const secs = video.currentTime;
+    if (secs !== clockSecs || video.paused) {
+      clockSecs = secs;
+      clockAt = now;
+    }
+    return secs + Math.min(0.04, (now - clockAt) / 1000);
+  }
+
   function tick() {
     if (mode === 'idle') return;
     const now = performance.now();
@@ -377,8 +385,8 @@
     }
     settled = true;
 
-    const slot = Math.floor(video.currentTime * PICTURES_PER_SEC);
-    if (!forcePicture && slot === lastPictureSlot) return;
+    const slot = Math.floor(smoothSecs(now) * PICTURES_PER_SEC);
+    if (!forcePicture && (slot === lastPictureSlot || slot === lastPictureSlot - 1)) return;
     forcePicture = false;
     lastPictureSlot = slot;
     lastStatusKey = '';
@@ -390,31 +398,11 @@
   function stopTicks() {
     lastTickAt = 0;
     if (tickTimer !== null) clearInterval(tickTimer);
-    if (tickWorker) tickWorker.terminate();
     tickTimer = null;
-    tickWorker = null;
   }
 
   function startTicks() {
-    if (tickTimer !== null || tickWorker) return;
-    if (EMBEDDED) {
-      tickTimer = setInterval(tick, TICK_MS);
-      return;
-    }
-    // A hidden tab runs page timers once per second; a worker keeps the pace where the site allows it.
-    const fallback = () => {
-      stopTicks();
-      if (mode !== 'idle') tickTimer = setInterval(tick, TICK_MS);
-    };
-    try {
-      const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(1), ${TICK_MS});`], { type: 'application/javascript' }));
-      tickWorker = new Worker(url);
-      URL.revokeObjectURL(url);
-      tickWorker.onmessage = tick;
-      tickWorker.onerror = fallback;
-    } catch (e) {
-      fallback();
-    }
+    if (tickTimer === null) tickTimer = setInterval(tick, TICK_MS);
   }
 
   function setMode(next) {
@@ -446,10 +434,6 @@
   function onCommand(msg) {
     if (!msg || typeof msg !== 'object') return;
     const action = String(msg.action || '');
-    if (action === 'ack') {
-      inFlightSince = 0;
-      return;
-    }
     if (action === 'start') {
       begin(msg, 'play');
       return;
@@ -493,10 +477,8 @@
     if (video) video.pause();
   });
 
-  // Pictures skip the service worker: they go to the offscreen page that embeds us, as bytes.
-  const hostChannel = EMBEDDED ? new MessageChannel() : null;
-  if (hostChannel) {
-    hostChannel.port1.onmessage = () => { inFlightSince = 0; };
-    window.parent.postMessage('gh-guide-video', EXT_BASE.slice(0, -1), [hostChannel.port2]);
-  }
+  // Pictures skip the service worker: they go to the page that embeds us, as bytes.
+  const hostChannel = new MessageChannel();
+  hostChannel.port1.onmessage = () => { inFlightSince = 0; };
+  window.parent.postMessage('gh-guide-video', EXT_BASE.slice(0, -1), [hostChannel.port2]);
 })();

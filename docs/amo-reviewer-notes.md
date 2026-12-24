@@ -28,5 +28,6 @@ Genshin Helper is an open-source (MIT) Windows desktop companion app + browser e
    - `activeTab`: Optional captureVisibleTab screenshot helper when the user triggers a diagnostic bug-report capture (`Alt+F12`) or cross-map tab read (`importer.js` requests optional host permissions at runtime only after user click).
 
 5. Optional host permissions `https://www.youtube.com/*`, `https://m.youtube.com/*` and `https://player.bilibili.com/*`:
-   - Requested only when the user switches on "Video guide" in the popup. The extension then opens one video of the map pin the user is navigating to in a single background tab. `guide_video_player.js` and `guide_video_youtube.js` are registered only while that tab is open, and send the video's pictures only to the local desktop app on `127.0.0.1:8765`.
+   - Requested only when the user switches on "Video guide" in the popup. The extension then plays one video of the map pin the user is navigating to in a frame of its own background page (`guide_video_host.html`); no tab is opened. `guide_video_player.js` and `guide_video_youtube.js` are registered only while that player is open, and send the video's pictures only to the local desktop app on `127.0.0.1:8765`.
+   - `declarativeNetRequestWithHostAccess`: one session rule sets the `Referer` header of that frame's own `https://www.youtube.com/embed/` request, which YouTube refuses without one. Requests of web pages are not touched.
 ```

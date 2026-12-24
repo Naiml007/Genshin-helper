@@ -358,6 +358,7 @@ function Select-CheckPlan {
             $_ -eq 'tests/extension_browser_smoke.mjs' -or
             $_ -eq 'tests/extension_dom_fixtures.mjs' -or
             $_ -eq 'tests/guide_video_smoke.mjs' -or
+            $_ -eq 'scripts/build_firefox_xpi.py' -or
             $_ -like 'tests/fixtures/hoyolab_popup/*'
         }
     )
