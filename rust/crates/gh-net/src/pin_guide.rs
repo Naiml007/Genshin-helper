@@ -3,6 +3,7 @@
 use crate::community_guide::{
     CommunitySource, GuideSuggestion, build_suggestions, looks_like_screenshot, text_for_hud_lang,
 };
+use crate::guide_video::extract_verified_appsample_video;
 use crate::hd_assets::run_blocking_http;
 use gh_core::sha256::sha256_hex;
 use gh_core::{CoreError, CoreResult, atomic_io};
@@ -71,6 +72,9 @@ pub struct PinGuide {
     /// `(index, total)`, 1-based, when this guide is one of several community suggestions
     /// the player can step through (`next_community_suggestion`).
     pub suggestion: Option<(usize, usize)>,
+    /// Verified guide video URL (canonical HTTPS YouTube/Bilibili) extracted from the pin's
+    /// community thread (`vote >= 5`), when present.
+    pub video_url: Option<String>,
 }
 
 /// Strips HoYoLAB rich-text markup down to plain multi-line text.
@@ -415,6 +419,7 @@ const MAX_SUGGESTION_ATTEMPTS: usize = 4;
 struct CommunityThread {
     suggestions: Vec<GuideSuggestion>,
     index: usize,
+    verified_video_url: Option<String>,
 }
 
 /// What `next_community_suggestion` did.
@@ -656,6 +661,7 @@ impl PinGuideFetcher {
                 ok: true,
                 lang: lang_tag,
                 suggestion: None,
+                video_url: None,
             };
             insert_guide_into_cache(&mut st, cache_key, guide);
         }
@@ -883,6 +889,24 @@ impl PinGuideFetcher {
         self.inner.cv.notify_all();
     }
 
+    /// Returns any verified community video URL already extracted for `pin_id`.
+    pub fn community_video_url(&self, pin_id: &str, lang: Option<&str>) -> Option<String> {
+        let key = (self.active_lang_tag(lang).to_owned(), pin_id.trim().to_owned());
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.community_threads
+            .get(&key)
+            .and_then(|t| t.verified_video_url.clone())
+    }
+
+    /// Resets a pin's community suggestion index back to `0` (official image) without re-fetching.
+    pub fn reset_community_index(&self, pin_id: &str, lang: Option<&str>) {
+        let key = (self.active_lang_tag(lang).to_owned(), pin_id.trim().to_owned());
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = st.community_threads.get_mut(&key) {
+            t.index = 0;
+        }
+    }
+
     pub fn fetch_sync(&self, pin_id: &str, map_id: i32, lang: Option<&str>) -> PinGuide {
         let pid = pin_id.trim().to_owned();
         let lang_tag = self.active_lang_tag(lang).to_owned();
@@ -897,6 +921,7 @@ impl PinGuideFetcher {
                 ok: false,
                 lang: lang_tag,
                 suggestion: None,
+                video_url: None,
             };
         }
 
@@ -937,6 +962,7 @@ impl PinGuideFetcher {
                     ok: false,
                     lang: lang_tag,
                     suggestion: None,
+                    video_url: None,
                 };
             }
             st.sync_inflight.insert(cache_key.clone());
@@ -1113,6 +1139,7 @@ fn fetch_sync_inner(
             ok: false,
             lang: lang_tag.to_owned(),
             suggestion: None,
+            video_url: None,
         };
     };
 
@@ -1125,6 +1152,7 @@ fn fetch_sync_inner(
             ok: false,
             lang: lang_tag.to_owned(),
             suggestion: None,
+            video_url: None,
         };
     }
 
@@ -1211,6 +1239,7 @@ fn fetch_sync_inner(
         ok: true,
         lang: effective_lang.to_owned(),
         suggestion: None,
+        video_url: None,
     }
 }
 
@@ -1276,6 +1305,7 @@ fn fetch_inline_image_inner(
         ok: true,
         lang: lang_tag.to_owned(),
         suggestion: None,
+        video_url: None,
     }
 }
 
@@ -1312,7 +1342,12 @@ fn fetch_community_inner(
     advance: bool,
 ) -> PinGuide {
     let key = (lang_tag.to_owned(), pin_id.to_owned());
-    let guide = |description: String, image_url: String, image_bytes: Option<Arc<[u8]>>, ok: bool, pos| PinGuide {
+    let guide = |description: String,
+                 image_url: String,
+                 image_bytes: Option<Arc<[u8]>>,
+                 ok: bool,
+                 pos,
+                 video_url: Option<String>| PinGuide {
         pin_id: pin_id.to_owned(),
         description,
         image_url,
@@ -1320,6 +1355,7 @@ fn fetch_community_inner(
         ok,
         lang: lang_tag.to_owned(),
         suggestion: pos,
+        video_url,
     };
 
     let existing = {
@@ -1332,11 +1368,13 @@ fn fetch_community_inner(
             let Ok(body) =
                 fetch_json_with_limit(inner, &source.comments_url(), MAX_COMMENT_LIST_JSON_BYTES)
             else {
-                return guide(String::new(), String::new(), None, false, None);
+                return guide(String::new(), String::new(), None, false, None, None);
             };
+            let verified_video_url = extract_verified_appsample_video(&body).map(|v| v.canonical_url);
             CommunityThread {
                 suggestions: build_suggestions(&body, lang_tag, official_text, official_image),
                 index: 0,
+                verified_video_url,
             }
         }
     };
@@ -1378,6 +1416,7 @@ fn fetch_community_inner(
     thread.index = idx;
     let total = thread.suggestions.len();
     let shown = thread.suggestions.get(idx).cloned();
+    let video_url = thread.verified_video_url.clone();
 
     {
         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1389,12 +1428,16 @@ fn fetch_community_inner(
     }
 
     match shown {
-        None => guide(String::new(), String::new(), None, true, None),
-        Some(s) if s.image_url.is_empty() => guide(s.text, String::new(), None, true, Some((idx + 1, total))),
-        Some(s) if bytes.is_some() => guide(s.text, s.image_url, bytes, true, Some((idx + 1, total))),
+        None => guide(String::new(), String::new(), None, true, None, video_url),
+        Some(s) if s.image_url.is_empty() => {
+            guide(s.text, String::new(), None, true, Some((idx + 1, total)), video_url)
+        }
+        Some(s) if bytes.is_some() => {
+            guide(s.text, s.image_url, bytes, true, Some((idx + 1, total)), video_url)
+        }
         // Every download tried failed: report the image error (not cached, so the next request
         // retries from here).
-        Some(s) => guide(s.text, s.image_url, None, true, Some((idx + 1, total))),
+        Some(s) => guide(s.text, s.image_url, None, true, Some((idx + 1, total)), video_url),
     }
 }
 

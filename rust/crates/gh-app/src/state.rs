@@ -42,7 +42,9 @@ use gh_cv::view_tracker::ViewTransform;
 use gh_hud::mmap_overlay::{
     MMapGuideScene, MMapOverlayController, MMapOverlayMode, parse_hex_rgba,
 };
-use gh_hud::nav_hud::{HudPalette, NavMiniHud, PositionMode};
+use gh_hud::nav_hud::{
+    GuideVideoControlAction, GuideVideoHudState, HudPalette, NavMiniHud, PositionMode,
+};
 use gh_hud::radar_map::{
     DEFAULT_RADAR_ROUTE_COLOR, RadarAssetSource, RadarEditPlaceholder, RadarMapController,
     RadarPin, RadarRouteLeg, RadarScene, RadarTargetHint, parse_radar_pins_payload,
@@ -54,6 +56,10 @@ use gh_net::community_routes::{
     CommunityPreviewRequest, DownloadProgressRegistry, download_community_route_detailed,
     enrich_route_doc_guide_pins, enrich_route_doc_guide_pins_cached_only,
     fetch_community_catalog, preview_community_pack_with_db, route_doc_needs_guide_enrichment,
+};
+use gh_net::guide_video::{
+    GuideVideoFrameMeta, KongyingVideoIndex, VerifiedVideoUrl, decode_guide_video_jpeg,
+    parse_verified_video_url,
 };
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
@@ -253,6 +259,22 @@ fn current_epoch_ms() -> u64 {
 pub struct NavMarkConfirm {
     pub pin_id: Option<String>,
     pub until: Option<f64>,
+}
+
+/// Runtime state for the opt-in in-game Pin Video Guide (`Alt+H`).
+#[derive(Debug, Default)]
+pub struct GuideVideoRuntimeState {
+    pub next_session_id: u64,
+    pub active_session_id: u64,
+    pub active_pin_id: Option<String>,
+    pub active_video: Option<VerifiedVideoUrl>,
+    /// Pin ID whose user explicitly stepped from Video to Official/Community Images (`Alt+N` or `[Ảnh]`).
+    /// Cleared on Guide close or target switch so subsequent `Alt+N` cycles images only.
+    pub image_only_pin_id: Option<String>,
+    /// Rate-limit stamp for loopback video frames (prevents redundant JPEG decodes on bursts).
+    pub last_frame_at: Option<Instant>,
+    /// Guards background Kongying video catalog hydration to at most 1 task per `map_id`.
+    pub kongying_fetching_maps: HashSet<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -770,6 +792,8 @@ pub struct AppState {
     pub anchor_seq: AtomicU64,
     pub engine_sync_chimed_seqs: Mutex<VecDeque<u64>>,
     pub game_state: Mutex<GameState>,
+    /// Read-only non-PII Genshin display preferences sampled from HKCU `GENERAL_DATA*` at startup.
+    pub game_display_prefs: Option<gh_win32::game_settings::GenshinDisplayPrefs>,
     pub nav_diag_state: Mutex<Option<NavDiagSnapshot>>,
     pub cached_hud_labels: Mutex<Option<CachedHudLabels>>,
     pub nav_controller: Mutex<NavigationController>,
@@ -811,6 +835,8 @@ pub struct AppState {
     pub suppress_ctx: Arc<HotkeySuppressContext>,
     pub conflict_advisor: Arc<HotkeyConflictAdvisor>,
     pub guide_fetcher: PinGuideFetcher,
+    pub guide_video_state: Mutex<GuideVideoRuntimeState>,
+    pub kongying_video_index: Arc<KongyingVideoIndex>,
     pub label_catalog: HoYoLABLabelCatalog,
     pub live_assets: Arc<RwLock<LiveMapAssets>>,
     pub affine_registry: PerMapAffineRegistry,
@@ -1113,17 +1139,33 @@ impl AppState {
         data_dir: PathBuf,
         offline_mode: bool,
     ) -> gh_core::CoreResult<()> {
-        let ocr: Option<Arc<dyn gh_core::traits::OcrProvider>> =
-            gh_win32::win_ocr::WindowsOcrService::try_new()
-                .ok()
-                .map(|s| Arc::new(s) as Arc<dyn gh_core::traits::OcrProvider>);
+        let ocr: Option<Arc<dyn gh_core::traits::OcrProvider>> = self
+            .game_display_prefs
+            .as_ref()
+            .and_then(|p| p.bcp47_ocr_tag())
+            .and_then(|tag| gh_win32::win_ocr::WindowsOcrService::try_with_language(tag).ok())
+            .or_else(|| gh_win32::win_ocr::WindowsOcrService::try_new().ok())
+            .map(|s| Arc::new(s) as Arc<dyn gh_core::traits::OcrProvider>);
         let mut opts = crate::tracking_stack::TrackingStackOptions::for_live(
             &self.paths,
             offline_mode,
             ocr,
         );
         opts.explicit_data_dir = Some(data_dir);
-        let stack = crate::tracking_stack::build_tracking_stack(opts)?;
+        let mut stack = crate::tracking_stack::build_tracking_stack(opts)?;
+        if let Some(follow_view) = self
+            .game_display_prefs
+            .as_ref()
+            .and_then(|p| p.minimap_is_follow_view())
+        {
+            stack
+                .minimap_tracker
+                .set_initial_minimap_mode(if follow_view {
+                    gh_cv::minimap_tracker::MinimapMode::FollowView
+                } else {
+                    gh_cv::minimap_tracker::MinimapMode::LockDirection
+                });
+        }
         self.reload_tracking_stack(stack);
         Ok(())
     }
@@ -3802,7 +3844,7 @@ impl AppState {
     }
 
     fn deliver_guide_to_targets(
-        &self,
+        self: &Arc<Self>,
         display_pin_id: &str,
         source_pin_id: &str,
         preview_lead: Option<&str>,
@@ -3846,6 +3888,572 @@ impl AppState {
                 self.apply_guide_for(&cur_id, guide);
             }
         }
+        if guide.video_url.is_some()
+            && self.is_guide_video_enabled()
+            && self.nav_hud.is_guide_open()
+        {
+            self.sync_guide_video_for_current_target();
+        }
+    }
+
+    pub fn is_guide_video_enabled(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .nav_hud_guide_video_enabled
+    }
+
+    fn resolve_guide_source_pin(&self, pin: &NavPin) -> NavPin {
+        self.nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upcoming_collectible_for_nav_only_stop(&pin.id)
+            .unwrap_or_else(|| pin.clone())
+    }
+
+    fn maybe_spawn_kongying_video_hydration(self: &Arc<Self>, map_id: i32) {
+        if self.kongying_video_index.has_videos_for_map(map_id) {
+            return;
+        }
+        let online_allowed = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.nav_hud_guide_video_enabled
+                && cfg.hoyolab_sync.auto_check_on_startup
+                && !cfg
+                    .hoyolab_sync
+                    .auto_update_mode
+                    .eq_ignore_ascii_case("off")
+        };
+        if !online_allowed || !self.server.has_active_client(30.0) {
+            return;
+        }
+        {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !st.kongying_fetching_maps.insert(map_id) {
+                return;
+            }
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kongying_fetching_maps
+                .remove(&map_id);
+            return;
+        };
+        let state_weak = Arc::downgrade(self);
+        let cache_dir = self.paths.cache_dir.clone();
+        handle.spawn(async move {
+            let res = gh_net::cross_map_service::ensure_kongying_video_catalog_cached(
+                &cache_dir,
+                i64::from(map_id),
+            )
+            .await;
+            if let Some(st) = state_weak.upgrade() {
+                st.guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .kongying_fetching_maps
+                    .remove(&map_id);
+                if let Ok(count) = res
+                    && count > 0
+                {
+                    st.kongying_video_index.invalidate_map(map_id);
+                    if st.is_guide_video_enabled() && st.nav_hud.is_guide_open() {
+                        st.sync_guide_video_for_current_target();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Strict verified video lookup across all 3 map providers (Route/Kongying direct URL ->
+    /// AppSample vote>=5 comment -> nearby AppSample -> calibrated Kongying spatial+semantic).
+    pub fn resolve_verified_video_for_pin(
+        self: &Arc<Self>,
+        source_pin: &NavPin,
+    ) -> Option<VerifiedVideoUrl> {
+        if !source_pin.video_url.trim().is_empty()
+            && let Some(v) = parse_verified_video_url(&source_pin.video_url)
+        {
+            let tag = if source_pin.id.starts_with("kongying:") {
+                "kongying"
+            } else {
+                "route"
+            };
+            return Some(v.with_source(tag));
+        }
+
+        if let Some(raw) = self.guide_fetcher.community_video_url(&source_pin.id, None)
+            && let Some(v) = parse_verified_video_url(&raw)
+        {
+            return Some(v.with_source("appsample"));
+        }
+
+        if let Some((as_id, _, _)) = self.find_nearby_appsample_guide_pin(source_pin)
+            && let Some(raw) = self.guide_fetcher.community_video_url(&as_id, None)
+            && let Some(v) = parse_verified_video_url(&raw)
+        {
+            return Some(v.with_source("appsample"));
+        }
+
+        let db = self.maps_db();
+        if let Some(v) = self.kongying_video_index.lookup(
+            &self.paths.cache_dir,
+            &db,
+            source_pin.map_id,
+            source_pin.lng,
+            source_pin.lat,
+            source_pin.is_underground,
+            source_pin.label_id,
+        ) {
+            return Some(v);
+        }
+
+        if !self.kongying_video_index.has_videos_for_map(source_pin.map_id) {
+            self.maybe_spawn_kongying_video_hydration(source_pin.map_id);
+        }
+        None
+    }
+
+    pub fn stop_guide_video(&self, broadcast_close: bool, clear_image_only: bool) {
+        let had_active = {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let was = st.active_session_id != 0 || st.active_video.is_some();
+            st.active_session_id = 0;
+            st.active_pin_id = None;
+            st.active_video = None;
+            st.last_frame_at = None;
+            if clear_image_only {
+                st.image_only_pin_id = None;
+            }
+            was
+        };
+        self.nav_hud.clear_guide_video();
+        if broadcast_close && had_active {
+            self.server.broadcast(
+                json!({
+                    "type": "GUIDE_VIDEO_CMD",
+                    "action": "close",
+                }),
+                false,
+                false,
+            );
+        }
+    }
+
+    fn start_guide_video_for_pin(self: &Arc<Self>, source_pin: &NavPin, video: VerifiedVideoUrl) {
+        let session_id = {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.next_session_id = st.next_session_id.saturating_add(1).max(1);
+            let sid = st.next_session_id;
+            st.active_session_id = sid;
+            st.active_pin_id = Some(source_pin.id.clone());
+            st.active_video = Some(video.clone());
+            st.image_only_pin_id = None;
+            st.last_frame_at = None;
+            sid
+        };
+        self.nav_hud.set_guide_video_state(GuideVideoHudState {
+            active: true,
+            available_on_pin: true,
+            session_id,
+            provider_label: video.provider.display_name().to_owned(),
+            loading: true,
+            ad_playing: false,
+            paused: false,
+            muted: true,
+            current_time_s: f64::from(video.start_secs),
+            duration_s: 0.0,
+            frame: None,
+            frame_seq: 0,
+            control_override_until: None,
+        });
+        self.server.broadcast(
+            json!({
+                "type": "GUIDE_VIDEO_CMD",
+                "action": "open",
+                "session_id": session_id,
+                "url": video.canonical_url,
+                "provider": video.provider.as_str(),
+                "start_secs": video.start_secs,
+                "muted": true,
+            }),
+            false,
+            false,
+        );
+    }
+
+    pub fn sync_guide_video_for_current_target(self: &Arc<Self>) {
+        let cur = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_target()
+            .cloned();
+        self.sync_guide_video_for_pin(cur.as_ref());
+    }
+
+    pub fn sync_guide_video_for_pin(self: &Arc<Self>, pin: Option<&NavPin>) {
+        let guide_open = self.nav_hud.is_guide_open();
+        if !self.is_guide_video_enabled() || !guide_open {
+            self.stop_guide_video(true, !guide_open);
+            return;
+        }
+        let Some(pin) = pin else {
+            self.stop_guide_video(true, true);
+            return;
+        };
+        let source_pin = self.resolve_guide_source_pin(pin);
+        let (already_playing_same, image_only) = {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st
+                .image_only_pin_id
+                .as_deref()
+                .is_some_and(|pid| pid != source_pin.id)
+            {
+                st.image_only_pin_id = None;
+            }
+            let same = st.active_session_id != 0
+                && st.active_pin_id.as_deref() == Some(source_pin.id.as_str());
+            let img_only = st.image_only_pin_id.as_deref() == Some(source_pin.id.as_str());
+            (same, img_only)
+        };
+        if already_playing_same {
+            return;
+        }
+        let video_opt = self.resolve_verified_video_for_pin(&source_pin);
+        match (video_opt, image_only) {
+            (Some(video), false) => {
+                self.start_guide_video_for_pin(&source_pin, video);
+            }
+            (Some(video), true) => {
+                self.stop_guide_video(true, false);
+                self.nav_hud.set_guide_video_state(GuideVideoHudState {
+                    active: false,
+                    available_on_pin: true,
+                    session_id: 0,
+                    provider_label: video.provider.display_name().to_owned(),
+                    ..Default::default()
+                });
+            }
+            (None, _) => {
+                self.stop_guide_video(true, false);
+            }
+        }
+    }
+
+    fn switch_active_guide_video_to_official_image(self: &Arc<Self>, pin: &NavPin) {
+        let source_pin = self.resolve_guide_source_pin(pin);
+        let provider_label = {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let label = st
+                .active_video
+                .as_ref()
+                .map(|v| v.provider.display_name().to_owned())
+                .unwrap_or_else(|| "Video".to_owned());
+            st.image_only_pin_id = Some(source_pin.id.clone());
+            st.active_session_id = 0;
+            st.active_pin_id = None;
+            st.active_video = None;
+            st.last_frame_at = None;
+            label
+        };
+        // Immediate <1 ms HUD transition: show official image & `[▶ Video]` pill before network.
+        self.nav_hud.set_guide_video_state(GuideVideoHudState {
+            active: false,
+            available_on_pin: true,
+            session_id: 0,
+            provider_label,
+            ..Default::default()
+        });
+        self.server.broadcast(
+            json!({
+                "type": "GUIDE_VIDEO_CMD",
+                "action": "close",
+            }),
+            false,
+            false,
+        );
+        self.guide_fetcher
+            .reset_community_index(&source_pin.id, None);
+        if let Some((as_id, _, _)) = self.find_nearby_appsample_guide_pin(&source_pin) {
+            self.guide_fetcher.reset_community_index(&as_id, None);
+        }
+        self.ensure_guide(Some(pin));
+        self.nav_flash(
+            "hud.flash.guide_video_to_image",
+            HudPalette::Info,
+            1.8,
+            &[],
+        );
+    }
+
+    pub fn handle_guide_video_control_action(
+        self: &Arc<Self>,
+        action: GuideVideoControlAction,
+    ) {
+        match action {
+            GuideVideoControlAction::SwitchToImage => {
+                let cur = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .current_target()
+                    .cloned();
+                if let Some(pin) = cur {
+                    self.switch_active_guide_video_to_official_image(&pin);
+                } else {
+                    self.stop_guide_video(true, false);
+                }
+            }
+            GuideVideoControlAction::SwitchToVideo => {
+                if !self.is_guide_video_enabled() {
+                    return;
+                }
+                {
+                    let mut st = self
+                        .guide_video_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.image_only_pin_id = None;
+                }
+                self.sync_guide_video_for_current_target();
+            }
+            GuideVideoControlAction::PlayPause => {
+                let sid = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if sid == 0 {
+                    return;
+                }
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid {
+                        v.paused = !v.paused;
+                        v.control_override_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(450));
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "play_pause",
+                        "session_id": sid,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            GuideVideoControlAction::ToggleMute => {
+                let sid = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if sid == 0 {
+                    return;
+                }
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid {
+                        v.muted = !v.muted;
+                        v.control_override_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(450));
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "toggle_mute",
+                        "session_id": sid,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            GuideVideoControlAction::SeekBack | GuideVideoControlAction::SeekFwd => {
+                let sid = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if sid == 0 {
+                    return;
+                }
+                let delta = if matches!(action, GuideVideoControlAction::SeekBack) {
+                    -5.0
+                } else {
+                    5.0
+                };
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid {
+                        let next_t = (v.current_time_s + delta).max(0.0);
+                        v.current_time_s = if v.duration_s > 0.1 {
+                            next_t.min(v.duration_s)
+                        } else {
+                            next_t
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "seek_rel",
+                        "session_id": sid,
+                        "delta_secs": delta,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            GuideVideoControlAction::RestartTimestamp => {
+                let (sid, start_t) = {
+                    let st = self
+                        .guide_video_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (
+                        st.active_session_id,
+                        st.active_video
+                            .as_ref()
+                            .map(|v| f64::from(v.start_secs))
+                            .unwrap_or(0.0),
+                    )
+                };
+                if sid == 0 {
+                    return;
+                }
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid {
+                        v.current_time_s = start_t;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "seek_abs",
+                        "session_id": sid,
+                        "time_secs": start_t,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            GuideVideoControlAction::OpenExternal => {
+                let (sid, url) = {
+                    let mut st = self
+                        .guide_video_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let sid = st.active_session_id;
+                    let url = st
+                        .active_video
+                        .as_ref()
+                        .map(|v| v.canonical_url.clone());
+                    // Stop local HUD frame streaming without sending `close`, so the browser tab
+                    // focused for the user continues playing undisturbed.
+                    st.active_session_id = 0;
+                    st.active_pin_id = None;
+                    st.active_video = None;
+                    st.last_frame_at = None;
+                    (sid, url)
+                };
+                if sid == 0 {
+                    return;
+                }
+                self.nav_hud.clear_guide_video();
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "open_external",
+                        "session_id": sid,
+                        "url": url,
+                    }),
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+
+    pub fn ingest_guide_video_frame(&self, meta_val: &Value, jpeg_bytes: &[u8]) -> CoreResult<Value> {
+        let meta = GuideVideoFrameMeta::from_json(meta_val);
+        if meta.session_id == 0 {
+            return Ok(json!({ "ok": false, "dropped": "missing_session_id" }));
+        }
+        let now = Instant::now();
+        {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.active_session_id != meta.session_id {
+                return Ok(json!({ "ok": false, "dropped": "stale_session" }));
+            }
+            // Loopback burst guard: drop excess pixels arriving <30 ms apart while playing.
+            if !jpeg_bytes.is_empty()
+                && meta.state == "playing"
+                && !meta.paused
+                && st
+                    .last_frame_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < std::time::Duration::from_millis(30))
+            {
+                return Ok(json!({ "ok": true, "dropped": "rate_limited" }));
+            }
+            st.last_frame_at = Some(now);
+        }
+
+        let (w, h, rgba) = if jpeg_bytes.is_empty() {
+            (0u32, 0u32, Vec::new())
+        } else {
+            let Some(decoded) = decode_guide_video_jpeg(jpeg_bytes) else {
+                return Err(CoreError::InvalidArgument(
+                    "invalid or oversized guide video JPEG frame".to_owned(),
+                ));
+            };
+            decoded
+        };
+        let ad_playing = meta.state.eq_ignore_ascii_case("ad");
+        let accepted = self.nav_hud.put_guide_video_frame_rgba(
+            meta.session_id,
+            w,
+            h,
+            &rgba,
+            meta.current_time_s,
+            meta.duration_s,
+            meta.paused,
+            meta.muted,
+            ad_playing,
+        );
+        Ok(json!({ "ok": accepted }))
     }
 
     fn find_nearby_appsample_guide_pin(&self, pin: &NavPin) -> Option<(String, String, String)> {
@@ -3931,6 +4539,7 @@ impl AppState {
         let Some(pin) = pin else {
             self.nav_hud.set_guide_status("");
             self.nav_hud.set_guide_suggestion(None);
+            self.stop_guide_video(true, true);
             return;
         };
         let upcoming_src = self
@@ -3945,6 +4554,7 @@ impl AppState {
         } else {
             self.ensure_guide_for_display(pin, pin, None);
         }
+        self.sync_guide_video_for_pin(Some(pin));
     }
 
     fn ensure_guide_for_display(
@@ -4290,6 +4900,7 @@ impl AppState {
         }
 
         if !active {
+            self.stop_guide_video(true, true);
             self.nav_hud.set_edit_mode(false);
             self.nav_hud.set_guide_open(false, None);
             self.set_radar_edit_mode(false);
@@ -4717,6 +5328,7 @@ impl AppState {
             edit_req_toggle: bool,
             edit_req_set: Option<bool>,
             capture_visible_set: Option<bool>,
+            guide_video_disabled: bool,
             guide_zoom_set: Option<String>,
             hide_mmap: bool,
         }
@@ -4790,6 +5402,18 @@ impl AppState {
                 plan.capture_visible_set = Some(vis);
             }
 
+            if let Some(gv_req) = req
+                .get("guide_video_enabled")
+                .or_else(|| req.get("nav_hud_guide_video_enabled"))
+                .filter(|v| !v.is_null())
+            {
+                let en = json_truthy(Some(gv_req), false);
+                cfg.nav_hud_guide_video_enabled = en;
+                if !en {
+                    plan.guide_video_disabled = true;
+                }
+            }
+
             if let Some(zoom_req) = req
                 .get("guide_zoom_mode")
                 .or_else(|| req.get("nav_hud_guide_zoom_mode"))
@@ -4848,6 +5472,9 @@ impl AppState {
         if let Some(ref gz) = plan.guide_zoom_set {
             self.nav_hud.set_guide_zoom_mode(gz);
         }
+        if plan.guide_video_disabled || !cfg_clone.nav_hud_enabled {
+            self.stop_guide_video(true, true);
+        }
         if plan.hide_mmap {
             self.mmap_overlay.hide();
         }
@@ -4868,6 +5495,8 @@ impl AppState {
             "edit_mode": edit_mode,
             "capture_visible": cfg_clone.nav_hud_capture_visible,
             "nav_hud_capture_visible": cfg_clone.nav_hud_capture_visible,
+            "guide_video_enabled": cfg_clone.nav_hud_guide_video_enabled,
+            "nav_hud_guide_video_enabled": cfg_clone.nav_hud_guide_video_enabled,
             "guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "nav_hud_guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "mmap_overlay_mode": cfg_clone.mmap_overlay_mode,
@@ -5135,12 +5764,25 @@ impl AppState {
             .snapshot(self.start_instant.elapsed().as_millis() as u64);
         let gamepad_health = self.gamepad_mgr.telemetry_snapshot();
 
+        let game_prefs_json = match self.game_display_prefs.as_ref() {
+            Some(p) => json!({
+                "ocr_lang": p.bcp47_ocr_tag(),
+                "minimap_follow_view": p.minimap_is_follow_view(),
+                "gamma_value": p.gamma_value,
+                "gamma_non_default": p.gamma_is_non_default(),
+                "map_open_vk": p.map_open_vk,
+            }),
+            None => Value::Null,
+        };
+
         json!({
             "uptime_sec": self.start_instant.elapsed().as_secs(),
             "elevated_self": gh_win32::game_settings::is_process_elevated(),
             "engine_active": self.engine_active.load(Ordering::Acquire),
             "game_hwnd": game_hwnd,
             "uipi_status": uipi_val,
+            "game_display_prefs": game_prefs_json,
+            "chat_ui_open": self.hotkey_mgr.is_chat_ui_open(),
             "datasets": {
                 "multimap_maps_count": assets.maps_db.maps.len(),
                 "terrain_maps_count": terrain_count,
@@ -5428,11 +6070,15 @@ impl AppState {
                 self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
             }
             self.ensure_guide(cur.as_ref());
+        } else {
+            self.stop_guide_video(true, true);
         }
     }
 
     /// Shows the target pin's next community guide suggestion (AppSample screenshots, by votes),
     /// so the player can skip memes and unrelated photos. Opens the guide card if it is closed.
+    /// When Pin Video Guide is currently active, the first `Alt+N` switches cleanly to the
+    /// official image guide (Page 1), and subsequent `Alt+N` presses cycle images only.
     pub fn handle_nav_guide_next_hotkey(self: &Arc<Self>) {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
@@ -5447,6 +6093,10 @@ impl AppState {
             self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
             return;
         };
+        if self.nav_hud.is_guide_open() && self.nav_hud.is_guide_video_active() {
+            self.switch_active_guide_video_to_official_image(&pin);
+            return;
+        }
         if !self.nav_hud.is_guide_open() {
             self.nav_hud.set_guide_open(true, None);
         }
@@ -6589,9 +7239,11 @@ impl AppState {
         if let Ok(guard) = self.radar_map.lock()
             && let Some(ref ctrl) = *guard
         {
+            let view_generation = ctrl.active_generation();
             ctrl.update(RadarScene {
                 game_rect,
                 map_id,
+                view_generation,
                 world_x,
                 world_y,
                 vx: 0.0,
@@ -6901,6 +7553,7 @@ fn make_test_state_full(
         anchor_seq: AtomicU64::new(0),
         engine_sync_chimed_seqs: Mutex::default(),
         game_state,
+        game_display_prefs: None,
         nav_diag_state,
         cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
@@ -6951,6 +7604,8 @@ fn make_test_state_full(
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: custom_guide_fetcher
             .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),
+        guide_video_state: Mutex::new(GuideVideoRuntimeState::default()),
+        kongying_video_index: Arc::new(KongyingVideoIndex::new()),
         label_catalog: test_label_catalog,
         live_assets: Arc::new(RwLock::new(LiveMapAssets {
             locator: None,
@@ -8249,6 +8904,7 @@ mod tests {
             ok: true,
             lang: "vi-vn".into(),
             suggestion: Some((2, 3)),
+            video_url: None,
         };
         merge_guide_into_pin(&mut pin, &guide);
         assert_eq!(pin.image_url, "https://a/shot2.jpg");
@@ -10639,6 +11295,123 @@ mod tests {
         let assets = state.live_assets();
         assets.hd_provider.close();
         assets.ug_provider.close();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guide_video_default_off_then_video_first_and_alt_n_steps_to_images_only() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_guide_video_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let state = make_test_state(&root);
+        assert!(!state.is_guide_video_enabled());
+
+        let mut pin = NavPin::new("kongying:999001", "Luxurious Chest", 10.0, 20.0);
+        pin.video_url = "https://www.bilibili.com/video/BV1xx411c7mD?t=42".to_owned();
+        pin.image_url = "https://act-upload.hoyoverse.com/test.png".to_owned();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![pin.clone()], false, None);
+            let _ = nav.select_target(&pin.id);
+        }
+
+        // Default OFF: Alt+H opens image guide only, never activating video.
+        state.handle_nav_guide_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        assert!(!state.nav_hud.is_guide_video_active());
+        state.handle_nav_guide_hotkey(); // zoom (cycle)
+        state.handle_nav_guide_hotkey(); // close
+        assert!(!state.nav_hud.is_guide_open());
+
+        // Turn toggle ON via /set_nav_hud.
+        let res = state
+            .set_nav_hud(&json!({ "nav_hud_guide_video_enabled": true }))
+            .expect("enable guide video");
+        assert_eq!(res["nav_hud_guide_video_enabled"], json!(true));
+        assert!(state.is_guide_video_enabled());
+
+        // Alt+H opens Video FIRST.
+        state.handle_nav_guide_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        assert!(state.nav_hud.is_guide_video_active());
+        let sid = state.guide_video_state.lock().unwrap().active_session_id;
+        assert!(sid > 0);
+
+        // Stale session frame is dropped BEFORE JPEG decode (even invalid bytes!).
+        let stale = state
+            .ingest_guide_video_frame(&json!({ "session_id": sid + 99 }), b"not-a-jpeg")
+            .expect("stale frame handled cleanly");
+        assert_eq!(stale["dropped"], json!("stale_session"));
+
+        // Valid tiny JPEG for active session is accepted.
+        let mut jpeg = Vec::new();
+        {
+            let img = image::RgbImage::from_pixel(32, 18, image::Rgb([40, 120, 200]));
+            let mut cursor = std::io::Cursor::new(&mut jpeg);
+            img.write_to(&mut cursor, image::ImageFormat::Jpeg)
+                .expect("encode jpeg");
+        }
+        let ok = state
+            .ingest_guide_video_frame(
+                &json!({
+                    "session_id": sid,
+                    "t": 42.5,
+                    "dur": 120.0,
+                    "paused": false,
+                    "muted": true,
+                    "state": "playing"
+                }),
+                &jpeg,
+            )
+            .expect("valid jpeg accepted");
+        assert_eq!(ok["ok"], json!(true));
+
+        // Optimistic PlayPause + ToggleMute control clicks do not panic and keep session active.
+        state.handle_guide_video_control_action(GuideVideoControlAction::PlayPause);
+        state.handle_guide_video_control_action(GuideVideoControlAction::ToggleMute);
+        assert!(state.nav_hud.is_guide_video_active());
+
+        // First Alt+N switches cleanly from Video to Official Image Guide (Page 1).
+        state.handle_nav_guide_next_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        assert!(!state.nav_hud.is_guide_video_active());
+        assert_eq!(state.guide_video_state.lock().unwrap().active_session_id, 0);
+        assert_eq!(
+            state
+                .guide_video_state
+                .lock()
+                .unwrap()
+                .image_only_pin_id
+                .as_deref(),
+            Some("kongying:999001")
+        );
+
+        // Subsequent Alt+N MUST stay in Images-only mode (never looping back to video!).
+        state.handle_nav_guide_next_hotkey();
+        assert!(!state.nav_hud.is_guide_video_active());
+
+        // Clicking `[▶ Video]` pill switches back to video cleanly.
+        state.handle_guide_video_control_action(GuideVideoControlAction::SwitchToVideo);
+        assert!(state.nav_hud.is_guide_video_active());
+
+        // Turning toggle OFF immediately stops active video.
+        let _ = state
+            .set_nav_hud(&json!({ "nav_hud_guide_video_enabled": false }))
+            .expect("disable guide video");
+        assert!(!state.nav_hud.is_guide_video_active());
+        assert_eq!(state.guide_video_state.lock().unwrap().active_session_id, 0);
+
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

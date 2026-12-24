@@ -161,6 +161,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const selectHudGuideZoom = document.getElementById('select-hud-guide-zoom');
   const btnHudEdit = document.getElementById('btn-hud-edit');
   const toggleHudCapture = document.getElementById('toggle-hud-capture');
+  const toggleHudGuideVideo = document.getElementById('toggle-hud-guide-video');
+  let guideVideoToggleBusy = false;
   const toggleAudioEnabled = document.getElementById('toggle-audio-enabled');
   const audioVolRow = document.getElementById('audio-vol-row');
   const rangeAudioVolume = document.getElementById('range-audio-volume');
@@ -516,6 +518,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (selectHudGuideZoom) selectHudGuideZoom.disabled = true;
       if (btnHudEdit) btnHudEdit.disabled = true;
       if (toggleHudCapture) toggleHudCapture.disabled = true;
+      if (toggleHudGuideVideo) toggleHudGuideVideo.disabled = true;
     } else {
       syncHudSubGroupState();
     }
@@ -556,6 +559,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (selectHudGuideZoom) selectHudGuideZoom.disabled = !enabled;
     if (btnHudEdit) btnHudEdit.disabled = !enabled;
     if (toggleHudCapture) toggleHudCapture.disabled = !enabled;
+    if (toggleHudGuideVideo) toggleHudGuideVideo.disabled = !enabled;
   }
 
   function renderLangToggleUI(lang) {
@@ -1058,6 +1062,9 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       if (toggleHudCapture && typeof currentLastStatus.nav_hud_capture_visible === 'boolean') {
         toggleHudCapture.checked = currentLastStatus.nav_hud_capture_visible;
+      }
+      if (toggleHudGuideVideo && !guideVideoToggleBusy && typeof currentLastStatus.nav_hud_guide_video_enabled === 'boolean') {
+        toggleHudGuideVideo.checked = currentLastStatus.nav_hud_guide_video_enabled;
       }
       if (selectHudGuideZoom && typeof currentLastStatus.nav_hud_guide_zoom_mode === 'string' && document.activeElement !== selectHudGuideZoom) {
         const zmode = currentLastStatus.nav_hud_guide_zoom_mode;
@@ -2694,6 +2701,83 @@ document.addEventListener('DOMContentLoaded', () => {
       } else {
         showFeedback(t('popup.modes.offline_error'), 'error');
       }
+    });
+  }
+
+  // Firefox MV3 requires calling permissions.request() synchronously inside the user gesture
+  // without awaiting anything beforehand.
+  function requestGuideVideoOriginPermissions() {
+    const origins = [
+      'https://www.youtube.com/*',
+      'https://m.youtube.com/*',
+      'https://www.bilibili.com/*'
+    ];
+    try {
+      if (typeof browser !== 'undefined' && browser && browser.permissions && typeof browser.permissions.request === 'function') {
+        return Promise.resolve(browser.permissions.request({ origins }))
+          .then(Boolean)
+          .catch(() => false);
+      }
+    } catch (e) {}
+    try {
+      if (typeof chrome !== 'undefined' && chrome.permissions && typeof chrome.permissions.request === 'function') {
+        return new Promise((res) => {
+          try {
+            chrome.permissions.request({ origins }, (granted) => {
+              void (chrome.runtime && chrome.runtime.lastError);
+              res(Boolean(granted));
+            });
+          } catch (e) {
+            res(false);
+          }
+        });
+      }
+    } catch (e) {}
+    return Promise.resolve(false);
+  }
+
+  if (toggleHudGuideVideo) {
+    toggleHudGuideVideo.addEventListener('change', () => {
+      const want = Boolean(toggleHudGuideVideo.checked);
+      showFeedback('');
+      guideVideoToggleBusy = true;
+      if (want) {
+        // Fire-and-forget BEFORE permissions.request() so Firefox MV3 keeps the user gesture
+        // AND Chromium still enables the feature via permissions.onAdded if the popup closes.
+        try { chrome.runtime.sendMessage({ kind: 'GH_GV_PENDING_ENABLE' }); } catch (e) {}
+      }
+      const permPromise = want ? requestGuideVideoOriginPermissions() : Promise.resolve(true);
+      permPromise.then(async (granted) => {
+        try {
+          if (want && !granted) {
+            try { chrome.runtime.sendMessage({ kind: 'GH_GV_CLEAR_PENDING_ENABLE' }); } catch (e) {}
+            toggleHudGuideVideo.checked = false;
+            showFeedback(t('popup.nav_hud.guide_video_perm_denied'), 'warning');
+            return;
+          }
+          const res = await apiRequest('/set_nav_hud', 'POST', {
+            guide_video_enabled: want,
+            nav_hud_guide_video_enabled: want
+          });
+          try { chrome.runtime.sendMessage({ kind: 'GH_GV_CLEAR_PENDING_ENABLE' }); } catch (e) {}
+          if (res && res.ok && res.data) {
+            const nextVal = typeof res.data.nav_hud_guide_video_enabled === 'boolean'
+              ? res.data.nav_hud_guide_video_enabled
+              : (typeof res.data.guide_video_enabled === 'boolean' ? res.data.guide_video_enabled : want);
+            toggleHudGuideVideo.checked = nextVal;
+            if (!nextVal) {
+              try { chrome.runtime.sendMessage({ kind: 'GH_GV_CLOSE_MANAGED_TAB' }); } catch (e) {}
+            }
+          } else {
+            toggleHudGuideVideo.checked = !want;
+            showFeedback(t('popup.modes.offline_error'), 'error');
+          }
+        } finally {
+          guideVideoToggleBusy = false;
+        }
+      }).catch(() => {
+        guideVideoToggleBusy = false;
+      });
     });
   }
 

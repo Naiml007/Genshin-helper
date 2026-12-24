@@ -14,6 +14,10 @@ use crate::ops::flann::KdTreeIndexU8;
 use crate::ops::resize::{resize_u8, resize_u8_hwc_area_to_bgr3};
 use crate::ops::sift::{SiftExtractor, quantize_rootsift_u8, to_rootsift};
 use crate::ops::{CvError, CvResult, Interpolation};
+use crate::region_classifier::{
+    MinimapRegionClassifier, RegionCellCandidate,
+};
+use crate::ug_layered_sift::estimate_affine_6dof_ransac;
 use gh_core::assets::resolve_data_asset;
 use gh_core::frame::{FrameView, PixelFormat};
 use gh_core::npz::{NpyArray, NpyData, NpzArchive};
@@ -31,12 +35,34 @@ pub const SCALE_FACTOR: f32 = 400.0;
 pub const BIN_WORLD: f64 = 240.0;
 pub const NMS_DIST_W: f64 = 420.0;
 pub const GLOBAL_INDEX_FILENAME: &str = gh_core::paths::GLOBAL_INDEX_FILENAME;
+pub const REGION_INDEX_FILENAME: &str = "minimap_region_index_v1.npz";
 
 pub const DEFAULT_TOP_K: usize = 4;
 pub const DEFAULT_MIN_BIN_SCORE: f64 = 3.5;
 pub const LOWE_RATIO_THRESHOLD: f64 = 0.78;
 pub const KD_TREES: usize = 4;
 pub const KD_CHECKS: usize = 48;
+
+const MMAP_QUERY_W: usize = 480;
+const MMAP_MIN_INLIERS: usize = 12;
+const MMAP_REPROJ_THRESH_WORLD: f64 = 48.0;
+const MMAP_RANSAC_ITERS: usize = 200;
+const MMAP_RANSAC_SEED_BASE: u64 = 0x4D4D_4150;
+const MMAP_SCALE_TOL: f64 = 0.10;
+const MMAP_MAX_ROT_DEG: f64 = 4.0;
+const MMAP_MIN_VIEW_W_WORLD: f64 = 200.0;
+const MMAP_MAX_VIEW_W_WORLD: f64 = 12_000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MMapSiftMatch {
+    pub map_id: i32,
+    pub scale: f64,
+    pub tx: f64,
+    pub ty: f64,
+    pub inliers: usize,
+    pub center_x: f64,
+    pub center_y: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VoteSample {
@@ -545,6 +571,48 @@ struct LoadedGlobalIndex {
     pts_world: Vec<[f32; 2]>,
     num_descriptors: usize,
     index_z: i32,
+    /// `[min_wx, max_wx, min_wy, max_wy]` world bounds of the indexed map raster.
+    world_bounds: [f64; 4],
+}
+
+fn raster_world_bounds(gray: ArrayView2<'_, u8>, meta: &[f64; 5]) -> [f64; 4] {
+    let (h, w) = gray.dim();
+    let tx_start = meta[0].round_ties_even() as i32;
+    let ty_start = meta[1].round_ties_even() as i32;
+    let native_z = meta[2].round_ties_even() as i32;
+    let orig_x = meta[3];
+    let orig_y = meta[4];
+    let s_src = 2.0f64.powi(native_z);
+    if !s_src.is_finite() || s_src <= 0.0 {
+        return [f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY];
+    }
+    let x0 = (tx_start as f64 * 256.0) / s_src - orig_x;
+    let x1 = (tx_start as f64 * 256.0 + w as f64) / s_src - orig_x;
+    let y0 = (ty_start as f64 * 256.0) / s_src - orig_y;
+    let y1 = (ty_start as f64 * 256.0 + h as f64) / s_src - orig_y;
+    [x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1)]
+}
+
+fn world_bounds_from_pts(pts_world: &[[f32; 2]]) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in pts_world {
+        let x = p[0] as f64;
+        let y = p[1] as f64;
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    if min_x <= max_x && min_y <= max_y {
+        [min_x - 256.0, max_x + 256.0, min_y - 256.0, max_y + 256.0]
+    } else {
+        [f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY]
+    }
 }
 
 struct SubmapSlot {
@@ -565,6 +633,7 @@ struct RelocatorInner {
     lazy_npz_map_ids: HashSet<i32>,
     submap_slots: RwLock<HashMap<i32, Arc<SubmapSlot>>>,
     cache_path: PathBuf,
+    region_classifier_cache_path: PathBuf,
     allow_default_npz_fallback: bool,
     sync_mode: bool,
     build_lock: Mutex<()>,
@@ -572,6 +641,10 @@ struct RelocatorInner {
     ready: AtomicBool,
     loaded_from_cache: AtomicBool,
     index: RwLock<Option<Arc<LoadedGlobalIndex>>>,
+    region_classifier_lock: Mutex<()>,
+    region_classifier_warmup_running: AtomicBool,
+    region_classifier_ready: AtomicBool,
+    region_classifier: RwLock<Option<Arc<MinimapRegionClassifier>>>,
     sift_q: SiftExtractor,
     annulus_masks: Mutex<HashMap<usize, Arc<Array2<u8>>>>,
 }
@@ -581,6 +654,16 @@ struct WarmupGuard(Arc<RelocatorInner>);
 impl Drop for WarmupGuard {
     fn drop(&mut self) {
         self.0.warmup_running.store(false, Ordering::Release);
+    }
+}
+
+struct RegionWarmupGuard(Arc<RelocatorInner>);
+
+impl Drop for RegionWarmupGuard {
+    fn drop(&mut self) {
+        self.0
+            .region_classifier_warmup_running
+            .store(false, Ordering::Release);
     }
 }
 
@@ -603,6 +686,14 @@ pub fn submap_cache_path_for(base_cache_path: &Path, map_id: i32) -> PathBuf {
     dir.join(format!("submap_global_index_m{map_id}_v{INDEX_VERSION}.npz"))
 }
 
+pub fn region_classifier_cache_path_for(base_cache_path: &Path) -> PathBuf {
+    let dir = base_cache_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join(REGION_INDEX_FILENAME)
+}
+
 #[derive(Clone)]
 pub struct TeyvatGlobalRelocator {
     inner: Arc<RelocatorInner>,
@@ -618,6 +709,7 @@ impl TeyvatGlobalRelocator {
         allow_default_npz_fallback: bool,
     ) -> Self {
         let resolved_path = cache_path.unwrap_or_else(default_global_index_path);
+        let region_classifier_cache_path = region_classifier_cache_path_for(&resolved_path);
         let eff_npz = resolve_terrain_npz_path(terrain_npz_path, allow_default_npz_fallback);
         let lazy_npz_map_ids = eff_npz
             .as_deref()
@@ -631,6 +723,7 @@ impl TeyvatGlobalRelocator {
                 lazy_npz_map_ids,
                 submap_slots: RwLock::new(HashMap::new()),
                 cache_path: resolved_path,
+                region_classifier_cache_path,
                 allow_default_npz_fallback,
                 sync_mode: !lazy,
                 build_lock: Mutex::new(()),
@@ -638,6 +731,10 @@ impl TeyvatGlobalRelocator {
                 ready: AtomicBool::new(false),
                 loaded_from_cache: AtomicBool::new(false),
                 index: RwLock::new(None),
+                region_classifier_lock: Mutex::new(()),
+                region_classifier_warmup_running: AtomicBool::new(false),
+                region_classifier_ready: AtomicBool::new(false),
+                region_classifier: RwLock::new(None),
                 sift_q: SiftExtractor::new(160, 0.008, 15.0),
                 annulus_masks: Mutex::new(HashMap::new()),
             }),
@@ -753,6 +850,281 @@ impl TeyvatGlobalRelocator {
 
     pub fn cache_path(&self) -> &Path {
         &self.inner.cache_path
+    }
+
+    pub fn region_classifier_cache_path(&self) -> &Path {
+        &self.inner.region_classifier_cache_path
+    }
+
+    #[inline]
+    pub fn is_region_classifier_ready(&self) -> bool {
+        self.inner.region_classifier_ready.load(Ordering::Acquire)
+    }
+
+    pub fn warmup_region_classifier_async(&self) {
+        if self.is_region_classifier_ready() {
+            return;
+        }
+        if self
+            .inner
+            .region_classifier_warmup_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let spawn_res = std::thread::Builder::new()
+            .name("gh-region-clf-warmup".to_owned())
+            .spawn(move || {
+                let _guard = RegionWarmupGuard(Arc::clone(&inner));
+                let _ = ensure_region_classifier_ready_inner(&inner);
+            });
+        if spawn_res.is_err() {
+            self.inner
+                .region_classifier_warmup_running
+                .store(false, Ordering::Release);
+        }
+    }
+
+    fn get_region_classifier(&self) -> Option<Arc<MinimapRegionClassifier>> {
+        if self.is_region_classifier_ready() {
+            return self
+                .inner
+                .region_classifier
+                .read()
+                .expect("region_classifier rwlock")
+                .as_ref()
+                .map(Arc::clone);
+        }
+        if self.inner.sync_mode {
+            ensure_region_classifier_ready_inner(&self.inner);
+            return self
+                .inner
+                .region_classifier
+                .read()
+                .expect("region_classifier rwlock")
+                .as_ref()
+                .map(Arc::clone);
+        }
+        self.warmup_region_classifier_async();
+        None
+    }
+
+    /// Ranks candidate maps from a circular grayscale minimap crop using the rotation-invariant
+    /// region classifier. Returns an empty `Vec` immediately (triggering background warmup) while
+    /// the classifier is not yet built in live (`!sync_mode`) operation.
+    pub fn rank_candidate_maps(
+        &self,
+        minimap_gray: ArrayView2<'_, u8>,
+        top_k: usize,
+    ) -> Vec<(i32, f32)> {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let Some(clf) = self.get_region_classifier() else {
+            return Vec::new();
+        };
+        clf.rank_maps(minimap_gray, top_k)
+    }
+
+    /// Ranks spatial region cells inside `map_id` from a circular grayscale minimap crop.
+    /// Returns an empty `Vec` immediately (triggering background warmup) while unready in live mode.
+    pub fn rank_regions_for_map(
+        &self,
+        minimap_gray: ArrayView2<'_, u8>,
+        map_id: i32,
+        top_k: usize,
+    ) -> Vec<RegionCellCandidate> {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let Some(clf) = self.get_region_classifier() else {
+            return Vec::new();
+        };
+        clf.rank_cells_for_map(minimap_gray, map_id, top_k)
+    }
+
+    /// Single-extract `480px`-wide M-Map RootSIFT fallback across candidate maps with strict
+    /// north-up uniform-scale 6-DOF affine RANSAC verification.
+    pub fn query_mmap_480_across_maps(
+        &self,
+        frame_gray: ArrayView2<'_, u8>,
+        preferred_map_id: Option<i32>,
+        candidate_map_ids: &[i32],
+    ) -> Option<MMapSiftMatch> {
+        let (h, w) = frame_gray.dim();
+        if h < 64 || w < 64 {
+            return None;
+        }
+        let q_w = MMAP_QUERY_W;
+        let q_h = (q_w * h / w).max(64);
+        let resized_owned = if w == q_w && h == q_h {
+            None
+        } else {
+            let interp = if w >= q_w && h >= q_h {
+                Interpolation::Area
+            } else {
+                Interpolation::Linear
+            };
+            Some(resize_u8(frame_gray, q_w, q_h, interp).ok()?)
+        };
+        let q_gray = resized_owned.as_ref().map_or(frame_gray, |a| a.view());
+
+        // UI-chrome exclusion mask at `480 x q_h`:
+        // - Left 10% (zoom slider), Top 10% (region title/icons),
+        // - Extreme outer 4% border on all sides,
+        // - Bottom-right 22% x 14% (map switcher).
+        // Right interior stays unmasked so even an open teleport panel leaves >70% terrain intact
+        // while north-up affine RANSAC cleanly rejects any UI keypoints.
+        let mut mask = Array2::<u8>::from_elem((q_h, q_w), 255u8);
+        let border_x = (q_w * 4) / 100;
+        let border_y = (q_h * 4) / 100;
+        let left_cut = ((q_w * 10) / 100).max(border_x);
+        let top_cut = ((q_h * 10) / 100).max(border_y);
+        let right_cut = q_w.saturating_sub(border_x);
+        let bottom_cut = q_h.saturating_sub(border_y);
+        let br_x0 = q_w.saturating_sub((q_w * 22) / 100);
+        let br_y0 = q_h.saturating_sub((q_h * 14) / 100);
+
+        for y in 0..q_h {
+            for x in 0..q_w {
+                if x < left_cut
+                    || x >= right_cut
+                    || y < top_cut
+                    || y >= bottom_cut
+                    || (x >= br_x0 && y >= br_y0)
+                {
+                    mask[[y, x]] = 0;
+                }
+            }
+        }
+
+        // Single RootSIFT extraction across the whole downsampled frame.
+        let extractor = SiftExtractor::new(320, 0.008, 15.0);
+        let (kps, des) = extractor
+            .detect_and_compute(q_gray, Some(mask.view()))
+            .ok()?;
+        if kps.len() < MMAP_MIN_INLIERS || des.is_empty() {
+            return None;
+        }
+        let rdes = to_rootsift_batch(&des);
+        let sx_scale = w as f64 / q_w as f64;
+        let sy_scale = h as f64 / q_h as f64;
+        let screen_pts: Vec<[f64; 2]> = kps
+            .iter()
+            .map(|kp| {
+                [
+                    (kp.x as f64 + 0.5) * sx_scale - 0.5,
+                    (kp.y as f64 + 0.5) * sy_scale - 0.5,
+                ]
+            })
+            .collect();
+
+        // Deduplicated map search order: `preferred_map_id` first, then `candidate_map_ids`.
+        let mut ordered_maps: Vec<i32> = Vec::with_capacity(candidate_map_ids.len() + 1);
+        if let Some(pref) = preferred_map_id {
+            ordered_maps.push(pref);
+        }
+        for &mid in candidate_map_ids {
+            if !ordered_maps.contains(&mid) {
+                ordered_maps.push(mid);
+            }
+        }
+
+        let wf = w as f64;
+        let hf = h as f64;
+
+        for map_id in ordered_maps {
+            let index = if let Some(idx) = self.loaded_index_for_map(map_id) {
+                idx
+            } else if self.inner.sync_mode && self.has_map(map_id) {
+                if !self.ensure_ready_for_map(map_id) {
+                    continue;
+                }
+                let Some(idx) = self.loaded_index_for_map(map_id) else {
+                    continue;
+                };
+                idx
+            } else {
+                // Live mode: never block 60 Hz M-Map waiting for an unbuilt sub-map index.
+                continue;
+            };
+
+            let pairs = index.kd_tree.knn_match_2(&rdes);
+            let mut src_pts: Vec<[f64; 2]> = Vec::new();
+            let mut dst_pts: Vec<[f64; 2]> = Vec::new();
+            for (qi, pair_opt) in pairs.into_iter().enumerate() {
+                let Some([m0, m1]) = pair_opt else {
+                    continue;
+                };
+                let d0 = m0.distance as f64;
+                let d1 = m1.distance as f64;
+                if d1 <= 1e-6 || (d0 / d1) >= LOWE_RATIO_THRESHOLD {
+                    continue;
+                }
+                let wp = index.pts_world[m0.train_idx];
+                let wx = wp[0] as f64;
+                let wy = wp[1] as f64;
+                if !wx.is_finite() || !wy.is_finite() {
+                    continue;
+                }
+                src_pts.push(screen_pts[qi]);
+                dst_pts.push([wx, wy]);
+            }
+            if src_pts.len() < MMAP_MIN_INLIERS {
+                continue;
+            }
+
+            let seed = MMAP_RANSAC_SEED_BASE ^ (map_id as u64);
+            let Some(tf) = estimate_affine_6dof_ransac(
+                &src_pts,
+                &dst_pts,
+                MMAP_REPROJ_THRESH_WORLD,
+                MMAP_RANSAC_ITERS,
+                seed,
+            ) else {
+                continue;
+            };
+            if tf.inlier_count < MMAP_MIN_INLIERS
+                || !tf.is_north_up_uniform(MMAP_SCALE_TOL, MMAP_MAX_ROT_DEG)
+            {
+                continue;
+            }
+            let view_w_world = wf * tf.scale;
+            if !(MMAP_MIN_VIEW_W_WORLD..=MMAP_MAX_VIEW_W_WORLD).contains(&view_w_world) {
+                continue;
+            }
+            let (cx, cy) = tf.transform_point(wf * 0.5, hf * 0.5);
+            let wb = index.world_bounds;
+            if !cx.is_finite()
+                || !cy.is_finite()
+                || cx < wb[0]
+                || cx > wb[1]
+                || cy < wb[2]
+                || cy > wb[3]
+            {
+                continue;
+            }
+            // Project onto the exact center-anchored isotropic north-up transform so minor
+            // sub-degree RANSAC angle jitter does not induce lever-arm drift at viewport center.
+            let tx = cx - tf.scale * (wf * 0.5);
+            let ty = cy - tf.scale * (hf * 0.5);
+            if !tx.is_finite() || !ty.is_finite() {
+                continue;
+            }
+            return Some(MMapSiftMatch {
+                map_id,
+                scale: tf.scale,
+                tx,
+                ty,
+                inliers: tf.inlier_count,
+                center_x: cx,
+                center_y: cy,
+            });
+        }
+
+        None
     }
 
     pub fn submap_cache_path(&self, map_id: i32) -> PathBuf {
@@ -1296,6 +1668,7 @@ fn build_loaded_global_index(
     pts_world: Vec<[f32; 2]>,
     scale_f: f32,
     index_z: i32,
+    world_bounds: [f64; 4],
 ) -> Option<Arc<LoadedGlobalIndex>> {
     if des_u8.len() < 2 || pts_world.len() != des_u8.len() {
         return None;
@@ -1307,7 +1680,176 @@ fn build_loaded_global_index(
         pts_world,
         num_descriptors,
         index_z,
+        world_bounds,
     }))
+}
+
+fn decode_terrain_raster_arrays(gray_arr: NpyArray, meta_arr: NpyArray) -> Option<TerrainRaster> {
+    if gray_arr.shape.len() != 2 {
+        return None;
+    }
+    let (h, w) = (gray_arr.shape[0], gray_arr.shape[1]);
+    let NpyData::U8(raw_gray) = gray_arr.data else {
+        return None;
+    };
+    let gray = Array2::from_shape_vec((h, w), raw_gray).ok()?;
+    let meta_vals: Vec<f64> = match meta_arr.data {
+        NpyData::I64(v) => v.into_iter().map(|x| x as f64).collect(),
+        NpyData::I32(v) => v.into_iter().map(|x| x as f64).collect(),
+        NpyData::F32(v) => v.into_iter().map(|x| x as f64).collect(),
+        NpyData::U8(v) => v.into_iter().map(|x| x as f64).collect(),
+    };
+    if meta_vals.len() < 5 {
+        return None;
+    }
+    Some(TerrainRaster {
+        gray,
+        meta: [
+            meta_vals[0],
+            meta_vals[1],
+            meta_vals[2],
+            meta_vals[3],
+            meta_vals[4],
+        ],
+    })
+}
+
+/// Streams `(map_id, TerrainRaster)` pairs sequentially from `path` in a single `.npz` open,
+/// invoking `on_raster` and immediately dropping each raster so peak RAM stays bounded to one map.
+fn stream_map_rasters_from_npz<F>(path: &Path, wanted_ids: &HashSet<i32>, mut on_raster: F)
+where
+    F: FnMut(i32, TerrainRaster),
+{
+    if wanted_ids.is_empty() || !path.is_file() {
+        return;
+    }
+    let mut pending_gray: HashMap<i32, NpyArray> = HashMap::new();
+    let mut pending_meta: HashMap<i32, NpyArray> = HashMap::new();
+    let _ = NpzArchive::for_each_in_file(path, |key, arr| {
+        if let Some(mid_s) = key
+            .strip_prefix("map_")
+            .and_then(|s| s.strip_suffix("_gray"))
+            && let Ok(mid) = mid_s.parse::<i32>()
+            && wanted_ids.contains(&mid)
+        {
+            if let Some(meta_arr) = pending_meta.remove(&mid) {
+                if let Some(r) = decode_terrain_raster_arrays(arr, meta_arr) {
+                    on_raster(mid, r);
+                }
+            } else {
+                pending_gray.insert(mid, arr);
+            }
+        } else if let Some(mid_s) = key
+            .strip_prefix("map_")
+            .and_then(|s| s.strip_suffix("_meta"))
+            && let Ok(mid) = mid_s.parse::<i32>()
+            && wanted_ids.contains(&mid)
+        {
+            if let Some(gray_arr) = pending_gray.remove(&mid) {
+                if let Some(r) = decode_terrain_raster_arrays(gray_arr, arr) {
+                    on_raster(mid, r);
+                }
+            } else {
+                pending_meta.insert(mid, arr);
+            }
+        }
+        Ok(())
+    });
+}
+
+fn ensure_region_classifier_ready_inner(inner: &RelocatorInner) -> bool {
+    let _guard = inner
+        .region_classifier_lock
+        .lock()
+        .expect("region_classifier_lock");
+    if inner.region_classifier_ready.load(Ordering::Acquire) {
+        return true;
+    }
+
+    // 1. Collect already-resident rasters (Map 2 + eagerly supplied sub-maps).
+    let mut resident: BTreeMap<i32, Arc<TerrainRaster>> = BTreeMap::new();
+    if let Some(r2) = inner.terrain_map2.as_ref().map(Arc::clone).or_else(|| {
+        inner
+            .terrain_npz_path
+            .as_deref()
+            .and_then(|p| load_map_raster_from_npz(p, 2))
+            .or_else(|| {
+                inner
+                    .allow_default_npz_fallback
+                    .then(load_map2_from_npz)
+                    .flatten()
+            })
+    }) {
+        resident.insert(2, r2);
+    }
+    for (&mid, r) in &inner.submap_rasters {
+        resident.entry(mid).or_insert_with(|| Arc::clone(r));
+    }
+
+    // 2. Stream per-map fingerprints sequentially in a single `.npz` open so warm cache hits
+    // never retain all 7 decompressed sub-map rasters in RAM simultaneously.
+    let mut map_fps: BTreeMap<i32, i64> = BTreeMap::new();
+    for (&mid, r) in &resident {
+        map_fps.insert(mid, terrain_raster_fingerprint(r.gray.view(), &r.meta));
+    }
+    let lazy_needed: HashSet<i32> = inner
+        .lazy_npz_map_ids
+        .iter()
+        .copied()
+        .filter(|mid| !resident.contains_key(mid))
+        .collect();
+    if let Some(npz_path) = inner.terrain_npz_path.as_deref()
+        && !lazy_needed.is_empty()
+    {
+        stream_map_rasters_from_npz(npz_path, &lazy_needed, |mid, r| {
+            map_fps.insert(mid, terrain_raster_fingerprint(r.gray.view(), &r.meta));
+        });
+    }
+
+    let clf = if map_fps.is_empty() {
+        MinimapRegionClassifier::load_npz(&inner.region_classifier_cache_path, None)
+            .unwrap_or_else(|| MinimapRegionClassifier::from_parts(Vec::new(), 0))
+    } else {
+        let fp_pairs: Vec<(i32, i64)> = map_fps.iter().map(|(&m, &f)| (m, f)).collect();
+        let expected_fp = crate::region_classifier::combined_map_fingerprints(&fp_pairs);
+        if let Some(loaded) =
+            MinimapRegionClassifier::load_npz(&inner.region_classifier_cache_path, Some(expected_fp))
+        {
+            loaded
+        } else {
+            // Cache miss: build cells per map in deterministic sorted map_id order without
+            // keeping all decompressed sub-map rasters in memory at once.
+            let mut per_map_cells: BTreeMap<i32, Vec<crate::region_classifier::RegionCell>> =
+                BTreeMap::new();
+            for (&mid, r) in &resident {
+                per_map_cells.insert(mid, MinimapRegionClassifier::build_cells_for_raster(mid, r));
+            }
+            if let Some(npz_path) = inner.terrain_npz_path.as_deref()
+                && !lazy_needed.is_empty()
+            {
+                stream_map_rasters_from_npz(npz_path, &lazy_needed, |mid, r| {
+                    per_map_cells
+                        .insert(mid, MinimapRegionClassifier::build_cells_for_raster(mid, &r));
+                });
+            }
+            let mut all_cells = Vec::new();
+            for (_, cells) in per_map_cells {
+                all_cells.extend(cells);
+            }
+            let built = MinimapRegionClassifier::from_parts(all_cells, expected_fp);
+            let _ = built.save_npz(&inner.region_classifier_cache_path);
+            built
+        }
+    };
+
+    *inner
+        .region_classifier
+        .write()
+        .expect("region_classifier rwlock") = Some(Arc::new(clf));
+    inner
+        .region_classifier_ready
+        .store(true, Ordering::Release);
+    true
 }
 
 fn ensure_ready_inner(inner: &RelocatorInner) -> bool {
@@ -1320,13 +1862,19 @@ fn ensure_ready_inner(inner: &RelocatorInner) -> bool {
         .terrain_map2
         .as_ref()
         .map(|r| terrain_raster_fingerprint(r.gray.view(), &r.meta));
-    let (des_u8, pts_world, scale_f, index_z, from_cache) =
+    let (des_u8, pts_world, scale_f, index_z, world_bounds, from_cache) =
         if let Some(loaded) = load_cached_index(&inner.cache_path, expected_fp, Some(-2)) {
+            let wb = inner
+                .terrain_map2
+                .as_ref()
+                .map(|r| raster_world_bounds(r.gray.view(), &r.meta))
+                .unwrap_or_else(|| world_bounds_from_pts(&loaded.pts_world));
             (
                 loaded.des_u8,
                 loaded.pts_world,
                 loaded.scale_factor,
                 loaded.index_z,
+                wb,
                 true,
             )
         } else {
@@ -1343,15 +1891,17 @@ fn ensure_ready_inner(inner: &RelocatorInner) -> bool {
             else {
                 return false;
             };
+            let wb = raster_world_bounds(raster.gray.view(), &raster.meta);
             let Ok((des_u8, pts_world)) =
                 build_teyvat_global_index(raster.gray.view(), &raster.meta, Some(&inner.cache_path))
             else {
                 return false;
             };
-            (des_u8, pts_world, SCALE_FACTOR, -2, false)
+            (des_u8, pts_world, SCALE_FACTOR, -2, wb, false)
         };
 
-    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f, index_z) else {
+    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f, index_z, world_bounds)
+    else {
         return false;
     };
     *inner.index.write().expect("index rwlock") = Some(loaded);
@@ -1379,6 +1929,7 @@ fn ensure_submap_ready(slot: &SubmapSlot) -> bool {
     let normalize_to_z_n2 = submap_normalize_to_z_n2(slot.map_id);
     let exp_z = effective_index_z(native_z, orig_h, orig_w, normalize_to_z_n2);
     let expected_fp = terrain_raster_fingerprint(raster.gray.view(), &raster.meta);
+    let world_bounds = raster_world_bounds(raster.gray.view(), &raster.meta);
     let (des_u8, pts_world, scale_f, index_z) = if let Some(loaded) =
         load_cached_index(&slot.cache_path, Some(expected_fp), Some(exp_z))
     {
@@ -1400,7 +1951,8 @@ fn ensure_submap_ready(slot: &SubmapSlot) -> bool {
         (des_u8, pts_world, SCALE_FACTOR, exp_z)
     };
 
-    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f, index_z) else {
+    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f, index_z, world_bounds)
+    else {
         return false;
     };
     *slot.index.write().expect("submap index rwlock") = Some(loaded);
@@ -2224,5 +2776,188 @@ mod tests {
         };
         assert_eq!(iz2, &[-1], "stale z=-2 Map 37 cache must rebuild to z=-1");
         assert!(reloc_reload.num_descriptors_for_map(37) > 2);
+    }
+
+    #[test]
+    fn query_mmap_480_recovers_transform_with_right_panel_occlusion_and_rejects_noise() {
+        let tmp = TempDirGuard::new("gh_gr_mmap480");
+        let cache_path = tmp.0.join(GLOBAL_INDEX_FILENAME);
+        let raster_m2 = make_synthetic_terrain_512();
+        let raster_m7 = make_synthetic_submap_z_n1_512();
+
+        let mut terrain_map = BTreeMap::new();
+        terrain_map.insert(2, Arc::clone(&raster_m2));
+        terrain_map.insert(7, Arc::clone(&raster_m7));
+
+        let reloc = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_map,
+            Some(cache_path),
+            false,
+            false,
+        );
+        assert!(reloc.is_ready());
+
+        // Synthesize a 1280x720 M-Map view cropped from Map 2 (`z = -2`, `0.25 px/w`):
+        // Raster pixels `[80..400]` x `[110..290]` -> `320 x 180` raster px -> `1280w x 720w`
+        // upscaled 4x to `1280 x 720` screen px -> exact `scale = 1.0 w/px`!
+        let rx0 = 80usize;
+        let ry0 = 110usize;
+        let rw = 320usize;
+        let rh = 180usize;
+        let sub = raster_m2.gray.slice(s![ry0..ry0 + rh, rx0..rx0 + rw]);
+        let mut frame = resize_u8(sub, 1280, 720, Interpolation::Linear).unwrap();
+
+        // Synthetic right-side teleport panel occluding the rightmost 25% of the frame!
+        for y in 0..720 {
+            for x in 960..1280 {
+                frame[[y, x]] = if (y / 24) % 2 == 0 { 228 } else { 42 };
+            }
+        }
+        // Synthetic left zoom slider & top region header
+        for y in 0..720 {
+            for x in 0..90 {
+                frame[[y, x]] = 20;
+            }
+        }
+        for y in 0..55 {
+            for x in 0..1280 {
+                frame[[y, x]] = 240;
+            }
+        }
+
+        // Raster pixel `x_r = rx0 + (x_s + 0.5) / 4.0 - 0.5`; world = `(tx0*256 + x_r + 0.5)/0.25 - orig_x`
+        // => `wx = (7*256 + rx0)*4 - 2000 + 1.0 * (x_s + 0.5)` -> `tx_true = (7*256 + rx0)*4 - 2000 + 0.5`
+        let tx_true = (7.0 * 256.0 + rx0 as f64) * 4.0 - 2000.0 + 0.5;
+        let ty_true = (6.0 * 256.0 + ry0 as f64) * 4.0 - 2000.0 + 0.5;
+        let cx_true = tx_true + 640.0;
+        let cy_true = ty_true + 360.0;
+
+        let matched = reloc
+            .query_mmap_480_across_maps(frame.view(), Some(7), &[7, 2])
+            .expect("expected M-Map 480px match on Map 2 despite preferred=7 and right panel occlusion");
+        assert_eq!(matched.map_id, 2, "must match Map 2, not decoy Map 7");
+        assert!(matched.inliers >= MMAP_MIN_INLIERS);
+        assert!(
+            (matched.scale - 1.0).abs() < 0.04,
+            "scale={:.4} expected ~1.0",
+            matched.scale
+        );
+        assert!(
+            (matched.center_x - cx_true).hypot(matched.center_y - cy_true) < 20.0,
+            "center=({:.1},{:.1}) expected ({:.1},{:.1})",
+            matched.center_x,
+            matched.center_y,
+            cx_true,
+            cy_true
+        );
+        assert!(
+            (matched.tx - tx_true).hypot(matched.ty - ty_true) < 30.0,
+            "t=({:.1},{:.1}) expected ({:.1},{:.1})",
+            matched.tx,
+            matched.ty,
+            tx_true,
+            ty_true
+        );
+
+        // Blank and pseudo-random noise frames must return None (zero false positives).
+        let blank = Array2::<u8>::from_elem((720, 1280), 128);
+        assert!(
+            reloc
+                .query_mmap_480_across_maps(blank.view(), Some(2), &[2, 7])
+                .is_none()
+        );
+        let mut st = 0xdead_beef_cafe_babe_u64;
+        let noise = Array2::from_shape_fn((720, 1280), |_| {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (st >> 56) as u8
+        });
+        assert!(
+            reloc
+                .query_mmap_480_across_maps(noise.view(), Some(2), &[2, 7])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn region_classifier_ranks_true_map_under_rotation_and_warms_up_non_blocking() {
+        use crate::ops::BorderMode;
+        use crate::ops::warp::{get_rotation_matrix_2d, warp_affine_u8};
+
+        let tmp = TempDirGuard::new("gh_gr_region_clf");
+        let cache_path = tmp.0.join(GLOBAL_INDEX_FILENAME);
+
+        // Two visually distinct 360x360 rasters at z=-2 (Map 2 dark rolling hills, Map 7 bright checker ruins)
+        let r2 = Arc::new(TerrainRaster {
+            gray: Array2::from_shape_fn((360, 360), |(y, x)| {
+                (52.0 + 22.0 * (x as f64 * 0.08).sin() * (y as f64 * 0.07).cos())
+                    .clamp(5.0, 235.0) as u8
+            }),
+            meta: [0.0, 0.0, -2.0, 0.0, 0.0],
+        });
+        let r7 = Arc::new(TerrainRaster {
+            gray: Array2::from_shape_fn((360, 360), |(y, x)| {
+                let checker = if ((x / 5) + (y / 5)) % 2 == 0 {
+                    36.0
+                } else {
+                    -36.0
+                };
+                (180.0 + checker + 14.0 * (y as f64 * 0.14).cos()).clamp(5.0, 235.0) as u8
+            }),
+            meta: [0.0, 0.0, -2.0, 0.0, 0.0],
+        });
+
+        let mut terrain = BTreeMap::new();
+        terrain.insert(2, Arc::clone(&r2));
+        terrain.insert(7, Arc::clone(&r7));
+
+        // 1. Sync mode builds lazily on first call, persists disk cache, and ranks Map 7 #1 under 53 deg rotation.
+        let reloc_sync = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain,
+            Some(cache_path.clone()),
+            false,
+            false,
+        );
+        assert!(
+            !reloc_sync.is_region_classifier_ready(),
+            "region classifier must remain lazy until first query"
+        );
+        let crop = r7.gray.slice(s![135..225, 135..225]).to_owned();
+        let m_rot = get_rotation_matrix_2d((44.5, 44.5), 53.0, 1.0);
+        let rot = warp_affine_u8(
+            crop.view(),
+            &m_rot,
+            90,
+            90,
+            Interpolation::Linear,
+            false,
+            BorderMode::Replicate,
+        )
+        .unwrap();
+
+        let ranks = reloc_sync.rank_candidate_maps(rot.view(), 2);
+        assert!(reloc_sync.is_region_classifier_ready());
+        assert!(reloc_sync.region_classifier_cache_path().is_file());
+        assert_eq!(ranks.first().map(|r| r.0), Some(7), "ranks={ranks:?}");
+
+        let cells = reloc_sync.rank_regions_for_map(rot.view(), 7, 3);
+        assert!(!cells.is_empty());
+
+        // 2. Lazy (live) mode returns empty immediately without stalling, then completes warmup in background.
+        let reloc_lazy = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain,
+            Some(cache_path),
+            true,
+            false,
+        );
+        assert!(!reloc_lazy.is_region_classifier_ready());
+        let first = reloc_lazy.rank_candidate_maps(rot.view(), 2);
+        assert!(first.is_empty(), "live mode must never block on first call");
+        let t0 = Instant::now();
+        while !reloc_lazy.is_region_classifier_ready() && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reloc_lazy.is_region_classifier_ready());
+        let ranks_after = reloc_lazy.rank_candidate_maps(rot.view(), 2);
+        assert_eq!(ranks_after.first().map(|r| r.0), Some(7));
     }
 }

@@ -330,12 +330,37 @@ async fn async_main() {
         }
     };
 
+    let game_display_prefs = gh_win32::game_settings::read_genshin_display_prefs();
+    if let Some(ref prefs) = game_display_prefs {
+        tracing::info!(
+            "[Startup] Game display prefs (read-only, non-PII): ocr_lang={:?}, minimap_follow_view={:?}, gamma={:?}, gamma_non_default={}, custom_map_vk={:?}",
+            prefs.bcp47_ocr_tag(),
+            prefs.minimap_is_follow_view(),
+            prefs.gamma_value,
+            prefs.gamma_is_non_default(),
+            prefs.map_open_vk,
+        );
+    }
+
     let capturer: Arc<dyn FrameCapturer> = Arc::new(ScreenCapturer::new(DIB_POOL_SLOTS));
-    let ocr: Option<Arc<dyn OcrProvider>> = WindowsOcrService::try_new()
-        .ok()
+    let ocr: Option<Arc<dyn OcrProvider>> = game_display_prefs
+        .as_ref()
+        .and_then(|p| p.bcp47_ocr_tag())
+        .and_then(|tag| WindowsOcrService::try_with_language(tag).ok())
+        .or_else(|| WindowsOcrService::try_new().ok())
         .map(|s| Arc::new(s) as Arc<dyn OcrProvider>);
-    let stack = build_tracking_stack(TrackingStackOptions::for_live(&paths, offline_mode, ocr))
+    let mut stack = build_tracking_stack(TrackingStackOptions::for_live(&paths, offline_mode, ocr))
         .expect("build_tracking_stack init");
+    if let Some(follow_view) = game_display_prefs
+        .as_ref()
+        .and_then(|p| p.minimap_is_follow_view())
+    {
+        stack.minimap_tracker.set_initial_minimap_mode(if follow_view {
+            gh_cv::minimap_tracker::MinimapMode::FollowView
+        } else {
+            gh_cv::minimap_tracker::MinimapMode::LockDirection
+        });
+    }
     let locator = stack.locator;
     let maps_db = stack.maps_db;
     let hd_provider = stack.hd_provider;
@@ -627,6 +652,7 @@ async fn async_main() {
         anchor_seq: AtomicU64::new(0),
         engine_sync_chimed_seqs: std::sync::Mutex::default(),
         game_state: Mutex::new(GameState::default()),
+        game_display_prefs,
         nav_diag_state: Mutex::new(None),
         cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
@@ -666,6 +692,8 @@ async fn async_main() {
         suppress_ctx: Arc::clone(&suppress_ctx),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher,
+        guide_video_state: Mutex::new(gh_app::state::GuideVideoRuntimeState::default()),
+        kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog,
         live_assets: Arc::new(RwLock::new(gh_app::state::LiveMapAssets {
             locator: Some(locator),
@@ -701,6 +729,10 @@ async fn async_main() {
     let state_for_lan = Arc::clone(&state);
     lan_companion.set_on_client_message(Some(Arc::new(move |msg| {
         state_for_lan.handle_lan_client_message(msg);
+    })));
+    let state_for_gv = Arc::clone(&state);
+    nav_hud.set_on_guide_video_action(Some(Arc::new(move |act| {
+        state_for_gv.handle_guide_video_control_action(act);
     })));
 
     // Register all global hotkeys

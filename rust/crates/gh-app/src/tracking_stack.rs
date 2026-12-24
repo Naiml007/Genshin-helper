@@ -57,7 +57,7 @@ impl SharedTrackingAssets {
         sync_relocator_warmup: bool,
     ) -> (Self, SharedTrackingLoadTimings) {
         let ds_t0 = Instant::now();
-        let locator_template = MapLocator::with_paths(
+        let mut locator_template = MapLocator::with_paths(
             LocatorPaths {
                 db_path: Some(data_dir.join("multimap_v4.json")),
                 terrain_npz_path: Some(data_dir.join("terrain_n2_v4.npz")),
@@ -83,10 +83,12 @@ impl SharedTrackingAssets {
             !sync_relocator_warmup,
             false,
         ));
+        locator_template.set_global_relocator(Some(Arc::clone(&global_relocator)));
         let relocator_ready = if sync_relocator_warmup {
             global_relocator.ensure_ready()
         } else {
             global_relocator.warmup_async();
+            global_relocator.warmup_region_classifier_async();
             global_relocator.is_ready()
         };
         let relocator_index_s = reloc_t0.elapsed().as_secs_f64();
@@ -199,13 +201,13 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
     let (
         data_dir,
         data_source,
-        locator,
+        mut locator_owned,
         state_machine,
         npz_path,
         use_default_npz,
         preloaded_relocator,
     ) = if let Some(ref shared) = opts.shared_assets {
-        let loc = Arc::new(shared.locator_template.clone_for_session(opts.ocr));
+        let loc = shared.locator_template.clone_for_session(opts.ocr);
         let sm = shared.state_machine_template.clone_templates_fresh();
         (
             shared.data_dir.clone(),
@@ -223,7 +225,7 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
         };
         let (locator, state_machine, npz_path, use_default_npz) = match opts.explicit_data_dir {
             Some(ref dir) => {
-                let loc = Arc::new(MapLocator::with_paths(
+                let loc = MapLocator::with_paths(
                     LocatorPaths {
                         db_path: Some(dir.join("multimap_v4.json")),
                         terrain_npz_path: Some(dir.join("terrain_n2_v4.npz")),
@@ -232,7 +234,7 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
                         legacy_underground_db_path: Some(dir.join("underground_db.json")),
                     },
                     opts.ocr,
-                ));
+                );
                 let anchors = dir.join("ui_anchors_v4.npz");
                 let sm = if anchors.is_file() {
                     MapScreenStateMachine::with_anchors_path(Some(&anchors))
@@ -242,7 +244,7 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
                 (loc, sm, Some(dir.join("terrain_n2_v4.npz")), false)
             }
             None => (
-                Arc::new(MapLocator::new(opts.ocr)),
+                MapLocator::new(opts.ocr),
                 MapScreenStateMachine::new(),
                 None,
                 true,
@@ -258,6 +260,32 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
             None,
         )
     };
+
+    let (global_relocator, relocator_ready) = match preloaded_relocator {
+        Some((reloc, ready)) => {
+            locator_owned.set_global_relocator(Some(Arc::clone(&reloc)));
+            (reloc, ready)
+        }
+        None => {
+            let reloc = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_npz(
+                locator_owned.terrain_data(),
+                npz_path.clone(),
+                opts.global_index_path,
+                !opts.sync_relocator_warmup,
+                use_default_npz,
+            ));
+            locator_owned.set_global_relocator(Some(Arc::clone(&reloc)));
+            let ready = if opts.sync_relocator_warmup {
+                reloc.ensure_ready()
+            } else {
+                reloc.warmup_async();
+                reloc.warmup_region_classifier_async();
+                reloc.is_ready()
+            };
+            (reloc, ready)
+        }
+    };
+    let locator = Arc::new(locator_owned);
 
     let maps_db = locator.multimap_db_arc();
 
@@ -293,7 +321,7 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
     let tile_cache = Arc::new(
         LruTerrainTileCache::from_config(TileCacheConfig {
             max_tiles: PRODUCTION_TILE_CACHE_CAPACITY,
-            npz_path: npz_path.clone(),
+            npz_path,
             use_default_npz,
             disk_cache_dir: Some(opts.tiles_dir),
             terrain_data: locator.terrain_data().clone(),
@@ -305,26 +333,6 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
             gh_core::CoreError::InvalidData(format!("LruTerrainTileCache init failed: {e}"))
         })?,
     );
-
-    let (global_relocator, relocator_ready) = match preloaded_relocator {
-        Some((reloc, ready)) => (reloc, ready),
-        None => {
-            let reloc = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_npz(
-                locator.terrain_data(),
-                npz_path,
-                opts.global_index_path,
-                !opts.sync_relocator_warmup,
-                use_default_npz,
-            ));
-            let ready = if opts.sync_relocator_warmup {
-                reloc.ensure_ready()
-            } else {
-                reloc.warmup_async();
-                reloc.is_ready()
-            };
-            (reloc, ready)
-        }
-    };
 
     let minimap_tracker = HybridMinimapTracker::new(
         Arc::clone(&tile_cache),

@@ -8,7 +8,7 @@ use crate::wayland_presenter::{FrameRef, Presenter};
 use crate::{HudError, HudResult};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,8 +20,132 @@ pub const WDA_REFRESH_INTERVAL_MS: u64 = 2000;
 pub const WDA_REFRESH_MS: u32 = 2000;
 pub const CAPTURE_AFFINITY_MSG: u32 = gh_core::WM_APP_CAPTURE_AFFINITY;
 pub const TIMER_ID_WDA_REFRESH: usize = 102;
+pub const TIMER_ID_HOVER_FADE: usize = 105;
+pub const TIMER_ID_COALESCE_FLUSH: usize = 106;
+pub const TIMER_ID_ALT_INTERACT: usize = 107;
+pub const ALT_INTERACT_POLL_MS: u32 = 12;
+pub const WM_APP_HOST_HOVER_CFG: u32 = WM_APP + 0x7E;
 pub(crate) const WM_APP_HOST_CLOSE: u32 = WM_APP + 0x7F;
+pub const HOVER_FADE_IDLE_TICK_MS: u32 = 25;
+pub const HOVER_FADE_ANIM_TICK_MS: u32 = 12;
+pub const HOVER_FADE_TICK_MS: u32 = HOVER_FADE_IDLE_TICK_MS;
+pub const HOVER_FADE_STEP_ALPHA: u8 = 32;
+pub const HOVER_FADE_OUT_TAU_S: f32 = 0.045;
+pub const HOVER_FADE_IN_TAU_S: f32 = 0.055;
 pub const OFFSCREEN_TEST_OFFSET: (i32, i32) = (-20_000, -20_000);
+
+/// Result of [`UiCoalescer::begin_paint`]: paint now or arm [`TIMER_ID_COALESCE_FLUSH`] so a
+/// trailing-edge paint flushes any updates that arrived within `min_interval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoalesceAction {
+    Paint,
+    DeferMs(u32),
+}
+
+/// Lock-free single-flight UI repaint coalescer with optional minimum frame interval.
+pub struct UiCoalescer {
+    pending: AtomicBool,
+    min_interval_us: u64,
+    origin: Instant,
+    last_paint_us_plus1: AtomicU64,
+}
+
+impl Default for UiCoalescer {
+    fn default() -> Self {
+        Self::new(Duration::ZERO)
+    }
+}
+
+impl UiCoalescer {
+    pub fn new(min_interval: Duration) -> Self {
+        let us = min_interval.as_micros().min(u64::MAX as u128) as u64;
+        Self {
+            pending: AtomicBool::new(false),
+            min_interval_us: us,
+            origin: Instant::now(),
+            last_paint_us_plus1: AtomicU64::new(0),
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub fn min_interval(&self) -> Duration {
+        Duration::from_micros(self.min_interval_us)
+    }
+
+    pub fn request(&self, post: impl FnOnce() -> bool) -> bool {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            if post() {
+                true
+            } else {
+                self.pending.store(false, Ordering::Release);
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    pub fn begin_paint(&self) -> CoalesceAction {
+        self.begin_paint_at(Instant::now())
+    }
+
+    pub fn begin_paint_at(&self, now: Instant) -> CoalesceAction {
+        let now_us = now
+            .saturating_duration_since(self.origin)
+            .as_micros()
+            .min((u64::MAX - 1) as u128) as u64;
+        if self.min_interval_us > 0 {
+            let prev = self.last_paint_us_plus1.load(Ordering::Acquire);
+            if prev != 0 {
+                let elapsed_us = now_us.saturating_sub(prev - 1);
+                if elapsed_us < self.min_interval_us {
+                    let rem_us = self.min_interval_us - elapsed_us;
+                    let rem_ms = rem_us.div_ceil(1000).clamp(1, u64::from(u32::MAX)) as u32;
+                    return CoalesceAction::DeferMs(rem_ms);
+                }
+            }
+        }
+        self.last_paint_us_plus1
+            .store(now_us.saturating_add(1), Ordering::Release);
+        self.pending.swap(false, Ordering::AcqRel);
+        CoalesceAction::Paint
+    }
+
+    pub fn consume_immediate(&self) {
+        self.consume_immediate_at(Instant::now());
+    }
+
+    pub fn consume_immediate_at(&self, now: Instant) {
+        let now_us = now
+            .saturating_duration_since(self.origin)
+            .as_micros()
+            .min((u64::MAX - 1) as u128) as u64;
+        self.last_paint_us_plus1
+            .store(now_us.saturating_add(1), Ordering::Release);
+        self.pending.swap(false, Ordering::AcqRel);
+    }
+}
+
+#[inline]
+pub const fn compose_hover_alpha(base_alpha: u8, hover_alpha: u8) -> u8 {
+    ((base_alpha as u16 * hover_alpha as u16 + 127) / 255) as u8
+}
+
+#[inline]
+pub fn step_hover_alpha(current: u8, hovered: bool, min_alpha: u8, step: u8) -> u8 {
+    let target = if hovered { min_alpha } else { 255 };
+    let step = step.max(1);
+    if current > target {
+        current.saturating_sub(step).max(target)
+    } else if current < target {
+        current.saturating_add(step).min(target)
+    } else {
+        current
+    }
+}
 /// Upper bound of the Win32 `WM_APP` range; handlers only see messages inside it.
 const WM_APP_LAST: u32 = 0xBFFF;
 /// Synthetic window ids start high so they never look like a null handle.
@@ -88,6 +212,8 @@ pub struct LayeredWindowConfig {
     pub min_size: (i32, i32),
     pub max_size: (i32, i32),
     pub resize_border_px: i32,
+    pub hover_fade_enabled: bool,
+    pub hover_fade_min_alpha: u8,
 }
 
 impl Default for LayeredWindowConfig {
@@ -105,6 +231,8 @@ impl Default for LayeredWindowConfig {
             min_size: (220, 200),
             max_size: (720, 560),
             resize_border_px: 10,
+            hover_fade_enabled: false,
+            hover_fade_min_alpha: 64,
         }
     }
 }
@@ -133,6 +261,8 @@ pub trait LayeredHandler: Send + 'static {
     fn on_drag_end(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _window_rect: gh_core::frame::RectI32) {}
 
     fn on_wheel(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _delta: i16, _ctrl_held: bool) {}
+
+    fn on_client_click(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) {}
 
     fn on_destroy(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {}
 }
@@ -171,6 +301,7 @@ struct HostShared {
     hwnd_atomic: AtomicIsize,
     closed_atomic: AtomicBool,
     capture_visible: AtomicBool,
+    hover_fade_enabled: AtomicBool,
     wda_refresh_count: AtomicUsize,
     sender: Mutex<Option<Sender<PostedMsg>>>,
     config: LayeredWindowConfig,
@@ -213,6 +344,7 @@ struct WindowInner {
     timers: RefCell<BTreeMap<usize, (Duration, Instant)>>,
     visible: Cell<bool>,
     edit_mode: Cell<bool>,
+    hover_fade_suppressed: Cell<bool>,
 }
 
 /// UI-thread context passed to `LayeredHandler` callbacks.
@@ -283,6 +415,20 @@ impl LayeredWindowCtx<'_> {
     pub fn set_edit_mode(&mut self, enabled: bool) {
         self.inner.edit_mode.set(enabled);
         self.sync_shared_flags();
+    }
+
+    pub fn set_interactive_rect(&mut self, _rect: Option<gh_core::frame::RectI32>) {}
+
+    pub fn set_hover_fade_suppressed(&mut self, suppressed: bool) {
+        self.inner.hover_fade_suppressed.set(suppressed);
+    }
+
+    pub fn is_hover_fade_suppressed(&self) -> bool {
+        self.inner.hover_fade_suppressed.get()
+    }
+
+    pub fn effective_alpha(&self) -> u8 {
+        self.inner.frame.borrow().alpha
     }
 
     pub fn set_capture_visible(&mut self, visible: bool) {
@@ -419,6 +565,7 @@ impl LayeredWindowHost {
     pub fn new(config: LayeredWindowConfig) -> Self {
         let initial_offset = resolve_screen_offset(config.screen_offset, is_hud_offscreen_env());
         let initial_cap = config.initial_capture_visible;
+        let initial_hover = config.hover_fade_enabled;
         Self {
             shared: Arc::new(HostShared {
                 state: Mutex::new(HostMutable {
@@ -437,6 +584,7 @@ impl LayeredWindowHost {
                 hwnd_atomic: AtomicIsize::new(0),
                 closed_atomic: AtomicBool::new(false),
                 capture_visible: AtomicBool::new(initial_cap),
+                hover_fade_enabled: AtomicBool::new(initial_hover),
                 wda_refresh_count: AtomicUsize::new(0),
                 sender: Mutex::new(None),
                 config,
@@ -533,6 +681,25 @@ impl LayeredWindowHost {
         self.shared.capture_visible.load(Ordering::Acquire)
     }
 
+    pub fn set_hover_fade_enabled(&self, enabled: bool) -> bool {
+        self.shared
+            .hover_fade_enabled
+            .store(enabled, Ordering::Release);
+        if self.raw_hwnd().is_some() {
+            self.post_message(WM_APP_HOST_HOVER_CFG, 0, 0)
+        } else {
+            true
+        }
+    }
+
+    pub fn hover_fade_enabled(&self) -> bool {
+        self.shared.hover_fade_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_hover_timer_armed(&self) -> bool {
+        false
+    }
+
     pub fn wda_refresh_count(&self) -> usize {
         self.shared.wda_refresh_count.load(Ordering::Acquire)
     }
@@ -608,6 +775,7 @@ where
         timers: RefCell::new(BTreeMap::new()),
         visible: Cell::new(false),
         edit_mode: Cell::new(false),
+        hover_fade_suppressed: Cell::new(false),
     };
     let mut handler = make_handler();
 
@@ -660,6 +828,16 @@ fn run_event_loop<H: LayeredHandler>(
             Ok((WM_APP_HOST_CLOSE, _, _)) | Err(RecvTimeoutError::Disconnected) => return,
             Ok((WM_APP_CAPTURE_AFFINITY, _, _)) => {
                 inner.shared.wda_refresh_count.fetch_add(1, Ordering::AcqRel);
+                let mut guard = inner.shared.state.lock().expect("layered host lock poisoned");
+                guard.state_seq = guard.state_seq.wrapping_add(1);
+                drop(guard);
+                inner.shared.state_cv.notify_all();
+            }
+            Ok((WM_APP_HOST_HOVER_CFG, _, _)) => {
+                let mut guard = inner.shared.state.lock().expect("layered host lock poisoned");
+                guard.state_seq = guard.state_seq.wrapping_add(1);
+                drop(guard);
+                inner.shared.state_cv.notify_all();
             }
             Ok((msg, wparam, lparam)) if (WM_APP..=WM_APP_LAST).contains(&msg) => {
                 let mut ctx = LayeredWindowCtx { hwnd, inner };

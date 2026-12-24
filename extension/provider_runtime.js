@@ -263,6 +263,7 @@
         }
         const isUg = Boolean((extra && extra.underground && extra.underground.is_underground) || Number(d.hiddenFlag) === 2);
         const rawImg = typeof d.picture === 'string' ? d.picture.trim() : '';
+        const rawVideo = typeof d.videoPath === 'string' ? d.videoPath.trim() : '';
         const icoOpts = (layer.options && layer.options.icon && layer.options.icon.options)
           ? layer.options.icon.options
           : null;
@@ -288,6 +289,7 @@
           floor_name: isUg ? 'B1' : '',
           description: typeof d.content === 'string' ? d.content.trim() : '',
           image_url: rawImg.startsWith('https://') ? rawImg : '',
+          video_url: rawVideo.startsWith('https://') ? rawVideo : '',
           marked: markedSet.has(rawId)
         });
       });
@@ -470,6 +472,7 @@
           category: String(d.markerTitle || ''),
           description: typeof d.content === 'string' ? d.content.trim() : '',
           image_url: typeof d.picture === 'string' && d.picture.startsWith('https://') ? d.picture.trim() : '',
+          video_url: typeof d.videoPath === 'string' && d.videoPath.trim().startsWith('https://') ? d.videoPath.trim() : '',
           is_underground: isUg,
           floor_id: null,
           floor_name: isUg ? 'B1' : ''

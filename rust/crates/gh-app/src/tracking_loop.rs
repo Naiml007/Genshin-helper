@@ -375,6 +375,9 @@ impl LoopRuntimeState {
     }
 
     pub fn hide_nav_hud(&mut self, state: &AppState, emit_ui: bool) {
+        if emit_ui && state.nav_hud.is_guide_video_active() {
+            state.stop_guide_video(true, false);
+        }
         if emit_ui && (self.nav_hud_visible || state.nav_hud.is_visible()) {
             state.nav_hud.hide();
         }
@@ -566,10 +569,17 @@ pub struct TickParams {
     pub session_rec_active: bool,
 }
 
+/// Rate limit for gated bottom-strip Chat UI visual detection (runs ONLY while Paimon badge is
+/// absent and Map M is closed, so normal gameplay pays zero extra screen captures).
+const CHAT_UI_PROBE_INTERVAL: Duration = Duration::from_millis(200);
+
 struct TickCaptureScratch {
     mm_fast: FrameBuf,
     probe_roi: FrameBuf,
     hud_bgra: FrameBuf,
+    chat_strip: FrameBuf,
+    chat_debouncer: gh_cv::chat_ui::ChatUiDebouncer,
+    last_chat_probe: Option<Instant>,
     /// Time this tick spent waiting for screen captures, which is not CPU load.
     capture_ms: f64,
 }
@@ -580,6 +590,9 @@ impl Default for TickCaptureScratch {
             mm_fast: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgra8),
             probe_roi: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8),
             hud_bgra: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgra8),
+            chat_strip: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8),
+            chat_debouncer: gh_cv::chat_ui::ChatUiDebouncer::default(),
+            last_chat_probe: None,
             capture_ms: 0.0,
         }
     }
@@ -593,6 +606,10 @@ impl TickCaptureScratch {
         self.probe_roi.data.shrink_to_fit();
         self.hud_bgra.data.clear();
         self.hud_bgra.data.shrink_to_fit();
+        self.chat_strip.data.clear();
+        self.chat_strip.data.shrink_to_fit();
+        self.chat_debouncer.reset();
+        self.last_chat_probe = None;
     }
 }
 
@@ -937,6 +954,10 @@ fn run_tick_worker_with_scratch(
         };
 
         if probe_hit {
+            if scratch.chat_debouncer.is_open() || state.hotkey_mgr.is_chat_ui_open() {
+                scratch.chat_debouncer.reset();
+                state.hotkey_mgr.set_chat_ui_open(false);
+            }
             let pause_ts = resolve_tick_ts(state, p.now_s);
             state.pause_minimap_tracker_at(pause_ts, "map_m_probe");
             if do_auto_sync {
@@ -987,6 +1008,59 @@ fn run_tick_worker_with_scratch(
                 session_capture_path,
                 active_gamepad_hud: None,
             };
+        }
+
+        // Gated two-layer Chat UI visual guard (live mode only):
+        // - While Paimon badge is visible (`map_ruled_out`), chat cannot be open -> zero extra
+        //   capture, immediately clear any stale visual-open state.
+        // - Only when Paimon badge is absent AND Map M is closed (`!map_ruled_out && !probe_hit`),
+        //   probe the small bottom-left chat strip at ~5 Hz (~200 ms) into `scratch.chat_strip`.
+        if p.now_s.is_none() {
+            if map_ruled_out {
+                if scratch.chat_debouncer.is_open() || state.hotkey_mgr.is_chat_ui_open() {
+                    scratch.chat_debouncer.reset();
+                    state.hotkey_mgr.set_chat_ui_open(false);
+                }
+            } else if cw >= 320
+                && ch >= 240
+                && scratch
+                    .last_chat_probe
+                    .is_none_or(|t| t.elapsed() >= CHAT_UI_PROBE_INTERVAL)
+            {
+                scratch.last_chat_probe = Some(Instant::now());
+                let (cx, cy, cw_s, ch_s) =
+                    gh_cv::chat_ui::chat_ui_bottom_strip_roi(cw as u32, ch as u32);
+                if cw_s > 0 && ch_s > 0 {
+                    let t_cap = Instant::now();
+                    let got_chat = state.capturer.capture_region_into(
+                        cl + cx as i32,
+                        ct + cy as i32,
+                        cw_s as i32,
+                        ch_s as i32,
+                        &mut scratch.chat_strip,
+                    );
+                    scratch.capture_ms += t_cap.elapsed().as_secs_f64() * 1000.0;
+                    if got_chat
+                        && let Some(strip_arr) =
+                            gh_cv::ops::color::frame_view_as_bgr_or_bgra(scratch.chat_strip.as_view())
+                    {
+                        let det = gh_cv::chat_ui::detect_chat_ui_in_bottom_strip(
+                            strip_arr,
+                            cw as u32,
+                            ch as u32,
+                            cx,
+                            cy,
+                        );
+                        // Reconcile if VK_ESCAPE / standby / background cleared visual-open while
+                        // the worker scratch debouncer still remembered `open == true`.
+                        if scratch.chat_debouncer.is_open() && !state.hotkey_mgr.is_chat_ui_open() {
+                            scratch.chat_debouncer.reset();
+                        }
+                        let open = scratch.chat_debouncer.update(det.open);
+                        state.hotkey_mgr.set_chat_ui_open(open);
+                    }
+                }
+            }
         }
 
         if let Some((hud_w, hud_h)) = hud_size {
@@ -1543,10 +1617,23 @@ fn apply_tick_output_inner(
                         rt.last_wgc_win_status.clear();
                     }
                     state.mmap_overlay.set_capture_visible(want_mmap_cap_vis);
+                    let engine_epoch = state.mmap_view.as_ref().map(|e| e.epoch()).unwrap_or(0);
+                    let stale_view_tick = tick_out
+                        .view
+                        .is_some_and(|v| engine_epoch > 0 && v.epoch > 0 && v.epoch < engine_epoch);
                     if let Some(sc) = next_scene {
-                        state.mmap_overlay.update(sc);
+                        if !stale_view_tick {
+                            let scene_gen = tick_out
+                                .view
+                                .map(|v| v.epoch)
+                                .unwrap_or(engine_epoch);
+                            state.mmap_overlay.update(sc.with_generation(scene_gen));
+                        }
                     } else if !keep_visible {
                         state.mmap_overlay.hide();
+                        if let Some(engine) = state.mmap_view.as_ref() {
+                            engine.sync_epoch_at_least(state.mmap_overlay.active_generation());
+                        }
                     }
                     if let Some(line) = state.mmap_view.as_ref().and_then(|e| e.take_stats_line()) {
                         tracing::info!("{line}");
@@ -2496,6 +2583,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         state.capturer.release_window_capture();
         if let Some(engine) = state.mmap_view.as_ref() {
             engine.reset();
+            engine.sync_epoch_at_least(state.mmap_overlay.active_generation());
         }
         if let Some(ref w) = worker {
             w.release_scratch();
@@ -2518,6 +2606,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 paused_minimap_streak = 0;
                 uipi_checked_hwnd = None;
                 state.pause_minimap_tracker("standby");
+                state.hotkey_mgr.set_chat_ui_open(false);
                 state.trim_minimap_ug_overlay_cache(0);
                 rt.hide_nav_hud(&state, true);
                 state.hide_radar();
@@ -2611,6 +2700,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             rt.reset_bcast_and_verify();
             paused_minimap_streak = 0;
             state.pause_minimap_tracker("window_lost");
+            state.hotkey_mgr.set_chat_ui_open(false);
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
             // Game closed (e.g. Alt+F4 with M-Map open): the M-Map overlay windows are
@@ -2665,6 +2755,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 .reset();
             rt.clear_pending_verify();
             state.pause_minimap_tracker("window_small");
+            state.hotkey_mgr.set_chat_ui_open(false);
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
             rt.reset_mmap_overlay_state();
@@ -2762,6 +2853,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 .reset();
             rt.clear_pending_verify();
             state.pause_minimap_tracker("disabled");
+            state.hotkey_mgr.set_chat_ui_open(false);
             state.trim_minimap_ug_overlay_cache(0);
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
@@ -2815,6 +2907,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             .state();
         if !is_fg && sm_state != MapState::Settling && !rt.has_pending_verify() {
             state.pause_minimap_tracker("background");
+            state.hotkey_mgr.set_chat_ui_open(false);
             hires_timer.set(false);
             rt.reset_mmap_overlay_state();
             hide_mmap_overlay();
@@ -3272,6 +3365,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     }
 
     hires_timer.set(false);
+    state.hotkey_mgr.set_chat_ui_open(false);
+    state.stop_guide_video(true, true);
     state.mmap_overlay.hide();
     state.nav_hud.hide();
     state.hide_radar();

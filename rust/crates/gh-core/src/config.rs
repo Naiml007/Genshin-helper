@@ -424,6 +424,8 @@ pub struct AppConfig {
     /// Size of the Mini-HUD and its cards (`0.8..=2.0`, default `1.0`).
     pub nav_hud_scale: f64,
     pub nav_hud_guide_zoom_mode: String,
+    /// Opt-in in-game Pin Video Guide inside `Alt+H` (default `false` = zero extra browser/HUD work).
+    pub nav_hud_guide_video_enabled: bool,
     pub mmap_overlay_mode: String,
     /// Opt-in Native Floating Live Radar Map (`false` by default = strict zero-overhead).
     pub radar_enabled: bool,
@@ -487,6 +489,7 @@ impl Default for AppConfig {
             nav_hud_custom_pos: None,
             nav_hud_scale: 1.0,
             nav_hud_guide_zoom_mode: "cycle".to_owned(),
+            nav_hud_guide_video_enabled: false,
             mmap_overlay_mode: "full".to_owned(),
             radar_enabled: false,
             radar_rect: None,
@@ -639,6 +642,10 @@ impl AppConfig {
         cfg.nav_hud_guide_zoom_mode = parse_string_or(
             map.get("nav_hud_guide_zoom_mode"),
             &cfg.nav_hud_guide_zoom_mode,
+        );
+        cfg.nav_hud_guide_video_enabled = parse_bool_or(
+            map.get("nav_hud_guide_video_enabled"),
+            cfg.nav_hud_guide_video_enabled,
         );
         cfg.mmap_overlay_mode = parse_string_or(
             map.get("mmap_overlay_mode"),

@@ -161,6 +161,8 @@ pub fn compute_guide_scene(inp: &GuideInput<'_>) -> Option<MMapGuideScene> {
     let mut scene = MMapGuideScene {
         mode: inp.mode,
         game_rect: inp.game_rect,
+        map_id: inp.view.map_id,
+        view_generation: 0,
         stage: MMapGuideStage::Route,
         accent,
         paths: Vec::new(),
@@ -349,6 +351,8 @@ pub fn compute_fallback_scene(inp: &FallbackInput<'_>) -> Option<MMapGuideScene>
     Some(MMapGuideScene {
         mode: inp.mode,
         game_rect: inp.game_rect,
+        map_id: doc.map_id,
+        view_generation: 0,
         stage: MMapGuideStage::Locating,
         accent: parse_hex_rgba(&sec.color, 232),
         paths: Vec::new(),

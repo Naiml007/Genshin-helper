@@ -550,6 +550,26 @@ impl ServerCallbacks for AppServerCallbacks {
                 Value::Bool(route_auto_detour_nearby),
             );
             m.insert("audio_cues".into(), audio_cues_json);
+            m.insert(
+                "chat_ui_open".into(),
+                Value::Bool(self.state.hotkey_mgr.is_chat_ui_open()),
+            );
+            m.insert(
+                "nav_hud_guide_video_enabled".into(),
+                Value::Bool(self.state.is_guide_video_enabled()),
+            );
+            if let Some(ref prefs) = self.state.game_display_prefs {
+                m.insert(
+                    "game_display_prefs".into(),
+                    serde_json::json!({
+                        "ocr_lang": prefs.bcp47_ocr_tag(),
+                        "minimap_follow_view": prefs.minimap_is_follow_view(),
+                        "gamma_value": prefs.gamma_value,
+                        "gamma_non_default": prefs.gamma_is_non_default(),
+                        "map_open_vk": prefs.map_open_vk,
+                    }),
+                );
+            }
         }
         out
     }
@@ -815,7 +835,15 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_set_nav_hud(&self, payload: &Value) -> CoreResult<Value> {
         self.state.record_web_input("on_set_nav_hud", payload);
-        self.state.set_nav_hud(payload)
+        let res = self.state.set_nav_hud(payload)?;
+        if self.state.is_guide_video_enabled() && self.state.nav_hud.is_guide_open() {
+            self.state.sync_guide_video_for_current_target();
+        }
+        Ok(res)
+    }
+
+    fn on_guide_video_frame(&self, meta: &Value, jpeg_bytes: &[u8]) -> CoreResult<Value> {
+        self.state.ingest_guide_video_frame(meta, jpeg_bytes)
     }
 
     fn on_set_radar(&self, payload: &Value) -> CoreResult<Value> {
@@ -1196,6 +1224,8 @@ impl ServerCallbacks for AppServerCallbacks {
                 };
                 if opened {
                     self.state.ensure_guide(cur.as_ref());
+                } else {
+                    self.state.stop_guide_video(true, true);
                 }
                 Ok(json!({
                     "ok": true,

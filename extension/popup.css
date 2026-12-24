@@ -1178,6 +1178,13 @@ a:focus-visible,
   flex-shrink: 0;
 }
 
+.hud-toggle-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  align-items: center;
+  gap: 10px;
+}
+
 .hud-cap-row {
   display: flex;
   align-items: center;
@@ -1185,6 +1192,15 @@ a:focus-visible,
   gap: 8px;
   cursor: pointer;
   min-width: 0;
+}
+
+.hud-cap-row--half {
+  gap: 6px;
+}
+
+.hud-cap-row--half:last-child {
+  padding-left: 10px;
+  border-left: 1px solid var(--obs-border-subtle);
 }
 
 .hud-cap-left {
@@ -1200,6 +1216,8 @@ a:focus-visible,
   font-weight: 500;
   color: var(--obs-ink);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hud-cap-desc {

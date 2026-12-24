@@ -189,4 +189,7 @@ pub trait ServerCallbacks: Send + Sync {
     fn on_wish_url(&self, _payload: &Value) -> CoreResult<Value> {
         Ok(serde_json::json!({"ok": false, "error_code": "unconfigured"}))
     }
+    fn on_guide_video_frame(&self, _meta: &Value, _jpeg_bytes: &[u8]) -> CoreResult<Value> {
+        Ok(serde_json::json!({"ok": false, "error": "guide_video_unconfigured"}))
+    }
 }

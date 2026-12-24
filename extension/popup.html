@@ -316,23 +316,40 @@
               </select>
             </div>
 
-            <label class="t3-hud-tray-row hud-cap-row" for="toggle-hud-capture" data-i18n-title="popup.nav_hud.capture_tooltip" title="Khi bật, Mini-HUD xuất hiện trong ảnh chụp / OBS / Share Screen (vẫn tự ẩn khi bạn Alt+Tab sang trình duyệt hoặc app khác đè lên game trên cùng 1 màn hình). Để NVIDIA Alt+F9 quay được overlay: Alt+Z → Cài đặt → Quyền riêng tư → bật Desktop Capture.">
-              <span class="hud-cap-left">
-                <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path fill-rule="evenodd" d="M8.8 4.2H15.2L16.8 6.4H20.2L21.5 7.7V18.5L20.2 19.8H3.8L2.5 18.5V7.7L3.8 6.4H7.2ZM12 8.4A4.6 4.6 0 1 0 16.6 13A4.6 4.6 0 0 0 12 8.4ZM12 10.3L12.8 12.2L14.7 13L12.8 13.8L12 15.7L11.2 13.8L9.3 13L11.2 12.2Z"/>
-                </svg>
-                <span class="hud-cap-title" data-i18n="popup.nav_hud.capture_title">Hiện HUD khi chụp / quay</span>
-                <span class="hud-cap-desc" data-i18n="popup.nav_hud.capture_desc">OBS, Win+Shift+S (ẩn nếu che)</span>
-              </span>
-              <span class="switch switch--sm">
-                <input id="toggle-hud-capture" type="checkbox">
-                <span class="switch-track">
-                  <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
-                  <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
-                  <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+            <div class="t3-hud-tray-row hud-toggle-pair">
+              <label class="hud-cap-row hud-cap-row--half" for="toggle-hud-capture" data-i18n-title="popup.nav_hud.capture_tooltip" title="Khi bật, Mini-HUD xuất hiện trong ảnh chụp / OBS / Share Screen (vẫn tự ẩn khi bạn Alt+Tab sang trình duyệt hoặc app khác đè lên game trên cùng 1 màn hình). Để NVIDIA Alt+F9 quay được overlay: Alt+Z → Cài đặt → Quyền riêng tư → bật Desktop Capture.">
+                <span class="hud-cap-left">
+                  <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M8.8 4.2H15.2L16.8 6.4H20.2L21.5 7.7V18.5L20.2 19.8H3.8L2.5 18.5V7.7L3.8 6.4H7.2ZM12 8.4A4.6 4.6 0 1 0 16.6 13A4.6 4.6 0 0 0 12 8.4ZM12 10.3L12.8 12.2L14.7 13L12.8 13.8L12 15.7L11.2 13.8L9.3 13L11.2 12.2Z"/>
+                  </svg>
+                  <span class="hud-cap-title" data-i18n="popup.nav_hud.capture_title">Hiện HUD khi chụp / quay</span>
                 </span>
-              </span>
-            </label>
+                <span class="switch switch--sm">
+                  <input id="toggle-hud-capture" type="checkbox">
+                  <span class="switch-track">
+                    <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                    <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                    <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                  </span>
+                </span>
+              </label>
+              <label class="hud-cap-row hud-cap-row--half" for="toggle-hud-guide-video" data-i18n-title="popup.nav_hud.guide_video_tooltip" title="Mặc định tắt. Khi bật: Alt+H ưu tiên phát video đã xác thực (nếu ghim có), giữ Alt để bấm điều khiển, Alt+N chuyển về ảnh chuẩn. Dùng 1 tab trình duyệt ẩn duy nhất và tự đóng khi ngừng xem.">
+                <span class="hud-cap-left">
+                  <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M4.2 5.4A2.2 2.2 0 0 0 2 7.6V16.4A2.2 2.2 0 0 0 4.2 18.6H19.8A2.2 2.2 0 0 0 22 16.4V7.6A2.2 2.2 0 0 0 19.8 5.4ZM10 8.8L16.2 12L10 15.2Z"/>
+                  </svg>
+                  <span class="hud-cap-title" data-i18n="popup.nav_hud.guide_video_title">Video hướng dẫn</span>
+                </span>
+                <span class="switch switch--sm">
+                  <input id="toggle-hud-guide-video" type="checkbox">
+                  <span class="switch-track">
+                    <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                    <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                    <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                  </span>
+                </span>
+              </label>
+            </div>
           </div>
 
           <div class="t3-pair-row">

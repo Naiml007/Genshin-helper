@@ -904,6 +904,7 @@ fn build_offline_replay_state_with_ocr_cache(
         anchor_seq: AtomicU64::new(0),
         engine_sync_chimed_seqs: Mutex::default(),
         game_state: Mutex::new(GameState::default()),
+        game_display_prefs: None,
         nav_diag_state: Mutex::new(None),
         cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(nav_ctrl),
@@ -956,6 +957,8 @@ fn build_offline_replay_state_with_ocr_cache(
         suppress_ctx: Arc::new(HotkeySuppressContext::new(false)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),
+        guide_video_state: Mutex::new(gh_app::state::GuideVideoRuntimeState::default()),
+        kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog: offline_catalog,
         live_assets: Arc::new(std::sync::RwLock::new(gh_app::state::LiveMapAssets {
             locator: Some(Arc::clone(&stack.locator)),

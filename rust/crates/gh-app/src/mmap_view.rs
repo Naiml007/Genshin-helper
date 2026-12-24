@@ -186,6 +186,9 @@ pub struct ViewFrame {
     /// The map drawer covers the right of the screen: hide the overlay.
     pub drawer_open: bool,
     pub step_ms: f64,
+    /// Monotonic engine epoch when this frame was produced (bumped on `reset`,
+    /// `release_idle_resources`, and cross-map switches).
+    pub epoch: u64,
 }
 
 struct Job {
@@ -274,7 +277,7 @@ impl MMapViewEngine {
             tracker: Mutex::new(ViewTracker::new(cfg)),
             busy: AtomicBool::new(false),
             active: AtomicBool::new(false),
-            epoch: AtomicU64::new(0),
+            epoch: AtomicU64::new(1),
             trim_pending: AtomicBool::new(false),
             stats: Mutex::new(Stats::with_capacity()),
         });
@@ -324,7 +327,7 @@ impl MMapViewEngine {
             tracker: Mutex::new(tracker),
             busy: AtomicBool::new(false),
             active: AtomicBool::new(false),
-            epoch: AtomicU64::new(0),
+            epoch: AtomicU64::new(1),
             trim_pending: AtomicBool::new(false),
             stats: Mutex::new(Stats::with_capacity()),
         });
@@ -334,6 +337,12 @@ impl MMapViewEngine {
             worker: Mutex::new(None),
             inline_registrar: Some(registrar as Arc<dyn ViewRegistrar>),
         }
+    }
+
+    /// Returns the monotonic view epoch (starts at `1`, bumped on `reset`,
+    /// `release_idle_resources`, and cross-map transitions).
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch.load(Ordering::Acquire)
     }
 
     /// Feeds one captured M-Map frame (game-client pixels). `cursor` = mouse hotspot in the same
@@ -364,7 +373,10 @@ impl MMapViewEngine {
             Some(v) => v,
             None => {
                 let Ok(a) = frame_view_to_bgr(fv) else {
-                    return ViewFrame::default();
+                    return ViewFrame {
+                        epoch: self.shared.epoch.load(Ordering::Acquire),
+                        ..ViewFrame::default()
+                    };
                 };
                 owned = a;
                 owned.view()
@@ -434,6 +446,7 @@ impl MMapViewEngine {
             anchored: out.source == Some(TrackSource::Anchored),
             drawer_open,
             step_ms,
+            epoch: self.shared.epoch.load(Ordering::Acquire),
         }
     }
 
@@ -545,12 +558,34 @@ impl MMapViewEngine {
             ty: wy - scale * res.pixel_y,
         };
         let mut tr = self.shared.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_map = tr.output().transform.map(|t| t.map_id);
         if tr.seed_external_transform(vt, replace_external) {
+            if prev_map.is_some_and(|pm| pm != vt.map_id) {
+                self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+            }
             self.shared.active.store(true, Ordering::Release);
             let mut st = self.shared.stats.lock().unwrap_or_else(|e| e.into_inner());
             st.anchors = st.anchors.saturating_add(1);
         }
         tr.output().transform
+    }
+
+    /// Advances the view epoch to at least `min_epoch` so M-Map overlay hides and async
+    /// registrations stay on a single monotonic generation clock.
+    pub fn sync_epoch_at_least(&self, min_epoch: u64) -> u64 {
+        let mut cur = self.shared.epoch.load(Ordering::Acquire);
+        while cur < min_epoch {
+            match self.shared.epoch.compare_exchange(
+                cur,
+                min_epoch,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return min_epoch,
+                Err(actual) => cur = actual,
+            }
+        }
+        cur
     }
 
     /// Returns the latest active M-Map view transform without stepping frames.
@@ -584,7 +619,17 @@ fn run_one_registration(shared: &Shared, registrar: &dyn ViewRegistrar, job: Job
         }
         let mut tr = shared.tracker.lock().unwrap_or_else(|e| e.into_inner());
         // `reset` may have raced the check above; it bumps the epoch before resetting.
-        (shared.epoch.load(Ordering::Acquire) == job.epoch).then(|| tr.on_registration(job.seq, r))
+        (shared.epoch.load(Ordering::Acquire) == job.epoch).then(|| {
+            let prev_map = tr.output().transform.map(|t| t.map_id);
+            let v = tr.on_registration(job.seq, r);
+            let next_map = tr.output().transform.map(|t| t.map_id);
+            if let (Some(pm), Some(nm)) = (prev_map, next_map)
+                && pm != nm
+            {
+                shared.epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            v
+        })
     });
     {
         let mut st = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -974,5 +1019,22 @@ mod tests {
         let (sx, sy) = vt.world_to_screen(-11745.25, 6085.375);
         assert!((sx - 1289.3).abs() < 1.0, "sx={sx}");
         assert!((sy - 709.8).abs() < 1.0, "sy={sy}");
+    }
+
+    #[test]
+    fn epoch_starts_at_one_flows_into_view_frame_and_bumps_on_reset() {
+        let reg = Arc::new(FakeRegistrar {
+            calls: AtomicUsize::new(0),
+            gate: None,
+        });
+        let e = MMapViewEngine::new_sync(reg);
+        assert_eq!(e.epoch(), 1);
+        let v1 = e.step(frame(0.0, 0.0), None, None, 2);
+        assert_eq!(v1.epoch, 1);
+
+        e.reset();
+        assert_eq!(e.epoch(), 2);
+        let v2 = e.step(frame(0.0, 0.0), None, None, 2);
+        assert_eq!(v2.epoch, 2);
     }
 }

@@ -168,6 +168,7 @@ pub fn composite_radar_onto_frame(
     let scene = RadarScene {
         game_rect,
         map_id,
+        view_generation: 0,
         world_x,
         world_y,
         vx: 0.0,

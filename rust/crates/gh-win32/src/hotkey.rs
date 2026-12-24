@@ -18,14 +18,14 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_PACKET, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_PACKET, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN,
+    LLKHF_ALTDOWN, LLKHF_INJECTED, MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 const WM_APP_REARM_HOOK: u32 = WM_APP + 0x20;
@@ -37,6 +37,106 @@ const REARM_COOLDOWN_MS: u64 = 30_000;
 const SUPPRESSED_KEY_MAX_HOLD_MS: u64 = 2_000;
 /// Brief grace window when modifiers/focus transition (e.g. `Alt+Q` switch or sloppy `Alt` lift).
 const SUPPRESSED_KEY_GRACE_MS: u64 = 350;
+/// Instant Layer-1 chat-open prime window (ms) after pressing `VK_RETURN`.
+pub const CHAT_KEY_PRIME_WINDOW_MS: u64 = 280;
+
+/// Returns `true` for utility, overlay-toggle, and cancel actions that remain active while
+/// Genshin's in-game chat input is open. Gameplay / navigation / route hotkeys return `false`
+/// so typing in chat never triggers them or swallows keystrokes.
+pub fn action_exempt_from_chat_guard(action_id: &str) -> bool {
+    matches!(
+        action_id,
+        "debug"
+            | "switch"
+            | "nav_toggle"
+            | "radar_toggle"
+            | "edit_mode_cancel"
+            | "dev_record_toggle"
+    )
+}
+
+/// Lock-free two-layer guard suspending gameplay hotkeys while Genshin's in-game chat is open:
+/// - Layer 1: instant 280 ms prime on `VK_RETURN` (`prime_from_enter`).
+/// - Layer 2: visual confirmation pushed by the tracking loop (`set_visual_open`).
+///
+/// Both layers clear immediately on `VK_ESCAPE` (`clear_on_escape`).
+#[derive(Debug)]
+pub struct ChatUiHotkeyGuard {
+    enabled: AtomicBool,
+    visual_open: AtomicBool,
+    prime_until_ms: AtomicU64,
+}
+
+impl Default for ChatUiHotkeyGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChatUiHotkeyGuard {
+    pub const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(true),
+            visual_open: AtomicBool::new(false),
+            prime_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.prime_until_ms.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_visual_open(&self, open: bool) {
+        self.visual_open.store(open, Ordering::Release);
+    }
+
+    pub fn is_visual_open(&self) -> bool {
+        self.visual_open.load(Ordering::Acquire)
+    }
+
+    pub fn prime_from_enter(&self, now_ms: u64) {
+        if self.enabled.load(Ordering::Acquire) {
+            self.prime_until_ms
+                .store(now_ms.saturating_add(CHAT_KEY_PRIME_WINDOW_MS), Ordering::Release);
+        }
+    }
+
+    pub fn clear_on_escape(&self) {
+        self.prime_until_ms.store(0, Ordering::Release);
+        self.visual_open.store(false, Ordering::Release);
+    }
+
+    pub fn observe_key_down(&self, vk: u32, now_ms: u64) {
+        if vk == u32::from(VK_RETURN.0) {
+            self.prime_from_enter(now_ms);
+        } else if vk == u32::from(VK_ESCAPE.0) {
+            self.clear_on_escape();
+        }
+    }
+
+    pub fn is_active_at(&self, now_ms: u64) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.visual_open.load(Ordering::Acquire) {
+            return true;
+        }
+        let until = self.prime_until_ms.load(Ordering::Acquire);
+        until != 0 && now_ms < until
+    }
+
+    pub fn reset(&self) {
+        self.prime_until_ms.store(0, Ordering::Release);
+        self.visual_open.store(false, Ordering::Release);
+    }
+}
 
 pub type HotkeyCallback = Arc<dyn Fn() + Send + Sync>;
 pub type ShouldSuppressFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -197,6 +297,8 @@ struct SharedHookState {
     kb_vk_mask: [AtomicU64; 4],
     kb_mod_mask: [AtomicU8; 256],
     mouse_mask: AtomicU8,
+    chat_guard: ChatUiHotkeyGuard,
+    is_active_kb_owner: AtomicBool,
 }
 
 impl SharedHookState {
@@ -234,6 +336,8 @@ static ACTIVE_KB_VK_MASK: [AtomicU64; 4] = [
 /// Bitmask of valid `(alt | ctrl<<1 | shift<<2)` modifier combinations per trigger VK (`0..256`).
 static ACTIVE_KB_VK_MOD_MASK: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 static ACTIVE_MOUSE_MASK: AtomicU8 = AtomicU8::new(0);
+/// Lock-free chat guard mirrored from the active OS-hooked `UnifiedHotkeyManager`.
+static ACTIVE_CHAT_GUARD: ChatUiHotkeyGuard = ChatUiHotkeyGuard::new();
 static LAST_KB_EVENT_MS: AtomicU64 = AtomicU64::new(0);
 static KB_EVENTS_SEEN: AtomicU64 = AtomicU64::new(0);
 static KB_REARM_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -340,10 +444,20 @@ pub fn evaluate_kb_event(
     ctrl_pressed: bool,
     shift_pressed: bool,
     should_suppress_fn: Option<&ShouldSuppressFn>,
+    chat_active: bool,
 ) -> KbDecision {
     if vk == u32::from(VK_PACKET.0) || is_modifier_vk(vk) {
         return KbDecision {
             action: KbHookAction::PassToNextHook,
+            callbacks: Vec::new(),
+        };
+    }
+
+    // Always clear & swallow paired/orphaned KEYUP for any already-suppressed VK, even if chat
+    // opened while the key was held, so no key is ever left trapped suppressed.
+    if is_up && suppressed_vks.remove(&vk) {
+        return KbDecision {
+            action: KbHookAction::SuppressTrigger,
             callbacks: Vec::new(),
         };
     }
@@ -377,6 +491,9 @@ pub fn evaluate_kb_event(
         }
 
         for b in matched {
+            if chat_active && !action_exempt_from_chat_guard(&b.name) {
+                continue;
+            }
             callbacks.push(Arc::clone(&b.callback));
             if b.suppress {
                 let allowed = match should_suppress_fn {
@@ -400,13 +517,6 @@ pub fn evaluate_kb_event(
         return KbDecision {
             action: KbHookAction::PassToNextHook,
             callbacks,
-        };
-    }
-
-    if is_up && suppressed_vks.remove(&vk) {
-        return KbDecision {
-            action: KbHookAction::SuppressTrigger,
-            callbacks: Vec::new(),
         };
     }
 
@@ -520,6 +630,7 @@ pub fn evaluate_kb_event_tracked(
     now_ms: u64,
     fg_hwnd: isize,
     should_suppress_fn: Option<&ShouldSuppressFn>,
+    chat_active: bool,
 ) -> KbDecision {
     if is_up {
         tracker.meta.remove(&vk);
@@ -538,6 +649,7 @@ pub fn evaluate_kb_event_tracked(
         ctrl_pressed,
         shift_pressed,
         should_suppress_fn,
+        chat_active,
     );
     if is_down && !was_present && tracker.vks.contains(&vk) {
         tracker.meta.insert(
@@ -590,8 +702,9 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                 false
             };
 
-            // Clear & swallow paired/orphaned KEYUP BEFORE `try_read()` so `KB_TRY_READ_SKIPS`
-            // lock contention can never leave `vk` permanently trapped suppressed.
+            // CRITICAL INVARIANT: Clear & swallow paired/orphaned KEYUP BEFORE `try_read()`
+            // AND BEFORE any chat-guard check so lock contention or chat opening can never
+            // leave `vk` permanently trapped suppressed.
             if is_up && was_suppressed {
                 HOOK_SUPPRESSED_KEYS.with(|c| {
                     let mut tracker = c.borrow_mut();
@@ -599,6 +712,12 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                     set_suppressed_count(tracker.len());
                 });
                 return LRESULT(1);
+            }
+
+            // Lock-free Layer-1 chat-guard prime (`VK_RETURN` -> 280 ms) & immediate cancel
+            // (`VK_ESCAPE`), strictly before `vk_in_active_mask` early exit and ignoring injected keys.
+            if is_down && (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
+                ACTIVE_CHAT_GUARD.observe_key_down(vk, now_ms);
             }
 
             if was_suppressed || (is_down && vk_in_active_mask(vk)) {
@@ -631,6 +750,7 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                     };
 
                     if still_suppressed || mod_matches {
+                        let chat_active = ACTIVE_CHAT_GUARD.is_active_at(now_ms);
                         if let Some(state) = kb_state_slot()
                             .try_read()
                             .ok()
@@ -659,6 +779,7 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                                         now_ms,
                                         fg_hwnd,
                                         suppress_fn.as_ref(),
+                                        chat_active,
                                     );
                                     set_suppressed_count(tracker.len());
                                     out
@@ -726,6 +847,12 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: WPARAM, l_param: L
             let alt_pressed = is_vk_down(i32::from(VK_MENU.0));
             let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
             let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
+            let now_ms = monotonic_ms();
+            let chat_active = if state.is_active_kb_owner.load(Ordering::Acquire) {
+                ACTIVE_CHAT_GUARD.is_active_at(now_ms)
+            } else {
+                state.chat_guard.is_active_at(now_ms)
+            };
 
             for b in bindings.iter() {
                 if b.enabled
@@ -735,6 +862,9 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: WPARAM, l_param: L
                     && b.has_ctrl == ctrl_pressed
                     && b.has_shift == shift_pressed
                 {
+                    if chat_active && !action_exempt_from_chat_guard(&b.name) {
+                        continue;
+                    }
                     state.dispatch_callback(Arc::clone(&b.callback));
                 }
             }
@@ -780,6 +910,12 @@ fn sync_active_masks_from_shared(is_keyboard: bool, shared: &SharedHookState) {
         for (dst, src) in ACTIVE_KB_VK_MOD_MASK.iter().zip(shared.kb_mod_mask.iter()) {
             dst.store(src.load(Ordering::Acquire), Ordering::Release);
         }
+        ACTIVE_CHAT_GUARD.set_enabled(shared.chat_guard.is_enabled());
+        ACTIVE_CHAT_GUARD.set_visual_open(shared.chat_guard.is_visual_open());
+        ACTIVE_CHAT_GUARD.prime_until_ms.store(
+            shared.chat_guard.prime_until_ms.load(Ordering::Acquire),
+            Ordering::Release,
+        );
     } else {
         ACTIVE_MOUSE_MASK.store(shared.mouse_mask.load(Ordering::Acquire), Ordering::Release);
     }
@@ -791,6 +927,10 @@ fn start_hook_thread(
 ) -> Option<HookThreadRuntime> {
     if is_keyboard {
         if let Ok(mut slot) = kb_state_slot().write() {
+            if let Some(prev) = slot.as_ref() {
+                prev.is_active_kb_owner.store(false, Ordering::Release);
+            }
+            shared.is_active_kb_owner.store(true, Ordering::Release);
             *slot = Some(Arc::clone(&shared));
         }
         sync_active_masks_from_shared(true, &shared);
@@ -931,6 +1071,7 @@ fn start_hook_thread(
             join_handle,
         }),
         _ => {
+            clear_hook_state_slot(is_keyboard, &shared);
             let _ = join_handle_until(
                 join_handle,
                 Instant::now() + Duration::from_millis(HOOK_JOIN_TIMEOUT_MS),
@@ -945,9 +1086,12 @@ fn clear_hook_state_slot(is_keyboard: bool, shared: &Arc<SharedHookState>) {
         if let Ok(mut slot) = kb_state_slot().write()
             && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, shared))
         {
+            shared.is_active_kb_owner.store(false, Ordering::Release);
             *slot = None;
             store_kb_mask(&ACTIVE_KB_VK_MASK, [0; 4]);
             store_kb_mod_mask(&ACTIVE_KB_VK_MOD_MASK, &[0u8; 256]);
+            ACTIVE_CHAT_GUARD.reset();
+            ACTIVE_CHAT_GUARD.set_enabled(true);
         }
     } else if let Ok(mut slot) = mouse_state_slot().write()
         && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, shared))
@@ -1066,6 +1210,8 @@ impl UnifiedHotkeyManager {
                 ],
                 kb_mod_mask: std::array::from_fn(|_| AtomicU8::new(0)),
                 mouse_mask: AtomicU8::new(0),
+                chat_guard: ChatUiHotkeyGuard::new(),
+                is_active_kb_owner: AtomicBool::new(false),
             }),
             inner: Mutex::new(InnerManager {
                 bindings: BTreeMap::new(),
@@ -1282,6 +1428,7 @@ impl UnifiedHotkeyManager {
             }
             self.refresh_snapshot_locked(&inner);
 
+            self.shared.chat_guard.reset();
             clear_hook_state_slot(true, &self.shared);
             clear_hook_state_slot(false, &self.shared);
             let kb_rt = inner.kb_hook.take();
@@ -1427,6 +1574,50 @@ impl UnifiedHotkeyManager {
     pub fn set_should_suppress(&self, callback: Option<ShouldSuppressFn>) {
         if let Ok(mut g) = self.shared.should_suppress.write() {
             *g = callback;
+        }
+    }
+
+    /// Updates Layer-2 visual chat-UI open state (pushed lock-free from the tracking loop).
+    pub fn set_chat_ui_open(&self, open: bool) {
+        self.shared.chat_guard.set_visual_open(open);
+        if self.shared.is_active_kb_owner.load(Ordering::Acquire) {
+            ACTIVE_CHAT_GUARD.set_visual_open(open);
+        }
+    }
+
+    /// Returns whether Layer-2 visual chat-UI state is currently open.
+    pub fn is_chat_ui_open(&self) -> bool {
+        if self.shared.is_active_kb_owner.load(Ordering::Acquire) {
+            ACTIVE_CHAT_GUARD.is_visual_open()
+        } else {
+            self.shared.chat_guard.is_visual_open()
+        }
+    }
+
+    /// Enables or disables both layers of the chat-UI hotkey guard (defaults to `true`).
+    pub fn set_chat_guard_enabled(&self, enabled: bool) {
+        self.shared.chat_guard.set_enabled(enabled);
+        if self.shared.is_active_kb_owner.load(Ordering::Acquire) {
+            ACTIVE_CHAT_GUARD.set_enabled(enabled);
+        }
+    }
+
+    /// Returns whether the chat-UI hotkey guard is currently enabled.
+    pub fn is_chat_guard_enabled(&self) -> bool {
+        if self.shared.is_active_kb_owner.load(Ordering::Acquire) {
+            ACTIVE_CHAT_GUARD.is_enabled()
+        } else {
+            self.shared.chat_guard.is_enabled()
+        }
+    }
+
+    /// Returns whether either Layer-1 (Enter prime) or Layer-2 (visual open) is actively guarding.
+    pub fn is_chat_guard_active(&self) -> bool {
+        let now_ms = monotonic_ms();
+        if self.shared.is_active_kb_owner.load(Ordering::Acquire) {
+            ACTIVE_CHAT_GUARD.is_active_at(now_ms)
+        } else {
+            self.shared.chat_guard.is_active_at(now_ms)
         }
     }
 
@@ -1680,6 +1871,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         );
         assert_eq!(pkt.action, KbHookAction::PassToNextHook);
         assert!(pkt.callbacks.is_empty());
@@ -1695,6 +1887,7 @@ mod tests {
                 false,
                 false,
                 None,
+                false,
             );
             assert_eq!(m.action, KbHookAction::PassToNextHook);
             assert!(!suppressed.contains(&mod_vk));
@@ -1712,6 +1905,7 @@ mod tests {
             false,
             false,
             Some(&gate_off),
+            false,
         );
         assert_eq!(pass_d.action, KbHookAction::PassToNextHook);
         assert_eq!(pass_d.callbacks.len(), 1);
@@ -1731,6 +1925,7 @@ mod tests {
             false,
             false,
             Some(&gate_on),
+            false,
         );
         assert_eq!(sup_d.action, KbHookAction::SuppressTrigger);
         assert_eq!(sup_d.callbacks.len(), 1);
@@ -1747,6 +1942,7 @@ mod tests {
             false,
             false,
             Some(&gate_on),
+            false,
         );
         assert_eq!(rep.action, KbHookAction::SuppressTrigger);
         assert!(rep.callbacks.is_empty());
@@ -1762,6 +1958,7 @@ mod tests {
             false,
             false,
             Some(&gate_on),
+            false,
         );
         assert_eq!(up.action, KbHookAction::SuppressTrigger);
         assert!(!suppressed.contains(&0x4B));
@@ -1777,6 +1974,7 @@ mod tests {
             false,
             false,
             Some(&gate_on),
+            false,
         );
         assert_eq!(up2.action, KbHookAction::PassToNextHook);
     }
@@ -1816,13 +2014,13 @@ mod tests {
             fired.lock().unwrap().clear();
             let mut suppressed = HashSet::new();
             let d = evaluate_kb_event(
-                &bindings, &mut suppressed, vk, true, false, alt, ctrl, shift, Some(gate),
+                &bindings, &mut suppressed, vk, true, false, alt, ctrl, shift, Some(gate), false,
             );
             for cb in &d.callbacks {
                 cb();
             }
             let up = evaluate_kb_event(
-                &bindings, &mut suppressed, vk, false, true, alt, ctrl, shift, Some(gate),
+                &bindings, &mut suppressed, vk, false, true, alt, ctrl, shift, Some(gate), false,
             );
             assert_eq!(up.action, d.action, "keyup must follow keydown for vk={vk:#x}");
             (d.action, fired.lock().unwrap().clone())
@@ -1895,6 +2093,7 @@ mod tests {
             1000,
             hwnd_game,
             Some(&gate_on),
+            false,
         );
         assert_eq!(d1.action, KbHookAction::SuppressTrigger);
         assert!(tracker.contains(0x46));
@@ -1913,6 +2112,7 @@ mod tests {
             1060,
             hwnd_game,
             Some(&gate_on),
+            false,
         );
         assert_eq!(rep.action, KbHookAction::SuppressTrigger);
         assert!(rep.callbacks.is_empty());
@@ -1930,6 +2130,7 @@ mod tests {
             1100,
             hwnd_notepad,
             Some(&gate_on),
+            false,
         );
         assert_eq!(pass_notepad.action, KbHookAction::PassToNextHook);
         assert!(!tracker.contains(0x46));
@@ -1947,6 +2148,7 @@ mod tests {
             2000,
             hwnd_game,
             Some(&gate_on),
+            false,
         );
         assert_eq!(d2.action, KbHookAction::SuppressTrigger);
         let pass_ttl = evaluate_kb_event_tracked(
@@ -1961,6 +2163,7 @@ mod tests {
             4050,
             hwnd_game,
             Some(&gate_on),
+            false,
         );
         assert_eq!(pass_ttl.action, KbHookAction::PassToNextHook);
         assert!(!tracker.contains(0x46));
@@ -1978,6 +2181,7 @@ mod tests {
             5000,
             hwnd_game,
             Some(&gate_on),
+            false,
         );
         assert!(!tracker.is_empty());
         tracker.prune_all_stale(5500, hwnd_notepad);
@@ -2209,5 +2413,289 @@ mod tests {
         assert!(mgr.set_enabled("combo_f", false));
         assert_eq!(mgr.shared.kb_mod_mask[0x47].load(Ordering::Acquire), 0);
         assert_eq!(mgr.shared.kb_mod_mask[f_vk].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn chat_prime_on_enter_blocks_gameplay_within_280ms_and_allows_after() {
+        let guard = ChatUiHotkeyGuard::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let bindings = vec![BindingSnapshot {
+            name: "nav_mark".to_owned(),
+            callback: Arc::new(move || {
+                hits_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            is_mouse: false,
+            mouse_btn: None,
+            has_alt: true,
+            has_ctrl: false,
+            has_shift: false,
+            vk: Some(0x46), // 'F'
+            use_ll_kb: true,
+            suppress: true,
+            enabled: true,
+        }];
+        let gate_on: ShouldSuppressFn = Arc::new(|_| true);
+        let mut suppressed = HashSet::new();
+
+        // Enter pressed at t = 1000 -> prime active in [1000, 1280).
+        guard.observe_key_down(u32::from(VK_RETURN.0), 1000);
+        assert!(guard.is_active_at(1000));
+        assert!(guard.is_active_at(1279));
+        assert!(!guard.is_active_at(1280));
+
+        // Within 280 ms window: nav_mark is blocked, NOT suppressed, NOT added to suppressed_vks.
+        let d_blocked = evaluate_kb_event(
+            &bindings,
+            &mut suppressed,
+            0x46,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(&gate_on),
+            guard.is_active_at(1150),
+        );
+        assert_eq!(d_blocked.action, KbHookAction::PassToNextHook);
+        assert!(d_blocked.callbacks.is_empty());
+        assert!(!suppressed.contains(&0x46));
+
+        // After 280 ms window expires: nav_mark fires and suppresses normally.
+        let d_allowed = evaluate_kb_event(
+            &bindings,
+            &mut suppressed,
+            0x46,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(&gate_on),
+            guard.is_active_at(1280),
+        );
+        assert_eq!(d_allowed.action, KbHookAction::SuppressTrigger);
+        assert_eq!(d_allowed.callbacks.len(), 1);
+        d_allowed.callbacks[0]();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(suppressed.contains(&0x46));
+    }
+
+    #[test]
+    fn chat_escape_immediately_cancels_prime_and_visual_open() {
+        let guard = ChatUiHotkeyGuard::new();
+        guard.observe_key_down(u32::from(VK_RETURN.0), 5000);
+        guard.set_visual_open(true);
+        assert!(guard.is_visual_open());
+        assert!(guard.is_active_at(5050));
+
+        // VK_ESCAPE clears both Layer-1 prime and Layer-2 visual-open immediately.
+        guard.observe_key_down(u32::from(VK_ESCAPE.0), 5060);
+        assert!(!guard.is_visual_open());
+        assert!(!guard.is_active_at(5060));
+        assert!(!guard.is_active_at(5100));
+    }
+
+    #[test]
+    fn chat_visual_open_blocks_gameplay_but_allows_exempt_actions() {
+        let fired: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let mk = |name: &'static str, vk: u32| {
+            let log = Arc::clone(&fired);
+            BindingSnapshot {
+                name: name.to_owned(),
+                callback: Arc::new(move || log.lock().unwrap().push(name)),
+                is_mouse: false,
+                mouse_btn: None,
+                has_alt: true,
+                has_ctrl: false,
+                has_shift: false,
+                vk: Some(vk),
+                use_ll_kb: true,
+                suppress: true,
+                enabled: true,
+            }
+        };
+        let bindings = vec![
+            mk("nav_mark", 0x46),     // F
+            mk("nav_next", 0x45),     // E
+            mk("route_next", 0x75),   // F6
+            mk("debug", 0x7B),        // F12 (exempt)
+            mk("nav_toggle", 0x58),   // X (exempt)
+            mk("radar_toggle", 0xC0), // ` (exempt)
+        ];
+        let gate_on: ShouldSuppressFn = Arc::new(|_| true);
+
+        // Verify exemption classification directly.
+        for exempt in [
+            "debug",
+            "switch",
+            "nav_toggle",
+            "radar_toggle",
+            "edit_mode_cancel",
+            "dev_record_toggle",
+        ] {
+            assert!(action_exempt_from_chat_guard(exempt), "{exempt} should be exempt");
+        }
+        for guarded in [
+            "nav_mark",
+            "nav_undo",
+            "nav_guide",
+            "nav_guide_next",
+            "nav_next",
+            "nav_unlock",
+            "nav_detour",
+            "nav_floor",
+            "route_prev",
+            "route_next",
+            "route_stop",
+            "nav_layout",
+        ] {
+            assert!(!action_exempt_from_chat_guard(guarded), "{guarded} should be guarded");
+        }
+
+        let mgr = UnifiedHotkeyManager::with_os_hooks(true, None, false);
+        mgr.set_chat_ui_open(true);
+        assert!(mgr.is_chat_ui_open());
+        assert!(mgr.is_chat_guard_active());
+
+        let mut suppressed = HashSet::new();
+        for blocked_vk in [0x46u32, 0x45, 0x75] {
+            let d = evaluate_kb_event(
+                &bindings,
+                &mut suppressed,
+                blocked_vk,
+                true,
+                false,
+                true,
+                false,
+                false,
+                Some(&gate_on),
+                mgr.is_chat_guard_active(),
+            );
+            assert_eq!(d.action, KbHookAction::PassToNextHook);
+            assert!(d.callbacks.is_empty());
+            assert!(!suppressed.contains(&blocked_vk));
+        }
+
+        for (exempt_vk, expected_name) in [(0x7Bu32, "debug"), (0x58, "nav_toggle"), (0xC0, "radar_toggle")] {
+            fired.lock().unwrap().clear();
+            let d = evaluate_kb_event(
+                &bindings,
+                &mut suppressed,
+                exempt_vk,
+                true,
+                false,
+                true,
+                false,
+                false,
+                Some(&gate_on),
+                mgr.is_chat_guard_active(),
+            );
+            assert_eq!(d.action, KbHookAction::SuppressTrigger);
+            assert_eq!(d.callbacks.len(), 1);
+            d.callbacks[0]();
+            assert_eq!(*fired.lock().unwrap(), vec![expected_name]);
+            let up = evaluate_kb_event(
+                &bindings,
+                &mut suppressed,
+                exempt_vk,
+                false,
+                true,
+                true,
+                false,
+                false,
+                Some(&gate_on),
+                mgr.is_chat_guard_active(),
+            );
+            assert_eq!(up.action, KbHookAction::SuppressTrigger);
+        }
+
+        // Disabling chat guard allows guarded actions even while visual_open is true; stop() resets.
+        mgr.set_chat_guard_enabled(false);
+        assert!(!mgr.is_chat_guard_active());
+        mgr.set_chat_guard_enabled(true);
+        assert!(mgr.is_chat_guard_active());
+        mgr.stop();
+        assert!(!mgr.is_chat_ui_open());
+        assert!(!mgr.is_chat_guard_active());
+    }
+
+    #[test]
+    fn suppressed_key_before_chat_opens_still_swallows_and_releases_keyup() {
+        let bindings = vec![BindingSnapshot {
+            name: "nav_mark".to_owned(),
+            callback: Arc::new(|| {}),
+            is_mouse: false,
+            mouse_btn: None,
+            has_alt: true,
+            has_ctrl: false,
+            has_shift: false,
+            vk: Some(0x46), // 'F'
+            use_ll_kb: true,
+            suppress: true,
+            enabled: true,
+        }];
+        let gate_on: ShouldSuppressFn = Arc::new(|_| true);
+        let mut tracker = SuppressedKeyTracker::default();
+        let hwnd_game: isize = 0x1001;
+
+        // 1. Keydown BEFORE chat opens -> suppressed & tracked.
+        let down = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            true,
+            false,
+            true,
+            false,
+            false,
+            1000,
+            hwnd_game,
+            Some(&gate_on),
+            false,
+        );
+        assert_eq!(down.action, KbHookAction::SuppressTrigger);
+        assert!(tracker.contains(0x46));
+
+        // 2. Chat opens while key is still held, then keyup arrives -> MUST still clear & swallow!
+        let up = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            false,
+            true,
+            true,
+            false,
+            false,
+            1050,
+            hwnd_game,
+            Some(&gate_on),
+            true,
+        );
+        assert_eq!(up.action, KbHookAction::SuppressTrigger);
+        assert!(up.callbacks.is_empty());
+        assert!(
+            !tracker.contains(0x46),
+            "suppressed keyup must be cleared even after chat opens"
+        );
+
+        // 3. Subsequent keypress while chat is open passes straight through to chat input.
+        let typing = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            true,
+            false,
+            true,
+            false,
+            false,
+            1100,
+            hwnd_game,
+            Some(&gate_on),
+            true,
+        );
+        assert_eq!(typing.action, KbHookAction::PassToNextHook);
+        assert!(typing.callbacks.is_empty());
+        assert!(!tracker.contains(0x46));
     }
 }

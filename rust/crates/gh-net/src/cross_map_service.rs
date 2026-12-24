@@ -629,6 +629,14 @@ fn raw_kongying_marker_to_lite(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let video_path = obj
+        .get("videoPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(512).collect())
+        .unwrap_or_default();
+
     Some(KongyingMarkerLite {
         id,
         title: obj
@@ -644,6 +652,7 @@ fn raw_kongying_marker_to_lite(
         all_groups: group_set.into_iter().map(str::to_owned).collect(),
         item_names: names.join(" "),
         is_underground,
+        video_path,
     })
 }
 
@@ -882,6 +891,41 @@ struct KongyingMapCatalogCacheRef<'a> {
         let _ = write_bytes_atomic(&cat_path, &bytes);
     }
     Ok(markers)
+}
+
+/// Ensures `crossmap_kongying_ref_v1.json` and `crossmap_kongying_catalog_map{map_id}_v1.json`
+/// are hydrated locally with `video_path` metadata for opt-in cross-map Pin Video Guide lookup.
+/// Refreshes an older v1 cache file once when every cached marker lacks `video_path`.
+pub async fn ensure_kongying_video_catalog_cached(
+    cache_dir: &Path,
+    map_id: i64,
+) -> CoreResult<usize> {
+    let ref_path = cache_dir.join("crossmap_kongying_ref_v1.json");
+    let cat_path = cache_dir.join(format!("crossmap_kongying_catalog_map{map_id}_v1.json"));
+    if file_is_fresh(&ref_path, KONGYING_REF_CACHE_TTL_SECS)
+        && file_is_fresh(&cat_path, KONGYING_REF_CACHE_TTL_SECS)
+        && let Ok(raw) = read_to_string_no_follow_bounded(&cat_path, MAX_CROSSMAP_CACHE_JSON_BYTES)
+        && let Ok(cached) = serde_json::from_str::<KongyingMapCatalogCache>(&raw)
+        && cached.markers.iter().any(|m| !m.video_path.is_empty())
+    {
+        return Ok(cached.markers.iter().filter(|m| !m.video_path.is_empty()).count());
+    }
+
+    // Remove legacy pre-video catalog so `load_or_fetch_kongying_map_catalog` hydrates `video_path`.
+    if cat_path.is_file()
+        && let Ok(raw) = read_to_string_no_follow_bounded(&cat_path, MAX_CROSSMAP_CACHE_JSON_BYTES)
+        && let Ok(cached) = serde_json::from_str::<KongyingMapCatalogCache>(&raw)
+        && cached.markers.iter().all(|m| m.video_path.is_empty())
+    {
+        let _ = std::fs::remove_file(&cat_path);
+    }
+
+    let client = build_http_client()?;
+    let auth_client = build_no_redirect_http_client()?;
+    let bearer = obtain_kongying_guest_bearer(&client, &auth_client).await?;
+    let ref_cache = load_or_fetch_kongying_ref(&client, cache_dir, &bearer).await?;
+    let markers = load_or_fetch_kongying_map_catalog(&client, cache_dir, &bearer, &ref_cache, map_id).await?;
+    Ok(markers.iter().filter(|m| !m.video_path.is_empty()).count())
 }
 
 // ---------------------------------------------------------------------------

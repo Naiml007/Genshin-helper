@@ -147,6 +147,25 @@ impl MapLocator {
         self.locate_view_first_confident(raw_frame, slider_res_override, &[hint], opts)
     }
 
+    /// Registers the displayed M-Map view with explicit [`ViewOptions`] and single-extract
+    /// `480px` RootSIFT fallback enabled when primary waypoint matching fails or is not confident
+    /// (requires [`MapLocator::with_global_relocator`] / [`MapLocator::set_global_relocator`]).
+    pub fn locate_view_with_sift_fallback(
+        &self,
+        raw_frame: ArrayView3<'_, u8>,
+        slider_res_override: Option<&ZoomSliderResult>,
+        hint: ViewHint,
+        opts: ViewOptions,
+    ) -> Option<ViewRegistration> {
+        self.locate_view_first_confident_internal(
+            raw_frame,
+            slider_res_override,
+            &[hint],
+            opts,
+            true,
+        )
+    }
+
     /// Tries `hints` in order and returns the first confident registration (else the last one
     /// found). Waypoint icons are detected once, so extra hints cost only their own matching.
     pub fn locate_view_first_confident(
@@ -155,6 +174,23 @@ impl MapLocator {
         slider_res_override: Option<&ZoomSliderResult>,
         hints: &[ViewHint],
         opts: ViewOptions,
+    ) -> Option<ViewRegistration> {
+        self.locate_view_first_confident_internal(
+            raw_frame,
+            slider_res_override,
+            hints,
+            opts,
+            self.view_sift_fallback,
+        )
+    }
+
+    fn locate_view_first_confident_internal(
+        &self,
+        raw_frame: ArrayView3<'_, u8>,
+        slider_res_override: Option<&ZoomSliderResult>,
+        hints: &[ViewHint],
+        opts: ViewOptions,
+        allow_sift_fallback: bool,
     ) -> Option<ViewRegistration> {
         let (rh, rw, rc) = raw_frame.dim();
         if rh == 0 || rw == 0 || rc < 3 || self.db.maps.is_empty() {
@@ -183,7 +219,15 @@ impl MapLocator {
             frame_bgr
         };
         let n_px = h * w;
-        let mut reg = self.locate_view_inner(bgr3, frame_bgr, n_px, eff_slider, hints, opts)?;
+        let mut reg = self.locate_view_inner(
+            bgr3,
+            frame_bgr,
+            n_px,
+            eff_slider,
+            hints,
+            opts,
+            allow_sift_fallback,
+        )?;
         if off_x > 0.0 || off_y > 0.0 {
             reg.tx -= reg.scale * off_x;
             reg.ty -= reg.scale * off_y;
@@ -191,6 +235,7 @@ impl MapLocator {
         Some(reg)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn locate_view_inner(
         &self,
         bgr3: ArrayView3<'_, u8>,
@@ -199,6 +244,7 @@ impl MapLocator {
         slider_res_override: Option<&ZoomSliderResult>,
         hints: &[ViewHint],
         opts: ViewOptions,
+        allow_sift_fallback: bool,
     ) -> Option<ViewRegistration> {
         let allow_terrain_only = opts.allow_terrain_only;
         let (h, w, _) = bgr3.dim();
@@ -221,7 +267,7 @@ impl MapLocator {
             None,
             slider_res.map_or(1.0, |s| s.hud_scale(w, h)),
         );
-        if candidates.len() < 2 && !allow_terrain_only {
+        if candidates.len() < 2 && !allow_terrain_only && !allow_sift_fallback {
             return None;
         }
         LOCATOR_IMG_SCRATCH.with(|cell| {
@@ -234,7 +280,14 @@ impl MapLocator {
             let frame_gray = ArrayView2::from_shape((h, w), gray_s).ok()?;
             let _terrain_scope = TerrainQueryScope::enter(frame_gray);
             let mut found = None;
+            let mut preferred_map_for_sift: Option<i32> = None;
             for &hint in hints {
+                if preferred_map_for_sift.is_none()
+                    && let ViewHint::Map(mid) = hint
+                    && self.db.maps.contains_key(&mid)
+                {
+                    preferred_map_for_sift = Some(mid);
+                }
                 let reg = self.locate_view_with_candidates(
                     bgr3,
                     frame_gray,
@@ -250,6 +303,60 @@ impl MapLocator {
                     return reg;
                 }
                 found = reg.or(found);
+            }
+            // Optional single-extract 480px RootSIFT fallback: runs AT MOST ONCE per frame after
+            // all hints fail to reach a confident registration (never repeated per hint).
+            if allow_sift_fallback
+                && !layer_info.is_underground
+                && let Some(reloc) = self.global_relocator.as_ref()
+            {
+                let preferred_map = preferred_map_for_sift
+                    .or_else(|| self.db.maps.contains_key(&2).then_some(2));
+                if let Some(m) = reloc.query_mmap_480_across_maps(
+                    frame_gray,
+                    preferred_map,
+                    &self.shared.map_order,
+                ) {
+                    let mut tx = m.tx;
+                    let mut ty = m.ty;
+                    let (tx_ref, ty_ref, terr_ok) = self.refine_transform_with_terrain(
+                        Some(frame_gray),
+                        m.map_id,
+                        m.scale,
+                        tx,
+                        ty,
+                        12,
+                        false,
+                    );
+                    if terr_ok {
+                        tx = tx_ref;
+                        ty = ty_ref;
+                    }
+                    let terrain_score = self.score_terrain_alignment_ug(
+                        Some(frame_gray),
+                        m.map_id,
+                        m.scale,
+                        tx,
+                        ty,
+                        8,
+                        false,
+                    );
+                    if terrain_score >= VIEW_MIN_TERRAIN_ONLY {
+                        return Some(ViewRegistration {
+                            map_id: m.map_id,
+                            scale: m.scale,
+                            tx,
+                            ty,
+                            inliers_count: m.inliers,
+                            rmse: 0.0,
+                            terrain_score,
+                            terrain_only: true,
+                            zoom_ratio_t: zoom_t,
+                            is_underground: layer_info.is_underground,
+                            candidates_count: candidates.len(),
+                        });
+                    }
+                }
             }
             found
         })
@@ -602,49 +709,60 @@ impl MapLocator {
             }
         }
 
-        let (mdata, inliers, mut scale, t_vec, mut rmse) = best?;
-        let mut tx = t_vec[0];
-        let mut ty = t_vec[1];
-        let terrain_score = if !inliers.is_empty() {
-            let scale_ui = ui_scale_1440(w, h);
-            let adj = Self::compensate_inliers_screen_anchors(&inliers, scale_ui);
-            if adj.len() >= 2 {
-                if let Some((lsq_s, lsq_tx, lsq_ty, lsq_rmse)) = Self::fit_isometric_lsq(&adj)
-                    && (lsq_s - scale).abs() / scale.max(1e-6) <= 0.06
-                {
-                    scale = lsq_s;
-                    tx = lsq_tx;
-                    ty = lsq_ty;
-                    rmse = lsq_rmse;
+        best.map(|(mdata, inliers, mut scale, t_vec, mut rmse)| {
+            let mut tx = t_vec[0];
+            let mut ty = t_vec[1];
+            let terrain_score = if !inliers.is_empty() {
+                let scale_ui = ui_scale_1440(w, h);
+                let adj = Self::compensate_inliers_screen_anchors(&inliers, scale_ui);
+                if adj.len() >= 2 {
+                    if let Some((lsq_s, lsq_tx, lsq_ty, lsq_rmse)) = Self::fit_isometric_lsq(&adj)
+                        && (lsq_s - scale).abs() / scale.max(1e-6) <= 0.06
+                    {
+                        scale = lsq_s;
+                        tx = lsq_tx;
+                        ty = lsq_ty;
+                        rmse = lsq_rmse;
+                    } else {
+                        let nf = adj.len() as f64;
+                        tx = adj.iter().map(|&(s, wp)| wp.x_pos - scale * s.0).sum::<f64>() / nf;
+                        ty = adj.iter().map(|&(s, wp)| wp.y_pos - scale * s.1).sum::<f64>() / nf;
+                    }
                 } else {
-                    let nf = adj.len() as f64;
-                    tx = adj.iter().map(|&(s, wp)| wp.x_pos - scale * s.0).sum::<f64>() / nf;
-                    ty = adj.iter().map(|&(s, wp)| wp.y_pos - scale * s.1).sum::<f64>() / nf;
+                    let (s0, w0) = adj[0];
+                    tx = w0.x_pos - scale * s0.0;
+                    ty = w0.y_pos - scale * s0.1;
                 }
-            } else {
-                let (s0, w0) = adj[0];
-                tx = w0.x_pos - scale * s0.0;
-                ty = w0.y_pos - scale * s0.1;
-            }
-            if WORLD_ANCHOR_MAP_IDS.contains(&mdata.id) {
-                ty += WORLD_ANCHOR_Y_OFFSET;
-            }
-            let (tx_ref, ty_ref, terr_ok, refine_peak) = self
-                .refine_transform_with_terrain_and_peak(
-                    Some(frame_gray),
-                    mdata.id,
-                    scale,
-                    tx,
-                    ty,
-                    12,
-                    layer_info.is_underground,
-                );
-            if terr_ok {
-                tx = tx_ref;
-                ty = ty_ref;
-            }
-            if !terr_ok && layer_info.is_underground {
-                refine_peak.unwrap_or(0.0)
+                if WORLD_ANCHOR_MAP_IDS.contains(&mdata.id) {
+                    ty += WORLD_ANCHOR_Y_OFFSET;
+                }
+                let (tx_ref, ty_ref, terr_ok, refine_peak) = self
+                    .refine_transform_with_terrain_and_peak(
+                        Some(frame_gray),
+                        mdata.id,
+                        scale,
+                        tx,
+                        ty,
+                        12,
+                        layer_info.is_underground,
+                    );
+                if terr_ok {
+                    tx = tx_ref;
+                    ty = ty_ref;
+                }
+                if !terr_ok && layer_info.is_underground {
+                    refine_peak.unwrap_or(0.0)
+                } else {
+                    self.score_terrain_alignment_ug(
+                        Some(frame_gray),
+                        mdata.id,
+                        scale,
+                        tx,
+                        ty,
+                        if layer_info.is_underground { 12 } else { 8 },
+                        layer_info.is_underground,
+                    )
+                }
             } else {
                 self.score_terrain_alignment_ug(
                     Some(frame_gray),
@@ -655,30 +773,20 @@ impl MapLocator {
                     if layer_info.is_underground { 12 } else { 8 },
                     layer_info.is_underground,
                 )
-            }
-        } else {
-            self.score_terrain_alignment_ug(
-                Some(frame_gray),
-                mdata.id,
+            };
+            ViewRegistration {
+                map_id: mdata.id,
                 scale,
                 tx,
                 ty,
-                if layer_info.is_underground { 12 } else { 8 },
-                layer_info.is_underground,
-            )
-        };
-        Some(ViewRegistration {
-            map_id: mdata.id,
-            scale,
-            tx,
-            ty,
-            inliers_count: inliers.len(),
-            rmse,
-            terrain_score,
-            terrain_only,
-            zoom_ratio_t: zoom_t,
-            is_underground: layer_info.is_underground,
-            candidates_count: candidates.len(),
+                inliers_count: inliers.len(),
+                rmse,
+                terrain_score,
+                terrain_only,
+                zoom_ratio_t: zoom_t,
+                is_underground: layer_info.is_underground,
+                candidates_count: candidates.len(),
+            }
         })
     }
 }
@@ -956,5 +1064,146 @@ mod tests {
             (t_ref[0] - 12.8857).abs() < 0.05 && (t_ref[1] - 6.0).abs() < 1e-6,
             "unexpected refined mean translation: {t_ref:?}"
         );
+    }
+
+    #[test]
+    fn locate_view_sift_fallback_recovers_zero_waypoint_frame_and_preserves_clone_for_session() {
+        use crate::global_relocator::{GLOBAL_INDEX_FILENAME, TeyvatGlobalRelocator};
+        use crate::ops::resize::resize_u8;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_cv_view_sift_fb_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Build synthetic 512x512 z=-2 Map 2 terrain raster with rich features.
+        let mut gray = Array2::<u8>::zeros((512, 512));
+        let mut st = 0x1234_5678_9abc_def0_u64;
+        let mut next_u64 = || {
+            st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for y in 0..512 {
+            for x in 0..512 {
+                let xf = x as f64;
+                let yf = y as f64;
+                let base = 115.0
+                    + 45.0 * (xf * 0.043).sin() * (yf * 0.037).cos()
+                    + 35.0 * (xf * 0.11 - yf * 0.09).cos()
+                    + 20.0 * ((xf - 256.0).hypot(yf - 256.0) * 0.14).sin();
+                gray[[y, x]] = base.clamp(15.0, 235.0) as u8;
+            }
+        }
+        for _ in 0..140 {
+            let cx = (next_u64() % 460 + 26) as isize;
+            let cy = (next_u64() % 460 + 26) as isize;
+            let rad = (next_u64() % 9 + 4) as isize;
+            let col = (next_u64() % 180 + 40) as u8;
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    if dx * dx + dy * dy <= rad * rad {
+                        gray[[(cy + dy) as usize, (cx + dx) as usize]] = col;
+                    }
+                }
+            }
+        }
+
+        let npz_path = tmp.join("terrain_n2_v4.npz");
+        let mut npz = NpzArchive::new();
+        npz.insert(
+            "map_2_gray",
+            NpyArray::from_u8(vec![512, 512], gray.iter().copied().collect()).unwrap(),
+        );
+        npz.insert(
+            "map_2_meta",
+            NpyArray::from_i64(vec![5], vec![7, 6, -2, 2000, 2000]).unwrap(),
+        );
+        npz.write_file_atomic(&npz_path).unwrap();
+
+        let db_path = tmp.join("multimap_v4.json");
+        std::fs::write(
+            &db_path,
+            r#"{"version":"4","maps":{"2":{"id":2,"name":"Teyvat","waypoints":[]}}}"#,
+        )
+        .unwrap();
+
+        let absent = tmp.join("__absent__");
+        let base_loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(db_path),
+                terrain_npz_path: Some(npz_path),
+                cave_masks_npz_path: Some(absent.clone()),
+                ui_anchors_npz_path: Some(absent.clone()),
+                legacy_underground_db_path: Some(absent),
+            },
+            None,
+        );
+        let reloc = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            base_loc.terrain_data(),
+            Some(tmp.join(GLOBAL_INDEX_FILENAME)),
+            false,
+            false,
+        ));
+        assert!(reloc.is_ready());
+
+        // Synthesize a 1280x720 zero-waypoint M-Map frame from raster [80..400, 110..290].
+        let sub = gray.slice(s![110..290, 80..400]);
+        let g_frame = resize_u8(sub, 1280, 720, Interpolation::Linear).unwrap();
+        let bgr = Array3::from_shape_fn((720, 1280, 3), |(y, x, _)| g_frame[[y, x]]);
+        let tx_true = (7.0 * 256.0 + 80.0) * 4.0 - 2000.0 + 0.5;
+        let ty_true = (6.0 * 256.0 + 110.0) * 4.0 - 2000.0 + 0.5;
+
+        let live_opts = ViewOptions {
+            allow_terrain_only: false,
+            translation_votes: true,
+        };
+
+        // Default `view_sift_fallback == false` must NOT activate SIFT fallback on `locate_view_with`.
+        let loc_default = base_loc.with_global_relocator(Arc::clone(&reloc));
+        assert!(!loc_default.view_sift_fallback());
+        assert!(
+            loc_default
+                .locate_view_with(bgr.view(), None, ViewHint::None, live_opts)
+                .is_none(),
+            "default locate_view_with must keep allow_sift_fallback=false"
+        );
+
+        // Explicit `locate_view_with_sift_fallback` succeeds with confident terrain_only registration.
+        let reg = loc_default
+            .locate_view_with_sift_fallback(bgr.view(), None, ViewHint::None, live_opts)
+            .expect("expected SIFT view fallback registration");
+        assert_eq!(reg.map_id, 2);
+        assert!(reg.terrain_only);
+        assert!(reg.is_confident());
+        assert!(reg.inliers_count >= 12);
+        assert!((reg.scale - 1.0).abs() < 0.04, "scale={}", reg.scale);
+        assert!(
+            (reg.tx - tx_true).hypot(reg.ty - ty_true) < 25.0,
+            "t=({:.1},{:.1}) expected ({:.1},{:.1})",
+            reg.tx,
+            reg.ty,
+            tx_true,
+            ty_true
+        );
+
+        // `with_view_sift_fallback(true)` + `clone_for_session` preserves both relocator and flag.
+        let loc_enabled = loc_default.with_view_sift_fallback(true);
+        let cloned = loc_enabled.clone_for_session(None);
+        assert!(cloned.view_sift_fallback());
+        let reg_cloned = cloned
+            .locate_view_with(bgr.view(), None, ViewHint::None, live_opts)
+            .expect("cloned session must preserve global_relocator & view_sift_fallback");
+        assert_eq!(reg_cloned.map_id, 2);
+        assert!(reg_cloned.is_confident());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

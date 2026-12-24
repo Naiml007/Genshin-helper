@@ -7,6 +7,7 @@
 //! - `/shutdown` enforces `POST` + loopback (`403 Forbidden`, never `405`).
 //! - CORS & Private Network Access + `Connection: close` on every HTTP response.
 
+use crate::guide_video::GUIDE_VIDEO_FRAME_MAX_BYTES;
 use crate::lan_companion::{LanCompanionConfig, LanCompanionServer};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
@@ -1868,6 +1869,10 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
         )
         .route("/app_update", any(handle_app_update))
         .route("/wish_url", any(handle_wish_url))
+        .route(
+            "/guide_video_frame",
+            any(handle_guide_video_frame).layer(DefaultBodyLimit::max(GUIDE_VIDEO_FRAME_MAX_BYTES)),
+        )
         .route("/poll", any(handle_poll))
         .fallback(handle_not_found)
         .layer(DefaultBodyLimit::max(DEFAULT_HTTP_BODY_BYTES))
@@ -2321,6 +2326,7 @@ fn is_mutating_route(path: &str) -> bool {
             | "/calibrate_provider"
             | "/cross_map_import_preview"
             | "/wish_url"
+            | "/guide_video_frame"
     )
 }
 
@@ -4588,6 +4594,8 @@ async fn handle_set_nav_hud(
                 "edit_mode",
                 "capture_visible",
                 "nav_hud_capture_visible",
+                "guide_video_enabled",
+                "nav_hud_guide_video_enabled",
                 "guide_zoom_mode",
                 "nav_hud_guide_zoom_mode",
                 "mmap_overlay_mode",
@@ -4661,6 +4669,13 @@ async fn handle_set_nav_hud(
         {
             cfg.nav_hud_capture_visible = json_truthy(Some(cap_req), false);
         }
+        if let Some(gv_req) = req
+            .get("guide_video_enabled")
+            .or_else(|| req.get("nav_hud_guide_video_enabled"))
+            .filter(|v| !v.is_null())
+        {
+            cfg.nav_hud_guide_video_enabled = json_truthy(Some(gv_req), false);
+        }
         if let Some(zoom_req) = req
             .get("guide_zoom_mode")
             .or_else(|| req.get("nav_hud_guide_zoom_mode"))
@@ -4694,6 +4709,14 @@ async fn handle_set_nav_hud(
         extra.insert(
             "nav_hud_capture_visible".to_owned(),
             Value::Bool(cfg.nav_hud_capture_visible),
+        );
+        extra.insert(
+            "guide_video_enabled".to_owned(),
+            Value::Bool(cfg.nav_hud_guide_video_enabled),
+        );
+        extra.insert(
+            "nav_hud_guide_video_enabled".to_owned(),
+            Value::Bool(cfg.nav_hud_guide_video_enabled),
         );
         extra.insert(
             "guide_zoom_mode".to_owned(),
@@ -6480,6 +6503,85 @@ async fn handle_wish_url(
     resp
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct GuideVideoFrameQuery {
+    #[serde(default)]
+    session_id: Option<u64>,
+    #[serde(default)]
+    t: Option<f64>,
+    #[serde(default)]
+    dur: Option<f64>,
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    muted: Option<bool>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+async fn handle_guide_video_frame(
+    State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
+    Query(q): Query<GuideVideoFrameQuery>,
+    body: Bytes,
+) -> Response {
+    if is_map_tab_caller(&headers) {
+        let mut resp = forbidden_no_cors_response();
+        attach_no_store_headers(&mut resp);
+        return resp;
+    }
+    if body.len() > GUIDE_VIDEO_FRAME_MAX_BYTES {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({"ok": false, "error": "frame_too_large"}),
+        );
+    }
+
+    mark_client_poll(&inner);
+    let meta = json!({
+        "session_id": q.session_id.unwrap_or(0),
+        "t": q.t.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0),
+        "dur": q.dur.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0),
+        "paused": q.paused.unwrap_or(false),
+        "muted": q.muted.unwrap_or(true),
+        "state": q.state.as_deref().unwrap_or("playing"),
+    });
+
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+
+    let mut resp = if let Some(cb) = cb_opt {
+        let bytes_owned = body;
+        match tokio::task::spawn_blocking(move || cb.on_guide_video_frame(&meta, &bytes_owned))
+            .await
+        {
+            Ok(Ok(val)) => json_response(StatusCode::OK, &val),
+            Ok(Err(CoreError::InvalidArgument(msg))) => json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": msg}),
+            ),
+            Ok(Err(err)) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"ok": false, "error": err.to_string()}),
+            ),
+            Err(err) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"ok": false, "error": err.to_string()}),
+            ),
+        }
+    } else {
+        json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"ok": false, "error": "unconfigured"}),
+        )
+    };
+    attach_no_store_headers(&mut resp);
+    resp
+}
+
 struct WaiterGuard {
     inner: Arc<SyncInner>,
 }
@@ -7023,6 +7125,43 @@ mod tests {
         let _ = cli
             .post(format!("{base}/set_nav_hud"))
             .json(&json!({"mmap_overlay_mode": "full"}))
+            .send()
+            .await
+            .unwrap();
+        let r_gv = cli
+            .post(format!("{base}/set_nav_hud"))
+            .json(&json!({"nav_hud_guide_video_enabled": true}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(r_gv["guide_video_enabled"], true);
+        assert_eq!(r_gv["nav_hud_guide_video_enabled"], true);
+        let gv_poll = cli
+            .get(format!("{base}/poll?since=0&batch=1"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let gv_ev = gv_poll["events"]
+            .as_array()
+            .and_then(|evs| {
+                evs.iter().rev().find(|e| {
+                    e["type"] == "NAV_HUD_UPDATED"
+                        && e["nav_hud_guide_video_enabled"].is_boolean()
+                })
+            })
+            .cloned()
+            .expect("NAV_HUD_UPDATED broadcast must include nav_hud_guide_video_enabled");
+        assert_eq!(gv_ev["guide_video_enabled"], true);
+        assert_eq!(gv_ev["nav_hud_guide_video_enabled"], true);
+        let _ = cli
+            .post(format!("{base}/set_nav_hud"))
+            .json(&json!({"nav_hud_guide_video_enabled": false}))
             .send()
             .await
             .unwrap();

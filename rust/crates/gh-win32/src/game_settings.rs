@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED, GetLastError, HANDLE, HWND,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED, ERROR_MORE_DATA,
+    ERROR_NO_MORE_ITEMS, GetLastError, HANDLE, HWND,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
@@ -23,8 +24,8 @@ use windows::Win32::System::Com::{
     CoUninitialize, IDispatch, IServiceProvider,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::System::Threading::{
     CreateProcessWithTokenW, GetCurrentProcess, INFINITE, LOGON_WITH_PROFILE, OpenProcess,
@@ -66,6 +67,24 @@ const SHELL_LAUNCH_LOCK_HOLD: Duration = Duration::from_secs(15);
 const MAX_HKCU_STRING_BYTES: u32 = 32 * 1024;
 const MAX_PLUGIN_SCAN_DEPTH: usize = 3;
 const MAX_PLUGIN_DLL_LOCKS: usize = 256;
+const MAX_GENERAL_DATA_BYTES: usize = 512 * 1024;
+const MAX_GENERAL_DATA_ENUM_VALUES: u32 = 512;
+const MAX_INPUT_DATA_BYTES: usize = 64 * 1024;
+const MAX_OVERRIDE_CONTROLLER_ENTRIES: usize = 64;
+const MAX_OVERRIDE_XML_BYTES: usize = 64 * 1024;
+const MAX_ACTION_ELEMENT_MAPS: usize = 256;
+const REWIRED_ACTION_ID_MAP: i32 = 2;
+const GENSHIN_DEFAULT_GAMMA: f32 = 2.2;
+const GENSHIN_GAMMA_MIN: f32 = 0.5;
+const GENSHIN_GAMMA_MAX: f32 = 4.0;
+const GENSHIN_GAMMA_NON_DEFAULT_EPS: f32 = 0.08;
+
+/// Ordered HKCU registry subkeys holding Genshin Impact Unity PlayerPrefs (`GENERAL_DATA*`).
+pub const GENSHIN_PREFS_REGISTRY_SUBKEYS: &[&str] = &[
+    r"Software\Cognosphere\Genshin Impact",
+    r"Software\miHoYo\Genshin Impact",
+    r"Software\miHoYo\原神",
+];
 
 /// Ordered HoYoPlay HKCU registry subkeys and candidate executable names (`src/game_settings.py`).
 pub const HOYOPLAY_REGISTRY_CANDIDATES: &[(&str, &[&str])] = &[
@@ -1585,6 +1604,422 @@ pub fn get_window_display_affinity(hwnd: isize) -> Option<u32> {
     Some(affinity)
 }
 
+/// Non-PII technical display & keybind preferences read-only from Genshin Impact's
+/// `GENERAL_DATA*` Unity PlayerPrefs payload.
+///
+/// Security invariant: allowlist-only technical fields; never stores, returns,
+/// serializes, or logs `curAccountName`, `targetUID`, `deviceUUID`, `deviceID`,
+/// or raw registry JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GenshinDisplayPrefs {
+    pub device_language_type: Option<i32>,
+    /// `0` = Follow-View (minimap rotates with camera), `1` = Lock-North.
+    pub minimap_config: Option<i32>,
+    /// Game brightness gamma (`2.2` is Genshin's default).
+    pub gamma_value: Option<f32>,
+    /// Optional Win32 virtual-key code if a custom map-open keybind override is present.
+    pub map_open_vk: Option<u32>,
+}
+
+impl GenshinDisplayPrefs {
+    /// Maps Genshin Impact's `deviceLanguageType` enum integer to a WinRT/BCP-47 OCR tag.
+    pub fn bcp47_ocr_tag(&self) -> Option<&'static str> {
+        match self.device_language_type? {
+            1 => Some("en-US"),
+            2 => Some("zh-CN"),
+            3 => Some("zh-TW"),
+            4 => Some("fr-FR"),
+            5 => Some("de-DE"),
+            6 => Some("es-ES"),
+            7 => Some("pt-PT"),
+            8 => Some("ru-RU"),
+            9 => Some("ja-JP"),
+            10 => Some("ko-KR"),
+            11 => Some("th-TH"),
+            12 => Some("vi-VN"),
+            13 => Some("id-ID"),
+            14 => Some("tr-TR"),
+            15 => Some("it-IT"),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(true)` for Follow-View (`0`), `Some(false)` for Lock-North (`1`),
+    /// or `None` when absent or unknown.
+    pub fn minimap_is_follow_view(&self) -> Option<bool> {
+        match self.minimap_config {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `gamma_value` deviates materially from Genshin's `2.2` default.
+    pub fn gamma_is_non_default(&self) -> bool {
+        self.gamma_value.is_some_and(|g| {
+            g.is_finite() && (g - GENSHIN_DEFAULT_GAMMA).abs() > GENSHIN_GAMMA_NON_DEFAULT_EPS
+        })
+    }
+
+    fn has_any_field(&self) -> bool {
+        self.device_language_type.is_some()
+            || self.minimap_config.is_some()
+            || self.gamma_value.is_some()
+            || self.map_open_vk.is_some()
+    }
+}
+
+fn validate_gamma_f64(v: f64) -> Option<f32> {
+    if !v.is_finite() {
+        return None;
+    }
+    let f = v as f32;
+    if f.is_finite() && (GENSHIN_GAMMA_MIN..=GENSHIN_GAMMA_MAX).contains(&f) {
+        Some(f)
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct SafeGammaField(Option<f32>);
+
+impl<'de> Deserialize<'de> for SafeGammaField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct GammaVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GammaVisitor {
+            type Value = SafeGammaField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a finite gamma number or numeric string in [0.5, 4.0]")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(SafeGammaField(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(SafeGammaField(None))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(SafeGammaField(validate_gamma_f64(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(SafeGammaField(validate_gamma_f64(v as f64)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(SafeGammaField(validate_gamma_f64(v as f64)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                let parsed = v.trim().parse::<f64>().ok().and_then(validate_gamma_f64);
+                Ok(SafeGammaField(parsed))
+            }
+        }
+
+        deserializer.deserialize_any(GammaVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawGeneralDataAllowlist {
+    #[serde(rename = "deviceLanguageType", default)]
+    device_language_type: Option<i32>,
+    #[serde(rename = "miniMapConfig", default)]
+    minimap_config: Option<i32>,
+    #[serde(rename = "gammaValue", default)]
+    gamma_value: SafeGammaField,
+    #[serde(rename = "inputData", default)]
+    input_data: Option<String>,
+    #[serde(rename = "_overrideControllerMapKeyList", default)]
+    override_controller_keys: Option<Vec<String>>,
+    #[serde(rename = "_overrideControllerMapValueList", default)]
+    override_controller_values: Option<Vec<String>>,
+}
+
+fn rewired_keyboard_element_id_to_vk(elem_id: i32) -> Option<u32> {
+    match elem_id {
+        1..=26 => Some(0x40 + elem_id as u32),        // A..Z
+        27..=36 => Some(0x30 + (elem_id - 27) as u32), // 0..9
+        37..=46 => Some(0x60 + (elem_id - 37) as u32), // Numpad 0..9
+        54 => Some(0x20),                              // Space
+        55 => Some(0x08),                              // Backspace
+        56 => Some(0x09),                              // Tab
+        58 => Some(0x0D),                              // Enter
+        60 => Some(0x1B),                              // Esc
+        66 => Some(0xDE),                              // OEM_7 (')
+        71 => Some(0xBC),                              // OEM_COMMA (,)
+        72 => Some(0xBD),                              // OEM_MINUS (-)
+        73 => Some(0xBE),                              // OEM_PERIOD (.)
+        74 => Some(0xBF),                              // OEM_2 (/)
+        76 => Some(0xBA),                              // OEM_1 (;)
+        78 => Some(0xBB),                              // OEM_PLUS (=)
+        82 => Some(0xDB),                              // OEM_4 ([)
+        83 => Some(0xDC),                              // OEM_5 (\)
+        84 => Some(0xDD),                              // OEM_6 (])
+        87 => Some(0xC0),                              // OEM_3 (`)
+        88 => Some(0x2E),                              // Delete
+        89 => Some(0x26),                              // Up
+        90 => Some(0x28),                              // Down
+        91 => Some(0x27),                              // Right
+        92 => Some(0x25),                              // Left
+        93 => Some(0x2D),                              // Insert
+        94 => Some(0x24),                              // Home
+        95 => Some(0x23),                              // End
+        96 => Some(0x21),                              // PageUp
+        97 => Some(0x22),                              // PageDown
+        98..=109 => Some(0x70 + (elem_id - 98) as u32), // F1..F12
+        _ => None,
+    }
+}
+
+fn parse_rewired_keyboard_map_open_vk(xml: &str) -> Option<u32> {
+    let mut rest = xml;
+    for _ in 0..MAX_ACTION_ELEMENT_MAPS {
+        let start = rest.find("<ActionElementMap")?;
+        rest = &rest[start + "<ActionElementMap".len()..];
+        let end = rest.find("</ActionElementMap>")?;
+        let block = &rest[..end];
+        rest = &rest[end + "</ActionElementMap>".len()..];
+
+        let action_id = extract_xml_tag_value(block, "actionId")
+            .and_then(|s| s.parse::<i32>().ok());
+        if action_id != Some(REWIRED_ACTION_ID_MAP) {
+            continue;
+        }
+        if let Some(elem_id) = extract_xml_tag_value(block, "elementIdentifierId")
+            .and_then(|s| s.parse::<i32>().ok())
+            && let Some(vk) = rewired_keyboard_element_id_to_vk(elem_id)
+        {
+            return Some(vk);
+        }
+    }
+    None
+}
+
+fn extract_map_open_vk_from_controller_overrides(
+    keys: Option<&[String]>,
+    values: Option<&[String]>,
+) -> Option<u32> {
+    let (keys, values) = (keys?, values?);
+    if keys.len() != values.len() {
+        return None;
+    }
+    let mut fallback_vk: Option<u32> = None;
+    for (key, xml) in keys
+        .iter()
+        .zip(values.iter())
+        .take(MAX_OVERRIDE_CONTROLLER_ENTRIES)
+    {
+        if !key.starts_with("OverrideControllerMap__")
+            || xml.len() > MAX_OVERRIDE_XML_BYTES
+            || !xml.contains("<KeyboardMap")
+        {
+            continue;
+        }
+        let Some(vk) = parse_rewired_keyboard_map_open_vk(xml) else {
+            continue;
+        };
+        let is_primary = extract_xml_tag_value(xml, "enabled")
+            .is_none_or(|v| !v.eq_ignore_ascii_case("false"))
+            && extract_xml_tag_value(xml, "categoryId") == Some("0")
+            && extract_xml_tag_value(xml, "layoutId") == Some("0");
+        if is_primary {
+            return Some(vk);
+        }
+        if fallback_vk.is_none() {
+            fallback_vk = Some(vk);
+        }
+    }
+    fallback_vk
+}
+
+fn extract_map_open_vk_from_input_data(input_data: Option<&str>) -> Option<u32> {
+    let raw = input_data?;
+    if raw.is_empty() || raw.len() > MAX_INPUT_DATA_BYTES || !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct RawInputDataAllowlist {
+        #[serde(rename = "mapOpenVk", alias = "map_open_vk", default)]
+        map_open_vk: Option<u32>,
+    }
+    let parsed: RawInputDataAllowlist = serde_json::from_str(raw).ok()?;
+    parsed.map_open_vk.filter(|&vk| (0x08..=0xFE).contains(&vk))
+}
+
+/// Strictly parses allowlisted non-PII technical preferences from raw `GENERAL_DATA*` bytes.
+///
+/// Rejects empty or `> 512 KiB` buffers, strips trailing NULs, enforces strict UTF-8,
+/// deserializes directly into an allowlist-only private struct, and discards all other keys.
+pub fn parse_genshin_display_prefs_json(raw: &[u8]) -> Option<GenshinDisplayPrefs> {
+    if raw.is_empty() || raw.len() > MAX_GENERAL_DATA_BYTES {
+        return None;
+    }
+    let last_non_nul = raw.iter().rposition(|&b| b != 0)?;
+    let text = std::str::from_utf8(&raw[..=last_non_nul]).ok()?;
+    if !text.trim_start().starts_with('{') {
+        return None;
+    }
+    let parsed: RawGeneralDataAllowlist = serde_json::from_str(text).ok()?;
+    let map_open_vk = extract_map_open_vk_from_controller_overrides(
+        parsed.override_controller_keys.as_deref(),
+        parsed.override_controller_values.as_deref(),
+    )
+    .or_else(|| extract_map_open_vk_from_input_data(parsed.input_data.as_deref()));
+
+    Some(GenshinDisplayPrefs {
+        device_language_type: parsed.device_language_type,
+        minimap_config: parsed.minimap_config,
+        gamma_value: parsed.gamma_value.0,
+        map_open_vk,
+    })
+}
+
+struct ZeroizingBytes(Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        for byte in self.0.iter_mut() {
+            // SAFETY: `byte` is a valid aligned mutable reference inside `self.0`.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn read_general_data_from_hkcu_subkey(subkey: &str) -> Option<GenshinDisplayPrefs> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = HKEY::default();
+    // SAFETY: `subkey_w` is NUL-terminated; strictly read-only `KEY_READ`; closed by `HkeyGuard`.
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_res.is_err() {
+        return None;
+    }
+    let _guard = HkeyGuard(hkey);
+
+    let mut name_buf = [0u16; 256];
+    for index in 0..MAX_GENERAL_DATA_ENUM_VALUES {
+        let mut name_len = name_buf.len() as u32;
+        let mut reg_type = 0u32;
+        let mut data_len = 0u32;
+        // SAFETY: `hkey` is open; querying value name, type, and byte length without reading data.
+        let status = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                Some(&mut reg_type),
+                None,
+                Some(&mut data_len),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_MORE_DATA {
+            continue;
+        }
+        if status.is_err() {
+            break;
+        }
+        if reg_type != REG_BINARY.0
+            || data_len == 0
+            || (data_len as usize) > MAX_GENERAL_DATA_BYTES
+        {
+            continue;
+        }
+
+        let valid_name_len = (name_len as usize).min(name_buf.len() - 1);
+        let value_name = String::from_utf16_lossy(&name_buf[..valid_name_len]);
+        if !value_name.starts_with("GENERAL_DATA") {
+            continue;
+        }
+
+        let mut val_w: Vec<u16> = Vec::with_capacity(valid_name_len + 1);
+        val_w.extend_from_slice(&name_buf[..valid_name_len]);
+        val_w.push(0);
+
+        let mut query_type = REG_VALUE_TYPE::default();
+        let mut exact_bytes = 0u32;
+        // SAFETY: Re-querying exact size of the matched `GENERAL_DATA*` binary value.
+        let size_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                Some(&mut query_type),
+                None,
+                Some(&mut exact_bytes),
+            )
+        };
+        if size_res.is_err()
+            || query_type != REG_BINARY
+            || exact_bytes == 0
+            || (exact_bytes as usize) > MAX_GENERAL_DATA_BYTES
+        {
+            continue;
+        }
+
+        let mut raw_buf = ZeroizingBytes(vec![0u8; exact_bytes as usize]);
+        let mut actual_bytes = exact_bytes;
+        // SAFETY: `raw_buf.0` has capacity `actual_bytes` bytes; `ZeroizingBytes` wipes on drop.
+        let read_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                Some(&mut query_type),
+                Some(raw_buf.0.as_mut_ptr()),
+                Some(&mut actual_bytes),
+            )
+        };
+        if read_res.is_err() || query_type != REG_BINARY {
+            continue;
+        }
+        let used = (actual_bytes as usize).min(raw_buf.0.len());
+        let parsed = parse_genshin_display_prefs_json(&raw_buf.0[..used]);
+        drop(raw_buf);
+
+        if let Some(prefs) = parsed
+            && prefs.has_any_field()
+        {
+            return Some(prefs);
+        }
+    }
+    None
+}
+
+/// Reads Genshin Impact's non-PII technical preferences (`GENERAL_DATA*`) read-only from HKCU.
+///
+/// Checks `Cognosphere\Genshin Impact`, `miHoYo\Genshin Impact`, and `miHoYo\原神` in order.
+/// Raw registry bytes are wiped before deallocation and never logged or returned.
+pub fn read_genshin_display_prefs() -> Option<GenshinDisplayPrefs> {
+    for subkey in GENSHIN_PREFS_REGISTRY_SUBKEYS {
+        if let Some(prefs) = read_general_data_from_hkcu_subkey(subkey) {
+            return Some(prefs);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2129,5 +2564,178 @@ mod tests {
                 panic!("Explorer ShellWindows -> IShellDispatch2 COM chain failed: {err}");
             }
         }
+    }
+
+    #[test]
+    fn parse_genshin_display_prefs_strips_pii_and_extracts_technical_fields() {
+        let payload = concat!(
+            r#"{"curAccountName":"secret_user@example.com","#,
+            r#""targetUID":"899999999","#,
+            r#""deviceUUID":"uuid-sensitive-1234","#,
+            r#""deviceID":"dev-sensitive-5678","#,
+            r#""deviceLanguageType":12,"#,
+            r#""miniMapConfig":0,"#,
+            r#""gammaValue":"2.200000047683716","#,
+            r#""inputData":"{\"mouseSenseIndex\":2}"}"#,
+            "\0\0\0"
+        );
+        let prefs = parse_genshin_display_prefs_json(payload.as_bytes())
+            .expect("valid GENERAL_DATA payload must parse");
+        assert_eq!(prefs.device_language_type, Some(12));
+        assert_eq!(prefs.bcp47_ocr_tag(), Some("vi-VN"));
+        assert_eq!(prefs.minimap_config, Some(0));
+        assert_eq!(prefs.minimap_is_follow_view(), Some(true));
+        assert!(prefs.gamma_value.is_some_and(|g| (g - 2.2).abs() < 1e-4));
+        assert!(!prefs.gamma_is_non_default());
+        assert_eq!(prefs.map_open_vk, None);
+
+        let dbg = format!("{prefs:?}");
+        let ser = serde_json::to_string(&prefs).expect("serialize prefs");
+        for needle in [
+            "secret_user",
+            "899999999",
+            "uuid-sensitive",
+            "dev-sensitive",
+            "curAccountName",
+            "targetUID",
+            "deviceUUID",
+            "deviceID",
+        ] {
+            assert!(!dbg.contains(needle), "Debug leaked PII marker {needle}");
+            assert!(!ser.contains(needle), "JSON leaked PII marker {needle}");
+        }
+    }
+
+    #[test]
+    fn parse_genshin_display_prefs_validates_gamma_bounds_sizes_and_utf8() {
+        // Numeric gamma (default vs non-default)
+        let num_default = parse_genshin_display_prefs_json(br#"{"gammaValue":2.2}"#).unwrap();
+        assert!(!num_default.gamma_is_non_default());
+        let num_high = parse_genshin_display_prefs_json(br#"{"gammaValue":2.5}"#).unwrap();
+        assert!(num_high.gamma_is_non_default());
+        let int_gamma = parse_genshin_display_prefs_json(br#"{"gammaValue":2}"#).unwrap();
+        assert_eq!(int_gamma.gamma_value, Some(2.0));
+        assert!(int_gamma.gamma_is_non_default());
+
+        // Inclusive range endpoints [0.5, 4.0]
+        assert_eq!(
+            parse_genshin_display_prefs_json(br#"{"gammaValue":0.5}"#)
+                .unwrap()
+                .gamma_value,
+            Some(0.5)
+        );
+        assert_eq!(
+            parse_genshin_display_prefs_json(br#"{"gammaValue":"4.0"}"#)
+                .unwrap()
+                .gamma_value,
+            Some(4.0)
+        );
+
+        // NaN / Inf / out-of-range / non-numeric string rejected cleanly without dropping other fields
+        for bad_gamma in [
+            br#"{"deviceLanguageType":1,"gammaValue":"NaN"}"#.as_slice(),
+            br#"{"deviceLanguageType":1,"gammaValue":"Infinity"}"#.as_slice(),
+            br#"{"deviceLanguageType":1,"gammaValue":"-inf"}"#.as_slice(),
+            br#"{"deviceLanguageType":1,"gammaValue":0.49}"#.as_slice(),
+            br#"{"deviceLanguageType":1,"gammaValue":4.01}"#.as_slice(),
+            br#"{"deviceLanguageType":1,"gammaValue":"not-a-float"}"#.as_slice(),
+        ] {
+            let p = parse_genshin_display_prefs_json(bad_gamma).expect("struct still parses");
+            assert_eq!(p.device_language_type, Some(1));
+            assert_eq!(p.gamma_value, None, "bad gamma must become None");
+            assert!(!p.gamma_is_non_default());
+        }
+
+        // Empty, all-NUL, invalid UTF-8, invalid JSON, and > 512 KiB rejected
+        assert_eq!(parse_genshin_display_prefs_json(b""), None);
+        assert_eq!(parse_genshin_display_prefs_json(b"\0\0\0"), None);
+        assert_eq!(parse_genshin_display_prefs_json(&[0xFF, 0xFE, 0xFD]), None);
+        assert_eq!(parse_genshin_display_prefs_json(b"{not json"), None);
+        assert_eq!(parse_genshin_display_prefs_json(b"[1,2,3]"), None);
+
+        let mut oversized = vec![b' '; MAX_GENERAL_DATA_BYTES + 1];
+        oversized[0] = b'{';
+        oversized[MAX_GENERAL_DATA_BYTES] = b'}';
+        assert_eq!(parse_genshin_display_prefs_json(&oversized), None);
+    }
+
+    #[test]
+    fn genshin_display_prefs_language_minimap_and_map_key_override_helpers() {
+        let expected_langs = [
+            (1, "en-US"),
+            (2, "zh-CN"),
+            (3, "zh-TW"),
+            (4, "fr-FR"),
+            (5, "de-DE"),
+            (6, "es-ES"),
+            (7, "pt-PT"),
+            (8, "ru-RU"),
+            (9, "ja-JP"),
+            (10, "ko-KR"),
+            (11, "th-TH"),
+            (12, "vi-VN"),
+            (13, "id-ID"),
+            (14, "tr-TR"),
+            (15, "it-IT"),
+        ];
+        for (code, tag) in expected_langs {
+            let p = GenshinDisplayPrefs {
+                device_language_type: Some(code),
+                minimap_config: None,
+                gamma_value: None,
+                map_open_vk: None,
+            };
+            assert_eq!(p.bcp47_ocr_tag(), Some(tag));
+        }
+        for unknown in [None, Some(0), Some(-1), Some(99)] {
+            let p = GenshinDisplayPrefs {
+                device_language_type: unknown,
+                minimap_config: unknown,
+                gamma_value: None,
+                map_open_vk: None,
+            };
+            assert_eq!(p.bcp47_ocr_tag(), None);
+            if unknown == Some(0) {
+                assert_eq!(p.minimap_is_follow_view(), Some(true));
+            } else {
+                assert_eq!(p.minimap_is_follow_view(), None);
+            }
+        }
+        let lock_north = GenshinDisplayPrefs {
+            device_language_type: None,
+            minimap_config: Some(1),
+            gamma_value: None,
+            map_open_vk: None,
+        };
+        assert_eq!(lock_north.minimap_is_follow_view(), Some(false));
+
+        // Rewired KeyboardMap override for ActionId::Map (2) -> Tab (elem 56 -> VK 0x09)
+        let xml = r#"<KeyboardMap><enabled>true</enabled><categoryId>0</categoryId><layoutId>0</layoutId><ActionElementMap><actionId>2</actionId><elementIdentifierId>56</elementIdentifierId></ActionElementMap></KeyboardMap>"#;
+        let with_override = serde_json::json!({
+            "deviceLanguageType": 9,
+            "miniMapConfig": 1,
+            "_overrideControllerMapKeyList": ["OverrideControllerMap__Keyboard_0"],
+            "_overrideControllerMapValueList": [xml],
+        });
+        let p_xml = parse_genshin_display_prefs_json(with_override.to_string().as_bytes())
+            .expect("override xml");
+        assert_eq!(p_xml.bcp47_ocr_tag(), Some("ja-JP"));
+        assert_eq!(p_xml.minimap_is_follow_view(), Some(false));
+        assert_eq!(p_xml.map_open_vk, Some(0x09));
+
+        // Fallback inputData allowlist + >64 KiB cap safely ignored
+        let with_input = serde_json::json!({
+            "inputData": r#"{"mapOpenVk":77,"ignoredSecret":"x"}"#
+        });
+        let p_in = parse_genshin_display_prefs_json(with_input.to_string().as_bytes()).unwrap();
+        assert_eq!(p_in.map_open_vk, Some(0x4D));
+
+        let huge_input = serde_json::json!({
+            "deviceLanguageType": 1,
+            "inputData": "x".repeat(MAX_INPUT_DATA_BYTES + 16),
+        });
+        let p_huge = parse_genshin_display_prefs_json(huge_input.to_string().as_bytes()).unwrap();
+        assert_eq!(p_huge.device_language_type, Some(1));
+        assert_eq!(p_huge.map_open_vk, None);
     }
 }

@@ -15,6 +15,8 @@ const EXT = (typeof browser !== 'undefined' && browser && browser.tabs) ? browse
 
 const API_BASE = 'http://127.0.0.1:8765';
 const ALARM_NAME = 'gh-keepalive-poll';
+const GUIDE_VIDEO_IDLE_ALARM = 'gh-guide-video-idle';
+const GUIDE_VIDEO_MAX_BYTES = 262144;
 const MAP_DEFAULT_URL = GHMapProviders.getProvider('hoyolab').defaultUrl;
 const NATIVE_HOST_NAME = 'com.genshinhelper.host';
 
@@ -736,6 +738,9 @@ function setConnectionState(nextConnected) {
   const normalized = Boolean(nextConnected);
   const changed = connected !== normalized;
   connected = normalized;
+  if (!connected) {
+    closeManagedGuideVideoTabNow();
+  }
   updateBadge(connected, engineActive);
   if (changed) {
     broadcastToTabs({ kind: 'CONNECTION_STATUS', connected, engineActive });
@@ -746,6 +751,9 @@ function setEngineActiveState(nextActive) {
   const normalized = Boolean(nextActive);
   const changed = engineActive !== normalized;
   engineActive = normalized;
+  if (!engineActive) {
+    closeManagedGuideVideoTabNow();
+  }
   if (lastStatus && typeof lastStatus === 'object' && lastStatus.engine_active !== engineActive) {
     lastStatus = { ...lastStatus, engine_active: engineActive };
   }
@@ -767,6 +775,11 @@ function pickNavHudExtras(data) {
     out.nav_hud_capture_visible = data.capture_visible;
   } else if (typeof data.nav_hud_capture_visible === 'boolean') {
     out.nav_hud_capture_visible = data.nav_hud_capture_visible;
+  }
+  if (typeof data.nav_hud_guide_video_enabled === 'boolean') {
+    out.nav_hud_guide_video_enabled = data.nav_hud_guide_video_enabled;
+  } else if (typeof data.guide_video_enabled === 'boolean') {
+    out.nav_hud_guide_video_enabled = data.guide_video_enabled;
   }
   const zoomMode = typeof data.nav_hud_guide_zoom_mode === 'string' ? data.nav_hud_guide_zoom_mode
     : (typeof data.guide_zoom_mode === 'string' ? data.guide_zoom_mode : null);
@@ -809,7 +822,11 @@ function syncStatusCacheFromEvent(data) {
     if (val !== null) {
       lastStatus = { ...lastStatus, nav_hud_enabled: val };
     }
-    lastStatus = { ...lastStatus, ...pickNavHudExtras(data) };
+    const extras = pickNavHudExtras(data);
+    lastStatus = { ...lastStatus, ...extras };
+    if (val === false || extras.nav_hud_guide_video_enabled === false) {
+      closeManagedGuideVideoTabNow();
+    }
   } else if (data.type === 'RADAR_UPDATED') {
     const next = { ...lastStatus };
     const enabled = typeof data.radar_enabled === 'boolean'
@@ -1499,6 +1516,10 @@ function dispatchPollEvent(data) {
   if (data.type && data.type !== 'HEARTBEAT') {
     syncStatusCacheFromEvent(data);
     setConnectionState(true);
+    if (data.type === 'GUIDE_VIDEO_CMD') {
+      handleGuideVideoCommand(data);
+      return false;
+    }
     if (data.type === 'FOCUS_MAP_TAB') {
       focusBestMapTab(data.target_provider || null);
     }
@@ -2193,6 +2214,52 @@ async function attachHoYoLABViewportToBundle(folderName) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
   const trustedExt = isTrustedExtensionPageSender(sender);
+
+  if (msg.kind === 'GH_GV_CLOSE_MANAGED_TAB') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    closeManagedGuideVideoTabNow();
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.kind === 'GH_GV_PENDING_ENABLE') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    setPendingGuideVideoEnable(120000);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.kind === 'GH_GV_CLEAR_PENDING_ENABLE') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    setPendingGuideVideoEnable(0);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === 'GH_GV_FRAME') {
+    const senderTabId = (sender && sender.tab && typeof sender.tab.id === 'number') ? sender.tab.id : null;
+    if (
+      senderTabId === null ||
+      managedVideoTabId === null ||
+      senderTabId !== managedVideoTabId ||
+      Number(msg.sessionId) !== activeGuideVideoSessionId ||
+      activeGuideVideoSessionId <= 0
+    ) {
+      sendResponse({ ok: false, dropped: 'unmatched_tab_or_session' });
+      return false;
+    }
+    forwardGuideVideoFrame(msg).then((r) => sendResponse(r)).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
 
   if (msg.kind === 'GET_BROWSER_INSTANCE_ID') {
     if (!trustedExt) {
@@ -3682,8 +3749,471 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false;
 });
 
+// ---------------------------------------------------------------------------
+// Opt-In In-Game Pin Video Guide (Single Managed Tab + Strict URL Allowlist)
+// ---------------------------------------------------------------------------
+
+let managedVideoTabId = null;
+let managedVideoBaseUrl = '';
+let activeGuideVideoSessionId = 0;
+let guideVideoOpSeq = 0;
+let guideVideoFrameInFlight = false;
+
+function isAllowedGuideVideoUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const s = rawUrl.trim();
+  if (!s || s.length > 256) return false;
+  return (
+    /^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}(&t=\d{1,6})?$/.test(s) ||
+    /^https:\/\/www\.bilibili\.com\/video\/(BV[A-Za-z0-9]{10}|av\d{1,12})(\?(p=\d{1,3}&)?(t=\d{1,6})?)?$/.test(s)
+  );
+}
+
+function guideVideoOriginPattern(url) {
+  try {
+    const u = new URL(url);
+    return `${u.origin}/*`;
+  } catch (e) {
+    return null;
+  }
+}
+
+function guideVideoBaseKey(url) {
+  try {
+    const u = new URL(url);
+    u.searchParams.delete('t');
+    return u.toString();
+  } catch (e) {
+    return url;
+  }
+}
+
+function hasGuideVideoOriginPermission(originPattern) {
+  if (!originPattern) return Promise.resolve(false);
+  try {
+    if (typeof browser !== 'undefined' && browser && browser.permissions && typeof browser.permissions.contains === 'function') {
+      return Promise.resolve(browser.permissions.contains({ origins: [originPattern] }))
+        .then(Boolean)
+        .catch(() => false);
+    }
+  } catch (e) {}
+  try {
+    if (typeof chrome !== 'undefined' && chrome.permissions && typeof chrome.permissions.contains === 'function') {
+      return new Promise((res) => {
+        try {
+          chrome.permissions.contains({ origins: [originPattern] }, (ok) => {
+            void (chrome.runtime && chrome.runtime.lastError);
+            res(Boolean(ok));
+          });
+        } catch (e) {
+          res(false);
+        }
+      });
+    }
+  } catch (e) {}
+  return Promise.resolve(false);
+}
+
+function sendControlToManagedVideoTab(tabId, payload) {
+  if (typeof tabId !== 'number') return;
+  try {
+    chrome.tabs.sendMessage(tabId, { type: 'GH_GV_CTRL', ...payload }, () => {
+      void (chrome.runtime && chrome.runtime.lastError);
+    });
+  } catch (e) {}
+}
+
+function clearGuideVideoIdleAlarm() {
+  try { chrome.alarms.clear(GUIDE_VIDEO_IDLE_ALARM); } catch (e) {}
+}
+
+function scheduleGuideVideoIdleClose() {
+  try {
+    chrome.alarms.create(GUIDE_VIDEO_IDLE_ALARM, { delayInMinutes: 0.75 });
+  } catch (e) {}
+}
+
+function closeManagedGuideVideoTabNow() {
+  guideVideoOpSeq += 1;
+  activeGuideVideoSessionId = 0;
+  managedVideoBaseUrl = '';
+  clearGuideVideoIdleAlarm();
+  const tid = managedVideoTabId;
+  managedVideoTabId = null;
+  if (typeof tid === 'number') {
+    sendControlToManagedVideoTab(tid, { action: 'stop' });
+    try {
+      chrome.tabs.remove(tid, () => {
+        void (chrome.runtime && chrome.runtime.lastError);
+      });
+    } catch (e) {}
+  }
+}
+
+function getTabSafe(tabId) {
+  return new Promise((res) => {
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          res(null);
+        } else {
+          res(tab || null);
+        }
+      });
+    } catch (e) {
+      res(null);
+    }
+  });
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (e) {}
+      try { chrome.tabs.onRemoved.removeListener(onRem); } catch (e) {}
+      resolve(ok);
+    };
+    const onUpd = (id, info) => {
+      if (id === tabId && info && info.status === 'complete') done(true);
+    };
+    const onRem = (id) => {
+      if (id === tabId) done(false);
+    };
+    const timer = setTimeout(() => done(true), timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpd);
+    chrome.tabs.onRemoved.addListener(onRem);
+    getTabSafe(tabId).then((tab) => {
+      if (!tab) done(false);
+      else if (tab.status === 'complete') done(true);
+    });
+  });
+}
+
+async function injectAndStartGuideVideo(tabId, opSeq, sessionId, startSecs, muted) {
+  if (opSeq !== guideVideoOpSeq || activeGuideVideoSessionId !== sessionId || managedVideoTabId !== tabId) {
+    return;
+  }
+  try {
+    await new Promise((resolve) => {
+      try {
+        chrome.scripting.executeScript(
+          { target: { tabId }, files: ['guide_video_player.js'] },
+          () => {
+            void (chrome.runtime && chrome.runtime.lastError);
+            resolve();
+          }
+        );
+      } catch (e) {
+        resolve();
+      }
+    });
+  } catch (e) {}
+  if (opSeq !== guideVideoOpSeq || activeGuideVideoSessionId !== sessionId || managedVideoTabId !== tabId) {
+    sendControlToManagedVideoTab(tabId, { action: 'stop' });
+    return;
+  }
+  sendControlToManagedVideoTab(tabId, {
+    action: 'start',
+    sessionId,
+    startSecs: Number.isFinite(Number(startSecs)) ? Number(startSecs) : 0,
+    muted: muted !== false
+  });
+}
+
+async function handleGuideVideoCommand(cmd) {
+  if (!cmd || typeof cmd !== 'object') return;
+  const action = String(cmd.action || '');
+  const sid = Number(cmd.session_id) || 0;
+
+  if (action === 'close') {
+    guideVideoOpSeq += 1;
+    activeGuideVideoSessionId = 0;
+    if (managedVideoTabId !== null) {
+      sendControlToManagedVideoTab(managedVideoTabId, { action: 'stop' });
+      scheduleGuideVideoIdleClose();
+    }
+    return;
+  }
+
+  if (action === 'open_external') {
+    clearGuideVideoIdleAlarm();
+    guideVideoOpSeq += 1;
+    activeGuideVideoSessionId = 0;
+    const tid = managedVideoTabId;
+    managedVideoTabId = null;
+    managedVideoBaseUrl = '';
+    if (typeof tid === 'number') {
+      sendControlToManagedVideoTab(tid, { action: 'detach' });
+      const tab = await getTabSafe(tid);
+      if (tab) {
+        try {
+          if (typeof tab.windowId === 'number') {
+            chrome.windows.update(tab.windowId, { focused: true }, () => { void (chrome.runtime && chrome.runtime.lastError); });
+          }
+          chrome.tabs.update(tid, { active: true }, () => { void (chrome.runtime && chrome.runtime.lastError); });
+        } catch (e) {}
+        return;
+      }
+    }
+    if (isAllowedGuideVideoUrl(cmd.url)) {
+      try {
+        chrome.tabs.create({ url: cmd.url, active: true }, () => { void (chrome.runtime && chrome.runtime.lastError); });
+      } catch (e) {}
+    }
+    return;
+  }
+
+  if (action === 'play_pause' || action === 'toggle_mute' || action === 'seek_rel' || action === 'seek_abs') {
+    if (managedVideoTabId === null || activeGuideVideoSessionId <= 0) return;
+    if (sid > 0 && sid !== activeGuideVideoSessionId) return;
+    sendControlToManagedVideoTab(managedVideoTabId, {
+      action,
+      sessionId: activeGuideVideoSessionId,
+      deltaSecs: cmd.delta_secs,
+      timeSecs: cmd.time_secs
+    });
+    return;
+  }
+
+  if (action !== 'open' || sid <= 0) return;
+  if (!isAllowedGuideVideoUrl(cmd.url)) return;
+
+  const originPat = guideVideoOriginPattern(cmd.url);
+  const hasPerm = await hasGuideVideoOriginPermission(originPat);
+  if (!hasPerm) return;
+
+  clearGuideVideoIdleAlarm();
+  const opSeq = ++guideVideoOpSeq;
+  activeGuideVideoSessionId = sid;
+  const targetUrl = String(cmd.url).trim();
+  const targetBase = guideVideoBaseKey(targetUrl);
+  const startSecs = Number.isFinite(Number(cmd.start_secs)) ? Number(cmd.start_secs) : 0;
+  const muted = cmd.muted !== false;
+
+  let tab = managedVideoTabId !== null ? await getTabSafe(managedVideoTabId) : null;
+  if (opSeq !== guideVideoOpSeq || activeGuideVideoSessionId !== sid) return;
+
+  if (tab && typeof tab.id === 'number') {
+    const tabId = tab.id;
+    if (managedVideoBaseUrl === targetBase && tab.status === 'complete') {
+      await injectAndStartGuideVideo(tabId, opSeq, sid, startSecs, muted);
+      return;
+    }
+    sendControlToManagedVideoTab(tabId, { action: 'stop' });
+    managedVideoBaseUrl = targetBase;
+    await new Promise((resolve) => {
+      try {
+        chrome.tabs.update(tabId, { url: targetUrl, active: false }, () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+          resolve();
+        });
+      } catch (e) {
+        resolve();
+      }
+    });
+    const ok = await waitForTabComplete(tabId);
+    if (!ok) return;
+    await injectAndStartGuideVideo(tabId, opSeq, sid, startSecs, muted);
+    return;
+  }
+
+  managedVideoTabId = null;
+  managedVideoBaseUrl = targetBase;
+  const created = await new Promise((resolve) => {
+    try {
+      chrome.tabs.create({ url: targetUrl, active: false }, (t) => {
+        if (chrome.runtime && chrome.runtime.lastError) resolve(null);
+        else resolve(t || null);
+      });
+    } catch (e) {
+      resolve(null);
+    }
+  });
+  if (!created || typeof created.id !== 'number') {
+    managedVideoBaseUrl = '';
+    return;
+  }
+  const tabId = created.id;
+  managedVideoTabId = tabId;
+  if (opSeq !== guideVideoOpSeq || activeGuideVideoSessionId !== sid) {
+    closeManagedGuideVideoTabNow();
+    return;
+  }
+  const ok = await waitForTabComplete(tabId);
+  if (!ok) return;
+  await injectAndStartGuideVideo(tabId, opSeq, sid, startSecs, muted);
+}
+
+function decodeBase64JpegDataUrl(dataUrl) {
+  if (typeof dataUrl !== 'string' || !dataUrl) return new Uint8Array(0);
+  const prefix = 'data:image/jpeg;base64,';
+  if (!dataUrl.startsWith(prefix)) return null;
+  const b64 = dataUrl.slice(prefix.length);
+  if (b64.length > Math.ceil(GUIDE_VIDEO_MAX_BYTES * 4 / 3) + 16) return null;
+  try {
+    const bin = atob(b64);
+    if (bin.length > GUIDE_VIDEO_MAX_BYTES) return null;
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function forwardGuideVideoFrame(msg) {
+  if (guideVideoFrameInFlight) return { ok: false, busy: true };
+  const sid = Number(msg.sessionId) || 0;
+  if (sid <= 0 || sid !== activeGuideVideoSessionId) return { ok: false, dropped: 'stale' };
+  const bytes = decodeBase64JpegDataUrl(msg.dataUrl || '');
+  if (bytes === null) return { ok: false, dropped: 'invalid_jpeg' };
+
+  guideVideoFrameInFlight = true;
+  try {
+    if (IS_FIREFOX_EXT) {
+      await ensureFirefoxAuthToken(false);
+    }
+    const qs = new URLSearchParams({
+      session_id: String(sid),
+      t: String(Number.isFinite(Number(msg.t)) ? Number(msg.t).toFixed(2) : '0'),
+      dur: String(Number.isFinite(Number(msg.dur)) ? Number(msg.dur).toFixed(2) : '0'),
+      paused: msg.paused ? 'true' : 'false',
+      muted: msg.muted !== false ? 'true' : 'false',
+      state: String(msg.state || 'playing').slice(0, 24)
+    });
+    const headers = { 'Content-Type': 'image/jpeg' };
+    if (IS_FIREFOX_EXT && firefoxAuthToken) {
+      headers['X-GH-Firefox-Token'] = firefoxAuthToken;
+    }
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 3000);
+    try {
+      let res = await fetch(`${API_BASE}/guide_video_frame?${qs.toString()}`, {
+        method: 'POST',
+        headers,
+        body: bytes,
+        cache: 'no-store',
+        signal: ctrl.signal
+      });
+      if (IS_FIREFOX_EXT && res.status === 403) {
+        const refreshed = await ensureFirefoxAuthToken(true);
+        if (refreshed && firefoxAuthToken) {
+          headers['X-GH-Firefox-Token'] = firefoxAuthToken;
+          res = await fetch(`${API_BASE}/guide_video_frame?${qs.toString()}`, {
+            method: 'POST',
+            headers,
+            body: bytes,
+            cache: 'no-store',
+            signal: ctrl.signal
+          });
+        }
+      }
+      return { ok: res.ok };
+    } finally {
+      clearTimeout(tid);
+    }
+  } catch (e) {
+    return { ok: false };
+  } finally {
+    guideVideoFrameInFlight = false;
+  }
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (managedVideoTabId !== null && tabId === managedVideoTabId) {
+    managedVideoTabId = null;
+    managedVideoBaseUrl = '';
+    activeGuideVideoSessionId = 0;
+    clearGuideVideoIdleAlarm();
+  }
+});
+
+const GUIDE_VIDEO_PENDING_KEY = 'gh_gv_pending_enable_until';
+let pendingGuideVideoEnableUntil = 0;
+
+function hasAnyGuideVideoOrigin(origins) {
+  if (!Array.isArray(origins)) return false;
+  return origins.some((raw) => {
+    const s = String(raw || '').toLowerCase();
+    return s.includes('youtube.com') || s.includes('bilibili.com');
+  });
+}
+
+function setPendingGuideVideoEnable(ttlMs) {
+  const until = ttlMs > 0 ? Date.now() + ttlMs : 0;
+  pendingGuideVideoEnableUntil = until;
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      if (until > 0) {
+        chrome.storage.local.set({ [GUIDE_VIDEO_PENDING_KEY]: until }, () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        });
+      } else {
+        chrome.storage.local.remove(GUIDE_VIDEO_PENDING_KEY, () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        });
+      }
+    }
+  } catch (e) {}
+}
+
+async function consumePendingGuideVideoEnable() {
+  let until = pendingGuideVideoEnableUntil;
+  if (until <= 0) {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        const stored = await new Promise((resolve) => {
+          try {
+            chrome.storage.local.get([GUIDE_VIDEO_PENDING_KEY], (res) => {
+              void (chrome.runtime && chrome.runtime.lastError);
+              resolve(res && typeof res[GUIDE_VIDEO_PENDING_KEY] === 'number' ? res[GUIDE_VIDEO_PENDING_KEY] : 0);
+            });
+          } catch (e) {
+            resolve(0);
+          }
+        });
+        until = Number(stored) || 0;
+      }
+    } catch (e) {}
+  }
+  setPendingGuideVideoEnable(0);
+  return until > Date.now();
+}
+
+if (typeof chrome !== 'undefined' && chrome.permissions) {
+  if (chrome.permissions.onAdded && typeof chrome.permissions.onAdded.addListener === 'function') {
+    chrome.permissions.onAdded.addListener(async (perms) => {
+      if (!perms || !Array.isArray(perms.origins) || !hasAnyGuideVideoOrigin(perms.origins)) return;
+      const shouldEnable = await consumePendingGuideVideoEnable();
+      if (!shouldEnable) return;
+      await fetchApi('/set_nav_hud', 'POST', {
+        guide_video_enabled: true,
+        nav_hud_guide_video_enabled: true
+      });
+    });
+  }
+  if (chrome.permissions.onRemoved && typeof chrome.permissions.onRemoved.addListener === 'function') {
+    chrome.permissions.onRemoved.addListener((perms) => {
+      if (perms && Array.isArray(perms.origins) && hasAnyGuideVideoOrigin(perms.origins)) {
+        closeManagedGuideVideoTabNow();
+      }
+    });
+  }
+}
+
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (!alarm || alarm.name !== ALARM_NAME) return;
+  if (!alarm) return;
+  if (alarm.name === GUIDE_VIDEO_IDLE_ALARM) {
+    if (activeGuideVideoSessionId === 0) {
+      closeManagedGuideVideoTabNow();
+    }
+    return;
+  }
+  if (alarm.name !== ALARM_NAME) return;
   if (ports.size > 0) {
     ensurePolling();
   } else {

@@ -15,12 +15,12 @@
 
 use crate::fonts::{FontWeightRole, HudFonts, TextAlign, TextEffect, TextStyle};
 use crate::layered::{
-    LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost, join_with_timeout,
-    query_monitor_bounds,
+    CoalesceAction, LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost,
+    TIMER_ID_COALESCE_FLUSH, TIMER_ID_HOVER_FADE, UiCoalescer, WM_APP_HOST_HOVER_CFG,
+    join_with_timeout, query_monitor_bounds,
 };
 use crate::nav_hud::{
-    HoverFadeController, HudOffscreenFrame, LOCKED_TARGET_DARK, LOCKED_TARGET_GOLD,
-    draw_padlock_glyph, wrap_deg_signed,
+    HudOffscreenFrame, LOCKED_TARGET_DARK, LOCKED_TARGET_GOLD, draw_padlock_glyph, wrap_deg_signed,
 };
 use cosmic_text::{Ellipsize, Wrap};
 use gh_core::config::{
@@ -32,7 +32,7 @@ use gh_core::ui_layout::compute_ui_layout;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -41,7 +41,6 @@ use tiny_skia::{
     PixmapPaint, Stroke, Transform,
 };
 use gh_core::WM_APP;
-use gh_win32::capture::WindowFinder;
 
 pub const WM_APP_RADAR_UPDATE: u32 = WM_APP + 41;
 pub const WM_APP_RADAR_HIDE: u32 = WM_APP + 42;
@@ -84,9 +83,19 @@ const _: () = assert!(WM_APP_RADAR_UPDATE != crate::layered::CAPTURE_AFFINITY_MS
 const _: () = assert!(WM_APP_RADAR_HIDE != crate::layered::CAPTURE_AFFINITY_MSG);
 const _: () = assert!(WM_APP_RADAR_EDIT != crate::layered::CAPTURE_AFFINITY_MSG);
 const _: () = assert!(WM_APP_RADAR_ASSET_READY != crate::layered::CAPTURE_AFFINITY_MSG);
+const _: () = assert!(WM_APP_RADAR_UPDATE != WM_APP_HOST_HOVER_CFG);
+const _: () = assert!(WM_APP_RADAR_HIDE != WM_APP_HOST_HOVER_CFG);
+const _: () = assert!(WM_APP_RADAR_EDIT != WM_APP_HOST_HOVER_CFG);
+const _: () = assert!(WM_APP_RADAR_ASSET_READY != WM_APP_HOST_HOVER_CFG);
 const _: () = assert!(TIMER_ID_RADAR_ANIM != crate::layered::TIMER_ID_WDA_REFRESH);
 const _: () = assert!(TIMER_ID_RADAR_LEASE != crate::layered::TIMER_ID_WDA_REFRESH);
 const _: () = assert!(TIMER_ID_RADAR_PERSIST != crate::layered::TIMER_ID_WDA_REFRESH);
+const _: () = assert!(TIMER_ID_RADAR_ANIM != TIMER_ID_HOVER_FADE);
+const _: () = assert!(TIMER_ID_RADAR_LEASE != TIMER_ID_HOVER_FADE);
+const _: () = assert!(TIMER_ID_RADAR_PERSIST != TIMER_ID_HOVER_FADE);
+const _: () = assert!(TIMER_ID_RADAR_ANIM != TIMER_ID_COALESCE_FLUSH);
+const _: () = assert!(TIMER_ID_RADAR_LEASE != TIMER_ID_COALESCE_FLUSH);
+const _: () = assert!(TIMER_ID_RADAR_PERSIST != TIMER_ID_COALESCE_FLUSH);
 
 /// Compact pin entry parsed once from `/lan_pins` (zero JSON parsing on the 60 Hz render thread).
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +151,9 @@ pub struct RadarTargetHint {
 pub struct RadarScene {
     pub game_rect: RectI32,
     pub map_id: i32,
+    /// Monotonic view generation stamped by the producer (`0` = unstamped/legacy).
+    /// Intentionally omitted from `frame_render_signature` so unchanged frames skip redraws.
+    pub view_generation: u64,
     pub world_x: f64,
     pub world_y: f64,
     pub vx: f64,
@@ -225,6 +237,7 @@ fn placeholder_scene(p: &RadarEditPlaceholder) -> RadarScene {
     RadarScene {
         game_rect: p.game_rect,
         map_id: PLACEHOLDER_MAP_ID,
+        view_generation: 0,
         world_x: 0.0,
         world_y: 0.0,
         vx: 0.0,
@@ -693,13 +706,25 @@ impl DecodedAssetBank {
         self.icon_miss_gen.clear();
         self.ui_miss_gen.clear();
     }
+
+    /// Clears map-scoped decoded tiles, icons, and underground overlays on cross-map switches
+    /// while preserving global HoYoLAB marker UI chrome (`ui_sprites`).
+    fn clear_map_assets(&mut self) {
+        self.tiles.clear();
+        self.icons.clear();
+        self.ug.clear();
+        self.pending_tiles.clear();
+        self.pending_icons.clear();
+        self.pending_ug.clear();
+        self.icon_miss_gen.clear();
+    }
 }
 
 enum DecodeReq {
-    Tile(i32, i32, i32, i32),
-    Icon(IconKey, u64),
-    UiSprite(MarkerUiKind, u64),
-    Ug(i32, i32, i32),
+    Tile(i32, i32, i32, i32, u64),
+    Icon(IconKey, u64, u64),
+    UiSprite(MarkerUiKind, u64, u64),
+    Ug(i32, i32, i32, u64),
     Shutdown,
 }
 
@@ -864,6 +889,8 @@ fn radar_window_config(screen_offset: (i32, i32)) -> LayeredWindowConfig {
         min_size: RADAR_MIN_SIZE,
         max_size: RADAR_MAX_SIZE,
         resize_border_px: 10,
+        hover_fade_enabled: true,
+        hover_fade_min_alpha: 64,
     }
 }
 
@@ -940,6 +967,11 @@ struct RadarUiState {
     assets: Arc<dyn RadarAssetSource>,
     bank: Arc<Mutex<DecodedAssetBank>>,
     decode_tx: mpsc::SyncSender<DecodeReq>,
+    update_coalescer: Arc<UiCoalescer>,
+    update_dirty: Arc<AtomicBool>,
+    asset_dirty_gen_plus1: Arc<AtomicU64>,
+    active_generation: Arc<AtomicU64>,
+    active_map_id: Arc<AtomicI32>,
     on_layout_saved: Option<RadarLayoutCallback>,
     fonts: HudFonts,
     // Reusable zero-alloc render buffers
@@ -964,7 +996,6 @@ struct RadarUiState {
     anim_timer_active: bool,
     lease_timer_active: bool,
     pending_persist: bool,
-    hover_fade: HoverFadeController,
     last_presented_rect: Option<RectI32>,
     last_presented_alpha: Option<u8>,
     last_rendered_sig: Option<u64>,
@@ -999,6 +1030,7 @@ impl RadarUiState {
             }
             return;
         }
+        let view_gen = self.active_generation.load(Ordering::Acquire);
         let should_send = {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             if b.tiles.contains(&key) || b.pending_tiles.contains(&key) {
@@ -1008,7 +1040,12 @@ impl RadarUiState {
                 true
             }
         };
-        if should_send && self.decode_tx.try_send(DecodeReq::Tile(map_id, z, tx, ty)).is_err() {
+        if should_send
+            && self
+                .decode_tx
+                .try_send(DecodeReq::Tile(map_id, z, tx, ty, view_gen))
+                .is_err()
+        {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             b.pending_tiles.remove(&key);
         }
@@ -1052,6 +1089,7 @@ impl RadarUiState {
             }
             return;
         }
+        let view_gen = self.active_generation.load(Ordering::Acquire);
         let should_send = {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             if b.icons.contains(&key)
@@ -1069,7 +1107,7 @@ impl RadarUiState {
         if should_send
             && self
                 .decode_tx
-                .try_send(DecodeReq::Icon(key.clone(), icon_gen))
+                .try_send(DecodeReq::Icon(key.clone(), icon_gen, view_gen))
                 .is_err()
         {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
@@ -1143,6 +1181,7 @@ impl RadarUiState {
                 }
                 continue;
             }
+            let view_gen = self.active_generation.load(Ordering::Acquire);
             let should_send = {
                 let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
                 if b.ui_sprites.contains_key(&kind)
@@ -1158,7 +1197,7 @@ impl RadarUiState {
             if should_send
                 && self
                     .decode_tx
-                    .try_send(DecodeReq::UiSprite(kind, icon_gen))
+                    .try_send(DecodeReq::UiSprite(kind, icon_gen, view_gen))
                     .is_err()
             {
                 let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
@@ -1186,6 +1225,7 @@ impl RadarUiState {
             }
             return;
         }
+        let view_gen = self.active_generation.load(Ordering::Acquire);
         let should_send = {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             if b.ug.contains(&key) || b.pending_ug.contains(&key) {
@@ -1195,7 +1235,12 @@ impl RadarUiState {
                 true
             }
         };
-        if should_send && self.decode_tx.try_send(DecodeReq::Ug(map_id, group_id, floor_id)).is_err() {
+        if should_send
+            && self
+                .decode_tx
+                .try_send(DecodeReq::Ug(map_id, group_id, floor_id, view_gen))
+                .is_err()
+        {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             b.pending_ug.remove(&key);
         }
@@ -1367,9 +1412,33 @@ impl RadarUiState {
                 self.hide_clean(ctx);
                 return;
             }
-            RadarFrame::Live(scene) => (scene, None),
+            RadarFrame::Live(scene) => {
+                let cur_gen = self.active_generation.load(Ordering::Acquire);
+                let cur_map = self.active_map_id.load(Ordering::Acquire);
+                if cur_gen > 0 && scene.view_generation > 0 && scene.view_generation < cur_gen {
+                    return;
+                }
+                if cur_map != 0
+                    && scene.map_id != 0
+                    && scene.map_id != PLACEHOLDER_MAP_ID
+                    && scene.map_id != cur_map
+                {
+                    return;
+                }
+                (scene, None)
+            }
             RadarFrame::Placeholder(scene, status) => (scene, Some(status)),
         };
+
+        if self.last_map_id.is_some_and(|prev| {
+            prev != scene.map_id
+                && prev != PLACEHOLDER_MAP_ID
+                && scene.map_id != PLACEHOLDER_MAP_ID
+        }) {
+            self.cached_map_meta = None;
+            self.floor_pill_cache = None;
+            self.last_rendered_sig = None;
+        }
 
         // Resolve target window rect (live direct drag/resize ALWAYS overrides persisted rel_rect).
         // Use full monitor bounds (`rcMonitor`) rather than `rcWork` so Borderless Fullscreen
@@ -1403,24 +1472,10 @@ impl RadarUiState {
         let scale_px_per_world = 2f64.powf(zoom).max(0.1);
         let (rx, ry, body_deg, cam_deg) = self.step_motion(&scene, scale_px_per_world, dt);
 
-        // Hover auto-fade when player holds Alt & hovers over Radar outside Edit Mode.
-        let cursor_pos = WindowFinder::cursor_screen_pos();
-        let hovered = cursor_pos.is_some_and(|(px, py)| {
-            px >= rect.x
-                && px < rect.x.saturating_add(rect.width)
-                && py >= rect.y
-                && py < rect.y.saturating_add(rect.height)
-        });
-        let fade_suppressed = edit_mode || ctx.is_dragging();
-        let hover_changed = self.hover_fade.tick(hovered, fade_suppressed).is_some();
-        let hover_alpha_u8 = self.hover_fade.current_alpha();
-        let hover_animating = hover_changed
-            || (hovered && !fade_suppressed && hover_alpha_u8 != self.hover_fade.faded_alpha())
-            || ((!hovered || fade_suppressed) && hover_alpha_u8 != self.hover_fade.full_alpha());
-        let effective_alpha = ((hover_alpha_u8 as f64 / 255.0) * base_opacity * 255.0)
-            .round()
-            .clamp(30.0, 255.0) as u8;
-        self.last_effective_alpha = effective_alpha;
+        // User-configured opacity is passed as `base_alpha`; `LayeredWindowHost` composes
+        // `CURSOR_SHOWING` hover-fade smoothly via `compose_hover_alpha(base_alpha, hover_alpha)`.
+        let base_alpha = (base_opacity * 255.0).round().clamp(30.0, 255.0) as u8;
+        self.last_effective_alpha = base_alpha;
 
         // Check whether new disk tiles/icons arrived since last frame.
         let cur_tile_gen = self.assets.tile_generation();
@@ -1447,7 +1502,6 @@ impl RadarUiState {
             .unwrap_or(0.0);
         let motion_animating =
             pos_err_px > 0.25 || speed_px > 1.5 || body_err > 0.15 || cam_err > 0.15;
-        let still_animating = motion_animating || hover_animating;
 
         let rect_changed = self.last_presented_rect != Some(rect);
         let w = rect.width.max(32) as u32;
@@ -1495,25 +1549,25 @@ impl RadarUiState {
                         w as i32,
                         h as i32,
                         pm.data(),
-                        effective_alpha,
+                        base_alpha,
                         keep_pos,
                     )
                     .is_ok()
             {
                 self.last_presented_rect = Some(rect);
-                self.last_presented_alpha = Some(effective_alpha);
+                self.last_presented_alpha = Some(base_alpha);
                 self.last_rendered_sig = Some(frame_sig);
             }
         } else if ctx.is_visible()
-            && self.last_presented_alpha != Some(effective_alpha)
-            && ctx.present_alpha(effective_alpha)
+            && self.last_presented_alpha != Some(base_alpha)
+            && ctx.present_alpha(base_alpha)
         {
-            self.last_presented_alpha = Some(effective_alpha);
+            self.last_presented_alpha = Some(base_alpha);
         }
 
         // Dynamic timers: 0% CPU when converged & stationary! The lease timer also runs in Edit
         // Mode, where it ends an expired edit session.
-        self.ensure_anim_timer(ctx, still_animating || assets_bumped);
+        self.ensure_anim_timer(ctx, motion_animating || assets_bumped);
         self.ensure_lease_timer(ctx, true);
     }
 
@@ -2795,6 +2849,35 @@ impl RadarUiState {
                 .spawn(move || cb(rel, zoom, opacity));
         }
     }
+    fn handle_coalesced_paint(
+        &mut self,
+        ctx: &mut LayeredWindowCtx<'_>,
+        is_asset_msg: bool,
+        wparam: usize,
+    ) {
+        match self.update_coalescer.begin_paint() {
+            CoalesceAction::DeferMs(ms) => {
+                ctx.set_timer(TIMER_ID_COALESCE_FLUSH, ms);
+            }
+            CoalesceAction::Paint => {
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                let had_update = self.update_dirty.swap(false, Ordering::AcqRel);
+                let raw_asset = self.asset_dirty_gen_plus1.swap(0, Ordering::AcqRel);
+                let cur_gen = self.active_generation.load(Ordering::Acquire);
+                let fresh_asset = if raw_asset > 0 {
+                    (raw_asset - 1) >= cur_gen
+                } else if is_asset_msg {
+                    (wparam as u64) >= cur_gen
+                } else {
+                    false
+                };
+                if is_asset_msg && !had_update && !fresh_asset {
+                    return;
+                }
+                self.step_and_render(ctx, fresh_asset);
+            }
+        }
+    }
 }
 
 impl LayeredHandler for RadarUiState {
@@ -2802,16 +2885,16 @@ impl LayeredHandler for RadarUiState {
         &mut self,
         ctx: &mut LayeredWindowCtx<'_>,
         msg: u32,
-        _wparam: usize,
+        wparam: usize,
         _lparam: isize,
     ) -> Option<isize> {
         match msg {
             WM_APP_RADAR_UPDATE => {
-                self.step_and_render(ctx, false);
+                self.handle_coalesced_paint(ctx, false, wparam);
                 Some(0)
             }
             WM_APP_RADAR_ASSET_READY => {
-                self.step_and_render(ctx, true);
+                self.handle_coalesced_paint(ctx, true, wparam);
                 Some(0)
             }
             WM_APP_RADAR_HIDE => {
@@ -2824,6 +2907,8 @@ impl LayeredHandler for RadarUiState {
                 Some(0)
             }
             WM_APP_RADAR_EDIT => {
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                self.update_coalescer.consume_immediate();
                 let want = self.shared.lock().unwrap_or_else(|e| e.into_inner()).edit_mode;
                 ctx.set_edit_mode(want);
                 if !want {
@@ -2837,7 +2922,10 @@ impl LayeredHandler for RadarUiState {
     }
 
     fn on_timer(&mut self, ctx: &mut LayeredWindowCtx<'_>, timer_id: usize) {
-        if timer_id == TIMER_ID_RADAR_ANIM {
+        if timer_id == TIMER_ID_COALESCE_FLUSH {
+            ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+            self.handle_coalesced_paint(ctx, false, 0);
+        } else if timer_id == TIMER_ID_RADAR_ANIM {
             self.step_and_render(ctx, false);
         } else if timer_id == TIMER_ID_RADAR_LEASE {
             let (edit_mode, edit_expired, expired) = {
@@ -2915,6 +3003,7 @@ impl LayeredHandler for RadarUiState {
     }
 
     fn on_destroy(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
+        ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
         self.ensure_anim_timer(ctx, false);
         self.ensure_lease_timer(ctx, false);
         self.flush_pending_persist(ctx);
@@ -2942,6 +3031,11 @@ pub struct RadarMapController {
     shared: Arc<Mutex<RadarShared>>,
     bank: Arc<Mutex<DecodedAssetBank>>,
     assets: Arc<dyn RadarAssetSource>,
+    update_coalescer: Arc<UiCoalescer>,
+    update_dirty: Arc<AtomicBool>,
+    asset_dirty_gen_plus1: Arc<AtomicU64>,
+    active_generation: Arc<AtomicU64>,
+    active_map_id: Arc<AtomicI32>,
     decode_tx: Mutex<Option<mpsc::SyncSender<DecodeReq>>>,
     decode_thread: Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
@@ -2985,30 +3079,82 @@ impl RadarMapController {
             assets.as_ref(),
         )));
         let bank = Arc::new(Mutex::new(DecodedAssetBank::new()));
+        let update_coalescer = Arc::new(UiCoalescer::new(Duration::from_millis(
+            RADAR_ANIM_TICK_MS as u64,
+        )));
+        let update_dirty = Arc::new(AtomicBool::new(false));
+        let asset_dirty_gen_plus1 = Arc::new(AtomicU64::new(0));
+        let active_generation = Arc::new(AtomicU64::new(0));
+        let active_map_id = Arc::new(AtomicI32::new(0));
         let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeReq>(96);
 
         let assets_dec = Arc::clone(&assets);
         let bank_dec = Arc::clone(&bank);
         let host_dec = Arc::clone(&host);
+        let coalescer_dec = Arc::clone(&update_coalescer);
+        let asset_dirty_dec = Arc::clone(&asset_dirty_gen_plus1);
+        let active_gen_dec = Arc::clone(&active_generation);
+        let active_map_dec = Arc::clone(&active_map_id);
         let decode_handle = thread::Builder::new()
             .name("GH_RadarDecode".to_owned())
             .spawn(move || {
+                let is_stale = |req_view_gen: u64, req_map: Option<i32>| -> bool {
+                    let cur_gen = active_gen_dec.load(Ordering::Acquire);
+                    if req_view_gen < cur_gen {
+                        return true;
+                    }
+                    if let Some(mid) = req_map {
+                        let cur_map = active_map_dec.load(Ordering::Acquire);
+                        if cur_map != 0 && mid != cur_map {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                let notify_asset_ready = |req_view_gen: u64| {
+                    asset_dirty_dec.fetch_max(req_view_gen.saturating_add(1), Ordering::AcqRel);
+                    let _ = coalescer_dec.request(|| {
+                        host_dec.post_message(WM_APP_RADAR_ASSET_READY, req_view_gen as usize, 0)
+                    });
+                };
                 for req in decode_rx {
                     match req {
                         DecodeReq::Shutdown => break,
-                        DecodeReq::Tile(mid, z, tx, ty) => {
+                        DecodeReq::Tile(mid, z, tx, ty, view_gen) => {
+                            if is_stale(view_gen, Some(mid)) {
+                                bank_dec
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pending_tiles
+                                    .remove(&(mid, z, tx, ty));
+                                continue;
+                            }
                             let decoded = assets_dec
                                 .get_color_tile_bytes(mid, z, tx, ty)
                                 .and_then(|b| decode_image_bytes_to_pixmap(&b));
                             let mut b = bank_dec.lock().unwrap_or_else(|e| e.into_inner());
                             b.pending_tiles.remove(&(mid, z, tx, ty));
-                            if let Some(pm) = decoded {
+                            if !is_stale(view_gen, Some(mid))
+                                && let Some(pm) = decoded
+                            {
                                 b.tiles.insert((mid, z, tx, ty), pm);
                                 drop(b);
-                                let _ = host_dec.post_message(WM_APP_RADAR_ASSET_READY, 0, 0);
+                                notify_asset_ready(view_gen);
                             }
                         }
-                        DecodeReq::Icon(key, req_gen) => {
+                        DecodeReq::Icon(key, req_gen, view_gen) => {
+                            let req_map = match &key {
+                                IconKey::Label(mid, _) => Some(*mid),
+                                IconKey::Url(_) => None,
+                            };
+                            if is_stale(view_gen, req_map) {
+                                bank_dec
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pending_icons
+                                    .remove(&key);
+                                continue;
+                            }
                             let raw_bytes = match &key {
                                 IconKey::Label(mid, lid) => {
                                     assets_dec.get_icon_bytes_or_request(*mid, *lid)
@@ -3019,16 +3165,18 @@ impl RadarMapController {
                                 .and_then(|b| decode_circular_category_icon(&b));
                             let mut b = bank_dec.lock().unwrap_or_else(|e| e.into_inner());
                             b.pending_icons.remove(&key);
-                            if let Some(pm) = decoded {
-                                b.icon_miss_gen.remove(&key);
-                                b.icons.insert(key, pm);
-                                drop(b);
-                                let _ = host_dec.post_message(WM_APP_RADAR_ASSET_READY, 0, 0);
-                            } else {
-                                b.icon_miss_gen.insert(key, (req_gen, Instant::now()));
+                            if !is_stale(view_gen, req_map) {
+                                if let Some(pm) = decoded {
+                                    b.icon_miss_gen.remove(&key);
+                                    b.icons.insert(key, pm);
+                                    drop(b);
+                                    notify_asset_ready(view_gen);
+                                } else {
+                                    b.icon_miss_gen.insert(key, (req_gen, Instant::now()));
+                                }
                             }
                         }
-                        DecodeReq::UiSprite(kind, req_gen) => {
+                        DecodeReq::UiSprite(kind, req_gen, view_gen) => {
                             let decoded = assets_dec
                                 .get_marker_ui_asset_or_request(kind.key())
                                 .and_then(|b| decode_image_bytes_to_pixmap(&b));
@@ -3038,21 +3186,33 @@ impl RadarMapController {
                                 b.ui_miss_gen.remove(&kind);
                                 b.ui_sprites.insert(kind, pm);
                                 drop(b);
-                                let _ = host_dec.post_message(WM_APP_RADAR_ASSET_READY, 0, 0);
+                                if !is_stale(view_gen, None) {
+                                    notify_asset_ready(view_gen);
+                                }
                             } else {
                                 b.ui_miss_gen.insert(kind, req_gen);
                             }
                         }
-                        DecodeReq::Ug(mid, gid, fid) => {
+                        DecodeReq::Ug(mid, gid, fid, view_gen) => {
+                            if is_stale(view_gen, Some(mid)) {
+                                bank_dec
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pending_ug
+                                    .remove(&(mid, gid, fid));
+                                continue;
+                            }
                             let decoded = assets_dec
                                 .get_ug_overlay_bytes(mid, gid, fid)
                                 .and_then(|b| decode_image_bytes_to_pixmap(&b));
                             let mut b = bank_dec.lock().unwrap_or_else(|e| e.into_inner());
                             b.pending_ug.remove(&(mid, gid, fid));
-                            if let Some(pm) = decoded {
+                            if !is_stale(view_gen, Some(mid))
+                                && let Some(pm) = decoded
+                            {
                                 b.ug.insert((mid, gid, fid), pm);
                                 drop(b);
-                                let _ = host_dec.post_message(WM_APP_RADAR_ASSET_READY, 0, 0);
+                                notify_asset_ready(view_gen);
                             }
                         }
                     }
@@ -3065,6 +3225,11 @@ impl RadarMapController {
             assets: Arc::clone(&assets),
             bank: Arc::clone(&bank),
             decode_tx: decode_tx.clone(),
+            update_coalescer: Arc::clone(&update_coalescer),
+            update_dirty: Arc::clone(&update_dirty),
+            asset_dirty_gen_plus1: Arc::clone(&asset_dirty_gen_plus1),
+            active_generation: Arc::clone(&active_generation),
+            active_map_id: Arc::clone(&active_map_id),
             on_layout_saved,
             fonts: HudFonts::new(),
             pixmap: None,
@@ -3087,7 +3252,6 @@ impl RadarMapController {
             anim_timer_active: false,
             lease_timer_active: false,
             pending_persist: false,
-            hover_fade: HoverFadeController::default(),
             last_presented_rect: None,
             last_presented_alpha: None,
             last_rendered_sig: None,
@@ -3105,6 +3269,11 @@ impl RadarMapController {
             shared,
             bank,
             assets,
+            update_coalescer,
+            update_dirty,
+            asset_dirty_gen_plus1,
+            active_generation,
+            active_map_id,
             decode_tx: Mutex::new(Some(decode_tx)),
             decode_thread: Mutex::new(decode_handle),
             closed: AtomicBool::new(false),
@@ -3125,10 +3294,46 @@ impl RadarMapController {
             shared: Arc::new(Mutex::new(shared)),
             bank: Arc::new(Mutex::new(DecodedAssetBank::new())),
             assets,
+            update_coalescer: Arc::new(UiCoalescer::new(Duration::from_millis(
+                RADAR_ANIM_TICK_MS as u64,
+            ))),
+            update_dirty: Arc::new(AtomicBool::new(false)),
+            asset_dirty_gen_plus1: Arc::new(AtomicU64::new(0)),
+            active_generation: Arc::new(AtomicU64::new(0)),
+            active_map_id: Arc::new(AtomicI32::new(0)),
             decode_tx: Mutex::new(None),
             decode_thread: Mutex::new(None),
             closed: AtomicBool::new(false),
         }
+    }
+
+    fn request_update(&self) {
+        if self.host.is_thread_running() {
+            self.update_dirty.store(true, Ordering::Release);
+            let _ = self
+                .update_coalescer
+                .request(|| self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0));
+        }
+    }
+
+    /// Monotonically advances the active radar generation so older-generation scenes and
+    /// in-flight asset decodes are rejected before painting.
+    pub fn bump_generation(&self) -> u64 {
+        self.active_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub fn active_generation(&self) -> u64 {
+        self.active_generation.load(Ordering::Acquire)
+    }
+
+    pub fn active_map_id(&self) -> i32 {
+        self.active_map_id.load(Ordering::Acquire)
+    }
+
+    pub fn set_hover_fade_enabled(&self, enabled: bool) -> bool {
+        self.host.set_hover_fade_enabled(enabled)
     }
 
     /// A renderer that draws this Radar without its window, for [`Self::render_offscreen`].
@@ -3196,10 +3401,7 @@ impl RadarMapController {
         let pm =
             off.renderer
                 .render_pose(&scene, w, h, zoom, edit_mode, pose, status.as_deref())?;
-        let full_alpha = HoverFadeController::default().full_alpha();
-        let alpha = ((full_alpha as f64 / 255.0) * opacity * 255.0)
-            .round()
-            .clamp(30.0, 255.0) as u8;
+        let alpha = (opacity * 255.0).round().clamp(30.0, 255.0) as u8;
         Some(HudOffscreenFrame {
             x: rect.x,
             y: rect.y,
@@ -3212,30 +3414,72 @@ impl RadarMapController {
         })
     }
 
-    pub fn update(&self, scene: RadarScene) {
+    pub fn update(&self, mut scene: RadarScene) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        {
+        let mut clear_bank = false;
+        let accepted = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            g.capture_visible = scene.capture_visible;
-            g.scene = Some(Arc::new(scene));
-            g.last_scene_at = Some(Instant::now());
-            g.scene_seq = g.scene_seq.wrapping_add(1);
+            let cur_gen = self.active_generation.load(Ordering::Acquire);
+            if cur_gen > 0 && scene.view_generation > 0 && scene.view_generation < cur_gen {
+                false
+            } else {
+                let prev_map = self.active_map_id.load(Ordering::Acquire);
+                let map_changed = prev_map != 0
+                    && scene.map_id != 0
+                    && scene.map_id != PLACEHOLDER_MAP_ID
+                    && prev_map != scene.map_id;
+                if map_changed {
+                    let next_gen = cur_gen.saturating_add(1).max(scene.view_generation);
+                    self.active_generation.store(next_gen, Ordering::Release);
+                    // Stamp the accepted cross-map scene with the newly bumped generation so
+                    // UI-thread rendering does not self-reject the first frame after teleport.
+                    scene.view_generation = next_gen;
+                    clear_bank = true;
+                } else if scene.view_generation > cur_gen {
+                    self.active_generation
+                        .store(scene.view_generation, Ordering::Release);
+                }
+                if scene.map_id != 0 && scene.map_id != PLACEHOLDER_MAP_ID {
+                    self.active_map_id.store(scene.map_id, Ordering::Release);
+                }
+                g.capture_visible = scene.capture_visible;
+                g.scene = Some(Arc::new(scene));
+                g.last_scene_at = Some(Instant::now());
+                g.scene_seq = g.scene_seq.wrapping_add(1);
+                true
+            }
+        };
+        if !accepted {
+            return;
         }
-        let _ = self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0);
+        if clear_bank {
+            self.asset_dirty_gen_plus1.store(0, Ordering::Release);
+            self.bank
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_map_assets();
+        }
+        self.request_update();
     }
 
     pub fn hide(&self) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        {
+        let was_active = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let had = g.last_scene_at.is_some();
             g.last_scene_at = None;
-        }
-        if self.host.is_thread_running() {
-            let _ = self.host.post_message(WM_APP_RADAR_HIDE, 0, 0);
+            had
+        };
+        if was_active {
+            self.asset_dirty_gen_plus1.store(0, Ordering::Release);
+            self.bump_generation();
+            if self.host.is_thread_running() {
+                let _ = self.host.post_message(WM_APP_RADAR_HIDE, 0, 0);
+            }
         }
     }
 
@@ -3270,9 +3514,7 @@ impl RadarMapController {
                 ph.status = status;
             }
         }
-        if self.host.is_thread_running() {
-            let _ = self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0);
-        }
+        self.request_update();
     }
 
     /// Sets the empty card Edit Mode shows while the Radar has no scene yet. Call before
@@ -3285,9 +3527,7 @@ impl RadarMapController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .edit_placeholder = placeholder;
-        if self.host.is_thread_running() {
-            let _ = self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0);
-        }
+        self.request_update();
     }
 
     /// `true` while the tracker keeps feeding scenes (in game, no menu open); `false` on first
@@ -3321,9 +3561,7 @@ impl RadarMapController {
             g.zoom = zoom.clamp(RADAR_ZOOM_MIN, RADAR_ZOOM_MAX);
             g.opacity = opacity.clamp(RADAR_OPACITY_MIN, RADAR_OPACITY_MAX);
         }
-        if self.host.is_thread_running() {
-            let _ = self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0);
-        }
+        self.request_update();
     }
 
     pub fn set_capture_visible(&self, visible: bool) {
@@ -3334,9 +3572,7 @@ impl RadarMapController {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.capture_visible = visible;
         }
-        if self.host.is_thread_running() {
-            let _ = self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0);
-        }
+        self.request_update();
     }
 
     pub fn is_visible(&self) -> bool {
@@ -3434,6 +3670,11 @@ impl HeadlessRadarRenderer {
             assets,
             bank,
             decode_tx,
+            update_coalescer: Arc::new(UiCoalescer::new(Duration::ZERO)),
+            update_dirty: Arc::new(AtomicBool::new(false)),
+            asset_dirty_gen_plus1: Arc::new(AtomicU64::new(0)),
+            active_generation: Arc::new(AtomicU64::new(0)),
+            active_map_id: Arc::new(AtomicI32::new(0)),
             on_layout_saved: None,
             fonts: HudFonts::new(),
             pixmap: None,
@@ -3456,7 +3697,6 @@ impl HeadlessRadarRenderer {
             anim_timer_active: false,
             lease_timer_active: false,
             pending_persist: false,
-            hover_fade: HoverFadeController::default(),
             last_presented_rect: None,
             last_presented_alpha: None,
             last_rendered_sig: None,
@@ -4848,6 +5088,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 10.0,
             world_y: -20.0,
             vx: 5.0,
@@ -4919,6 +5160,7 @@ mod tests {
                 height: 1440,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 100.0,
             world_y: -50.0,
             vx: 0.0,
@@ -5033,6 +5275,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 0.0,
             world_y: 0.0,
             vx: 0.0,
@@ -5128,6 +5371,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 0.0,
             world_y: 0.0,
             vx: 0.0,
@@ -5289,6 +5533,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 0.0,
             world_y: 0.0,
             vx: 0.0,
@@ -5373,6 +5618,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 0.0,
             world_y: 0.0,
             vx: 0.0,
@@ -5548,6 +5794,7 @@ mod tests {
         RadarScene {
             game_rect: OFFSCREEN_GAME,
             map_id: 2,
+            view_generation: 0,
             world_x,
             world_y,
             vx: 0.0,
@@ -5705,6 +5952,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 0.0,
             world_y: 0.0,
             vx: 0.0,
@@ -5933,6 +6181,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 100.0,
             world_y: -50.0,
             vx: 0.0,
@@ -6229,6 +6478,7 @@ mod tests {
                     height: 1080,
                 },
                 map_id: 2,
+                view_generation: 0,
                 world_x: 0.0,
                 world_y: 0.0,
                 vx: 0.0,
@@ -6472,6 +6722,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 100.0,
             world_y: 120.0,
             vx: 0.0,
@@ -6645,6 +6896,7 @@ mod tests {
                 height: 1080,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 0.0,
             world_y: 0.0,
             vx: 0.0,
@@ -6689,6 +6941,7 @@ mod tests {
                 height: gh,
             },
             map_id: 2,
+            view_generation: 0,
             world_x: 0.0,
             world_y: 0.0,
             vx: 0.0,
@@ -6746,5 +6999,148 @@ mod tests {
             pill_ja_w > pill_1080_w + 10,
             "expected measured floor pill to widen for Japanese label ({pill_ja_w} vs {pill_1080_w})"
         );
+    }
+
+    #[test]
+    fn radar_view_generation_omitted_from_signature_and_rejects_stale_cross_map_updates() {
+        let mut s1 = offscreen_scene(100.0, -50.0);
+        s1.view_generation = 1;
+        let mut s2 = s1.clone();
+        s2.view_generation = 99;
+        let sig1 = frame_render_signature(
+            320,
+            240,
+            &s1,
+            100.0,
+            -50.0,
+            45.0,
+            60.0,
+            DEFAULT_RADAR_ZOOM,
+            false,
+            None,
+            1,
+            1,
+        );
+        let sig2 = frame_render_signature(
+            320,
+            240,
+            &s2,
+            100.0,
+            -50.0,
+            45.0,
+            60.0,
+            DEFAULT_RADAR_ZOOM,
+            false,
+            None,
+            1,
+            1,
+        );
+        assert_eq!(
+            sig1, sig2,
+            "view_generation must not invalidate frame_render_signature"
+        );
+
+        let ctrl = headless_radar(None, 0.94);
+        ctrl.update(s1.clone());
+        assert_eq!(ctrl.active_generation(), 1);
+        assert_eq!(ctrl.active_map_id(), 2);
+
+        // Seed stale decoded tile/icon/ug entries for map 2.
+        {
+            let dummy = Arc::new(Pixmap::new(4, 4).unwrap());
+            let mut b = ctrl.bank.lock().unwrap();
+            b.tiles.insert((2, 0, 0, 0), Arc::clone(&dummy));
+            b.icons.insert(IconKey::Label(2, 17), Arc::clone(&dummy));
+            b.ug.insert((2, 10, 501), dummy);
+        }
+
+        // Cross-map transition to map 7 using the caller's existing active_generation (mirrors
+        // `AppState::push_radar_frame`): `update` must re-stamp the stored scene to the bumped
+        // generation so UI rendering does not self-reject the first cross-map frame.
+        let mut s_map7 = offscreen_scene(20.0, 30.0);
+        s_map7.map_id = 7;
+        s_map7.view_generation = ctrl.active_generation();
+        ctrl.update(s_map7.clone());
+        assert_eq!(ctrl.active_generation(), 2);
+        assert_eq!(ctrl.active_map_id(), 7);
+        assert_eq!(
+            ctrl.shared
+                .lock()
+                .unwrap()
+                .scene
+                .as_ref()
+                .map(|s| (s.map_id, s.view_generation)),
+            Some((7, 2))
+        );
+        {
+            let b = ctrl.bank.lock().unwrap();
+            assert!(!b.tiles.contains(&(2, 0, 0, 0)));
+            assert!(!b.icons.contains(&IconKey::Label(2, 17)));
+            assert!(!b.ug.contains(&(2, 10, 501)));
+        }
+
+        // Late stale update from map 2 (gen 1 < active gen 2) must be rejected.
+        ctrl.update(s1);
+        assert_eq!(ctrl.active_map_id(), 7);
+        assert_eq!(ctrl.active_generation(), 2);
+        assert_eq!(
+            ctrl.shared.lock().unwrap().scene.as_ref().map(|s| s.map_id),
+            Some(7)
+        );
+
+        // hide() bumps active_generation once while active; repeated hide() is a no-op.
+        ctrl.hide();
+        assert_eq!(ctrl.active_generation(), 3);
+        ctrl.hide();
+        assert_eq!(ctrl.active_generation(), 3);
+
+        // Stale gen 1/2 update arriving after hide() is rejected; gen 3 is accepted.
+        s_map7.view_generation = 2;
+        ctrl.update(s_map7.clone());
+        assert!(!ctrl.has_live_scene());
+        s_map7.view_generation = 3;
+        ctrl.update(s_map7);
+        assert!(ctrl.has_live_scene());
+        assert_eq!(ctrl.active_generation(), 3);
+        ctrl.close();
+    }
+
+    #[test]
+    fn radar_stale_asset_ready_message_does_not_resurrect_hidden_window() {
+        let assets = Arc::new(MockRadarAssets::new());
+        let ctrl = RadarMapController::new_with_offset(
+            assets,
+            None,
+            DEFAULT_RADAR_ZOOM,
+            gh_core::config::DEFAULT_RADAR_OPACITY,
+            false,
+            None,
+            crate::layered::OFFSCREEN_TEST_OFFSET,
+        );
+        let mut s = offscreen_scene(10.0, -20.0);
+        s.view_generation = 1;
+        ctrl.update(s);
+        assert!(
+            ctrl.host
+                .wait_until_state(Duration::from_secs(15), || ctrl.is_visible()),
+            "radar should become visible"
+        );
+        ctrl.hide();
+        assert!(
+            ctrl.host
+                .wait_until_state(Duration::from_secs(15), || !ctrl.is_visible()),
+            "radar should hide cleanly"
+        );
+        assert_eq!(ctrl.active_generation(), 2);
+
+        // Stale WM_APP_RADAR_ASSET_READY from generation 1 must be ignored.
+        assert!(ctrl.host.post_message(WM_APP_RADAR_ASSET_READY, 1, 0));
+        let before = ctrl.host.wda_refresh_count();
+        assert!(ctrl.host.set_capture_visible(false));
+        assert!(ctrl.host.wait_until_state(Duration::from_secs(5), || {
+            ctrl.host.wda_refresh_count() > before
+        }));
+        assert!(!ctrl.is_visible(), "stale asset-ready must not show hidden radar");
+        ctrl.close();
     }
 }

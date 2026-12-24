@@ -8065,6 +8065,7 @@
                 floor_name: p.floor_name ?? p.floorName ?? '',
                 is_underground: Boolean(p.is_underground),
                 image_url: p.image_url || '',
+                video_url: typeof p.video_url === 'string' ? p.video_url : '',
                 description: p.description || ''
             }));
 

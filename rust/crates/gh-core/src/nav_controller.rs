@@ -470,6 +470,8 @@ pub struct NavPin {
     pub route_section_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide_pin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub video_url: String,
 }
 
 impl Default for NavPin {
@@ -497,6 +499,7 @@ impl Default for NavPin {
             route_section_total: None,
             route_section_name: None,
             guide_pin_id: None,
+            video_url: String::new(),
         }
     }
 }
@@ -519,6 +522,7 @@ impl NavPin {
         self.description = self.description.trim().to_owned();
         self.floor_id = norm_floor_id(self.floor_id.as_deref());
         self.guide_pin_id = crate::route_doc::sanitize_guide_pin_id(self.guide_pin_id.as_deref());
+        self.video_url = self.video_url.trim().chars().take(512).collect();
     }
 
     pub fn space_key(&self) -> SpaceKey {
@@ -611,6 +615,12 @@ impl NavPin {
         let guide_pin_id = crate::route_doc::sanitize_guide_pin_id(
             obj.get("guide_pin_id").and_then(Value::as_str),
         );
+        let video_url = obj
+            .get("video_url")
+            .or_else(|| obj.get("videoPath"))
+            .or_else(|| obj.get("video"))
+            .map(value_to_trimmed_string)
+            .unwrap_or_default();
 
         let mut pin = Self {
             id,
@@ -635,6 +645,7 @@ impl NavPin {
             route_section_total,
             route_section_name,
             guide_pin_id,
+            video_url,
         };
         pin.normalize();
         Some(pin)
@@ -2280,6 +2291,9 @@ impl NavigationController {
                     if incoming.guide_pin_id.is_none() {
                         incoming.guide_pin_id = old.guide_pin_id.clone();
                     }
+                    if incoming.video_url.is_empty() {
+                        incoming.video_url = old.video_url.clone();
+                    }
                 }
                 continue;
             }
@@ -2479,6 +2493,9 @@ impl NavigationController {
             }
             if pin.guide_pin_id.is_none() {
                 pin.guide_pin_id = existing.guide_pin_id.clone();
+            }
+            if pin.video_url.is_empty() {
+                pin.video_url = existing.video_url.clone();
             }
             self.pins_by_id.insert(pid.clone(), pin.clone());
         } else {
@@ -3212,6 +3229,7 @@ impl NavigationController {
                 route_section_total: Some(total_secs),
                 route_section_name: Some(sec.name.clone()),
                 guide_pin_id: s.guide_pin_id.clone(),
+                video_url: s.video_url.clone(),
                 ..Default::default()
             };
             pin.normalize();
@@ -3233,6 +3251,9 @@ impl NavigationController {
                 }
                 if pin.guide_pin_id.is_none() {
                     pin.guide_pin_id = existing.guide_pin_id.clone();
+                }
+                if pin.video_url.is_empty() {
+                    pin.video_url = existing.video_url.clone();
                 }
             }
             let pid = pin.id.clone();
