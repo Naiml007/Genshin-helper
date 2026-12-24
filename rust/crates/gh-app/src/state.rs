@@ -55,7 +55,8 @@ use gh_net::community_routes::{
     CommunityCatalogRequest, CommunityDownloadProgress, CommunityDownloadRequest,
     CommunityPreviewRequest, DownloadProgressRegistry, download_community_route_detailed,
     enrich_route_doc_guide_pins, enrich_route_doc_guide_pins_cached_only,
-    fetch_community_catalog, preview_community_pack_with_db, route_doc_needs_guide_enrichment,
+    fetch_community_catalog, localize_bettergi_stop_texts, preview_community_pack_with_db,
+    route_doc_needs_guide_enrichment,
 };
 use gh_net::guide_video::{
     GuideVideoFrameMeta, KongyingVideoIndex, VerifiedVideoUrl, decode_guide_video_jpeg,
@@ -1967,7 +1968,43 @@ impl AppState {
         self.broadcast_active_target_state(false);
     }
 
-    pub fn notify_route_loaded_in_game(&self, status_json: &Value) {
+    /// Restarts the sections of the active farm route whose spots have respawned; returns how many.
+    fn restart_respawned_sections(&self) -> usize {
+        let last_progress_ms = {
+            let rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
+            rs.active_route_key
+                .as_ref()
+                .and_then(|key| rs.persisted_state.progress_by_key.get(key))
+                .map(|entry| entry.updated_at_ms)
+        };
+        let Some(last_progress_ms) = last_progress_ms else {
+            return 0;
+        };
+        self.nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restart_respawned_sections(current_epoch_ms(), last_progress_ms)
+    }
+
+    /// For a route that stayed loaded since it was last run (the app lives in the tray): checked
+    /// now and then while the player is in the game, and announced on the HUD.
+    pub fn restart_respawned_route_in_game(&self) {
+        let count = self.restart_respawned_sections();
+        if count == 0 {
+            return;
+        }
+        self.persist_active_route_state();
+        self.sync_active_route_progress_update();
+        self.nav_flash(
+            "hud.route.respawned",
+            HudPalette::Info,
+            4.0,
+            &[("count", &count.to_string())],
+        );
+        self.audio.play_cue(AudioCue::Nav, "info", false);
+    }
+
+    pub fn notify_route_loaded_in_game(&self, status_json: &Value, respawned: usize) {
         let title = status_json
             .get("title")
             .and_then(Value::as_str)
@@ -1984,7 +2021,11 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .rect;
         let toast_title = t("toast.route.loaded_title", &[("title", title)]);
-        let toast_detail = t("toast.route.loaded_detail", &[("sections", &secs)]);
+        let toast_detail = if respawned > 0 {
+            t("hud.route.respawned", &[("count", &respawned.to_string())])
+        } else {
+            t("toast.route.loaded_detail", &[("sections", &secs)])
+        };
         self.hud_toast
             .show_toast(&toast_title, &toast_detail, ToastKind::Info, 4200, game_rect);
         self.nav_flash(
@@ -2176,7 +2217,7 @@ impl AppState {
         self.persist_active_route_state();
         self.push_route_state_update(&st);
         if !silent {
-            self.notify_route_loaded_in_game(&st);
+            self.notify_route_loaded_in_game(&st, 0);
         }
         st
     }
@@ -2320,6 +2361,7 @@ impl AppState {
                 }
                 let maps_db = self.maps_db();
                 let mut doc = parse_route_auto(payload, Some(&maps_db))?;
+                localize_bettergi_stop_texts(&mut doc, &get_language());
                 if !doc.source.provider.eq_ignore_ascii_case("hoyolab") {
                     let lang_tag = hoyolab_lang_tag(Some(&get_language()));
                     for sec in &mut doc.sections {
@@ -2423,7 +2465,7 @@ impl AppState {
                     ),
                 );
                 if !silent {
-                    self.notify_route_loaded_in_game(&st);
+                    self.notify_route_loaded_in_game(&st, 0);
                 }
                 Ok(st)
             }
@@ -2702,6 +2744,8 @@ impl AppState {
                             .unwrap_or(0);
                     }
                 }
+                // Routes the player runs come first; the rest keep newest-file order.
+                routes.sort_by_key(|r| std::cmp::Reverse((r.is_active, r.last_used_ms)));
                 Ok(json!({ "routes": routes }))
             }
             "load_saved" => {
@@ -2746,7 +2790,7 @@ impl AppState {
                     .iter()
                     .flat_map(|s| s.stops.iter().map(|st| st.id.clone()))
                     .collect();
-                let st = {
+                {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
                     nav.clear_exclusions_for_ids(&doc_stop_ids);
                     let sec = saved_entry.as_ref().map(|e| e.active_section_idx);
@@ -2763,12 +2807,17 @@ impl AppState {
                         );
                         nav.restore_section_completed_at(&entry.section_completed_at_ms);
                     }
-                    nav.route_status_json()
-                };
+                }
+                let respawned = self.restart_respawned_sections();
+                let st = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .route_status_json();
                 self.persist_active_route_state();
                 self.push_route_state_update(&st);
                 if !silent {
-                    self.notify_route_loaded_in_game(&st);
+                    self.notify_route_loaded_in_game(&st, respawned);
                 }
                 Ok(st)
             }
@@ -2884,7 +2933,9 @@ impl AppState {
                 let maps_db = self.maps_db();
                 let mut docs = Vec::with_capacity(items.len());
                 for item in items {
-                    docs.push(parse_route_auto(item, Some(&maps_db))?);
+                    let mut doc = parse_route_auto(item, Some(&maps_db))?;
+                    localize_bettergi_stop_texts(&mut doc, &get_language());
+                    docs.push(doc);
                 }
                 let title = json_str_trimmed(req.get("title"));
                 let filter_map = json_i64(req.get("map_id"))
@@ -10574,6 +10625,19 @@ mod tests {
         assert_eq!(st2["title"], "My Custom TSP Route");
         assert_eq!(st2["route_done"], 1);
         assert_eq!(st2["auto_pass_farm"], false, "persisted config auto_pass_farm");
+
+        // A route saved later but never run lists below the one being run.
+        let _ = state2
+            .handle_route_command(&json!({
+                "action": "save",
+                "title": "Newest File Never Run",
+                "doc": imp["document"]
+            }))
+            .expect("save newest");
+        let order = state2
+            .handle_route_command(&json!({ "action": "list_saved" }))
+            .unwrap();
+        assert_eq!(order["routes"][0]["filename"], json!(saved_tsp));
         let ad = state2
             .handle_route_command(&json!({ "action": "set_auto_detour", "enabled": true }))
             .expect("set_auto_detour true");
@@ -10612,6 +10676,75 @@ mod tests {
         state2.guide_fetcher.stop();
         state2.audio.close();
         state2.capturer.close();
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn farm_route_restarts_once_respawned_on_reopen_and_while_the_app_stays_open() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_route_respawn_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_db(&root, None, None, None);
+        let run = |payload: Value| state.handle_route_command(&payload).expect("route command");
+
+        let imported = run(json!({
+            "action": "import_multi",
+            "title": "Artifact Line",
+            "save": true,
+            "silent": true,
+            "items": [{
+                "info": { "name": "Artifact Line", "map_name": "Teyvat" },
+                "positions": [
+                    { "x": -880.0, "y": 2100.0, "type": "target", "action": "investigate" },
+                    { "x": -980.0, "y": 2100.0, "type": "target", "action": "investigate" }
+                ]
+            }]
+        }));
+        let file = imported["saved_filename"].as_str().unwrap().to_owned();
+        let finish_hours_ago = |hours: u64| {
+            {
+                let mut nav = state.nav_controller.lock().unwrap();
+                while let Some(id) = nav.current_target().map(|p| p.id.clone()) {
+                    nav.mark_collected(Some(&id));
+                }
+            }
+            state.persist_active_route_state();
+            let then = current_epoch_ms() - hours * 3_600_000;
+            {
+                let mut nav = state.nav_controller.lock().unwrap();
+                nav.restore_section_completed_at(&BTreeMap::from([(0, then)]));
+            }
+            let mut rs = state.route_state.lock().unwrap();
+            let entry = rs.persisted_state.progress_by_key.get_mut(&file).unwrap();
+            entry.updated_at_ms = then;
+            entry.section_completed_at_ms = BTreeMap::from([(0, then)]);
+        };
+        let done = || run(json!({ "action": "status" }))["route_done"].as_u64().unwrap();
+        let reopen = || run(json!({ "action": "load_saved", "filename": file, "silent": true }));
+
+        finish_hours_ago(11);
+        assert_eq!(reopen()["route_done"], 2, "still on cooldown");
+
+        finish_hours_ago(13);
+        assert_eq!(reopen()["route_done"], 0, "respawned: reopened at 0 %");
+
+        // Still loaded from yesterday, the app was never closed.
+        finish_hours_ago(13);
+        assert_eq!(done(), 2);
+        state.restart_respawned_route_in_game();
+        assert_eq!(done(), 0);
+        let listed = run(json!({ "action": "list_saved" }));
+        assert_eq!(listed["routes"][0]["done_count"], 0, "the restart is saved");
 
         state.nav_hud.close();
         state.hud_toast.close();

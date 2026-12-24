@@ -3956,6 +3956,45 @@ fn translate_bgi_action_token(tok: &str, short: &str) -> Option<&'static str> {
     }
 }
 
+fn translate_bgi_note(note: &str, short: &str) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    for part in note.split('·') {
+        if let Some(lbl) = translate_bgi_action_token(part, short)
+            && !parts.contains(&lbl)
+        {
+            parts.push(lbl);
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Replaces the raw BetterGI codes of an imported route file (`dash`, `fly · nahida_collect`)
+/// with readable text, as community downloads get. Text that holds no known code is kept, so a
+/// route saved earlier with readable notes stays as it is.
+pub fn localize_bettergi_stop_texts(doc: &mut RouteDocument, lang: &str) {
+    if !doc.source.provider.eq_ignore_ascii_case("bettergi") {
+        return;
+    }
+    let short = short_lang(Some(lang));
+    for stop in doc.sections.iter_mut().flat_map(|sec| &mut sec.stops) {
+        let note = translate_bgi_note(&stop.note, short);
+        if !note.is_empty() {
+            stop.note = note;
+        }
+        if stop.kind == RouteStopKind::Waypoint
+            && translate_bgi_action_token(&stop.name, short).is_some()
+        {
+            // An empty name shows as the localized "Path Waypoint".
+            stop.name.clear();
+        } else if stop.kind == RouteStopKind::Collectible
+            && let Some((base, code)) = stop.name.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+            && let Some(label) = translate_bgi_action_token(code, short)
+        {
+            stop.name = format!("{base} ({label})");
+        }
+    }
+}
+
 fn localized_stop_item_noun(category: &str, pack_title: &str, short: &str) -> String {
     match category {
         "artifacts" => match short {
@@ -4084,15 +4123,7 @@ fn localize_bettergi_route_doc(
             }
 
             if !stop.note.trim().is_empty() {
-                let mut translated_parts: Vec<&'static str> = Vec::new();
-                for part in stop.note.split('·') {
-                    if let Some(lbl) = translate_bgi_action_token(part, short)
-                        && !translated_parts.contains(&lbl)
-                    {
-                        translated_parts.push(lbl);
-                    }
-                }
-                stop.note = translated_parts.join(" · ");
+                stop.note = translate_bgi_note(&stop.note, short);
             }
         }
     }
@@ -5879,6 +5910,34 @@ mod tests {
             .get(format!("{base}/__stop"))
             .send();
         let _ = handle.join();
+    }
+
+    #[test]
+    fn imported_bettergi_file_shows_readable_text_and_keeps_text_already_readable() {
+        let raw = serde_json::json!({
+            "info": { "name": "Mỏ sắt", "map_name": "Teyvat" },
+            "positions": [
+                { "x": -848.24, "y": 2128.02, "type": "teleport" },
+                { "x": -880.0, "y": 2100.0, "type": "path", "move_mode": "dash" },
+                { "x": -920.0, "y": 2060.0, "type": "path", "move_mode": "fly", "action": "stop_flying" },
+                { "x": -960.0, "y": 2020.0, "type": "target", "move_mode": "walk", "action": "mining" },
+            ]
+        });
+        let mut doc = gh_core::route_doc::parse_route_auto(&raw, None).unwrap();
+        localize_bettergi_stop_texts(&mut doc, "vi");
+        let texts: Vec<(String, String)> = doc.sections[0]
+            .stops
+            .iter()
+            .skip(1)
+            .map(|s| (s.name.clone(), s.note.clone()))
+            .collect();
+        let want = [("", "Lướt"), ("", "Lượn"), ("Mỏ sắt (Đào quặng)", "Đi bộ · Đào quặng")]
+            .map(|(n, t)| (n.to_owned(), t.to_owned()));
+        assert_eq!(texts, want);
+
+        let before = doc.clone();
+        localize_bettergi_stop_texts(&mut doc, "vi");
+        assert_eq!(doc, before, "already readable text must stay");
     }
 
     #[test]

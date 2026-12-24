@@ -100,6 +100,7 @@
   "hud.route.section_done": "Finished {done}! Next: {next} (Press M)",
   "hud.route.switch_section_hint": "Press Alt+F5 / Alt+F6 to switch section",
   "hud.route.all_done": "Route completed: {title}!",
+  "hud.route.respawned": "Respawned: {count} section(s) back to 0%",
   "mmap.wrong_map_title": "Route is on: {map}",
   "mmap.wrong_map_sub": "Viewing: {current} • Switch map at the bottom right",
   "mmap.route_label": "Route: {route}",

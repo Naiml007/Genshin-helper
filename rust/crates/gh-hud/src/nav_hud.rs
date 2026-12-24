@@ -41,6 +41,8 @@ use gh_core::WM_APP;
 pub const POSITION_NOISE_M: f64 = 1.4;
 pub const RADAR_RANGE_M: f64 = 25.0;
 pub const COMPACT_DIST_THRESHOLD_M: f64 = 14.0;
+/// Longer waypoint notes are sentences, not a move; they stay on the guide card.
+const MAX_WAYPOINT_TITLE_CHARS: usize = 28;
 pub const LOCK_ON_DEG: f64 = 12.0;
 pub const BEHIND_DEG: f64 = 135.0;
 pub const BADGE_STEP_DEG: i32 = 4;
@@ -2406,6 +2408,17 @@ fn resolve_texts_and_mode(
                 let lid = target.label_id.and_then(|v| i32::try_from(v).ok())?;
                 resolver(target.map_id, Some(lid), lang)
             });
+            // An unnamed route waypoint shows how to get there ("Glide") when the route says so.
+            // It belongs in the title: the subtitle only opens closer than a waypoint is passed.
+            let how = target.description.trim();
+            if target.stop_kind.as_deref() == Some("waypoint")
+                && gh_core::nav_controller::is_generic_waypoint_name(&target.name)
+                && !how.is_empty()
+                && !how.contains('\n')
+                && how.chars().count() <= MAX_WAYPOINT_TITLE_CHARS
+            {
+                return how.to_owned();
+            }
             gh_core::nav_controller::resolve_localized_pin_name(target, localized.as_deref(), lang)
         })
         .unwrap_or_default();
@@ -8404,6 +8417,34 @@ mod tests {
             .unwrap();
         assert_eq!(r.last_meta().title, "Section S2 done (5/5)");
         assert_eq!(r.last_meta().palette, HudPalette::Success);
+
+        // A waypoint says how to get there; named or unexplained ones keep their name.
+        for (name, note, want) in [
+            ("Điểm dẫn hướng", "Lượn", "Lượn • 40m"),
+            ("Điểm dẫn hướng", "", "Điểm dẫn hướng • 40m"),
+            ("Điểm dẫn hướng", "Lượn\nqua vách đá", "Điểm dẫn hướng • 40m"),
+            ("Cầu gãy", "Lượn", "Cầu gãy • 40m"),
+        ] {
+            let g_wp = NavGuidance {
+                state: NavState::Tracking,
+                is_route_mode: true,
+                route_stop_kind: "waypoint".into(),
+                target: Some(NavPin {
+                    id: "wp".into(),
+                    name: name.into(),
+                    description: note.into(),
+                    stop_kind: Some("waypoint".into()),
+                    ..Default::default()
+                }),
+                distance_m: 40.0,
+                target_distance_m: Some(40.0),
+                ..Default::default()
+            };
+            let _ = r
+                .render(&g_wp, &NavRenderOptions { lang: Some("vi"), ..Default::default() })
+                .unwrap();
+            assert_eq!(r.last_meta().title, want);
+        }
     }
 
     #[test]
