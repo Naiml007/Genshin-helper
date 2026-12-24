@@ -10,7 +10,7 @@
 
 ---
 
-## Security & Anti-Cheat Architecture Guarantees
+## Security & Privacy Architecture
 
 Genshin-Helper is designed as a **strictly passive, local-only companion tool**:
 

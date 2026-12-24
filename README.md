@@ -199,7 +199,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 
 ---
 
-## Anti-Cheat Safety, Privacy & Transparency
+## How It Works, Privacy & Risks
 
 - **100% Passive Design — Honest Risk Notice:** Built and used daily by the author with **zero game memory reads/writes**, **zero DLL injection**, **zero DirectX hooks**, and **zero `SendInput`** sent to the game. Still, this is an **unofficial third-party tool** not affiliated with HoYoverse — nobody can guarantee 0% ban risk; **use at your own discretion and responsibility.**
 - **Zero Login / Zero Telemetry:** Never reads HoYoLAB/AppSample/Kongying passwords or browser cookies outside explicit user-triggered map actions; binds locally to `127.0.0.1:8765`; diagnostic bundles (`Alt + F12`) auto-blur the UID corner.
@@ -242,7 +242,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 
 ## Support the Project
 
-Genshin-Helper is **100% free, open-source, and ad-free** — every feature stays unlocked forever. Updating map datasets, cave layers, and CV tracking for every new Genshin region (Nod-Krai, upcoming Snezhnaya) takes dedicated time. If it saves you hours exploring Teyvat, a voluntary coffee helps keep updates fast and sustainable:
+Genshin-Helper is **100% free, open-source, and ad-free**. Every feature is open to everyone, whether or not you donate. If you find the software useful, you can buy me a coffee to support the time spent coding and maintaining it. Donations are entirely voluntary and do not pay for the software or for any Genshin Impact content:
 
 | International Supporters | Supporters in Vietnam (MoMo / VietQR) |
 | :---: | :---: |

@@ -384,7 +384,6 @@ def verify_page_main_v5_upgrades() -> None:
         "body.gh-compact-ui .map-notice-bar",
         "body.gh-compact-ui .bbs-qr",
         'body.gh-compact-ui [class*="bbs-qr"]',
-        "body.gh-compact-ui .mihoyo-cookie-tips",
         "body.gh-compact-ui .strong-tip-closable",
         "body.gh-compact-ui .driver-popover",
         "body.gh-compact-ui .filter-panel",
@@ -396,6 +395,10 @@ def verify_page_main_v5_upgrades() -> None:
         ".map-loading-mask",
     ):
         assert selector in src, f"Missing Compact UI / safety guard selector '{selector}' in page_main.js"
+    for name in ("page_main.js", "provider_runtime.js"):
+        ext_src = _read_text(f"extension/{name}")
+        for hidden in ("cookie-tips", "nitro-ad", "ad-container", '[id*="ad-"]'):
+            assert hidden not in ext_src, f"Compact UI must not hide site ads or cookie notices ('{hidden}' in {name})"
 
     bg_src = _read_text("extension/background.js")
     assert "function reinjectOpenMapTabs(" in bg_src, "Missing reinjectOpenMapTabs in background.js"

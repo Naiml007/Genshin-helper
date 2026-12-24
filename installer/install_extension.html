@@ -64,6 +64,12 @@
       min-width: 240px;
       flex: 1;
     }
+    .disclaimer {
+      margin: 0 4px 16px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
     .hero-logo {
       width: 44px;
       height: 44px;
@@ -722,6 +728,7 @@
         </button>
       </div>
     </header>
+    <p id="disclaimer" class="disclaimer">Genshin-Helper is an unofficial, fan-made tool. It is not affiliated with or endorsed by HoYoverse. Genshin Impact and HoYoLAB are trademarks of their respective owners.</p>
 
     <nav class="page-tabs" role="tablist" aria-label="Main sections">
       <button id="page-tab-setup" class="page-tab-btn is-active" type="button" role="tab" aria-selected="true">1. Extension Setup</button>
@@ -940,7 +947,7 @@
         <h3 id="modal-support-title">Support Genshin-Helper</h3>
         <button id="modal-support-close" class="modal-close" type="button" aria-label="Close">×</button>
       </div>
-      <p id="modal-support-body" class="update-lead" style="margin-top: 0;"></p>
+      <p id="modal-support-body" class="update-lead" style="margin-top: 0;">Genshin-Helper is 100% free, open-source, and ad-free. If you find the software useful, a voluntary coffee supports the coding work!</p>
       <div class="momo-box" style="margin-bottom: 14px;">
         <img class="momo-qr" src="extension/icons/momo_qr.jpg" alt="MoMo / VietQR Support QR" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='../assets/donate/momo_qr.jpg';}else{this.closest('.momo-box').style.display='none';}">
         <div class="momo-meta" style="max-width: none;">
@@ -965,6 +972,7 @@
         en: {
           title: 'Genshin Helper — Browser Extension Setup (v5.14.0)',
           sub: 'One-time setup • Works with HoYoLAB, AppSample & Kongying Tavern',
+          disclaimer: 'Genshin-Helper is an unofficial, fan-made tool. It is not affiliated with or endorsed by HoYoverse. Genshin Impact and HoYoLAB are trademarks of their respective owners.',
           chipTitle: 'Click to re-check Desktop Server',
           checking: 'Checking Desktop App...',
           running: 'Desktop App: Running',
@@ -1045,7 +1053,7 @@
           cm2b: 'Press Alt + ` for the rotatable Live Radar, M for real-time M-Map route/icon overlay, or scan the QR code in Popup to turn a phone/tablet into a live second-screen map.',
           btnGuideSupport: 'Support the Project',
           modalTitle: 'Support Genshin-Helper',
-          modalBody: 'Genshin-Helper is 100% free, open-source, and ad-free. If it saves you time while exploring Teyvat, a voluntary coffee means a lot!',
+          modalBody: 'Genshin-Helper is 100% free, open-source, and ad-free. If you find the software useful, a voluntary coffee supports the coding work!',
           copiedPath: 'Extension path copied to clipboard!',
           copiedUrl: 'Copied URL — paste into the address bar and press Enter!',
           hotkeys: [
@@ -1070,6 +1078,7 @@
         vi: {
           title: 'Genshin Helper — Cài đặt Browser Extension (v5.14.0)',
           sub: 'Cài 1 lần duy nhất • Hỗ trợ HoYoLAB, AppSample & Kongying Tavern',
+          disclaimer: 'Genshin-Helper là công cụ không chính thức do người chơi làm, không liên kết với HoYoverse và không được HoYoverse bảo trợ. Genshin Impact và HoYoLAB là nhãn hiệu của chủ sở hữu tương ứng.',
           chipTitle: 'Nhấn để kiểm tra lại Desktop Server',
           checking: 'Đang kiểm tra Desktop App...',
           running: 'Desktop App: Đang chạy',
@@ -1150,7 +1159,7 @@
           cm2b: 'Nhấn Alt + ` bật Live Radar xoay theo góc nhìn, mở Map M xem tuyến đường/ghim tức thì, hoặc quét mã QR trong Popup để biến điện thoại/iPad thành bản đồ phụ thời gian thực.',
           btnGuideSupport: 'Ủng hộ tác giả',
           modalTitle: 'Ủng hộ Genshin-Helper',
-          modalBody: 'Genshin-Helper hoàn toàn miễn phí, mã nguồn mở và không quảng cáo. Nếu công cụ giúp bạn thám hiểm Teyvat nhàn hơn, một ly cà phê nhỏ là nguồn động lực rất lớn!',
+          modalBody: 'Genshin-Helper hoàn toàn miễn phí, mã nguồn mở và không quảng cáo. Nếu thấy phần mềm hữu ích, bạn có thể ủng hộ công sức lập trình bằng một ly cà phê. Hoàn toàn tự nguyện!',
           copiedPath: 'Đã copy đường dẫn thư mục Extension!',
           copiedUrl: 'Đã copy địa chỉ — dán vào thanh địa chỉ và nhấn Enter!',
           hotkeys: [
@@ -1175,6 +1184,7 @@
         ja: {
           title: 'Genshin Helper — ブラウザ拡張機能セットアップ (v5.14.0)',
           sub: '初回1回のみ設定 • HoYoLAB・AppSample・Kongying Tavern 対応',
+          disclaimer: 'Genshin-Helper はファンによる非公式ツールであり、HoYoverse との提携や同社による承認はありません。Genshin Impact および HoYoLAB は各権利者の商標です。',
           chipTitle: 'クリックしてデスクトップサーバーを再確認',
           checking: 'デスクトップアプリを確認中...',
           running: 'デスクトップアプリ: 稼働中',
@@ -1255,7 +1265,7 @@
           cm2b: 'Alt + ` で拡大対応ライブレーダー、M で全体マップ上にルート描画、ポップアップ内QRでスマホをサブ画面マップにできます。',
           btnGuideSupport: 'プロジェクトを支援',
           modalTitle: 'Genshin-Helper を支援',
-          modalBody: 'Genshin-Helper は100%無料・オープンソース・広告なしです。テイワット探索の時短に役立ちましたらぜひご支援ください！',
+          modalBody: 'Genshin-Helper は100%無料・オープンソース・広告なしです。お役に立ちましたら、開発作業への任意のご支援をご検討ください！',
           copiedPath: '拡張機能フォルダのパスをコピーしました！',
           copiedUrl: 'URL をコピーしました — アドレスバーに貼り付けて Enter を押してください！',
           hotkeys: [
@@ -1280,6 +1290,7 @@
         ru: {
           title: 'Genshin Helper — Настройка расширения (v5.14.0)',
           sub: 'Разовая настройка • HoYoLAB, AppSample и Kongying Tavern',
+          disclaimer: 'Genshin-Helper — неофициальный фанатский инструмент. Он не связан с HoYoverse и не одобрен ею. Genshin Impact и HoYoLAB являются товарными знаками соответствующих правообладателей.',
           chipTitle: 'Нажмите для повторной проверки приложения',
           checking: 'Проверка приложения...',
           running: 'Приложение: Работает',
@@ -1360,7 +1371,7 @@
           cm2b: 'Нажмите Alt + ` для поворотного радара, M для оверлея маршрутов на карте или отсканируйте QR-код в расширении, чтобы превратить телефон/планшет во второй экран.',
           btnGuideSupport: 'Поддержать проект',
           modalTitle: 'Поддержать Genshin-Helper',
-          modalBody: 'Genshin-Helper на 100% бесплатен, с открытым кодом и без рекламы. Если он экономит ваше время в Тейвате, чашка кофе очень порадует автора!',
+          modalBody: 'Genshin-Helper на 100% бесплатен, с открытым кодом и без рекламы. Если программа вам полезна, можно добровольно поддержать труд разработчика чашкой кофе!',
           copiedPath: 'Путь к папке расширения скопирован!',
           copiedUrl: 'Ссылка скопирована — вставьте в адресную строку и нажмите Enter!',
           hotkeys: [
@@ -1562,6 +1573,7 @@
         document.getElementById('n5').textContent = L.n5;
         document.getElementById('hotkey-box').textContent = L.hotkeyBox;
         document.getElementById('btn-discord').textContent = L.discordBtn;
+        document.getElementById('disclaimer').textContent = L.disclaimer;
         document.getElementById('support-heading').textContent = L.supportHead;
         document.getElementById('support-body').textContent = L.supportBody;
         document.getElementById('btn-kofi').textContent = L.kofiBtn;

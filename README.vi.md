@@ -199,7 +199,7 @@ Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực ti�
 
 ---
 
-## An toàn Chống gian lận, Quyền riêng tư & Minh bạch
+## Cách app hoạt động, Quyền riêng tư & Rủi ro
 
 - **Thụ động 100% — Nói thẳng về rủi ro:** Chính tác giả dùng hằng ngày trên tài khoản cá nhân với nguyên tắc **0 đọc/ghi RAM**, **0 inject DLL**, **0 hook DirectX** và **0 `SendInput`**. Dù vậy, đây vẫn là **phần mềm bên thứ ba không chính thức** không liên kết với HoYoverse — không ai cam kết 0% rủi ro; **bạn tự cân nhắc và chịu trách nhiệm khi sử dụng.**
 - **Không thu thập tài khoản / Không telemetry:** Không bao giờ đọc mật khẩu hay cookie ngoài thao tác đồng bộ bản đồ do bạn kích hoạt; chỉ mở server cục bộ `127.0.0.1:8765`; gói chẩn đoán (`Alt + F12`) tự động làm mờ góc UID.
@@ -242,7 +242,7 @@ Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực ti�
 
 ## Ủng hộ tác giả (Donate)
 
-Genshin-Helper **miễn phí 100%, mở mã nguồn và không quảng cáo** — mọi tính năng đều mở trọn vẹn. Mỗi lần ra vùng đất mới (như Nod-Krai hay Snezhnaya sắp tới) đều cần thời gian cập nhật bản đồ, tầng hang ngầm và kiểm thử CV. Nếu công cụ giúp hành trình khám phá Teyvat của bạn nhàn hơn, một ly cà phê tự nguyện sẽ là động lực rất lớn để mình duy trì cập nhật nhanh & ổn định:
+Genshin-Helper **miễn phí 100%, mã nguồn mở và không quảng cáo**. Mọi tính năng đều mở cho tất cả mọi người, dù có ủng hộ hay không. Nếu thấy phần mềm hữu ích, bạn có thể mời mình một ly cà phê để ủng hộ công sức lập trình và bảo trì. Khoản ủng hộ hoàn toàn tự nguyện, không phải tiền mua phần mềm hay nội dung của Genshin Impact:
 
 | Ủng hộ Quốc tế | Ủng hộ tại Việt Nam (MoMo / VietQR) |
 | :---: | :---: |

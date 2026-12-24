@@ -1359,8 +1359,7 @@
       };
     },
     compactCss: [
-      'body.gh-compact-ui header, body.gh-compact-ui [data-testid="top-nav"] { display: none !important; }',
-      'body.gh-compact-ui [class*="nitro-ad"], body.gh-compact-ui [id*="ad-"], body.gh-compact-ui [class*="ad-container"] { display: none !important; }'
+      'body.gh-compact-ui header, body.gh-compact-ui [data-testid="top-nav"] { display: none !important; }'
     ].join('\n'),
     getPinReticleMetrics(ctx, target, tf) {
       const fullId = target && target.id !== undefined ? String(target.id) : '';

@@ -1912,7 +1912,6 @@
             body.gh-compact-ui [class*="qr-code"],
             body.gh-compact-ui [class*="qrcode"],
             body.gh-compact-ui [class*="download-qr"],
-            body.gh-compact-ui .mihoyo-cookie-tips,
             body.gh-compact-ui .strong-tip-closable,
             body.gh-compact-ui .driver-popover {
                 display: none !important;

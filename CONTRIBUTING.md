@@ -1,6 +1,6 @@
 # Contributing to Genshin-Helper
 
-Thank you for your interest in improving Genshin-Helper! Because this project interacts alongside a live game on Windows and is distributed publicly under the MIT License, every contribution must uphold our **anti-cheat safety**, **license/IP hygiene**, and **verification** invariants.
+Thank you for your interest in improving Genshin-Helper! Because this project interacts alongside a live game on Windows and is distributed publicly under the MIT License, every contribution must uphold our **passive, read-only design**, **license/IP hygiene**, and **verification** invariants.
 
 ---
 
@@ -40,7 +40,7 @@ cargo run --manifest-path rust/Cargo.toml --release -p gh-app -- --sync-data
 
 ## 2. Non-Negotiable Engineering Invariants
 
-1. **Passive Computer Vision Only (Anti-Cheat Safety):**
+1. **Passive Computer Vision Only:**
    - **NEVER** read/write game memory, inject DLLs, or hook game rendering pipelines.
    - **NEVER** call `SendInput` (or equivalent synthetic input APIs) against the game window.
 2. **Preserve `DECISION:` Invariants:**

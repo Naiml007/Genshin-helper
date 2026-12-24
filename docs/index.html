@@ -462,6 +462,10 @@
       color: var(--ink);
     }
 
+    .hero .hero-disclaimer {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
     .hero p {
       margin: 0 0 16px;
       color: var(--ink-2);
@@ -1170,7 +1174,7 @@
 
       <div class="sidebar-support">
         <div class="sidebar-support-title" data-i18n="support.side_title">Dự án 100% miễn phí</div>
-        <div class="sidebar-support-desc" data-i18n="support.side_desc">Không quảng cáo, mã nguồn mở thuần Rust. Ủng hộ ly cà phê giúp duy trì cập nhật bản đồ mỗi mùa!</div>
+        <div class="sidebar-support-desc" data-i18n="support.side_desc">Không quảng cáo, mã nguồn mở thuần Rust. Một ly cà phê là lời cảm ơn cho công sức lập trình!</div>
         <button id="btn-open-support-side" type="button" class="btn-pill btn-pill--support" style="justify-content:center;width:100%;">
           <span data-i18n="support.side_btn">Mời cà phê · Ko-fi / MoMo</span>
         </button>
@@ -1182,6 +1186,7 @@
         <div class="hero-eyebrow" data-i18n="hero.eyebrow">HoYoLAB · Kongying Tavern · AppSample — An toàn tài khoản 100%</div>
         <h1 data-i18n="hero.title">Bách khoa toàn thư Genshin Helper</h1>
         <p data-i18n="hero.desc">Hướng dẫn trực quan từng tính năng từ A–Z: cài đặt lần đầu, bám Minimap 360° &amp; Thần Điện Không Gian, Focus Mode (★), Live Radar 4K căn tâm, Trung tâm Route (16 gói Thần Đồng &amp; tìm theo nhân vật), Đồng bộ 6 chiều (+ Overwolf Travel Guide), Nhập Cầu Nguyện Paimon.moe 1 chạm và Khay hệ thống tối.</p>
+        <p class="hero-disclaimer" data-i18n="hero.disclaimer">Genshin-Helper là công cụ không chính thức do người chơi làm, không liên kết với HoYoverse và không được HoYoverse bảo trợ. Genshin Impact và HoYoLAB là nhãn hiệu của chủ sở hữu tương ứng.</p>
         <div class="hero-cta-row">
           <a class="btn-pill btn-pill--gold" href="https://github.com/tuanminh26596/Genshin-helper/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="hero.dl_btn">Tải bộ cài mới nhất (GitHub Releases)</a>
           <a class="btn-pill" href="#sec-crossmap" data-i18n="hero.crossmap_btn">Xem cách đồng bộ tiến trình liên Map</a>
@@ -1518,7 +1523,7 @@
         </div>
         <div class="callout" style="margin-top:14px;" data-i18n="s7.quick_export"><b>Nhập từ Overwolf Travel Guide &amp; Xuất nhanh JSON:</b> Trong bảng <b>AppSample</b> của cửa sổ Đồng bộ có nút nhảy nhanh sang mục <b>Overwolf Travel Guide</b> — kéo thả file <code>.ldb</code>/<code>.log</code> (hoặc <code>.json</code> dự phòng) khi mở sẵn 1 tab AppSample để chuyển thẳng sang <b>HoYoLAB</b> hoặc <b>Kongying</b> (hỗ trợ cả Chrome/Edge/Brave &amp; Firefox, có xác nhận 2 bước cho Đồng bộ/Hoàn tác và thanh tiến độ luôn hiển thị). Trong Popup có thêm <b>Xuất nhanh JSON</b> và <b>Tải Data_KYJG (.json)</b>.</div>
         <div class="nudge-strip">
-          <span data-i18n="s7.nudge">Vừa chuyển xong hàng trăm ghim chỉ bằng 1 click? Nếu công cụ giúp bạn tiết kiệm cả buổi tối đánh dấu tay, mời mình một ly cà phê nhé!</span>
+          <span data-i18n="s7.nudge">Nếu thấy phần mềm hữu ích, bạn có thể ủng hộ công sức lập trình bằng một ly cà phê nhé!</span>
           <button type="button" class="btn-pill btn-pill--support js-open-support" data-i18n="support.btn">Ủng hộ</button>
         </div>
       </section>
@@ -1717,11 +1722,12 @@
         'toc.s8': '16 Hotkeys & Gamepad',
         'toc.s9': 'LAN Mobile & Bug Report',
         'support.side_title': '100% Free & Open Source',
-        'support.side_desc': 'Zero ads, pure Rust desktop companion. Buy me a coffee to keep map datasets updated every patch!',
+        'support.side_desc': 'Zero ads, open-source, pure Rust. A coffee is a thank-you for the coding work!',
         'support.side_btn': 'Buy a Coffee · Ko-fi / MoMo',
         'hero.eyebrow': 'HoYoLAB · Kongying Tavern · AppSample — 100% Read-Only Account Safe',
         'hero.title': 'Genshin Helper Encyclopedia',
         'hero.desc': 'Complete illustrated guide from first install to power features: 360° Minimap & Temple of Space tracking, Focus Mode (★), 4K Live Radar, Route Center (16 auto-TSP Oculi packs & character search), 6-Way Cross-Map Sync (+ Overwolf Travel Guide), 1-Tap Paimon.moe Wish Import, and Full Dark System Tray.',
+        'hero.disclaimer': 'Genshin-Helper is an unofficial, fan-made tool. It is not affiliated with or endorsed by HoYoverse. Genshin Impact and HoYoLAB are trademarks of their respective owners.',
         'hero.dl_btn': 'Download Latest Setup (GitHub Releases)',
         'hero.crossmap_btn': 'How Cross-Map Progress Sync Works',
         'hero.repo_btn': 'GitHub Repository',
@@ -1836,7 +1842,7 @@
         's7.s2_t': 'Delta-Safe 1-Click Rollback',
         's7.s2_p': 'Before batch-marking (up to 100 pins per batch), the importer records a delta snapshot of newly added pins only so you can undo cleanly without affecting pre-existing marks.',
         's7.quick_export': '<b>Overwolf Travel Guide Import &amp; Quick JSON Export:</b> Inside the <b>AppSample</b> panel of Cross-Map Sync, use the quick-jump button for <b>Overwolf Travel Guide</b> — drop <code>.ldb</code>/<code>.log</code> files (or a <code>.json</code> backup) with an AppSample tab open to sync straight to <b>HoYoLAB</b> or <b>Kongying</b> (works on Chromium &amp; Firefox, with 2-click Sync/Undo confirmation &amp; persistent Undo progress). Popup also offers <b>Quick JSON Export</b> and <b>Data_KYJG (.json)</b>.',
-        's7.nudge': 'Just migrated hundreds of pins in seconds? Buying the dev a coffee helps keep every provider synced!',
+        's7.nudge': 'If you find the software useful, a coffee is a kind way to support the coding work!',
         'sw.title': '1-Tap Paimon.moe Wish Import (No PowerShell Needed)',
         'sw.where': '<span class="where-label">Where to open:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 3: Wish</span> → <span class="where-step where-step--cta">1-Tap Import to Paimon.moe</span>',
         'sw.lead': 'Extract your Genshin Impact Wish History URL directly from your local game cache in one click — no PowerShell scripts or external tools required.',
@@ -1909,11 +1915,12 @@
         'toc.s8': '16ホットキー＆パッド',
         'toc.s9': 'LANスマホ＆不具合報告',
         'support.side_title': '100%無料＆オープンソース',
-        'support.side_desc': '広告ゼロ・Pure Rust製のPCコンパニオン。アップデート維持のためコーヒー1杯のご支援を歓迎します！',
+        'support.side_desc': '広告なし・オープンソース・Pure Rust製。コーヒー1杯のご支援は開発作業への励みになります！',
         'support.side_btn': '開発を支援 · Ko-fi / MoMo',
         'hero.eyebrow': 'HoYoLAB · Kongying Tavern · AppSample — 読み取り専用・アカウント安全設計',
         'hero.title': 'Genshin Helper 図解ガイドブック',
         'hero.desc': '導入から使いこなしまで全機能を図解: 360°ミニマップ＆空間の神殿追従、フォーカスモード (★)、4Kライブレーダー、ルートセンター（神の瞳16種＆キャラ名検索）、6方向マップ間同期（Overwolf Travel Guide 対応）、Paimon.moe 祈願履歴ワンタップ取込、ダークタスクトレイ。',
+        'hero.disclaimer': 'Genshin-Helper はファンによる非公式ツールであり、HoYoverse との提携や同社による承認はありません。Genshin Impact および HoYoLAB は各権利者の商標です。',
         'hero.dl_btn': '最新セットアップをDL (GitHub Releases)',
         'hero.crossmap_btn': 'マップ間進捗同期の仕組みを見る',
         'hero.repo_btn': 'GitHub リポジトリ',
@@ -2028,7 +2035,7 @@
         's7.s2_t': '差分のみの安全スナップショット＆1クリック復元',
         's7.s2_p': '一括書き込み (1回最大100ピン) の前に「今回新しく追加したピンだけ」を記録するため、既存の標記を壊さずいつでも 1クリックで綺麗にロールバックできます。',
         's7.quick_export': '<b>Overwolf Travel Guide 取込＆クイックJSON出力:</b> 同期ツールの <b>AppSample</b> パネルにあるクイックボタンから、<b>Overwolf Travel Guide</b> の <code>.ldb</code>/<code>.log</code>（または <code>.json</code>）を読み込んで <b>HoYoLAB</b>・<b>Kongying</b> へ移行できます（Chrome/Edge/Brave＆Firefox対応、2クリック確認＆常時進捗バー付き）。Popup から <b>JSON出力</b> と <b>Data_KYJG (.json)</b> も利用可。',
-        's7.nudge': '何百ものピンが数秒で移行できましたか？手作業の時間を大幅に節約できたら、コーヒー1杯の応援をいただけると嬉しいです！',
+        's7.nudge': 'ソフトウェアがお役に立ちましたら、開発作業へのご支援としてコーヒー1杯をご検討ください！',
         'sw.title': 'Paimon.moe 祈願履歴ワンタップ取込 (PowerShell不要)',
         'sw.where': '<span class="where-label">開き方:</span> <span class="where-step">拡張機能Popup</span> → <span class="where-step">Tab 3: 祈願</span> → <span class="where-step where-step--cta">Paimon.moeへワンタップ取込</span>',
         'sw.lead': 'PowerShell スクリプトや外部ツールを使わず、PC内のゲームローカルキャッシュから祈願履歴 URL をワンタップで読み取ります。',
@@ -2101,11 +2108,12 @@
         'toc.s8': '16 горячих клавиш и геймпад',
         'toc.s9': 'LAN для телефона и баг-репорты',
         'support.side_title': '100% бесплатно и Open Source',
-        'support.side_desc': 'Без рекламы, чистое приложение на Rust. Угостите кофе, чтобы базы карт обновлялись каждый патч!',
+        'support.side_desc': 'Без рекламы, открытый код, чистый Rust. Чашка кофе — спасибо за труд разработчика!',
         'support.side_btn': 'Угостить кофе · Ko-fi / MoMo',
         'hero.eyebrow': 'HoYoLAB · Kongying Tavern · AppSample — 100% только чтение, безопасно для аккаунта',
         'hero.title': 'Энциклопедия Genshin Helper',
         'hero.desc': 'Полное руководство: трекинг миникарты 360° и Храма пространства, Режим фокуса (★), 4K живой радар 60 fps, Центр маршрутов (16 паков окулов и поиск по персонажам), 6-сторонний перенос (+ Overwolf Travel Guide), Молитвы Paimon.moe и тёмное меню трея.',
+        'hero.disclaimer': 'Genshin-Helper — неофициальный фанатский инструмент. Он не связан с HoYoverse и не одобрен ею. Genshin Impact и HoYoLAB являются товарными знаками соответствующих правообладателей.',
         'hero.dl_btn': 'Скачать последний установщик (GitHub Releases)',
         'hero.crossmap_btn': 'Как работает перенос меток между картами',
         'hero.repo_btn': 'Репозиторий GitHub',
@@ -2220,7 +2228,7 @@
         's7.s2_t': 'Безопасный дельта-снимок и откат в 1 клик',
         's7.s2_p': 'Перед пакетной записью (до 100 меток за запрос) импортёр запоминает только новые добавленные метки — откат вернёт всё как было, не трогая ваши старые отметки.',
         's7.quick_export': '<b>Импорт из Overwolf Travel Guide и быстрый JSON:</b> На панели <b>AppSample</b> окна синхронизации есть быстрый переход к <b>Overwolf Travel Guide</b> — перетащите <code>.ldb</code>/<code>.log</code> (или <code>.json</code>) при открытой вкладке AppSample для переноса в <b>HoYoLAB</b> или <b>Kongying</b> (Chromium и Firefox, подтверждение в 2 клика и постоянная полоса прогресса). В Popup также есть <b>Экспорт JSON</b> и <b>Data_KYJG (.json)</b>.',
-        's7.nudge': 'Перенесли сотни меток за пару секунд? Ваша поддержка поможет поддерживать точность карт!',
+        's7.nudge': 'Если программа вам полезна, чашкой кофе можно поддержать труд разработчика!',
         'sw.title': 'Импорт Молитв в Paimon.moe в 1 клик (без PowerShell)',
         'sw.where': '<span class="where-label">Где открыть:</span> <span class="where-step">Popup расширения</span> → <span class="where-step">Вкладка 3: Молитвы</span> → <span class="where-step where-step--cta">Импорт в Paimon.moe</span>',
         'sw.lead': 'Извлекает ссылку истории Молитв напрямую из локального кэша игры на компьютере одним нажатием — без скриптов PowerShell.',
