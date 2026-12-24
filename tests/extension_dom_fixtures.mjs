@@ -1677,6 +1677,81 @@ async function main() {
         throw new Error('HoYoLAB in-panel focus stars failed: ' + JSON.stringify(res));
       }
     });
+
+    await runExtraCheck('hoyolab_manual_dock_clears_native_controls', async () => {
+      // Geometry measured on the live map: opening or folding the filter panel moves HoYoLAB's
+      // layer and waypoint switches between the panel's edge (415px) and the window's edge (21px).
+      const pmSrc = readFileSync(PAGE_MAIN_PATH, 'utf8');
+      const extracted = ['renderManualLocDock', 'placeManualLocDock', '_attachFocusPanelObserver']
+        .map((n) => extractFunctionSource(pmSrc, n)).join('\n');
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 760, deviceScaleFactor: 1, mobile: false });
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      const res = await hubPage.eval(`(async () => {
+        document.body.innerHTML = \`
+          <style>
+            .filter-panel { position: fixed; left: 0; top: 0; width: 415px; height: 100%; }
+            .filter-panel--hidden { width: 40px; height: 40px; }
+            .altitude-switch { position: fixed; left: 415px; bottom: 100px; width: 120px; height: 64px; }
+            .waypoint-switch { position: fixed; left: 415px; bottom: 20px; width: 173px; height: 64px; }
+            .is-folded { left: 21px; }
+            #gh-manual-loc-dock { position: fixed; left: 20px; bottom: 86px; display: inline-flex; }
+            #gh-manual-loc-btn { height: 32px; width: 118px; padding: 0; border: 0; }
+          </style>
+          <div class="filter-panel"></div><div class="altitude-switch"></div><div class="waypoint-switch"></div>
+        \`;
+        const panel = document.querySelector('.filter-panel');
+        const layer = document.querySelector('.altitude-switch');
+        const waypoint = document.querySelector('.waypoint-switch');
+        let manualLocDockEl = null;
+        const manualPickMode = false;
+        const manualFloorLockState = { locked: false, floorName: '' };
+        const isSyncingFocusStars = false;
+        let focusPanelObserver = null;
+        let focusPanelObservedEl = null;
+        let focusPanelObserverTimer = null;
+        const injectThemeStyles = () => {};
+        const renderFocusStars = () => {};
+        const findMapContext = () => ({});
+        const getCurrentWebMapId = () => 2;
+        const tr = (k) => k;
+
+        ${extracted}
+
+        const covered = () => {
+          const d = document.getElementById('gh-manual-loc-dock').getBoundingClientRect();
+          return [panel, layer, waypoint].filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && d.left < r.right && r.left < d.right && d.top < r.bottom && r.top < d.bottom;
+          }).map((el) => el.className);
+        };
+        const settle = () => new Promise((r) => setTimeout(r, 200));
+        const fold = async (on) => {
+          layer.classList.toggle('is-folded', on);
+          waypoint.classList.toggle('is-folded', on);
+          panel.classList.toggle('filter-panel--hidden', on);
+          await settle();
+        };
+        renderManualLocDock();
+        _attachFocusPanelObserver(panel);
+        const out = { open: covered() };
+        await fold(true);
+        out.folded = covered();
+        renderManualLocDock();
+        out.foldedRerender = covered();
+        await fold(false);
+        out.reopened = covered();
+        layer.remove();
+        renderManualLocDock();
+        out.noLayerSwitch = covered();
+        focusPanelObserver.disconnect();
+        return out;
+      })()`);
+      if (Object.values(res).some((hits) => hits.length > 0)) {
+        throw new Error('Set location button covers HoYoLAB controls: ' + JSON.stringify(res));
+      }
+    });
   } finally {
     for (const c of sessions) c.close();
     // Chromium's renderer/crashpad children can outlive the browser process on Windows and keep the

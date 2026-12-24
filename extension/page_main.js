@@ -5750,16 +5750,31 @@
                 lockBadge.style.display = 'none';
             }
         }
+        placeManualLocDock();
+    }
+
+    // HoYoLAB's layer switch (bottom left) jumps between the filter panel's edge and the window's
+    // edge when the panel opens or folds, so the dock sits right above it in both states.
+    function placeManualLocDock() {
+        if (!manualLocDockEl) return;
         try {
             let leftPx = 20;
-            const fp = document.querySelector('.filter-panel');
-            if (fp && typeof fp.getBoundingClientRect === 'function' && window.innerWidth > 560) {
-                const r = fp.getBoundingClientRect();
-                if (r.width >= 180 && r.width <= 460 && r.left <= 24 && r.right > 20 && r.bottom >= window.innerHeight - 200) {
-                    leftPx = Math.min(Math.round(r.right) + 12, Math.max(20, window.innerWidth - 260));
+            let bottomPx = 86;
+            if (window.innerWidth > 560) {
+                const maxLeft = Math.max(20, window.innerWidth - 260);
+                const layerSwitch = document.querySelector('.altitude-switch');
+                const sw = layerSwitch ? layerSwitch.getBoundingClientRect() : null;
+                const fp = document.querySelector('.filter-panel');
+                const r = fp ? fp.getBoundingClientRect() : null;
+                if (sw && sw.width > 0) {
+                    leftPx = Math.min(Math.round(sw.left) + 5, maxLeft);
+                    bottomPx = Math.round(window.innerHeight - sw.top) + 5;
+                } else if (r && r.width >= 180 && r.width <= 460 && r.left <= 24 && r.right > 20 && r.bottom >= window.innerHeight - 200) {
+                    leftPx = Math.min(Math.round(r.right) + 12, maxLeft);
                 }
             }
             manualLocDockEl.style.left = `${leftPx}px`;
+            manualLocDockEl.style.bottom = `${bottomPx}px`;
         } catch (_) {}
     }
 
@@ -7755,6 +7770,7 @@
             if (focusPanelObserverTimer) clearTimeout(focusPanelObserverTimer);
             focusPanelObserverTimer = setTimeout(() => {
                 focusPanelObserverTimer = null;
+                if (typeof placeManualLocDock === 'function') placeManualLocDock();
                 renderFocusStars(findMapContext(), getCurrentWebMapId());
             }, 80);
         });
