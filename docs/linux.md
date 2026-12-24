@@ -104,8 +104,9 @@ zoom (Ctrl+scroll opacity is not available because overlays do not take keyboard
 
 - **Default shortcut conflicts:** KDE Plasma binds `Alt+F3` (Window Operations Menu), `Alt+F2`
   (KRunner), and ``Alt+` `` (Walk Through Windows of Current Application) in the compositor before
-  XWayland sees them, and Linux does not detect desktop shortcut conflicts yet. Rebind those
-  actions in the extension popup or in KDE System Settings → Keyboard → Shortcuts.
+  XWayland sees them. Press **KDE preset** in the extension popup (Hotkeys tab) to move those
+  actions to free keys (`Alt+U` unlock, `Alt+L` HUD layout, `Alt+R` Radar), or rebind them in KDE
+  System Settings → Keyboard → Shortcuts.
 - **Display scaling:** HUD placement and pointer hit-testing currently assume scale `1` (`100%`).
   On scaled Wayland monitors (`125%`, `150%`, `200%`), overlays may appear oversized or shifted and
   resize edges can be offset.

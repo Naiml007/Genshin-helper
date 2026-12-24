@@ -177,6 +177,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnUipiDismiss = document.getElementById('btn-uipi-dismiss');
   const hotkeyConflictsTray = document.getElementById('hotkey-conflicts-tray');
   const btnResetHotkeys = document.getElementById('btn-reset-hotkeys');
+  const btnKdeHotkeysPreset = document.getElementById('btn-kde-hotkeys-preset');
   const audioSheetEl = document.querySelector('.t3-audio-sheet');
   const popupInertTargets = [
     document.querySelector('.popup-header'),
@@ -289,6 +290,12 @@ document.addEventListener('DOMContentLoaded', () => {
       displayText: navDisp
     };
   }
+  // KDE Plasma reserves Alt+F2 (KRunner), Alt+F3 (Window Menu) and Alt+` (Window Switcher).
+  const KDE_SAFE_HOTKEYS = {
+    nav_unlock: ['alt+u', 'Alt + U'],
+    nav_layout: ['alt+l', 'Alt + L'],
+    radar_toggle: ['alt+r', 'Alt + R']
+  };
   const HOTKEY_ACTIONS = ['switch', 'debug', ...Object.keys(NAV_HOTKEY_DEFAULTS)];
   const presetButtons = Array.from(document.querySelectorAll('.preset-btn[data-target]'));
   const hotkeyBackupsBar = document.getElementById('hotkey-backups-bar');
@@ -3669,6 +3676,62 @@ document.addEventListener('DOMContentLoaded', () => {
       checkHotkeyConflicts();
     }
   );
+
+  if (btnKdeHotkeysPreset) {
+    if (!/linux/i.test(`${navigator.platform || ''} ${navigator.userAgent || ''}`)) {
+      btnKdeHotkeysPreset.hidden = true;
+    }
+    btnKdeHotkeysPreset.addEventListener('click', async () => {
+      if (activeRecordTarget || activeExtRecord) {
+        stopRecording(null, null, false);
+      }
+      const payload = {};
+      for (const [act, [k]] of Object.entries(KDE_SAFE_HOTKEYS)) {
+        payload[`hotkey_${act}`] = k;
+      }
+      if (!currentConnected) {
+        for (const [act, [k, disp]] of Object.entries(KDE_SAFE_HOTKEYS)) {
+          const rec = recorders[act];
+          if (!rec) continue;
+          rec.val = k;
+          rec.displayText = disp;
+          rec.display.textContent = disp;
+          rec.box.classList.add('is-dirty');
+          rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
+        }
+        hotkeysDirty = true;
+        syncSaveHotkeysBtnState();
+        checkHotkeyConflicts();
+        showFeedback(t('popup.hotkeys.kde_preset_ok'), 'success', 2600);
+        return;
+      }
+      btnKdeHotkeysPreset.disabled = true;
+      const res = await apiRequest('/set_hotkeys', 'POST', payload);
+      btnKdeHotkeysPreset.disabled = false;
+      if (!res || !res.ok || !res.data || !res.data.results) {
+        showFeedback(t('popup.hotkeys.offline_error'), 'error');
+        return;
+      }
+      for (const [act, [k, disp]] of Object.entries(KDE_SAFE_HOTKEYS)) {
+        const rec = recorders[act];
+        if (!rec) continue;
+        const r = res.data.results[act];
+        if (r && r.ok === false) {
+          showFeedback(t('popup.hotkeys.register_failed', { actions: act }), 'error');
+          return;
+        }
+        rec.val = (r && r.hotkey) || k;
+        rec.displayText = (r && r.display_name) || disp;
+        rec.display.textContent = rec.displayText;
+        rec.box.classList.remove('is-dirty', 'is-conflict-err', 'is-conflict-warn');
+        rec.badge.textContent = t('popup.hotkeys.badge_change');
+      }
+      hotkeysDirty = Object.values(recorders).some((r) => r.box.classList.contains('is-dirty'));
+      syncSaveHotkeysBtnState();
+      showFeedback(t('popup.hotkeys.kde_preset_ok'), 'success', 2600);
+      checkHotkeyConflicts();
+    });
+  }
 
   function formatBytesHuman(bytes) {
     const b = Number(bytes) || 0;
