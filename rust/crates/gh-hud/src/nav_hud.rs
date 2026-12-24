@@ -777,7 +777,6 @@ impl HoverFadeController {
     }
 }
 
-#[cfg(test)]
 #[inline]
 fn point_in_rect(px: i32, py: i32, rect: RectI32) -> bool {
     rect.width > 0
@@ -2088,10 +2087,6 @@ impl GuideSeekTrack {
         let ms = (frac * f64::from(self.duration_ms)).round() as u32;
         self.from_ms + ms.min(self.duration_ms.saturating_sub(500))
     }
-}
-
-fn rect_contains(r: &RectI32, x: i32, y: i32) -> bool {
-    x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height)
 }
 
 /// Forwards drag positions in order: the newest one per `gap`, and the final one at once.
@@ -6323,13 +6318,13 @@ impl LayeredHandler for NavHandler {
     }
 
     fn on_client_click(&mut self, ctx: &mut LayeredWindowCtx<'_>, x: i32, y: i32) -> bool {
-        if let Some(track) = self.video_seek_track.filter(|t| rect_contains(&t.hit, x, y)) {
+        if let Some(track) = self.video_seek_track.filter(|t| point_in_rect(x, y, t.hit)) {
             return self.begin_scrub(ctx, track, x);
         }
         let hit_action = self
             .video_hit_targets
             .iter()
-            .find(|(r, _)| rect_contains(r, x, y))
+            .find(|(r, _)| point_in_rect(x, y, *r))
             .map(|(_, act)| *act);
         let Some(action) = hit_action else {
             return false;
