@@ -3639,7 +3639,7 @@ impl HybridMinimapTracker {
 
     /// World units of `map_id` per Teyvat world unit. The game's minimap has fixed zoom levels, so
     /// every span constant (which is in Teyvat units) must be scaled by this.
-    fn minimap_span_scale(map_id: i32) -> f64 {
+    pub(crate) fn minimap_span_scale(map_id: i32) -> f64 {
         match map_id {
             // Frost Moon: measured 210w outdoors and 105w underground (Teyvat: 363w / 182w).
             40 => 0.577,
@@ -8575,19 +8575,14 @@ impl HybridMinimapTracker {
         if base_others.is_empty() {
             return None;
         }
-        // Prioritize the top-2 maps ranked by the rotation-invariant region classifier, followed
-        // by remaining maps in existing order (zero behavior change before classifier warmup).
+        // Teyvat first, the usual way out of the other maps; then the maps in the order the region
+        // classifier ranks them, or by id until it is ready.
         let mut others: Vec<i32> = Vec::with_capacity(base_others.len());
+        others.extend(base_others.iter().copied().find(|&m| m == 2));
         if let Some(ref reloc) = self.global_relocator {
-            for (cand_mid, _) in reloc.rank_candidate_maps(mm_gray, 3) {
-                if cand_mid != map_id
-                    && base_others.contains(&cand_mid)
-                    && !others.contains(&cand_mid)
-                {
+            for (cand_mid, _) in reloc.rank_candidate_maps(mm_gray, usize::MAX) {
+                if base_others.contains(&cand_mid) && !others.contains(&cand_mid) {
                     others.push(cand_mid);
-                    if others.len() >= 2 {
-                        break;
-                    }
                 }
             }
         }
@@ -11284,10 +11279,16 @@ impl HybridMinimapTracker {
         let mut sobel_res: Option<(f64, f64, f64, f64)> = None;
         if let Some(c_idx) = cell_opt {
             let unconfirmed_spans = self.unconfirmed_probe_spans(map_id);
-            let probe_spans: &[f64] = if self.span_confirmed {
-                &[self.confirmed_span_world]
-            } else {
+            // Right after a cave teleport the zoom is still moving: the span SIFT last saw is
+            // already outdated, so the levels it can settle on compete with it.
+            let [half, full, city] = unconfirmed_spans;
+            let settling_spans = [self.confirmed_span_world, half, full, city];
+            let probe_spans: &[f64] = if !self.span_confirmed {
                 &unconfirmed_spans
+            } else if self.ug_sift_span_settling > 0 {
+                &settling_spans
+            } else {
+                &settling_spans[..1]
             };
             let is_fv = self.minimap_mode == MinimapMode::FollowView;
             let pre_rot = if is_fv { -self.map_rotation_deg } else { 0.0 };
@@ -11373,6 +11374,10 @@ impl HybridMinimapTracker {
         if sobel_accepted && let Some((wx, wy, sc, matched_span)) = sobel_res {
             if !self.span_confirmed {
                 self.confirmed_span_world = matched_span;
+            } else if matched_span != self.confirmed_span_world {
+                // The zoom has reached one of its levels and stays there.
+                self.confirmed_span_world = matched_span;
+                self.ug_sift_span_settling = 0;
             }
             self.map_m_anchor_unconfirmed = false;
             self.motion_fallback_frames = 0;
@@ -14510,6 +14515,25 @@ mod tests {
             cur_z >= jump_z + 0.20,
             "expected true anchor ZNCC ({cur_z:.3}) >= 40w jump ZNCC ({jump_z:.3}) + 0.20"
         );
+
+        // The zoom was last seen halfway (233w) while it closed in on the cave level (180w):
+        // the match uses the level it reached instead of drifting away at the outdated one.
+        tracker
+            .set_map_m_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", Some(20.0))
+            .unwrap();
+        tracker.span_confirmed = true;
+        tracker.confirmed_span_world = 233.0;
+        tracker.ug_sift_span_settling = 2;
+        tracker.map_m_anchor_unconfirmed = false;
+        tracker.consecutive_sift_misses = 1;
+        let pose = tracker
+            .step_array3(Some(mm_bgr.view()), Some(20.1), None)
+            .unwrap();
+        assert_eq!(pose.match_method, "hd_sobel");
+        assert_eq!(tracker.confirmed_span_world, 180.0);
+        assert_eq!(tracker.ug_sift_span_settling, 0);
+        let err = (pose.world_x.unwrap() - 1024.0).hypot(pose.world_y.unwrap() - 1024.0);
+        assert!(err < 3.0, "mid-zoom match drifted {err:.2}w");
     }
 
     #[test]
@@ -18624,5 +18648,25 @@ mod tests {
             .try_other_maps(2, mm.view(), None, 21.2, 1.0, 0.0, Instant::now())
             .expect("second look confirms Map 36 immediately");
         assert_eq!(pose.map_id, Some(36));
+
+        // Leaving a sub-map, Teyvat is looked at first, even when the guess prefers Map 7.
+        let mm = cache
+            .extract_local_patch(7, -80.0, -80.0, 180.0, 218.0 / 360.0)
+            .0
+            .unwrap();
+        let guess = tracker.global_relocator.as_ref().unwrap().rank_candidate_maps(mm.view(), 1);
+        assert_eq!(guess[0].0, 7);
+        tracker.arrived_somewhere = true;
+        tracker.unconfirmed_place = None;
+        tracker.other_map_tried.clear();
+        tracker.other_map_next_ts = 0.0;
+        tracker.lost_since_ts = Some(30.0);
+        // A miss, or a hit waiting for its second look: either way it was Teyvat's turn.
+        let _ = tracker.try_other_maps(36, mm.view(), None, 40.0, 1.0, 0.0, Instant::now());
+        let looked_at = tracker
+            .unconfirmed_place
+            .map(|p| p.0)
+            .or_else(|| tracker.other_map_tried.iter().next().copied());
+        assert_eq!(looked_at, Some(2));
     }
 }
