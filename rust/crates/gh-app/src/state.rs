@@ -55,7 +55,8 @@ use gh_net::community_routes::{
     CommunityCatalogRequest, CommunityDownloadProgress, CommunityDownloadRequest,
     CommunityPreviewRequest, DownloadProgressRegistry, download_community_route_detailed,
     enrich_route_doc_guide_pins, enrich_route_doc_guide_pins_cached_only,
-    fetch_community_catalog, preview_community_pack_with_db, route_doc_needs_guide_enrichment,
+    fetch_community_catalog, localize_bettergi_stop_texts, preview_community_pack_with_db,
+    route_doc_needs_guide_enrichment,
 };
 use gh_net::guide_video::{
     GuideVideoFrameMeta, KongyingVideoIndex, VerifiedVideoUrl, decode_guide_video_jpeg,
@@ -2320,6 +2321,7 @@ impl AppState {
                 }
                 let maps_db = self.maps_db();
                 let mut doc = parse_route_auto(payload, Some(&maps_db))?;
+                localize_bettergi_stop_texts(&mut doc, &get_language());
                 if !doc.source.provider.eq_ignore_ascii_case("hoyolab") {
                     let lang_tag = hoyolab_lang_tag(Some(&get_language()));
                     for sec in &mut doc.sections {
@@ -2702,6 +2704,8 @@ impl AppState {
                             .unwrap_or(0);
                     }
                 }
+                // Routes the player runs come first; the rest keep newest-file order.
+                routes.sort_by_key(|r| std::cmp::Reverse((r.is_active, r.last_used_ms)));
                 Ok(json!({ "routes": routes }))
             }
             "load_saved" => {
@@ -2884,7 +2888,9 @@ impl AppState {
                 let maps_db = self.maps_db();
                 let mut docs = Vec::with_capacity(items.len());
                 for item in items {
-                    docs.push(parse_route_auto(item, Some(&maps_db))?);
+                    let mut doc = parse_route_auto(item, Some(&maps_db))?;
+                    localize_bettergi_stop_texts(&mut doc, &get_language());
+                    docs.push(doc);
                 }
                 let title = json_str_trimmed(req.get("title"));
                 let filter_map = json_i64(req.get("map_id"))
@@ -10574,6 +10580,19 @@ mod tests {
         assert_eq!(st2["title"], "My Custom TSP Route");
         assert_eq!(st2["route_done"], 1);
         assert_eq!(st2["auto_pass_farm"], false, "persisted config auto_pass_farm");
+
+        // A route saved later but never run lists below the one being run.
+        let _ = state2
+            .handle_route_command(&json!({
+                "action": "save",
+                "title": "Newest File Never Run",
+                "doc": imp["document"]
+            }))
+            .expect("save newest");
+        let order = state2
+            .handle_route_command(&json!({ "action": "list_saved" }))
+            .unwrap();
+        assert_eq!(order["routes"][0]["filename"], json!(saved_tsp));
         let ad = state2
             .handle_route_command(&json!({ "action": "set_auto_detour", "enabled": true }))
             .expect("set_auto_detour true");
