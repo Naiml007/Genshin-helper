@@ -100,6 +100,7 @@
   "hud.route.section_done": "Готово: {done}! Далее: {next} (Нажмите M)",
   "hud.route.switch_section_hint": "Alt+F5 / Alt+F6 для смены участка",
   "hud.route.all_done": "Маршрут завершён: {title}!",
+  "hud.route.respawned": "Возродилось: участков сброшено до 0% — {count}",
   "mmap.wrong_map_title": "Маршрут на карте: {map}",
   "mmap.wrong_map_sub": "Открыта: {current} • Смените карту справа внизу",
   "mmap.route_label": "Маршрут: {route}",

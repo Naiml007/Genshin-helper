@@ -2762,6 +2762,55 @@ impl NavigationController {
         Some(target_idx)
     }
 
+    /// Puts the sections of a repeatable farm route whose spots have respawned back to 0 % and
+    /// returns how many. A finished section counts from its completion, an unfinished one from
+    /// `last_progress_ms`. A half-run route stays on its section; a finished one starts over.
+    pub fn restart_respawned_sections(&mut self, now_ms: u64, last_progress_ms: u64) -> usize {
+        let Some(doc) = self.active_route.as_ref() else {
+            return 0;
+        };
+        let Some(hours) = infer_respawn_hours(
+            doc.source.path_id.as_deref().unwrap_or(""),
+            &doc.title,
+            Self::is_repeatable_farm_route(doc),
+        ) else {
+            return 0;
+        };
+        let respawn_ms = u64::from(hours) * 3_600_000;
+        let taken = |id: &str| self.collected_ids.contains(id) || self.skipped_ids.contains(id);
+        let due: Vec<usize> = doc
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(i, sec)| {
+                let since = self
+                    .section_completed_at_ms
+                    .get(i)
+                    .filter(|_| self.completed_sections_this_run.contains(i))
+                    .copied()
+                    .unwrap_or(last_progress_ms);
+                now_ms.saturating_sub(since) >= respawn_ms && sec.stops.iter().any(|s| taken(&s.id))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let finished = !doc.sections.iter().filter(|sec| !sec.disabled).any(|sec| {
+            sec.stops
+                .iter()
+                .any(|s| s.kind == RouteStopKind::Collectible && !self.is_excluded(&s.id))
+        });
+        let start_over = due
+            .iter()
+            .copied()
+            .find(|&i| finished && !doc.sections[i].disabled);
+        for &i in &due {
+            self.reset_route_section_progress(Some(i));
+        }
+        if let Some(idx) = start_over {
+            self.install_active_route_section(idx);
+        }
+        due.len()
+    }
+
     pub fn is_route_stop_done_in_section(&self, section_idx: usize, pid: &str) -> bool {
         self.collected_ids.contains(pid)
             || self.skipped_ids.contains(pid)
@@ -9661,6 +9710,77 @@ mod tests {
                 .id,
             "72783"
         );
+    }
+
+    #[test]
+    fn respawned_sections_restart_and_a_half_run_route_keeps_its_place() {
+        use crate::route_doc::{RouteSection, RouteStop};
+        const H: u64 = 3_600_000;
+        const NOW: u64 = 1_000 * H;
+        let doc = |provider: &str, id_prefix: &str| RouteDocument {
+            title: "Artifact Line".to_owned(), // respawns after 12 h
+            map_id: 2,
+            source: crate::route_doc::RouteSource {
+                provider: provider.to_owned(),
+                ..Default::default()
+            },
+            sections: (0..3)
+                .map(|s| RouteSection {
+                    index: s,
+                    name: format!("S{s}"),
+                    stops: (0..2)
+                        .map(|k| RouteStop {
+                            id: format!("{id_prefix}{s}{k}"),
+                            lat: 100.0 * s as f64,
+                            lng: 30.0 * k as f64,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let load = |provider: &str, prefix: &str, done: &[&str], active, at: &[(usize, u64)]| {
+            let mut nav = NavigationController::new();
+            let ids: Vec<String> = done.iter().map(|d| format!("{prefix}{d}")).collect();
+            nav.load_route_document(doc(provider, prefix), Some(active), &ids);
+            nav.restore_section_completed_at(&at.iter().copied().collect());
+            nav
+        };
+        let left = |nav: &NavigationController| {
+            let mut ids: Vec<String> = nav.collected_ids().iter().cloned().collect();
+            ids.sort();
+            ids
+        };
+
+        // Half run: only the section finished 13 h ago is back; the place is kept.
+        let at = [(0, NOW - 13 * H), (1, NOW - 2 * H)];
+        let done = ["00", "01", "10", "11", "20"];
+        let mut nav = load("bettergi", "bgi:", &done, 2, &at);
+        assert_eq!(nav.restart_respawned_sections(NOW, NOW - 2 * H), 1);
+        assert_eq!(left(&nav), ["bgi:10", "bgi:11", "bgi:20"]);
+        assert_eq!(nav.active_route_section_index(), Some(2));
+        assert_eq!(nav.restart_respawned_sections(NOW, NOW - 2 * H), 0, "nothing left to restart");
+
+        // Untouched since yesterday: the unfinished section is back as well.
+        let mut nav = load("bettergi", "bgi:", &["20"], 2, &[]);
+        assert_eq!(nav.restart_respawned_sections(NOW, NOW - 11 * H), 0);
+        assert_eq!(nav.restart_respawned_sections(NOW, NOW - 12 * H), 1);
+        assert!(left(&nav).is_empty());
+        assert_eq!(nav.active_route_section_index(), Some(2));
+
+        // Finished yesterday: starts over from the first section.
+        let all = ["00", "01", "10", "11", "20", "21"];
+        let at = [(0, NOW - 14 * H), (1, NOW - 13 * H), (2, NOW - 12 * H)];
+        let mut nav = load("bettergi", "bgi:", &all, 2, &at);
+        assert_eq!(nav.restart_respawned_sections(NOW, NOW - 12 * H), 3);
+        assert_eq!(nav.current_target().map(|p| p.id.as_str()), Some("bgi:00"));
+
+        // One-time pins never come back.
+        let mut nav = load("hoyolab", "5", &all, 2, &at);
+        assert_eq!(nav.restart_respawned_sections(NOW, NOW - 900 * H), 0);
+        assert_eq!(left(&nav).len(), 6);
     }
 
     #[test]

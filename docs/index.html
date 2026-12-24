@@ -1451,7 +1451,7 @@
             <ul>
               <li data-i18n="s6.pick_l1">Bấm <b>Xem trên Web Map</b> ở thẻ tuyến hoặc cửa sổ Xem trước để mở bản đồ cùng các đường nối nhiều màu phân biệt từng chặng (S1, S2, S3…).</li>
               <li data-i18n="s6.pick_l2">Trên ngăn kéo <code>#gh-route-drawer</code> bên phải Web Map, tick bật/tắt độc lập từng chặng (hữu ích khi chưa mở khóa vùng mới) và chỉ xuất các chặng đã chọn.</li>
-              <li data-i18n="s6.pick_l3">Mỗi chặng đã xong tự hiện nhãn thời gian và sáng xanh đúng chu kỳ hồi sinh (<code>12h/24h/48h/72h</code> tùy loại tuyến). Bấm nút <code>↺</code> ngay cạnh từng chặng để <b>đặt lại 0% đúng 1 chặng đó</b>, hoặc bấm <b>Đặt lại 0%</b> trên thanh đầu (2 bước xác nhận) để xóa tiến độ toàn tuyến.</li>
+              <li data-i18n="s6.pick_l3">Mỗi chặng đã xong tự hiện nhãn thời gian và sáng xanh đúng chu kỳ hồi sinh (<code>12h/24h/48h/72h</code> tùy loại tuyến). Mở lại tuyến farm hoặc vào game chạy tiếp thì <b>chặng nào đã hồi sinh tự về 0%</b>, chặng đang chạy dở vẫn giữ nguyên chỗ. Bấm nút <code>↺</code> ngay cạnh từng chặng để <b>đặt lại 0% đúng 1 chặng đó</b>, hoặc bấm <b>Đặt lại 0%</b> trên thanh đầu (2 bước xác nhận) để xóa tiến độ toàn tuyến.</li>
             </ul>
           </div>
           <div class="info-box">
@@ -1848,7 +1848,7 @@
         's6.pick_t': 'Pick on Web Map &amp; #gh-route-drawer',
         's6.pick_l1': 'Click <b>Pick on Web Map</b> from any card or preview dialog to view color-coded polylines per section (S1, S2, S3…) directly on the map.',
         's6.pick_l2': 'Inside the right-side <code>#gh-route-drawer</code>, uncheck individual locked sections independently and export only the selected sections.',
-        's6.pick_l3': 'Completed sections show elapsed timestamps and highlight green at the right respawn interval (<code>12h/24h/48h/72h</code> by route type). Click <code>↺</code> beside any row to <b>reset just that section to 0%</b>, or use the top <b>Reset 0%</b> button (2-click confirm) for the whole route.',
+        's6.pick_l3': 'Completed sections show elapsed timestamps and highlight green at the right respawn interval (<code>12h/24h/48h/72h</code> by route type). When you reopen a farm route or come back in game, <b>respawned sections return to 0% on their own</b> and a half-run route keeps your place. Click <code>↺</code> beside any row to <b>reset just that section to 0%</b>, or use the top <b>Reset 0%</b> button (2-click confirm) for the whole route.',
         's6.safe_t': 'Safe Route Tracking &amp; Smart Helpers',
         's6.safe_l1': '<b>Auto-pass farm spots (~5m) defaults ON:</b> On repeatable farm routes, reaching a spot checks it off, so you do not press <kbd>Alt+F</kbd> at each one. Passed one by mistake? <kbd>Alt+T</kbd> steps back. Prefer marking yourself? Turn it off in Route Center. HoYoLAB pins are never marked automatically.',
         's6.safe_l2': '<b>Auto-snap nearby pins (≤ 15m) &amp; <kbd>Alt+V</kbd>:</b> Suggests close off-route pins or press <kbd>Alt+V</kbd> to grab a side chest and snap straight back.',
@@ -2051,7 +2051,7 @@
         's6.pick_t': 'Webマップで選ぶ ＆ #gh-route-drawer ドロワー',
         's6.pick_l1': 'ルートカードやプレビュー画面から<b>Webマップで選ぶ</b>を押すと、マップ上に区間別の色分けルート線（S1・S2・S3…）を描画します。',
         's6.pick_l2': 'マップ右側の <code>#gh-route-drawer</code> ドロワーで未開放エリアの区間を個別にOFFへ切り替えたり、選択区間のみを書き出せます。',
-        's6.pick_l3': '完了した区間には経過時間と種別ごとの復活強調（<code>12h/24h/48h/72h</code>）を表示。各行の <code>↺</code> で<b>その1区間だけ0%リセット</b>、上部の <b>0% リセット</b>（2クリック確認）でルート全体を初期化できます。',
+        's6.pick_l3': '完了した区間には経過時間と種別ごとの復活強調（<code>12h/24h/48h/72h</code>）を表示。周回ルートを開き直すかゲームに戻ると、<b>復活済みの区間は自動で0%に戻り</b>、途中のルートは続きの位置を保ちます。各行の <code>↺</code> で<b>その1区間だけ0%リセット</b>、上部の <b>0% リセット</b>（2クリック確認）でルート全体を初期化できます。',
         's6.safe_t': '安全な追従設定 ＆ 自動アシスト機能',
         's6.safe_l1': '<b>回収地点の自動通過 (~5m) は既定 ON:</b> 周回ルートでは地点に着くと自動で完了になり、毎回 <kbd>Alt+F</kbd> を押す必要はありません。誤って通過した時は <kbd>Alt+T</kbd> で戻せます。手動がよければルートセンターでOFFに。HoYoLAB のピンが自動で標記されることはありません。',
         's6.safe_l2': '<b>近くへ自動切替 (≤ 15m) ＆ <kbd>Alt+V</kbd>:</b> ルート付近の未取得ピンへの自動切替提案に加え、<kbd>Alt+V</kbd> で寄り道してからすぐ元のルートへ復帰できます。',
@@ -2254,7 +2254,7 @@
         's6.pick_t': 'Выбор на веб-карте и панель #gh-route-drawer',
         's6.pick_l1': 'Нажмите <b>Выбрать на веб-карте</b> в карточке маршрута — на карте появятся цветные линии всех сегментов (S1, S2, S3…).',
         's6.pick_l2': 'В боковой панели <code>#gh-route-drawer</code> можно отключать отдельные участки (если регион ещё закрыт) и экспортировать только выбранные.',
-        's6.pick_l3': 'Завершённые этапы показывают время и зелёную подсветку по своему циклу респавна (<code>12ч/24ч/48ч/72ч</code>). Кнопка <code>↺</code> сбрасывает <b>0% только одного сегмента</b>, а <b>Сброс 0%</b> сверху (в 2 клика) — весь маршрут.',
+        's6.pick_l3': 'Завершённые этапы показывают время и зелёную подсветку по своему циклу респавна (<code>12ч/24ч/48ч/72ч</code>). Когда вы снова открываете маршрут фарма или возвращаетесь в игру, <b>возродившиеся этапы сами сбрасываются до 0%</b>, а незаконченный маршрут продолжается с того же места. Кнопка <code>↺</code> сбрасывает <b>0% только одного сегмента</b>, а <b>Сброс 0%</b> сверху (в 2 клика) — весь маршрут.',
         's6.safe_t': 'Безопасное прохождение и умные помощники',
         's6.safe_l1': '<b>Автопереход (~5м) по умолчанию ВКЛ:</b> на повторяемых маршрутах фарма точка засчитывается, когда вы к ней подошли, и не нужно каждый раз жать <kbd>Alt+F</kbd>. Прошли по ошибке — <kbd>Alt+T</kbd> вернёт назад; отключить можно в Центре маршрутов. Метки HoYoLAB автоматически не отмечаются.',
         's6.safe_l2': '<b>Подхват рядом (≤ 15м) и <kbd>Alt+V</kbd>:</b> подсказывает близкие метки по пути или позволяет временно свернуть за сундуком по <kbd>Alt+V</kbd> и вернуться.',

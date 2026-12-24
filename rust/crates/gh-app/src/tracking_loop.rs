@@ -63,6 +63,8 @@ fn minimap_loop_target_interval_s(
 /// How long a lost tracker searches at full loop speed before it settles into the normal step pace.
 /// Long enough for a teleport or loading screen to recover without any added delay.
 const LOST_FULL_SPEED_S: f64 = 2.0;
+/// How often a loaded farm route is checked for respawned sections (respawn takes hours).
+const RESPAWN_CHECK_S: f64 = 60.0;
 
 /// Loop interval while the minimap is visible but the position is unknown. Every such tick is a
 /// full search, so without a pace a long loss keeps a whole core busy exactly on slow machines.
@@ -314,6 +316,7 @@ pub struct LoopRuntimeState {
     last_hud_sig: Option<HudSig>,
     last_mm_bcast_ts: Option<f64>,
     last_mm_pos_bcast_ts: Option<f64>,
+    last_respawn_check_ts: Option<f64>,
     last_mm_bcast_state: Option<MmBcastState>,
     last_pose_tracking: bool,
     gate_reject_streak: usize,
@@ -1829,6 +1832,13 @@ fn apply_tick_output_inner(
                     }
 
                     if state.has_active_route_doc() {
+                        if rt
+                            .last_respawn_check_ts
+                            .is_none_or(|t0| (tick_out.tick_ts - t0) >= RESPAWN_CHECK_S)
+                        {
+                            rt.last_respawn_check_ts = Some(tick_out.tick_ts);
+                            state.restart_respawned_route_in_game();
+                        }
                         let floor_id_str = eff_fid.map(|f| f.to_string());
                         let adv = {
                             let mut nav = state

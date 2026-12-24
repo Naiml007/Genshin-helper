@@ -100,6 +100,7 @@
   "hud.route.section_done": "{done} 完了！次: {next} (Mキーで確認)",
   "hud.route.switch_section_hint": "Alt+F5 / Alt+F6 で別の区間へ切替",
   "hud.route.all_done": "ルート完了: {title}！",
+  "hud.route.respawned": "復活済み: {count}区間を0%に戻しました",
   "mmap.wrong_map_title": "ルートの対象マップ: {map}",
   "mmap.wrong_map_sub": "現在表示中: {current} • 右下でマップを切り替え",
   "mmap.route_label": "ルート: {route}",
