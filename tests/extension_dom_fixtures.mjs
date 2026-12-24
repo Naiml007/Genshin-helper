@@ -219,9 +219,18 @@ class Cdp {
     this.ready = new Promise((r) => { this.ws.onopen = r; });
   }
   send(method, params = {}) {
-    return new Promise((resolveSend) => {
+    if (this.dead) return Promise.reject(this.dead);
+    return new Promise((resolveSend, rejectSend) => {
       const id = ++this.id;
-      this.pending.set(id, resolveSend);
+      // Rarely a page gets stuck in a navigation and never answers again: fail, do not hang the gate.
+      const timer = setTimeout(() => {
+        this.dead = new Error(`CDP ${method} did not answer in 30 s`);
+        rejectSend(this.dead);
+      }, 30000);
+      this.pending.set(id, (m) => {
+        clearTimeout(timer);
+        resolveSend(m);
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -301,7 +310,8 @@ async function main() {
     for (let i = 0; i < 150 && !port; i++) {
       await sleep(100);
       const f = join(profile, 'DevToolsActivePort');
-      if (existsSync(f)) port = readFileSync(f, 'utf8').split('\n')[0].trim();
+      // Chromium may still be writing the file (EBUSY): look again.
+      try { port = readFileSync(f, 'utf8').split('\n')[0].trim(); } catch (e) {}
     }
     if (!port) throw new Error('Chromium did not expose a DevTools port');
     const http = (p, method = 'GET') => fetch(`http://127.0.0.1:${port}${p}`, { method }).then((r) => r.json());
@@ -312,6 +322,8 @@ async function main() {
     await page.ready;
     await page.send('Runtime.enable');
     await page.send('Page.enable');
+    // The export buttons really save files: keep them out of the developer's Downloads folder.
+    await page.send('Browser.setDownloadBehavior', { behavior: 'deny' });
 
     for (const fx of fixtures) {
       const fxPath = join(FIXTURES_DIR, fx.file);

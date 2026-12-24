@@ -355,6 +355,7 @@ function Select-CheckPlan {
     $extSmokeMatches = @(
         $paths | Where-Object {
             $_ -like 'extension/*' -or
+            $_ -eq 'tests/ext_smoke.mjs' -or
             $_ -eq 'tests/extension_browser_smoke.mjs' -or
             $_ -eq 'tests/extension_dom_fixtures.mjs' -or
             $_ -eq 'tests/guide_video_smoke.mjs' -or
@@ -2604,14 +2605,7 @@ function Build-RealExecutors {
                 $outcome.ExitCode = 1
                 return
             }
-            foreach ($script in @('tests\extension_dom_fixtures.mjs', 'tests\guide_video_smoke.mjs')) {
-                $rc = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot $script))
-                if ($rc -ne 0) {
-                    $outcome.ExitCode = $rc
-                    return
-                }
-            }
-            $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\extension_browser_smoke.mjs'))
+            $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\ext_smoke.mjs'))
         }.GetNewClosure()
 
         'blackbox' = {
