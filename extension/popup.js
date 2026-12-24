@@ -163,6 +163,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const toggleHudCapture = document.getElementById('toggle-hud-capture');
   const toggleHudGuideVideo = document.getElementById('toggle-hud-guide-video');
   let guideVideoToggleBusy = false;
+  let guideVideoPermitted = true; // until the browser answers
+  let guideVideoPermissionHinted = false;
   const toggleAudioEnabled = document.getElementById('toggle-audio-enabled');
   const audioVolRow = document.getElementById('audio-vol-row');
   const rangeAudioVolume = document.getElementById('range-audio-volume');
@@ -1063,9 +1065,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (toggleHudCapture && typeof currentLastStatus.nav_hud_capture_visible === 'boolean') {
         toggleHudCapture.checked = currentLastStatus.nav_hud_capture_visible;
       }
-      if (toggleHudGuideVideo && !guideVideoToggleBusy && typeof currentLastStatus.nav_hud_guide_video_enabled === 'boolean') {
-        toggleHudGuideVideo.checked = currentLastStatus.nav_hud_guide_video_enabled;
-      }
+      syncGuideVideoToggle();
       if (selectHudGuideZoom && typeof currentLastStatus.nav_hud_guide_zoom_mode === 'string' && document.activeElement !== selectHudGuideZoom) {
         const zmode = currentLastStatus.nav_hud_guide_zoom_mode;
         if (Array.from(selectHudGuideZoom.options).some((o) => o.value === zmode)) {
@@ -2704,14 +2704,39 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  const GUIDE_VIDEO_ORIGINS = [
+    'https://www.youtube.com/*',
+    'https://m.youtube.com/*',
+    'https://player.bilibili.com/*'
+  ];
+
+  // The switch is on only when videos really work here: the app setting AND this browser's
+  // permission. Without the permission it shows off, so switching it on asks for it.
+  function syncGuideVideoToggle() {
+    const enabled = currentLastStatus && currentLastStatus.nav_hud_guide_video_enabled;
+    if (!toggleHudGuideVideo || guideVideoToggleBusy || typeof enabled !== 'boolean') return;
+    toggleHudGuideVideo.checked = enabled && guideVideoPermitted;
+    if (enabled && !guideVideoPermitted && !guideVideoPermissionHinted) {
+      guideVideoPermissionHinted = true;
+      showFeedback(t('popup.nav_hud.guide_video_perm_denied'), 'warning');
+    }
+  }
+
+  async function refreshGuideVideoPermission() {
+    try {
+      const api = (typeof browser !== 'undefined' && browser && browser.permissions) ? browser : chrome;
+      guideVideoPermitted = Boolean(await api.permissions.contains({ origins: GUIDE_VIDEO_ORIGINS }));
+    } catch (e) {
+      return;
+    }
+    syncGuideVideoToggle();
+  }
+  refreshGuideVideoPermission();
+
   // Firefox MV3 requires calling permissions.request() synchronously inside the user gesture
   // without awaiting anything beforehand.
   function requestGuideVideoOriginPermissions() {
-    const origins = [
-      'https://www.youtube.com/*',
-      'https://m.youtube.com/*',
-      'https://www.bilibili.com/*'
-    ];
+    const origins = GUIDE_VIDEO_ORIGINS;
     try {
       if (typeof browser !== 'undefined' && browser && browser.permissions && typeof browser.permissions.request === 'function') {
         return Promise.resolve(browser.permissions.request({ origins }))
@@ -2755,6 +2780,7 @@ document.addEventListener('DOMContentLoaded', () => {
             showFeedback(t('popup.nav_hud.guide_video_perm_denied'), 'warning');
             return;
           }
+          if (want) guideVideoPermitted = true;
           const res = await apiRequest('/set_nav_hud', 'POST', {
             guide_video_enabled: want,
             nav_hud_guide_video_enabled: want

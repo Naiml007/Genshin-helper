@@ -739,7 +739,8 @@ function setConnectionState(nextConnected) {
   const changed = connected !== normalized;
   connected = normalized;
   if (!connected) {
-    closeManagedGuideVideoTabNow();
+    // One slow request also lands here: only a lost app may end the video.
+    setTimeout(() => { if (!connected) closeGuideVideoPlayerNow(); }, 8000);
   }
   updateBadge(connected, engineActive);
   if (changed) {
@@ -752,7 +753,7 @@ function setEngineActiveState(nextActive) {
   const changed = engineActive !== normalized;
   engineActive = normalized;
   if (!engineActive) {
-    closeManagedGuideVideoTabNow();
+    closeGuideVideoPlayerNow();
   }
   if (lastStatus && typeof lastStatus === 'object' && lastStatus.engine_active !== engineActive) {
     lastStatus = { ...lastStatus, engine_active: engineActive };
@@ -825,7 +826,7 @@ function syncStatusCacheFromEvent(data) {
     const extras = pickNavHudExtras(data);
     lastStatus = { ...lastStatus, ...extras };
     if (val === false || extras.nav_hud_guide_video_enabled === false) {
-      closeManagedGuideVideoTabNow();
+      closeGuideVideoPlayerNow();
     }
   } else if (data.type === 'RADAR_UPDATED') {
     const next = { ...lastStatus };
@@ -1506,6 +1507,7 @@ function dispatchPollEvent(data) {
   if (data.type === 'SHUTDOWN') {
     engineActive = false;
     setConnectionState(false);
+    closeGuideVideoPlayerNow();
     lastEventSeq = -1;
     return true;
   }
@@ -2220,7 +2222,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, error: 'Forbidden' });
       return false;
     }
-    closeManagedGuideVideoTabNow();
+    closeGuideVideoPlayerNow();
     sendResponse({ ok: true });
     return false;
   }
@@ -2243,22 +2245,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     setPendingGuideVideoEnable(0);
     sendResponse({ ok: true });
     return false;
-  }
-
-  if (msg.type === 'GH_GV_FRAME') {
-    const senderTabId = (sender && sender.tab && typeof sender.tab.id === 'number') ? sender.tab.id : null;
-    if (
-      senderTabId === null ||
-      managedVideoTabId === null ||
-      senderTabId !== managedVideoTabId ||
-      Number(msg.sessionId) !== activeGuideVideoSessionId ||
-      activeGuideVideoSessionId <= 0
-    ) {
-      sendResponse({ ok: false, dropped: 'unmatched_tab_or_session' });
-      return false;
-    }
-    forwardGuideVideoFrame(msg).then((r) => sendResponse(r)).catch(() => sendResponse({ ok: false }));
-    return true;
   }
 
   if (msg.kind === 'GET_BROWSER_INSTANCE_ID') {
@@ -3750,178 +3736,192 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 // ---------------------------------------------------------------------------
-// Opt-In In-Game Pin Video Guide (Single Managed Tab + Strict URL Allowlist)
+// Opt-In In-Game Pin Video Guide (single embedded player + strict URL allowlist)
 // ---------------------------------------------------------------------------
+//
+// Chromium never loads media in a tab that has not been visible yet, so a background tab stays
+// black. The embed player runs in one offscreen document instead: no tab, no window, always
+// "visible", sound allowed. Firefox has neither the offscreen API nor that deferral and uses one
+// managed background tab. Either way guide_video_player.js talks to us over one runtime port.
 
-let managedVideoTabId = null;
-let managedVideoBaseUrl = '';
+const GUIDE_VIDEO_OFFSCREEN = Boolean(chrome.offscreen && typeof chrome.offscreen.createDocument === 'function');
+const GUIDE_VIDEO_BILIBILI_MATCH = 'https://player.bilibili.com/player.html*';
+const GUIDE_VIDEO_YOUTUBE_MATCH = GUIDE_VIDEO_OFFSCREEN ? 'https://www.youtube.com/embed/*' : 'https://www.youtube.com/watch*';
+const GUIDE_VIDEO_SCRIPT_IDS = ['gh-guide-video-player', 'gh-guide-video-youtube'];
+const GUIDE_VIDEO_REFERER_RULE_ID = 1;
+const GUIDE_VIDEO_REFERER = 'https://tuanminh26596.github.io/Genshin-helper/';
+
+let guideVideoPort = null;
+let guideVideoTabId = null; // Firefox only
+let guideVideoKey = ''; // "provider:id:page" currently loaded in the player
+let guideVideoUrl = ''; // player URL whose script may connect; '' while the player is being replaced
+let guideVideoStart = null; // what the player does as soon as it connects
 let activeGuideVideoSessionId = 0;
 let guideVideoOpSeq = 0;
-let guideVideoFrameInFlight = false;
+let guideVideoHostOp = Promise.resolve();
 
-function isAllowedGuideVideoUrl(rawUrl) {
-  if (typeof rawUrl !== 'string') return false;
-  const s = rawUrl.trim();
-  if (!s || s.length > 256) return false;
-  return (
-    /^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}(&t=\d{1,6})?$/.test(s) ||
-    /^https:\/\/www\.bilibili\.com\/video\/(BV[A-Za-z0-9]{10}|av\d{1,12})(\?(p=\d{1,3}&)?(t=\d{1,6})?)?$/.test(s)
-  );
+function parseGuideVideoUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length > 256) return null;
+  let m = /^https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})(?:&t=\d{1,6})?$/.exec(rawUrl);
+  if (m) return { provider: 'youtube', id: m[1], page: 1 };
+  m = /^https:\/\/www\.bilibili\.com\/video\/(BV[A-Za-z0-9]{10}|av\d{1,12})(?:\?(?:p=(\d{1,3})(?:&t=\d{1,6})?|t=\d{1,6}))?$/.exec(rawUrl);
+  if (m) return { provider: 'bilibili', id: m[1], page: Number(m[2]) || 1 };
+  return null;
 }
 
-function guideVideoOriginPattern(url) {
-  try {
-    const u = new URL(url);
-    return `${u.origin}/*`;
-  } catch (e) {
-    return null;
+function guideVideoPlayerUrl(video, startSecs) {
+  const t = Math.floor(startSecs);
+  if (video.provider === 'bilibili') {
+    const id = video.id.startsWith('BV') ? `bvid=${video.id}` : `aid=${video.id.slice(2)}`;
+    return `https://player.bilibili.com/player.html?${id}&p=${video.page}&t=${t}&danmaku=0&high_quality=0&autoplay=1&muted=1`;
   }
-}
-
-function guideVideoBaseKey(url) {
-  try {
-    const u = new URL(url);
-    u.searchParams.delete('t');
-    return u.toString();
-  } catch (e) {
-    return url;
-  }
+  return GUIDE_VIDEO_OFFSCREEN
+    ? `https://www.youtube.com/embed/${video.id}?autoplay=1&mute=1&playsinline=1&rel=0&start=${t}`
+    : `https://www.youtube.com/watch?v=${video.id}&t=${t}`;
 }
 
 function hasGuideVideoOriginPermission(originPattern) {
-  if (!originPattern) return Promise.resolve(false);
   try {
-    if (typeof browser !== 'undefined' && browser && browser.permissions && typeof browser.permissions.contains === 'function') {
-      return Promise.resolve(browser.permissions.contains({ origins: [originPattern] }))
-        .then(Boolean)
-        .catch(() => false);
-    }
-  } catch (e) {}
-  try {
-    if (typeof chrome !== 'undefined' && chrome.permissions && typeof chrome.permissions.contains === 'function') {
-      return new Promise((res) => {
-        try {
-          chrome.permissions.contains({ origins: [originPattern] }, (ok) => {
-            void (chrome.runtime && chrome.runtime.lastError);
-            res(Boolean(ok));
-          });
-        } catch (e) {
-          res(false);
-        }
-      });
-    }
-  } catch (e) {}
-  return Promise.resolve(false);
+    return Promise.resolve(EXT.permissions.contains({ origins: [originPattern] })).then(Boolean).catch(() => false);
+  } catch (e) {
+    return Promise.resolve(false);
+  }
 }
 
-function sendControlToManagedVideoTab(tabId, payload) {
-  if (typeof tabId !== 'number') return;
-  try {
-    chrome.tabs.sendMessage(tabId, { type: 'GH_GV_CTRL', ...payload }, () => {
-      void (chrome.runtime && chrome.runtime.lastError);
-    });
-  } catch (e) {}
+function postToGuideVideoPlayer(payload) {
+  if (!guideVideoPort) return;
+  try { guideVideoPort.postMessage(payload); } catch (e) {}
 }
 
 function clearGuideVideoIdleAlarm() {
   try { chrome.alarms.clear(GUIDE_VIDEO_IDLE_ALARM); } catch (e) {}
 }
 
-function scheduleGuideVideoIdleClose() {
-  try {
-    chrome.alarms.create(GUIDE_VIDEO_IDLE_ALARM, { delayInMinutes: 0.75 });
-  } catch (e) {}
+// Only one offscreen document may exist, so opening and closing the player run strictly in order.
+function queueGuideVideoHostOp(fn) {
+  guideVideoHostOp = guideVideoHostOp.then(fn).catch(() => {});
+  return guideVideoHostOp;
 }
 
-function closeManagedGuideVideoTabNow() {
+async function closeGuideVideoHost() {
+  guideVideoPort = null;
+  guideVideoUrl = '';
+  if (GUIDE_VIDEO_OFFSCREEN) {
+    await chrome.offscreen.closeDocument().catch(() => {});
+  } else if (guideVideoTabId !== null) {
+    const tabId = guideVideoTabId;
+    guideVideoTabId = null;
+    await EXT.tabs.remove(tabId).catch(() => {});
+  }
+  await EXT.scripting.unregisterContentScripts({ ids: GUIDE_VIDEO_SCRIPT_IDS }).catch(() => {});
+}
+
+async function openGuideVideoHost(video, startSecs) {
+  const url = guideVideoPlayerUrl(video, startSecs);
+  const common = { allFrames: GUIDE_VIDEO_OFFSCREEN, runAt: 'document_start', persistAcrossSessions: false };
+  await EXT.scripting.registerContentScripts([
+    {
+      id: GUIDE_VIDEO_SCRIPT_IDS[0],
+      js: ['guide_video_player.js'],
+      matches: [GUIDE_VIDEO_BILIBILI_MATCH, GUIDE_VIDEO_YOUTUBE_MATCH],
+      ...common
+    },
+    {
+      id: GUIDE_VIDEO_SCRIPT_IDS[1],
+      js: ['guide_video_youtube.js'],
+      matches: [GUIDE_VIDEO_YOUTUBE_MATCH],
+      world: 'MAIN',
+      ...common
+    }
+  ]);
+  if (!GUIDE_VIDEO_OFFSCREEN) {
+    // Know the tab id before the player script can connect from it.
+    const tab = await EXT.tabs.create({ url: 'about:blank', active: false });
+    guideVideoTabId = tab.id;
+    guideVideoUrl = url;
+    await EXT.tabs.update(tab.id, { url });
+    return;
+  }
+  if (video.provider === 'youtube') {
+    // YouTube refuses embeds without a Referer, and extension pages never send one.
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [GUIDE_VIDEO_REFERER_RULE_ID],
+      addRules: [{
+        id: GUIDE_VIDEO_REFERER_RULE_ID,
+        action: {
+          type: 'modifyHeaders',
+          requestHeaders: [{ header: 'referer', operation: 'set', value: GUIDE_VIDEO_REFERER }]
+        },
+        condition: {
+          urlFilter: '||www.youtube.com/embed/',
+          resourceTypes: ['sub_frame'],
+          initiatorDomains: [chrome.runtime.id]
+        }
+      }]
+    });
+  }
+  guideVideoUrl = url;
+  await chrome.offscreen.createDocument({
+    url: `guide_video_host.html#${encodeURIComponent(url)}`,
+    reasons: ['IFRAME_SCRIPTING'],
+    justification: 'Plays the pin video guide the user enabled and sends its frames to the local Genshin Helper app.'
+  });
+}
+
+function closeGuideVideoPlayerNow() {
   guideVideoOpSeq += 1;
   activeGuideVideoSessionId = 0;
-  managedVideoBaseUrl = '';
+  guideVideoStart = null;
+  if (!guideVideoKey) return;
+  guideVideoKey = '';
   clearGuideVideoIdleAlarm();
-  const tid = managedVideoTabId;
-  managedVideoTabId = null;
-  if (typeof tid === 'number') {
-    sendControlToManagedVideoTab(tid, { action: 'stop' });
-    try {
-      chrome.tabs.remove(tid, () => {
-        void (chrome.runtime && chrome.runtime.lastError);
-      });
-    } catch (e) {}
-  }
+  postToGuideVideoPlayer({ action: 'hold' });
+  queueGuideVideoHostOp(closeGuideVideoHost);
 }
 
-function getTabSafe(tabId) {
-  return new Promise((res) => {
+// sid 0 only gets the video ready: loaded, at its start position, paused.
+async function openGuideVideo(cmd, sid) {
+  const video = parseGuideVideoUrl(cmd.url);
+  if (!video) return;
+  if (sid > 0) clearGuideVideoIdleAlarm();
+  const op = ++guideVideoOpSeq;
+  const startSecs = Math.max(0, Number(cmd.start_secs) || 0);
+  activeGuideVideoSessionId = sid;
+  const key = `${video.provider}:${video.id}:${video.page}`;
+  const pinSecs = Math.max(startSecs, Number(cmd.pin_secs) || 0);
+  const endSecs = Math.max(0, Number(cmd.end_secs) || 0);
+  guideVideoStart = { action: sid > 0 ? 'start' : 'hold', sessionId: sid, startSecs, pinSecs, endSecs, key };
+  if (guideVideoKey === key) {
+    // Same video, other pin: seek in the loaded player. A player still loading starts on connect.
+    postToGuideVideoPlayer(guideVideoStart);
+    return;
+  }
+  const allowed = await hasGuideVideoOriginPermission(
+    video.provider === 'bilibili' ? 'https://player.bilibili.com/*' : 'https://www.youtube.com/*'
+  );
+  if (op !== guideVideoOpSeq) return;
+  if (!allowed) {
+    closeGuideVideoPlayerNow();
+    if (sid > 0) reportGuideVideoState(sid, 'no_permission');
+    return;
+  }
+  const open = async () => {
+    if (op !== guideVideoOpSeq) return;
+    guideVideoKey = key;
+    await closeGuideVideoHost();
     try {
-      chrome.tabs.get(tabId, (tab) => {
-        if (chrome.runtime && chrome.runtime.lastError) {
-          res(null);
-        } else {
-          res(tab || null);
-        }
-      });
+      await openGuideVideoHost(video, startSecs);
     } catch (e) {
-      res(null);
+      if (op !== guideVideoOpSeq) return;
+      closeGuideVideoPlayerNow();
+      if (sid > 0) reportGuideVideoState(sid, 'unavailable');
     }
-  });
-}
-
-function waitForTabComplete(tabId, timeoutMs = 15000) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (ok) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (e) {}
-      try { chrome.tabs.onRemoved.removeListener(onRem); } catch (e) {}
-      resolve(ok);
-    };
-    const onUpd = (id, info) => {
-      if (id === tabId && info && info.status === 'complete') done(true);
-    };
-    const onRem = (id) => {
-      if (id === tabId) done(false);
-    };
-    const timer = setTimeout(() => done(true), timeoutMs);
-    chrome.tabs.onUpdated.addListener(onUpd);
-    chrome.tabs.onRemoved.addListener(onRem);
-    getTabSafe(tabId).then((tab) => {
-      if (!tab) done(false);
-      else if (tab.status === 'complete') done(true);
-    });
-  });
-}
-
-async function injectAndStartGuideVideo(tabId, opSeq, sessionId, startSecs, muted) {
-  if (opSeq !== guideVideoOpSeq || activeGuideVideoSessionId !== sessionId || managedVideoTabId !== tabId) {
-    return;
-  }
-  try {
-    await new Promise((resolve) => {
-      try {
-        chrome.scripting.executeScript(
-          { target: { tabId }, files: ['guide_video_player.js'] },
-          () => {
-            void (chrome.runtime && chrome.runtime.lastError);
-            resolve();
-          }
-        );
-      } catch (e) {
-        resolve();
-      }
-    });
-  } catch (e) {}
-  if (opSeq !== guideVideoOpSeq || activeGuideVideoSessionId !== sessionId || managedVideoTabId !== tabId) {
-    sendControlToManagedVideoTab(tabId, { action: 'stop' });
-    return;
-  }
-  sendControlToManagedVideoTab(tabId, {
-    action: 'start',
-    sessionId,
-    startSecs: Number.isFinite(Number(startSecs)) ? Number(startSecs) : 0,
-    muted: muted !== false
-  });
+  };
+  queueGuideVideoHostOp(open);
+  // The site's page sometimes hangs before it runs anything: load it once more.
+  setTimeout(() => {
+    if (op === guideVideoOpSeq && guideVideoKey === key && !guideVideoPort) queueGuideVideoHostOp(open);
+  }, 5000);
 }
 
 async function handleGuideVideoCommand(cmd) {
@@ -3930,207 +3930,112 @@ async function handleGuideVideoCommand(cmd) {
   const sid = Number(cmd.session_id) || 0;
 
   if (action === 'close') {
-    guideVideoOpSeq += 1;
+    // Keep the paused player for a while: the next pin is often in the same video.
+    if (activeGuideVideoSessionId === 0 || !guideVideoStart) return;
     activeGuideVideoSessionId = 0;
-    if (managedVideoTabId !== null) {
-      sendControlToManagedVideoTab(managedVideoTabId, { action: 'stop' });
-      scheduleGuideVideoIdleClose();
-    }
+    guideVideoStart = { ...guideVideoStart, action: 'hold', sessionId: 0 };
+    postToGuideVideoPlayer({ action: 'hold' });
+    try { chrome.alarms.create(GUIDE_VIDEO_IDLE_ALARM, { delayInMinutes: 2 }); } catch (e) {}
+    return;
+  }
+  if (action === 'preload') {
+    if (guideVideoKey && activeGuideVideoSessionId === 0) await openGuideVideo(cmd, 0);
+    return;
+  }
+  if (action === 'open') {
+    if (sid > 0) await openGuideVideo(cmd, sid);
     return;
   }
 
+  // Everything below belongs to the browser that plays this session.
+  if (sid <= 0 || sid !== activeGuideVideoSessionId) return;
   if (action === 'open_external') {
-    clearGuideVideoIdleAlarm();
-    guideVideoOpSeq += 1;
-    activeGuideVideoSessionId = 0;
-    const tid = managedVideoTabId;
-    managedVideoTabId = null;
-    managedVideoBaseUrl = '';
-    if (typeof tid === 'number') {
-      sendControlToManagedVideoTab(tid, { action: 'detach' });
-      const tab = await getTabSafe(tid);
-      if (tab) {
-        try {
-          if (typeof tab.windowId === 'number') {
-            chrome.windows.update(tab.windowId, { focused: true }, () => { void (chrome.runtime && chrome.runtime.lastError); });
-          }
-          chrome.tabs.update(tid, { active: true }, () => { void (chrome.runtime && chrome.runtime.lastError); });
-        } catch (e) {}
-        return;
-      }
+    closeGuideVideoPlayerNow();
+    if (!parseGuideVideoUrl(cmd.url)) return;
+    const tab = await EXT.tabs.create({ url: cmd.url, active: true }).catch(() => null);
+    if (tab && typeof tab.windowId === 'number') {
+      await EXT.windows.update(tab.windowId, { focused: true }).catch(() => {});
     }
-    if (isAllowedGuideVideoUrl(cmd.url)) {
-      try {
-        chrome.tabs.create({ url: cmd.url, active: true }, () => { void (chrome.runtime && chrome.runtime.lastError); });
-      } catch (e) {}
-    }
-    return;
+  } else if (action === 'play_pause' || action === 'toggle_mute' || action === 'seek_abs') {
+    postToGuideVideoPlayer({ action, sessionId: sid, timeSecs: cmd.time_secs, final: cmd.final !== false });
   }
-
-  if (action === 'play_pause' || action === 'toggle_mute' || action === 'seek_rel' || action === 'seek_abs') {
-    if (managedVideoTabId === null || activeGuideVideoSessionId <= 0) return;
-    if (sid > 0 && sid !== activeGuideVideoSessionId) return;
-    sendControlToManagedVideoTab(managedVideoTabId, {
-      action,
-      sessionId: activeGuideVideoSessionId,
-      deltaSecs: cmd.delta_secs,
-      timeSecs: cmd.time_secs
-    });
-    return;
-  }
-
-  if (action !== 'open' || sid <= 0) return;
-  if (!isAllowedGuideVideoUrl(cmd.url)) return;
-
-  const originPat = guideVideoOriginPattern(cmd.url);
-  const hasPerm = await hasGuideVideoOriginPermission(originPat);
-  if (!hasPerm) return;
-
-  clearGuideVideoIdleAlarm();
-  const opSeq = ++guideVideoOpSeq;
-  activeGuideVideoSessionId = sid;
-  const targetUrl = String(cmd.url).trim();
-  const targetBase = guideVideoBaseKey(targetUrl);
-  const startSecs = Number.isFinite(Number(cmd.start_secs)) ? Number(cmd.start_secs) : 0;
-  const muted = cmd.muted !== false;
-
-  let tab = managedVideoTabId !== null ? await getTabSafe(managedVideoTabId) : null;
-  if (opSeq !== guideVideoOpSeq || activeGuideVideoSessionId !== sid) return;
-
-  if (tab && typeof tab.id === 'number') {
-    const tabId = tab.id;
-    if (managedVideoBaseUrl === targetBase && tab.status === 'complete') {
-      await injectAndStartGuideVideo(tabId, opSeq, sid, startSecs, muted);
-      return;
-    }
-    sendControlToManagedVideoTab(tabId, { action: 'stop' });
-    managedVideoBaseUrl = targetBase;
-    await new Promise((resolve) => {
-      try {
-        chrome.tabs.update(tabId, { url: targetUrl, active: false }, () => {
-          void (chrome.runtime && chrome.runtime.lastError);
-          resolve();
-        });
-      } catch (e) {
-        resolve();
-      }
-    });
-    const ok = await waitForTabComplete(tabId);
-    if (!ok) return;
-    await injectAndStartGuideVideo(tabId, opSeq, sid, startSecs, muted);
-    return;
-  }
-
-  managedVideoTabId = null;
-  managedVideoBaseUrl = targetBase;
-  const created = await new Promise((resolve) => {
-    try {
-      chrome.tabs.create({ url: targetUrl, active: false }, (t) => {
-        if (chrome.runtime && chrome.runtime.lastError) resolve(null);
-        else resolve(t || null);
-      });
-    } catch (e) {
-      resolve(null);
-    }
-  });
-  if (!created || typeof created.id !== 'number') {
-    managedVideoBaseUrl = '';
-    return;
-  }
-  const tabId = created.id;
-  managedVideoTabId = tabId;
-  if (opSeq !== guideVideoOpSeq || activeGuideVideoSessionId !== sid) {
-    closeManagedGuideVideoTabNow();
-    return;
-  }
-  const ok = await waitForTabComplete(tabId);
-  if (!ok) return;
-  await injectAndStartGuideVideo(tabId, opSeq, sid, startSecs, muted);
 }
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (!port || port.name !== 'gh-guide-video') return;
+  const sender = port.sender || {};
+  const ours = GUIDE_VIDEO_OFFSCREEN
+    ? !sender.tab && sender.url === guideVideoUrl
+    : Boolean(sender.tab && guideVideoTabId !== null && sender.tab.id === guideVideoTabId);
+  if (!ours || !guideVideoUrl || sender.id !== chrome.runtime.id) {
+    port.disconnect();
+    return;
+  }
+  guideVideoPort = port;
+  port.onMessage.addListener((msg) => {
+    if (!msg || msg.type !== 'GH_GV_FRAME' || port !== guideVideoPort) return;
+    postGuideVideoFrame(msg.query, decodeBase64JpegDataUrl(msg.dataUrl)).then(() => {
+      try { port.postMessage({ action: 'ack' }); } catch (e) {}
+    });
+  });
+  port.onDisconnect.addListener(() => {
+    if (port !== guideVideoPort) return;
+    // The player went away on its own (tab closed, crash): hand the HUD back to the image guide.
+    guideVideoPort = null;
+    const sid = activeGuideVideoSessionId;
+    closeGuideVideoPlayerNow();
+    if (sid > 0) reportGuideVideoState(sid, 'unavailable');
+  });
+  // While the user skips through pins, this player may already be waiting for its replacement.
+  if (guideVideoStart && guideVideoStart.key === guideVideoKey) postToGuideVideoPlayer(guideVideoStart);
+});
+
+// A restarted service worker has lost its session: drop the player the old one left behind.
+if (GUIDE_VIDEO_OFFSCREEN) queueGuideVideoHostOp(closeGuideVideoHost);
 
 function decodeBase64JpegDataUrl(dataUrl) {
-  if (typeof dataUrl !== 'string' || !dataUrl) return new Uint8Array(0);
   const prefix = 'data:image/jpeg;base64,';
-  if (!dataUrl.startsWith(prefix)) return null;
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith(prefix)) return new Uint8Array(0);
   const b64 = dataUrl.slice(prefix.length);
-  if (b64.length > Math.ceil(GUIDE_VIDEO_MAX_BYTES * 4 / 3) + 16) return null;
+  if (b64.length > Math.ceil(GUIDE_VIDEO_MAX_BYTES * 4 / 3) + 16) return new Uint8Array(0);
   try {
-    const bin = atob(b64);
-    if (bin.length > GUIDE_VIDEO_MAX_BYTES) return null;
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
+    return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   } catch (e) {
-    return null;
+    return new Uint8Array(0);
   }
 }
 
-async function forwardGuideVideoFrame(msg) {
-  if (guideVideoFrameInFlight) return { ok: false, busy: true };
-  const sid = Number(msg.sessionId) || 0;
-  if (sid <= 0 || sid !== activeGuideVideoSessionId) return { ok: false, dropped: 'stale' };
-  const bytes = decodeBase64JpegDataUrl(msg.dataUrl || '');
-  if (bytes === null) return { ok: false, dropped: 'invalid_jpeg' };
-
-  guideVideoFrameInFlight = true;
+// Frames of the Firefox player tab, and status reports of this script. The Chromium player sends
+// its frames through guide_video_host.js instead.
+async function postGuideVideoFrame(query, bytes = new Uint8Array(0)) {
   try {
     if (IS_FIREFOX_EXT) {
       await ensureFirefoxAuthToken(false);
     }
-    const qs = new URLSearchParams({
-      session_id: String(sid),
-      t: String(Number.isFinite(Number(msg.t)) ? Number(msg.t).toFixed(2) : '0'),
-      dur: String(Number.isFinite(Number(msg.dur)) ? Number(msg.dur).toFixed(2) : '0'),
-      paused: msg.paused ? 'true' : 'false',
-      muted: msg.muted !== false ? 'true' : 'false',
-      state: String(msg.state || 'playing').slice(0, 24)
-    });
-    const headers = { 'Content-Type': 'image/jpeg' };
-    if (IS_FIREFOX_EXT && firefoxAuthToken) {
-      headers['X-GH-Firefox-Token'] = firefoxAuthToken;
-    }
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), 3000);
-    try {
-      let res = await fetch(`${API_BASE}/guide_video_frame?${qs.toString()}`, {
+    const post = () => {
+      const headers = { 'Content-Type': 'image/jpeg' };
+      if (IS_FIREFOX_EXT && firefoxAuthToken) {
+        headers['X-GH-Firefox-Token'] = firefoxAuthToken;
+      }
+      return fetch(`${API_BASE}/guide_video_frame?${new URLSearchParams(query)}`, {
         method: 'POST',
         headers,
         body: bytes,
         cache: 'no-store',
-        signal: ctrl.signal
+        credentials: 'omit',
+        signal: AbortSignal.timeout(3000)
       });
-      if (IS_FIREFOX_EXT && res.status === 403) {
-        const refreshed = await ensureFirefoxAuthToken(true);
-        if (refreshed && firefoxAuthToken) {
-          headers['X-GH-Firefox-Token'] = firefoxAuthToken;
-          res = await fetch(`${API_BASE}/guide_video_frame?${qs.toString()}`, {
-            method: 'POST',
-            headers,
-            body: bytes,
-            cache: 'no-store',
-            signal: ctrl.signal
-          });
-        }
-      }
-      return { ok: res.ok };
-    } finally {
-      clearTimeout(tid);
+    };
+    const res = await post();
+    if (IS_FIREFOX_EXT && res.status === 403 && (await ensureFirefoxAuthToken(true))) {
+      await post();
     }
-  } catch (e) {
-    return { ok: false };
-  } finally {
-    guideVideoFrameInFlight = false;
-  }
+  } catch (e) {}
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  if (managedVideoTabId !== null && tabId === managedVideoTabId) {
-    managedVideoTabId = null;
-    managedVideoBaseUrl = '';
-    activeGuideVideoSessionId = 0;
-    clearGuideVideoIdleAlarm();
-  }
-});
+function reportGuideVideoState(sid, state) {
+  return postGuideVideoFrame({ session_id: String(sid), state });
+}
 
 const GUIDE_VIDEO_PENDING_KEY = 'gh_gv_pending_enable_until';
 let pendingGuideVideoEnableUntil = 0;
@@ -4199,7 +4104,7 @@ if (typeof chrome !== 'undefined' && chrome.permissions) {
   if (chrome.permissions.onRemoved && typeof chrome.permissions.onRemoved.addListener === 'function') {
     chrome.permissions.onRemoved.addListener((perms) => {
       if (perms && Array.isArray(perms.origins) && hasAnyGuideVideoOrigin(perms.origins)) {
-        closeManagedGuideVideoTabNow();
+        closeGuideVideoPlayerNow();
       }
     });
   }
@@ -4209,7 +4114,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (!alarm) return;
   if (alarm.name === GUIDE_VIDEO_IDLE_ALARM) {
     if (activeGuideVideoSessionId === 0) {
-      closeManagedGuideVideoTabNow();
+      closeGuideVideoPlayerNow();
     }
     return;
   }

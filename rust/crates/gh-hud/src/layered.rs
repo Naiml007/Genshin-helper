@@ -24,16 +24,20 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_MENU,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_MENU, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetCursorInfo, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_TOPMOST, IDC_HAND,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_TOPMOST, IDC_HAND,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SWP_FRAMECHANGED,
+    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_SWAPBUTTON, SW_HIDE,
+    SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UnregisterClassW,
     UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY,
@@ -277,6 +281,42 @@ fn is_visible_cursor_over_hwnd(hwnd: HWND) -> bool {
     }
     let pt = ci.ptScreenPos;
     pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+}
+
+/// What an Alt-held control drag depends on. Polled, not taken from mouse messages: a window that
+/// never activates gets those only while the cursor is over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerSample {
+    pub(crate) alt: bool,
+    pub(crate) button: bool,
+    /// Window-local cursor position, `None` while the cursor is hidden.
+    pub(crate) local: Option<(i32, i32)>,
+}
+
+/// Per-window pointer for tests, which must never move the real mouse or press keys.
+#[cfg(test)]
+pub(crate) static TEST_POINTERS: Mutex<Vec<(isize, PointerSample)>> = Mutex::new(Vec::new());
+
+fn read_pointer(hwnd: HWND) -> PointerSample {
+    #[cfg(test)]
+    if let Some((_, sample)) = TEST_POINTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(h, _)| *h == hwnd.0 as isize)
+    {
+        return *sample;
+    }
+    // SAFETY: Read-only Win32 metric and key state queries.
+    let button = unsafe {
+        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(i32::from(vk.0)) < 0
+    };
+    PointerSample {
+        alt: is_alt_key_down(),
+        button,
+        local: visible_cursor_local_pos(hwnd),
+    }
 }
 
 static INSTANCE_SEQ: AtomicUsize = AtomicUsize::new(1);
@@ -1059,7 +1099,17 @@ pub trait LayeredHandler: Send + 'static {
 
     fn on_wheel(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _delta: i16, _ctrl_held: bool) {}
 
-    fn on_client_click(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) {}
+    /// Left button pressed on an Alt-held control. Return `true` to follow the drag through
+    /// [`Self::on_client_drag`] until [`Self::on_client_drag_end`].
+    fn on_client_click(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// The cursor moved during the drag; it may be outside the window.
+    fn on_client_drag(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) {}
+
+    /// The button or `Alt` was released, or the cursor or mouse capture was taken away.
+    fn on_client_drag_end(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {}
 
     fn on_destroy(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {}
 }
@@ -1450,6 +1500,8 @@ struct WindowInner {
     alt_interact_active: Cell<bool>,
     alt_interact_timer_armed: Cell<bool>,
     alt_interact_last_tick: Cell<Option<Instant>>,
+    /// Last cursor position of a running Alt-held control drag.
+    client_drag: Cell<Option<(i32, i32)>>,
     destroyed: Cell<bool>,
 }
 
@@ -1503,6 +1555,9 @@ impl WindowInner {
     }
 
     fn step_alt_interact_now(&self, hwnd: HWND) {
+        if self.client_drag.get().is_some() {
+            return; // `step_client_drag` decides when the controls let go of the mouse.
+        }
         if !self.should_arm_alt_interact_timer() {
             self.sync_alt_interact_timer(hwnd);
             return;
@@ -1517,11 +1572,9 @@ impl WindowInner {
         }
         self.alt_interact_last_tick.set(Some(now));
         let hit = self.interactive_rect.get().is_some_and(|rect| {
-            let alt = is_alt_key_down();
-            match visible_cursor_local_pos(hwnd) {
-                Some(pt) => alt_interact_hit_local(alt, true, pt, rect),
-                None => false,
-            }
+            let p = read_pointer(hwnd);
+            p.local
+                .is_some_and(|pt| alt_interact_hit_local(p.alt, true, pt, rect))
         });
         if hit {
             if !self.alt_interact_active.replace(true) {
@@ -1548,6 +1601,12 @@ impl WindowInner {
             }
         } else {
             self.kill_alt_interact_timer(hwnd);
+            if self.client_drag.take().is_some() {
+                // SAFETY: Releases our own mouse capture; the drag state is already cleared.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
             if self.alt_interact_active.replace(false) && !self.edit_mode.get() {
                 self.apply_click_through_raw(hwnd, true);
             }
@@ -1746,6 +1805,27 @@ fn with_handler_ctx<H: LayeredHandler, R>(
     Some(f(&mut *handler, &mut ctx))
 }
 
+/// Follows a running Alt-held control drag, and ends it once the button or `Alt` is up, the cursor
+/// is hidden, or `force_end` is set.
+fn step_client_drag<H: LayeredHandler>(state: &WindowState<H>, hwnd: HWND, force_end: bool) {
+    let Some(last) = state.inner.client_drag.get() else {
+        return;
+    };
+    let p = read_pointer(hwnd);
+    if let Some(pt) = p.local.filter(|pt| p.alt && *pt != last) {
+        state.inner.client_drag.set(Some(pt));
+        with_handler_ctx(state, hwnd, |h, ctx| h.on_client_drag(ctx, pt.0, pt.1));
+    }
+    let holding = p.alt && p.button && p.local.is_some();
+    if (force_end || !holding) && state.inner.client_drag.take().is_some() {
+        // SAFETY: Releases our own mouse capture with zero handler borrow held.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        with_handler_ctx(state, hwnd, |h, ctx| h.on_client_drag_end(ctx));
+    }
+}
+
 unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
     hwnd: HWND,
     msg: u32,
@@ -1878,6 +1958,7 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                     return LRESULT(0);
                 }
                 if wparam.0 == TIMER_ID_ALT_INTERACT {
+                    step_client_drag(&state, hwnd, false);
                     state.inner.step_alt_interact_now(hwnd);
                     return LRESULT(0);
                 }
@@ -1981,7 +2062,16 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 if !state.inner.edit_mode.get() && state.inner.alt_interact_active.get() {
                     let lx = (lparam.0 & 0xFFFF) as i16 as i32;
                     let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    with_handler_ctx(&state, hwnd, |h, ctx| h.on_client_click(ctx, lx, ly));
+                    if with_handler_ctx(&state, hwnd, |h, ctx| h.on_client_click(ctx, lx, ly))
+                        == Some(true)
+                    {
+                        state.inner.client_drag.set(Some((lx, ly)));
+                        // SAFETY: Captures the mouse without activating the window, so the game
+                        // never sees the drag.
+                        unsafe {
+                            let _ = SetCapture(hwnd);
+                        }
+                    }
                     return LRESULT(0);
                 }
                 if state.inner.edit_mode.get() && state.inner.shared.config.resizable {
@@ -2042,6 +2132,10 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 }
             }
             WM_MOUSEMOVE => {
+                if state.inner.client_drag.get().is_some() {
+                    step_client_drag(&state, hwnd, false);
+                    return LRESULT(0);
+                }
                 if let Some(mut drag) = state.inner.direct_drag.get() {
                     if !state.inner.edit_mode.get() {
                         state.inner.direct_drag.set(None);
@@ -2085,6 +2179,10 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 }
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if state.inner.client_drag.get().is_some() {
+                    step_client_drag(&state, hwnd, true);
+                    return LRESULT(0);
+                }
                 if let Some(drag) = state.inner.direct_drag.take() {
                     state.inner.dragging.set(false);
                     if msg != WM_CAPTURECHANGED {
@@ -2306,7 +2404,14 @@ impl LayeredWindowHost {
             let thread_name = self.shared.config.thread_name.to_owned();
             let handle = thread::Builder::new()
                 .name(thread_name)
-                .spawn(move || Self::ui_thread_main(shared, make_handler))
+                .spawn(move || {
+                    // A few ms of drawing at a time that must not wait while a game uses every core.
+                    // SAFETY: Pseudo-handle of the current thread.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    }
+                    Self::ui_thread_main(shared, make_handler)
+                })
                 .ok()?;
             *thread_guard = Some(handle);
         }
@@ -2395,6 +2500,7 @@ impl LayeredWindowHost {
                 alt_interact_active: Cell::new(false),
                 alt_interact_timer_armed: Cell::new(false),
                 alt_interact_last_tick: Cell::new(None),
+                client_drag: Cell::new(None),
                 destroyed: Cell::new(false),
             },
             handler: RefCell::new(make_handler()),

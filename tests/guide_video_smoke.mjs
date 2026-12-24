@@ -1,0 +1,445 @@
+// Headless end-to-end test for the opt-in Pin Video Guide player (no npm dependencies; Node >= 22).
+//
+// Runs a copy of extension/ against a mock desktop app on a free port, so it never touches a
+// running GenshinHelper, and drives it the way the app does: GUIDE_VIDEO_CMD events over /poll,
+// video frames back over POST /guide_video_frame. The Bilibili/YouTube players are replaced by a
+// local clip, so the default run is offline. Checks: allowlist and player URLs, no tab opened,
+// frame rate, seek, scrub, pause, sound, same-video reuse, preload, missing permission and player
+// errors.
+//
+//   node tests/guide_video_smoke.mjs          offline, about 10 s
+//   node tests/guide_video_smoke.mjs --live   real Bilibili + YouTube, prints start-up times.
+//       Runs without a window, headless mode or DevTools: YouTube starves automated browsers.
+// Browser: GH_CHROME=<chrome.exe>, else Playwright's Chromium. Exit code 0 = pass, 1 = fail,
+// 2 = skipped.
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const EXT_ID = 'nfkijdoblmphmdljfogooajhbldkeojh';
+const LIVE = process.argv.includes('--live');
+const WATCHDOG_MS = 120000;
+const BILI = 'https://www.bilibili.com/video/BV1bCpKe7EGz';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const killers = [];
+
+function findChrome() {
+  if (process.env.GH_CHROME && existsSync(process.env.GH_CHROME)) return process.env.GH_CHROME;
+  const base = join(process.env.LOCALAPPDATA || '', 'ms-playwright');
+  if (!existsSync(base)) return null;
+  for (const d of readdirSync(base).filter((n) => /^chromium-\d+$/.test(n)).sort().reverse()) {
+    for (const sub of ['chrome-win64', 'chrome-win']) {
+      const exe = join(base, d, sub, 'chrome.exe');
+      if (existsSync(exe)) return exe;
+    }
+  }
+  return null;
+}
+
+const results = [];
+function check(name, cond, detail) {
+  results.push(Boolean(cond));
+  console.log(`  [${cond ? 'OK' : 'FAIL'}] ${name}${cond ? '' : `  -> ${JSON.stringify(detail)}`}`);
+}
+
+async function waitFor(pred, timeoutMs = 10000) {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await Promise.resolve().then(pred).catch(() => null); // e.g. a file still being written
+    if (v) return v;
+    if (Date.now() - t0 > timeoutMs) return null;
+    await sleep(20);
+  }
+}
+
+// The mock desktop app: hands out queued events and records every frame.
+async function startMockApp() {
+  const app = { frames: [], queue: [], seq: 0, waiting: null };
+  const flush = () => {
+    if (!app.waiting || app.queue.length === 0) return;
+    const res = app.waiting;
+    app.waiting = null;
+    res.end(JSON.stringify({ type: 'BATCH', _seq: app.seq, events: app.queue.splice(0) }));
+  };
+  app.send = (cmd) => {
+    app.queue.push({ type: 'GUIDE_VIDEO_CMD', _seq: ++app.seq, engine_active: true, ...cmd });
+    app.sentAt = Date.now();
+    flush();
+  };
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    res.setHeader('Content-Type', 'application/json');
+    if (url.pathname === '/poll') {
+      if (Number(url.searchParams.get('since')) < 0) {
+        res.end(JSON.stringify({ type: 'HEARTBEAT', _seq: app.seq, engine_active: true }));
+        return;
+      }
+      app.waiting = res;
+      flush();
+      setTimeout(() => {
+        if (app.waiting !== res) return;
+        app.waiting = null;
+        res.end(JSON.stringify({ type: 'HEARTBEAT', _seq: app.seq, engine_active: true }));
+      }, 2000);
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (url.pathname === '/guide_video_frame') {
+        const q = url.searchParams;
+        app.frames.push({
+          at: Date.now(),
+          sid: Number(q.get('session_id')),
+          t: Number(q.get('t')),
+          dur: Number(q.get('dur')),
+          paused: q.get('paused') === 'true',
+          muted: q.get('muted') === 'true',
+          end: Number(q.get('end')),
+          state: q.get('state'),
+          jpeg: Buffer.concat(chunks).length,
+        });
+      }
+      res.end(JSON.stringify({
+        ok: true, engine_active: true, language: 'vi', latest_seq: app.seq,
+        nav_hud_enabled: true, nav_hud_guide_video_enabled: true,
+      }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  app.port = server.address().port;
+  app.close = () => { server.closeAllConnections(); server.close(); };
+  return app;
+}
+
+function makeExtensionCopy(dir, appPort, grantOrigins) {
+  cpSync(join(ROOT, 'extension'), dir, { recursive: true });
+  const mfPath = join(dir, 'manifest.json');
+  const mf = JSON.parse(readFileSync(mfPath, 'utf8'));
+  mf.host_permissions.push(`http://127.0.0.1:${appPort}/*`);
+  if (grantOrigins) {
+    // Headless Chromium cannot accept the permission prompt.
+    mf.host_permissions.push(...mf.optional_host_permissions);
+    delete mf.optional_host_permissions;
+  }
+  mf.content_scripts = [];
+  writeFileSync(mfPath, JSON.stringify(mf));
+  for (const name of ['background.js', 'guide_video_host.js']) {
+    const src = readFileSync(join(dir, name), 'utf8');
+    const patched = src.replace("const API_BASE = 'http://127.0.0.1:8765';", `const API_BASE = 'http://127.0.0.1:${appPort}';`);
+    if (patched === src) throw new Error(`API_BASE not found in ${name}`);
+    writeFileSync(join(dir, name), patched);
+  }
+  // Stands in for an open map tab, which is what keeps the extension polling.
+  if (LIVE) appendFileSync(join(dir, 'background.js'), '\nports.add({ postMessage() {}, sender: {} });\nensurePolling();\n');
+}
+
+// Part 60 is a made-up route video whose chest count goes from 41 to 42 at 5 s and to 43 at 9 s.
+function fakePlayerHtml(url) {
+  if (url.includes('BrokenVideo')) return '<!doctype html><body><video></video><div class="ytp-error">Video unavailable</div>';
+  const file = url.includes('&p=60&') ? 'tests/fixtures/guide_video/chest_count.mp4' : 'docs/media/guide/ingame-underground.mp4';
+  const clip = readFileSync(join(ROOT, file)).toString('base64');
+  return `<!doctype html><body><script>
+    const bytes = Uint8Array.from(atob('${clip}'), (c) => c.charCodeAt(0));
+    const v = document.createElement('video');
+    v.muted = true; v.autoplay = true; v.loop = true;
+    v.src = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
+    document.body.id = 'movie_player';
+    document.body.seekTo = (t) => { v.currentTime = t; };
+    document.body.appendChild(v);
+  </script>`;
+}
+
+// One headless browser with the extension copy, polling the mock app through a stand-in map tab.
+async function startBrowser(chrome, { grantOrigins }) {
+  const work = mkdtempSync(join(tmpdir(), 'gh_gv_smoke_'));
+  const app = await startMockApp();
+  const extDir = join(work, 'ext');
+  makeExtensionCopy(extDir, app.port, grantOrigins);
+  const proc = spawn(chrome, [
+    '--mute-audio', `--user-data-dir=${join(work, 'profile')}`, '--no-first-run', '--no-default-browser-check',
+    `--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`,
+    ...(LIVE
+      ? ['--no-startup-window', '--silent-launch', '--keep-alive-for-test']
+      : ['--headless=new', '--remote-debugging-port=0', 'about:blank']),
+  ], { stdio: 'ignore' });
+  let ws = null;
+  const stop = async () => {
+    if (ws) ws.close();
+    app.close();
+    if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+    else proc.kill('SIGKILL');
+    for (let i = 0; i < 20 && existsSync(work); i++) {
+      try { rmSync(work, { recursive: true, force: true }); } catch (e) { await sleep(100); }
+    }
+  };
+  killers.push(stop);
+  if (LIVE) {
+    if (!(await waitFor(() => app.waiting, 15000))) throw new Error('extension did not start polling');
+    return { app };
+  }
+
+  const portFile = join(work, 'profile', 'DevToolsActivePort');
+  const lines = await waitFor(() => existsSync(portFile) && readFileSync(portFile, 'utf8').split('\n').length >= 2
+    && readFileSync(portFile, 'utf8').split('\n'), 20000);
+  if (!lines) throw new Error('Chromium did not expose a DevTools port');
+  ws = new WebSocket(`ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}`);
+  await new Promise((r, j) => { ws.onopen = r; ws.onerror = () => j(new Error('CDP socket error')); });
+  let nextId = 0;
+  const pending = new Map();
+  const send = (method, params = {}, sessionId = undefined) => new Promise((r, j) => {
+    const id = ++nextId;
+    const timer = setTimeout(() => { pending.delete(id); j(new Error(`CDP ${method} timed out`)); }, 15000);
+    pending.set(id, (m) => { clearTimeout(timer); r(m.result || {}); });
+    ws.send(JSON.stringify({ id, method, params, sessionId }));
+  });
+
+  // Serve the fake player for the embed navigation made by the offscreen document.
+  const embeds = [];
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.id) {
+      const done = pending.get(m.id);
+      pending.delete(m.id);
+      if (done) done(m);
+      return;
+    }
+    if (m.method === 'Target.attachedToTarget') {
+      const { sessionId, targetInfo, waitingForDebugger } = m.params;
+      if (!waitingForDebugger) return; // attached on purpose below
+      const ours = targetInfo.type === 'other'; // the offscreen document
+      (async () => {
+        if (ours) {
+          await send('Fetch.enable', { patterns: [{ urlPattern: 'https://*', resourceType: 'Document' }] }, sessionId);
+        }
+        await send('Runtime.runIfWaitingForDebugger', {}, sessionId);
+        if (!ours) await send('Target.detachFromTarget', { sessionId });
+      })().catch(() => {});
+    } else if (m.method === 'Fetch.requestPaused') {
+      const { requestId, request } = m.params;
+      embeds.push({ url: request.url, headers: request.headers });
+      send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+        body: Buffer.from(fakePlayerHtml(request.url)).toString('base64'),
+      }, m.sessionId).catch(() => {});
+    }
+  };
+  await send('Target.setAutoAttach', {
+    autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+    filter: [{ type: 'browser', exclude: true }, { type: 'tab', exclude: true }, {}],
+  });
+
+  const { targetId } = await send('Target.createTarget', { url: `chrome-extension://${EXT_ID}/guide_video_host.html` });
+  const { sessionId: tabSession } = await send('Target.attachToTarget', { targetId, flatten: true });
+  const evalTab = async (expression) => {
+    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, tabSession);
+    return r.result && r.result.value;
+  };
+  const connectedOk = await waitFor(() => evalTab(`(() => {
+    if (document.readyState !== 'complete' || !window.chrome || !chrome.runtime || !chrome.runtime.connect) return false;
+    window.mapPort = chrome.runtime.connect({ name: 'gh-map-tab' });
+    setInterval(() => window.mapPort.postMessage({ type: 'PING' }), 3000);
+    return true;
+  })()`).catch(() => false), 15000);
+  if (!connectedOk || !(await waitFor(() => app.waiting, 10000))) throw new Error('extension did not start polling');
+  const tabs = () => evalTab('chrome.tabs.query({}).then((l) => l.map((t) => t.pendingUrl || t.url))');
+  const offscreenDocs = () => evalTab("chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] }).then((l) => l.length)");
+  // The popup's "Video guide" switch and its message line.
+  const popupState = async () => {
+    const popup = await send('Target.createTarget', { url: `chrome-extension://${EXT_ID}/popup.html` });
+    const { sessionId } = await send('Target.attachToTarget', { targetId: popup.targetId, flatten: true });
+    await sleep(1500);
+    const r = await send('Runtime.evaluate', {
+      expression: `({ on: document.getElementById('toggle-hud-guide-video').checked,
+        text: document.getElementById('popup-feedback').textContent.includes('YouTube/Bilibili') })`,
+      returnByValue: true,
+    }, sessionId);
+    await send('Target.closeTarget', { targetId: popup.targetId });
+    return r.result && r.result.value;
+  };
+  return { app, embeds, tabs, offscreenDocs, popupState, stop };
+}
+
+const pic = (app, sid, from = 0) => app.frames.find((f, i) => i >= from && f.sid === sid && f.jpeg > 1500);
+
+async function runOffline(chrome) {
+  const b = await startBrowser(chrome, { grantOrigins: true });
+  const { app, embeds } = b;
+  const popup = await b.popupState();
+  check('the popup switch is on once the sites are allowed', popup && popup.on && !popup.text, popup);
+  const tabsBefore = await b.tabs();
+  const open = (sid, url, start = 0) => app.send({ action: 'open', session_id: sid, url, start_secs: start, muted: true });
+
+  open(1, 'https://evil.example/video/BV1bCpKe7EGz');
+  open(1, `${BILI}?p=2&t=1&next=evil`);
+  await sleep(400);
+  check('URLs outside the allowlist open nothing', embeds.length === 0 && (await b.offscreenDocs()) === 0, embeds);
+
+  // A part without a timestamp (?p=72) used to be rejected.
+  open(2, `${BILI}?p=72`, 0);
+  const first = await waitFor(() => pic(app, 2));
+  check('Bilibili part without ?t= plays and sends pictures', first && first.state === 'playing' && first.muted, app.frames.slice(-2));
+  check('embed URL is the light player with the pin part',
+    embeds.length === 1 && embeds[0].url === 'https://player.bilibili.com/player.html?bvid=BV1bCpKe7EGz&p=72&t=0&danmaku=0&high_quality=0&autoplay=1&muted=1', embeds.map((e) => e.url));
+  check('no browser tab is opened', JSON.stringify(await b.tabs()) === JSON.stringify(tabsBefore), await b.tabs());
+
+  const n0 = app.frames.length;
+  await sleep(2000);
+  const fps = app.frames.slice(n0).filter((f) => f.jpeg > 1500).length / 2;
+  check('live pictures arrive at 25 or more per second', fps >= 25, fps);
+
+  app.send({ action: 'toggle_mute', session_id: 2 });
+  check('sound can be switched on without pausing the video',
+    await waitFor(() => { const f = app.frames.at(-1); return f.muted === false && !f.paused; }, 3000), app.frames.at(-1));
+
+  app.send({ action: 'play_pause', session_id: 2 });
+  await waitFor(() => app.frames.at(-1).paused, 3000);
+  await sleep(100);
+  const nPaused = app.frames.length;
+  await sleep(500);
+  check('a paused video sends nothing', app.frames.at(-1).paused && app.frames.length - nPaused <= 1, app.frames.length - nPaused);
+
+  // Dragging: many positions in quick succession, then the release position wins.
+  for (let i = 1; i <= 12; i++) {
+    app.send({ action: 'seek_abs', session_id: 2, time_secs: i * 0.5, final: false });
+    await sleep(25);
+  }
+  app.send({ action: 'seek_abs', session_id: 2, time_secs: 3.25, final: true });
+  await sleep(700);
+  const nScrub = app.frames.slice(nPaused).filter((f) => f.jpeg > 1500).length;
+  check('dragging shows pictures on the way', nScrub >= 3, nScrub);
+  check('the release position wins and stays paused',
+    Math.abs(app.frames.at(-1).t - 3.25) < 0.1 && app.frames.at(-1).paused, app.frames.at(-1));
+
+  const n1 = app.frames.length;
+  open(3, `${BILI}?p=72&t=5`, 5);
+  const reused = await waitFor(() => pic(app, 3, n1), 4000);
+  check('another pin in the same video seeks without loading the player again',
+    reused && embeds.length === 1 && reused.t >= 4.5 && reused.t < 8, { reused, embeds: embeds.length });
+
+  // The pin's part ends at 6.5 s, where the next chest of the same video begins.
+  app.send({ action: 'open', session_id: 31, url: `${BILI}?p=72&t=5`, start_secs: 5, end_secs: 6.5, muted: true });
+  await sleep(4000);
+  const part = app.frames.filter((f) => f.sid === 31 && f.jpeg > 1500).slice(2).map((f) => f.t);
+  const loops = part.filter((t, i) => i > 0 && t < part[i - 1] - 1).length;
+  check('the video repeats the pin part and never shows the next one',
+    loops >= 2 && Math.max(...part) < 6.6 && Math.min(...part) > 4.9, { loops, max: Math.max(...part), min: Math.min(...part) });
+
+  // The next pin of this video is far away, but its chest is opened at 5 s: 3 s later it is over.
+  app.send({ action: 'open', session_id: 32, url: `${BILI}?p=60&t=3`, start_secs: 1, pin_secs: 3, end_secs: 11, muted: true });
+  const counted = await waitFor(() => app.frames.find((f) => f.sid === 32 && f.end > 0 && f.end < 10.9), 14000);
+  check('the part ends when the chest count goes up', counted && counted.end > 7.4 && counted.end < 8.6, counted || app.frames.at(-1));
+  await sleep(3000);
+  check('after that the pin part repeats', app.frames.some((f) => f.sid === 32 && f.at > counted.at && f.t < 3) && !app.frames.some((f) => f.sid === 32 && f.t > 8.7), app.frames.at(-1));
+
+  app.send({ action: 'close' });
+  await sleep(300);
+  const n2 = app.frames.length;
+  await sleep(500);
+  check('closing the guide stops the frames', app.frames.length === n2, app.frames.length - n2);
+
+  // The next pin's video gets ready while the guide is closed.
+  app.send({ action: 'preload', url: `${BILI}?p=9&t=4`, start_secs: 4 });
+  await waitFor(() => embeds.length === 3, 3000);
+  await sleep(1200);
+  check('preloading sends nothing to the HUD', app.frames.length === n2, app.frames.length - n2);
+  open(30, `${BILI}?p=9&t=4`, 4);
+  const ready = await waitFor(() => pic(app, 30), 4000);
+  check('a preloaded video shows within 0.3 s at the pin position',
+    ready && embeds.length === 3 && ready.at - app.sentAt < 300 && Math.abs(ready.t - 4) < 0.5, ready && { ms: ready.at - app.sentAt, t: ready.t });
+
+  // Fast target switching: only the last video may end up in the player.
+  open(4, 'https://www.bilibili.com/video/av170001?t=2', 2);
+  open(5, 'https://www.bilibili.com/video/BV1xx411c7mD?t=3', 3);
+  open(6, 'https://www.youtube.com/watch?v=M7lc1UVf-VE&t=4', 4);
+  const yt = await waitFor(() => pic(app, 6));
+  const last = embeds.at(-1) || { url: '', headers: {} };
+  check('YouTube plays through its embed page',
+    yt && last.url === 'https://www.youtube.com/embed/M7lc1UVf-VE?autoplay=1&mute=1&playsinline=1&rel=0&start=4', last.url);
+  check('no picture of a skipped video is sent',
+    !app.frames.some((f) => ((f.sid === 4 || f.sid === 5) && f.jpeg > 0) || (f.sid === 6 && f.jpeg > 0 && Math.abs(f.t - 4) > 3)), app.frames.filter((f) => f.sid === 6)[0]);
+  check('one player at a time', (await b.offscreenDocs()) === 1, await b.offscreenDocs());
+
+  open(7, 'https://www.youtube.com/watch?v=BrokenVideo');
+  check('a video the site refuses is reported', await waitFor(() => app.frames.some((f) => f.sid === 7 && f.state === 'unavailable'), 5000), app.frames.at(-1));
+
+  open(8, `${BILI}?p=3&t=1`, 1);
+  await waitFor(() => pic(app, 8));
+  app.send({ action: 'open_external', session_id: 8, url: `${BILI}?p=3&t=7` });
+  const ext = await waitFor(async () => (await b.tabs()).find((u) => u === `${BILI}?p=3&t=7`), 5000);
+  check('open in browser opens one normal tab and closes the player',
+    ext && (await waitFor(async () => (await b.offscreenDocs()) === 0, 3000)), await b.tabs());
+}
+
+async function runWithoutPermission(chrome) {
+  const b = await startBrowser(chrome, { grantOrigins: false });
+  b.app.send({ action: 'open', session_id: 1, url: `${BILI}?p=2&t=1`, start_secs: 1, muted: true });
+  const f = await waitFor(() => b.app.frames.find((x) => x.sid === 1), 5000);
+  check('a missing site permission is reported instead of loading forever',
+    f && f.state === 'no_permission' && (await b.offscreenDocs()) === 0, f);
+  const popup = await b.popupState();
+  check('the popup switch is off and asks for the permission', popup && !popup.on && popup.text, popup);
+}
+
+async function runLive(chrome) {
+  const b = await startBrowser(chrome, { grantOrigins: true });
+  const { app } = b;
+  const cases = [
+    ['Bilibili first video', `${BILI}?p=18&t=611`, 611],
+    ['Bilibili same video, other pin', `${BILI}?p=18&t=300`, 300],
+    ['Bilibili other part', `${BILI}?p=17&t=60`, 60],
+    ['YouTube', 'https://www.youtube.com/watch?v=M7lc1UVf-VE&t=20', 20],
+    ['YouTube same video, far pin', 'https://www.youtube.com/watch?v=M7lc1UVf-VE&t=600', 600],
+  ];
+  let sid = 0;
+  for (const [name, url, start] of cases) {
+    app.send({ action: 'open', session_id: ++sid, url, start_secs: start, muted: true });
+    const f = await waitFor(() => app.frames.find((x) => x.sid === sid && x.jpeg > 1500 && Math.abs(x.t - start) < 5), 15000);
+    check(`${name}: first picture ${f ? ((f.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, f, app.frames.at(-1));
+    await sleep(500);
+    const n = app.frames.length;
+    await sleep(2000);
+    console.log(`       ${app.frames.slice(n).filter((x) => x.jpeg > 1500).length / 2} pictures per second`);
+    app.send({ action: 'seek_abs', session_id: sid, time_secs: start + 35, final: true });
+    const s = await waitFor(() => app.frames.find((x) => x.sid === sid && x.at > app.sentAt && x.jpeg > 1500 && Math.abs(x.t - start - 35) < 3), 10000);
+    check(`${name}: jump ${s ? ((s.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, s, app.frames.at(-1));
+  }
+  app.send({ action: 'close' });
+  app.send({ action: 'preload', url: `${BILI}?p=16&t=90`, start_secs: 90 });
+  await sleep(4000);
+  app.send({ action: 'open', session_id: ++sid, url: `${BILI}?p=16&t=90`, start_secs: 90, muted: true });
+  const p = await waitFor(() => app.frames.find((x) => x.sid === sid && x.jpeg > 1500), 10000);
+  check(`Bilibili preloaded next pin: first picture ${p ? ((p.at - app.sentAt) / 1000).toFixed(2) : '-'} s`, p && Math.abs(p.t - 90) < 3, p);
+}
+
+const watchdog = setTimeout(async () => {
+  console.log(`[FAIL] watchdog: not finished after ${WATCHDOG_MS} ms`);
+  await Promise.all(killers.map((k) => k()));
+  process.exit(1);
+}, WATCHDOG_MS);
+const chrome = findChrome();
+let code = 0;
+if (!chrome) {
+  console.log('[SKIP] no Chromium found (set GH_CHROME or install Playwright Chromium)');
+  code = 2;
+} else {
+  try {
+    if (LIVE) await runLive(chrome);
+    else await Promise.all([runOffline(chrome), runWithoutPermission(chrome)]);
+    const failed = results.filter((ok) => !ok).length;
+    console.log(failed ? `FAILED ${failed}/${results.length}` : `PASSED ${results.length}/${results.length}`);
+    code = failed ? 1 : 0;
+  } catch (e) {
+    console.log(`[FAIL] ${e.stack || e}`);
+    code = 1;
+  }
+}
+clearTimeout(watchdog);
+await Promise.all(killers.map((k) => k()));
+process.exit(code);

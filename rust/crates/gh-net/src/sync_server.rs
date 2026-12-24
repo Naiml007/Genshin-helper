@@ -5,7 +5,8 @@
 //!   `_event_log` ring buffer (`maxlen = 128`) + separate per-type `_ephemeral_events`.
 //! - Request body limit >= 32 MiB for `/cross_map_export`.
 //! - `/shutdown` enforces `POST` + loopback (`403 Forbidden`, never `405`).
-//! - CORS & Private Network Access + `Connection: close` on every HTTP response.
+//! - CORS & Private Network Access + `Connection: close` on every HTTP response, except accepted
+//!   video pictures (`/guide_video_frame`, 30 per second), which share one connection.
 
 use crate::guide_video::GUIDE_VIDEO_FRAME_MAX_BYTES;
 use crate::lan_companion::{LanCompanionConfig, LanCompanionServer};
@@ -2686,6 +2687,12 @@ async fn cors_pna_middleware(
 
     let mut resp = next.run(req).await;
     attach_cors_pna_headers(&mut resp, &grant);
+    if path == "/guide_video_frame" && resp.status().is_success() {
+        // A connection per picture leaves thousands of closed ones behind, and every now and then
+        // opening the next one then hangs for 0.25-1 s: the video visibly froze. Access is still
+        // checked for every request above.
+        resp.headers_mut().remove(CONNECTION);
+    }
     if is_sensitive_no_store {
         attach_no_store_headers(&mut resp);
     }
@@ -6517,6 +6524,12 @@ struct GuideVideoFrameQuery {
     muted: Option<bool>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    end: Option<f64>,
+    #[serde(default)]
+    block: Option<f64>,
+    #[serde(default)]
+    buf: Option<f64>,
 }
 
 async fn handle_guide_video_frame(
@@ -6545,6 +6558,9 @@ async fn handle_guide_video_frame(
         "paused": q.paused.unwrap_or(false),
         "muted": q.muted.unwrap_or(true),
         "state": q.state.as_deref().unwrap_or("playing"),
+        "end": q.end.unwrap_or(0.0),
+        "block": q.block.unwrap_or(0.0),
+        "buf": q.buf.unwrap_or(0.0),
     });
 
     let cb_opt = inner
@@ -9490,6 +9506,38 @@ mod tests {
             t0.elapsed()
         );
         drop(tcp);
+    }
+
+    /// One connection per picture made the browser open 30 a second; some of them hung for a second.
+    #[tokio::test]
+    async fn video_pictures_share_one_connection_and_other_answers_still_close_theirs() {
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            ..Default::default()
+        });
+        srv.set_callbacks(Some(Arc::new(MockQuickSwitchCb)));
+        let port = srv.start().await.expect("start SyncServer");
+
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut ask = async |head: &str, body: &[u8]| {
+            let head = format!("{head} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n", body.len());
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            tcp.write_all(body).await.unwrap();
+            let mut answer = vec![0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut answer))
+                .await
+                .expect("answer on the same connection")
+                .unwrap();
+            String::from_utf8_lossy(&answer[..n]).to_ascii_lowercase()
+        };
+        for _ in 0..5 {
+            let answer = ask("POST /guide_video_frame?session_id=1", &[1u8; 40_000]).await;
+            assert!(answer.starts_with("http/1.1 200"), "{answer}");
+            assert!(!answer.contains("connection: close"), "{answer}");
+        }
+        assert!(ask("GET /status", b"").await.contains("connection: close"));
+        srv.stop().await;
     }
 
     #[tokio::test]

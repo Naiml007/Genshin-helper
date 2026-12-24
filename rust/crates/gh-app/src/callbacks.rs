@@ -836,8 +836,16 @@ impl ServerCallbacks for AppServerCallbacks {
     fn on_set_nav_hud(&self, payload: &Value) -> CoreResult<Value> {
         self.state.record_web_input("on_set_nav_hud", payload);
         let res = self.state.set_nav_hud(payload)?;
-        if self.state.is_guide_video_enabled() && self.state.nav_hud.is_guide_open() {
-            self.state.sync_guide_video_for_current_target();
+        if self.state.is_guide_video_enabled() {
+            if ["guide_video_enabled", "nav_hud_guide_video_enabled"]
+                .iter()
+                .any(|k| payload.get(k).is_some_and(|v| !v.is_null()))
+            {
+                self.state.on_guide_video_switched_on();
+            }
+            if self.state.nav_hud.is_guide_open() {
+                self.state.sync_guide_video_for_current_target();
+            }
         }
         Ok(res)
     }

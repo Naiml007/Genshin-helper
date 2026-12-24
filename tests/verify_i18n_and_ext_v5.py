@@ -476,6 +476,9 @@ def verify_js_with_node() -> None:
         "extension/paimon_bridge.js",
         "extension/background.js",
         "extension/route_hook.js",
+        "extension/guide_video_player.js",
+        "extension/guide_video_host.js",
+        "extension/guide_video_youtube.js",
     ]
     for rel in js_files:
         full = os.path.join(PROJECT_ROOT, rel)

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::guide_video::{is_kongying_video_extra_item, kongying_video_extra_file_name};
 use crate::hoyo_pts_stream::StreamedHoyoPoints;
 use gh_core::atomic_io::{
     create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
@@ -694,25 +695,12 @@ async fn load_or_fetch_kongying_ref(
 
     // 2. Items (paginated, size 500)
     let items_url = format!("{KONGYING_API_BASE}/api/item/get/list");
+    let items_page = |page: usize| json!({"current": page, "size": 500});
     let mut item_meta: HashMap<i64, KongyingItemMeta> = HashMap::new();
     let mut anchor_item_ids: Vec<i64> = Vec::new();
-    for page in 1..=15 {
-        let r = post_kongying_json_retry(
-            client,
-            &items_url,
-            bearer,
-            Some(&json!({"current": page, "size": 500})),
-        )
-        .await?;
-        let Some(rec) = r
-            .get("data")
-            .and_then(|d| d.get("record"))
-            .and_then(Value::as_array)
-        else {
-            break;
-        };
-        let rec_len = rec.len();
-        for it in rec {
+    let mut add_items = |r: &Value| {
+        let rec = r.get("data").and_then(|d| d.get("record")).and_then(Value::as_array);
+        for it in rec.into_iter().flatten() {
             let Some(iid) = it.get("id").and_then(Value::as_i64) else {
                 continue;
             };
@@ -756,40 +744,24 @@ async fn load_or_fetch_kongying_ref(
                 },
             );
         }
-        let total = r
-            .get("data")
-            .and_then(|d| d.get("total"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        if rec_len < 500 || (page * 500) >= total {
-            break;
-        }
-    }
+    };
+    let first = post_kongying_json_retry(client, &items_url, bearer, Some(&items_page(1))).await?;
+    let total = first
+        .get("data")
+        .and_then(|d| d.get("total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    add_items(&first);
+    let more_pages = (2..=total.div_ceil(500).min(15)).map(items_page).collect();
+    post_kongying_each(client, bearer, &items_url, more_pages, add_items).await?;
 
     // 3. Calibration anchors (Statues + Teleports + Domains + Oculi across all 7 permanent maps)
-    let byinfo_url = format!("{KONGYING_API_BASE}/api/marker/get/list_byinfo");
-    let mut anchors_by_id: HashMap<i64, KongyingMarkerLite> = HashMap::new();
-    for chunk in anchor_item_ids.chunks(25) {
-        let r = post_kongying_json_retry(
-            client,
-            &byinfo_url,
-            bearer,
-            Some(&json!({"itemIdList": chunk})),
-        )
-        .await?;
-        if let Some(list) = r.get("data").and_then(Value::as_array) {
-            for m in list {
-                if let Some(lite) = raw_kongying_marker_to_lite(m, &item_meta) {
-                    anchors_by_id.insert(lite.id, lite);
-                }
-            }
-        }
-    }
+    let anchor_markers = fetch_kongying_markers(client, bearer, &item_meta, &anchor_item_ids).await?;
 
     let cache = KongyingRefCache {
         fetched_at: now_unix_secs(),
         item_meta,
-        anchor_markers: anchors_by_id.into_values().collect(),
+        anchor_markers,
     };
     let _ = create_dir_all_no_reparse(cache_dir);
     if let Ok(bytes) = serde_json::to_vec(&cache) {
@@ -828,6 +800,73 @@ async fn resolve_kongying_user_markers(
     Ok((ref_cache.anchor_markers, resolved.into_values().collect()))
 }
 
+/// Posts every body to `url`, four requests at a time, and hands over each answer as it arrives.
+async fn post_kongying_each(
+    client: &Client,
+    bearer: &str,
+    url: &str,
+    bodies: Vec<Value>,
+    mut on_answer: impl FnMut(&Value),
+) -> CoreResult<()> {
+    let mut bodies = bodies.into_iter();
+    let mut requests = tokio::task::JoinSet::new();
+    loop {
+        while requests.len() < 4
+            && let Some(body) = bodies.next()
+        {
+            let (client, bearer, url) = (client.clone(), bearer.to_owned(), url.to_owned());
+            requests.spawn(async move {
+                post_kongying_json_retry(&client, &url, &bearer, Some(&body)).await
+            });
+        }
+        let Some(done) = requests.join_next().await else {
+            return Ok(());
+        };
+        on_answer(&done.map_err(|e| CoreError::Sync(format!("Kongying API request aborted: {e}")))??);
+    }
+}
+
+async fn fetch_kongying_markers(
+    client: &Client,
+    bearer: &str,
+    item_meta: &HashMap<i64, KongyingItemMeta>,
+    item_ids: &[i64],
+) -> CoreResult<Vec<KongyingMarkerLite>> {
+    let url = format!("{KONGYING_API_BASE}/api/marker/get/list_byinfo");
+    let bodies = item_ids.chunks(25).map(|chunk| json!({"itemIdList": chunk})).collect();
+    let mut markers_by_id: HashMap<i64, KongyingMarkerLite> = HashMap::new();
+    post_kongying_each(client, bearer, &url, bodies, |r| {
+        for m in r.get("data").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(lite) = raw_kongying_marker_to_lite(m, item_meta) {
+                markers_by_id.insert(lite.id, lite);
+            }
+        }
+    })
+    .await?;
+    Ok(markers_by_id.into_values().collect())
+}
+
+fn write_kongying_map_catalog(path: &Path, map_id: i64, markers: &[KongyingMarkerLite]) {
+    #[derive(Serialize)]
+    struct KongyingMapCatalogCacheRef<'a> {
+        fetched_at: u64,
+        map_id: i64,
+        markers: &'a [KongyingMarkerLite],
+    }
+
+    let cache = KongyingMapCatalogCacheRef {
+        fetched_at: now_unix_secs(),
+        map_id,
+        markers,
+    };
+    if let Some(dir) = path.parent() {
+        let _ = create_dir_all_no_reparse(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = write_bytes_atomic(path, &bytes);
+    }
+}
+
 async fn load_or_fetch_kongying_map_catalog(
     client: &Client,
     cache_dir: &Path,
@@ -852,49 +891,15 @@ async fn load_or_fetch_kongying_map_catalog(
         .collect();
     item_ids.sort_unstable();
 
-    let byinfo_url = format!("{KONGYING_API_BASE}/api/marker/get/list_byinfo");
-    let mut markers_by_id: HashMap<i64, KongyingMarkerLite> = HashMap::new();
-    for chunk in item_ids.chunks(25) {
-        let r = post_kongying_json_retry(
-            client,
-            &byinfo_url,
-            bearer,
-            Some(&json!({"itemIdList": chunk})),
-        )
-        .await?;
-        if let Some(list) = r.get("data").and_then(Value::as_array) {
-            for m in list {
-                if let Some(lite) = raw_kongying_marker_to_lite(m, &ref_cache.item_meta)
-                    && lite.map_id == map_id
-                {
-                    markers_by_id.insert(lite.id, lite);
-                }
-            }
-        }
-    }
-
-#[derive(Serialize)]
-struct KongyingMapCatalogCacheRef<'a> {
-    fetched_at: u64,
-    map_id: i64,
-    markers: &'a [KongyingMarkerLite],
-}
-
-    let markers: Vec<KongyingMarkerLite> = markers_by_id.into_values().collect();
-    let cache = KongyingMapCatalogCacheRef {
-        fetched_at: now_unix_secs(),
-        map_id,
-        markers: &markers,
-    };
-    let _ = create_dir_all_no_reparse(cache_dir);
-    if let Ok(bytes) = serde_json::to_vec(&cache) {
-        let _ = write_bytes_atomic(&cat_path, &bytes);
-    }
+    let mut markers = fetch_kongying_markers(client, bearer, &ref_cache.item_meta, &item_ids).await?;
+    markers.retain(|m| m.map_id == map_id);
+    write_kongying_map_catalog(&cat_path, map_id, &markers);
     Ok(markers)
 }
 
 /// Ensures `crossmap_kongying_ref_v1.json` and `crossmap_kongying_catalog_map{map_id}_v1.json`
-/// are hydrated locally with `video_path` metadata for opt-in cross-map Pin Video Guide lookup.
+/// are hydrated locally with `video_path` metadata for opt-in cross-map Pin Video Guide lookup,
+/// plus the item types only the videos need (`crossmap_kongying_video_extra_map{map_id}_v1.json`).
 /// Refreshes an older v1 cache file once when every cached marker lacks `video_path`.
 pub async fn ensure_kongying_video_catalog_cached(
     cache_dir: &Path,
@@ -902,8 +907,10 @@ pub async fn ensure_kongying_video_catalog_cached(
 ) -> CoreResult<usize> {
     let ref_path = cache_dir.join("crossmap_kongying_ref_v1.json");
     let cat_path = cache_dir.join(format!("crossmap_kongying_catalog_map{map_id}_v1.json"));
+    let extra_path = cache_dir.join(kongying_video_extra_file_name(map_id));
     if file_is_fresh(&ref_path, KONGYING_REF_CACHE_TTL_SECS)
         && file_is_fresh(&cat_path, KONGYING_REF_CACHE_TTL_SECS)
+        && file_is_fresh(&extra_path, KONGYING_REF_CACHE_TTL_SECS)
         && let Ok(raw) = read_to_string_no_follow_bounded(&cat_path, MAX_CROSSMAP_CACHE_JSON_BYTES)
         && let Ok(cached) = serde_json::from_str::<KongyingMapCatalogCache>(&raw)
         && cached.markers.iter().any(|m| !m.video_path.is_empty())
@@ -925,7 +932,18 @@ pub async fn ensure_kongying_video_catalog_cached(
     let bearer = obtain_kongying_guest_bearer(&client, &auth_client).await?;
     let ref_cache = load_or_fetch_kongying_ref(&client, cache_dir, &bearer).await?;
     let markers = load_or_fetch_kongying_map_catalog(&client, cache_dir, &bearer, &ref_cache, map_id).await?;
-    Ok(markers.iter().filter(|m| !m.video_path.is_empty()).count())
+    let mut extra_ids: Vec<i64> = ref_cache
+        .item_meta
+        .iter()
+        .filter(|(_, meta)| meta.map_id == map_id && is_kongying_video_extra_item(&meta.item_name))
+        .map(|(&iid, _)| iid)
+        .collect();
+    extra_ids.sort_unstable();
+    let mut extra =
+        fetch_kongying_markers(&client, &bearer, &ref_cache.item_meta, &extra_ids).await?;
+    extra.retain(|m| m.map_id == map_id);
+    write_kongying_map_catalog(&extra_path, map_id, &extra);
+    Ok(markers.iter().chain(&extra).filter(|m| !m.video_path.is_empty()).count())
 }
 
 // ---------------------------------------------------------------------------

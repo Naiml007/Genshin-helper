@@ -262,7 +262,13 @@ pub trait LayeredHandler: Send + 'static {
 
     fn on_wheel(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _delta: i16, _ctrl_held: bool) {}
 
-    fn on_client_click(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) {}
+    fn on_client_click(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    fn on_client_drag(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) {}
+
+    fn on_client_drag_end(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {}
 
     fn on_destroy(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {}
 }

@@ -1,0 +1,43 @@
+/*
+ * Genshin Helper — Pin Video Guide host (Chromium offscreen document).
+ * Embeds exactly one allowlisted player URL, passed by background.js in the location hash, and
+ * hands the pictures from guide_video_player.js to the local desktop app.
+ */
+'use strict';
+
+const API_BASE = 'http://127.0.0.1:8765';
+const MAX_JPEG_BYTES = 262144;
+const PLAYER_URL_RE = /^https:\/\/(player\.bilibili\.com\/player\.html|www\.youtube\.com\/embed\/[A-Za-z0-9_-]{11})\?[A-Za-z0-9_=&]+$/;
+
+let frame = null;
+
+// Wait for load: chrome.offscreen.createDocument() resolves on it, and must not wait for the player.
+window.addEventListener('load', () => {
+  const url = decodeURIComponent(location.hash.slice(1));
+  if (!PLAYER_URL_RE.test(url)) return;
+  frame = document.createElement('iframe');
+  frame.allow = 'autoplay; encrypted-media';
+  frame.width = '640';
+  frame.height = '360';
+  frame.src = url;
+  document.body.appendChild(frame);
+});
+
+window.addEventListener('message', (ev) => {
+  if (!frame || ev.source !== frame.contentWindow || ev.data !== 'gh-guide-video' || !ev.ports[0]) return;
+  const port = ev.ports[0];
+  port.onmessage = async ({ data }) => {
+    const jpeg = data.jpeg instanceof ArrayBuffer && data.jpeg.byteLength <= MAX_JPEG_BYTES ? data.jpeg : new ArrayBuffer(0);
+    try {
+      await fetch(`${API_BASE}/guide_video_frame?${new URLSearchParams(String(data.query))}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/jpeg' },
+        body: jpeg,
+        cache: 'no-store',
+        credentials: 'omit', // own connection, never handed to another request of the extension
+        signal: AbortSignal.timeout(3000)
+      });
+    } catch (e) {}
+    port.postMessage('ack');
+  };
+});

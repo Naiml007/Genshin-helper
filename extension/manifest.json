@@ -21,7 +21,9 @@
     "alarms",
     "nativeMessaging",
     "scripting",
-    "activeTab"
+    "activeTab",
+    "offscreen",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "https://act.hoyolab.com/*",
@@ -35,7 +37,7 @@
   "optional_host_permissions": [
     "https://www.youtube.com/*",
     "https://m.youtube.com/*",
-    "https://www.bilibili.com/*"
+    "https://player.bilibili.com/*"
   ],
   "icons": {
     "16": "icons/icon16.png",

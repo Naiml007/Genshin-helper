@@ -5,9 +5,9 @@
 //! - Strictly allowlists ONLY canonical HTTPS YouTube (`watch?v=<11-char>`) and Bilibili
 //!   (`/video/BV...` or `/video/av...`) URLs with clamped timestamps (`0..=43200s`).
 //! - AppSample comment videos require `vote >= 5` and reject known meme/rickroll links.
-//! - Cross-map Kongying matching requires calibrated HoYoLAB world-space proximity plus
-//!   semantic category-group agreement (or unique ultra-tight proximity when label is unknown)
-//!   so unrelated videos cannot leak onto a pin.
+//! - Cross-map Kongying matching requires calibrated HoYoLAB world-space proximity plus category
+//!   agreement (or an unambiguous nearest marker, see [`KongyingVideoIndex::lookup`]) so unrelated
+//!   videos cannot leak onto a pin.
 //! - Streamed JPEG frames are capped at `256 KiB` and `640x360` pixels via `image::Limits`.
 
 use gh_core::cross_map_import::{
@@ -18,10 +18,11 @@ use gh_core::multimap::MultimapDb;
 use image::{ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Minimum net upvotes required for an AppSample comment YouTube link to be accepted.
 pub const APPSAMPLE_VIDEO_MIN_VOTES: i64 = 5;
@@ -70,6 +71,12 @@ pub struct VerifiedVideoUrl {
     pub provider: VideoProvider,
     pub video_id: String,
     pub start_secs: u32,
+    /// The pin's part of a longer video begins here, a few seconds before `start_secs`.
+    #[serde(default)]
+    pub from_secs: Option<u32>,
+    /// The part is over here at the latest: the next pin's part begins, or the item is taken.
+    #[serde(default)]
+    pub end_secs: Option<u32>,
     pub page: Option<u16>,
     pub canonical_url: String,
     /// Short provenance tag (`"route"`, `"kongying"`, `"appsample"`, `"kongying_crossmap"`).
@@ -77,9 +84,45 @@ pub struct VerifiedVideoUrl {
 }
 
 impl VerifiedVideoUrl {
+    fn new(provider: VideoProvider, video_id: String, page: Option<u16>, start_secs: u32) -> Self {
+        let mut v = Self {
+            provider,
+            video_id,
+            start_secs,
+            from_secs: None,
+            end_secs: None,
+            page,
+            canonical_url: String::new(),
+            source: String::new(),
+        };
+        v.canonical_url = v.url_at(start_secs);
+        v
+    }
+
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.source = source.into();
         self
+    }
+
+    /// Where playback begins.
+    pub fn play_from_secs(&self) -> u32 {
+        self.from_secs.unwrap_or(self.start_secs)
+    }
+
+    /// Canonical page URL that opens at `start_secs`.
+    pub fn url_at(&self, start_secs: u32) -> String {
+        let t = (start_secs > 0).then(|| format!("t={start_secs}"));
+        match self.provider {
+            VideoProvider::YouTube => {
+                let t = t.map(|t| format!("&{t}")).unwrap_or_default();
+                format!("https://www.youtube.com/watch?v={}{t}", self.video_id)
+            }
+            VideoProvider::Bilibili => {
+                let qs: Vec<String> = self.page.map(|p| format!("p={p}")).into_iter().chain(t).collect();
+                let sep = if qs.is_empty() { "" } else { "?" };
+                format!("https://www.bilibili.com/video/{}{sep}{}", self.video_id, qs.join("&"))
+            }
+        }
     }
 }
 
@@ -233,19 +276,12 @@ pub fn parse_verified_video_url(raw: &str) -> Option<VerifiedVideoUrl> {
         if !is_valid_youtube_id(vid) {
             return None;
         }
-        let canonical_url = if start_secs > 0 {
-            format!("https://www.youtube.com/watch?v={vid}&t={start_secs}")
-        } else {
-            format!("https://www.youtube.com/watch?v={vid}")
-        };
-        return Some(VerifiedVideoUrl {
-            provider: VideoProvider::YouTube,
-            video_id: vid.to_owned(),
+        return Some(VerifiedVideoUrl::new(
+            VideoProvider::YouTube,
+            vid.to_owned(),
+            None,
             start_secs,
-            page: None,
-            canonical_url,
-            source: String::new(),
-        });
+        ));
     }
 
     // 2. Bilibili (`www.bilibili.com/video/BV...`, `m.bilibili.com/video/BV...`, `/video/av...`).
@@ -270,26 +306,12 @@ pub fn parse_verified_video_url(raw: &str) -> Option<VerifiedVideoUrl> {
             .get("p")
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|&p| (2..=MAX_BILIBILI_PAGE).contains(&p));
-        let mut qs = Vec::new();
-        if let Some(p) = page {
-            qs.push(format!("p={p}"));
-        }
-        if start_secs > 0 {
-            qs.push(format!("t={start_secs}"));
-        }
-        let canonical_url = if qs.is_empty() {
-            format!("https://www.bilibili.com/video/{vid}")
-        } else {
-            format!("https://www.bilibili.com/video/{vid}?{}", qs.join("&"))
-        };
-        return Some(VerifiedVideoUrl {
-            provider: VideoProvider::Bilibili,
-            video_id: vid,
-            start_secs,
+        return Some(VerifiedVideoUrl::new(
+            VideoProvider::Bilibili,
+            vid,
             page,
-            canonical_url,
-            source: String::new(),
-        });
+            start_secs,
+        ));
     }
 
     None
@@ -358,10 +380,22 @@ pub struct GuideVideoFrameMeta {
     pub paused: bool,
     pub muted: bool,
     pub state: String,
+    /// End of the pin's part as the player knows it; 0 = none.
+    pub end_s: f64,
+    /// Longest time the player page was blocked since the last picture.
+    pub block_ms: f64,
+    /// Video loaded ahead of the current position.
+    pub buffer_s: f64,
 }
 
 impl GuideVideoFrameMeta {
     pub fn from_json(v: &Value) -> Self {
+        let positive = |key: &str| {
+            v.get(key)
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .unwrap_or(0.0)
+        };
         let session_id = v.get("session_id").and_then(Value::as_u64).unwrap_or(0);
         let current_time_s = v
             .get("t")
@@ -390,6 +424,9 @@ impl GuideVideoFrameMeta {
             paused,
             muted,
             state,
+            end_s: positive("end"),
+            block_ms: positive("block"),
+            buffer_s: positive("buf"),
         }
     }
 }
@@ -431,13 +468,113 @@ pub fn decode_guide_video_jpeg(jpeg_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)>
 // Calibrated Cross-Map Kongying Video Index (strict spatial + semantic match)
 // ---------------------------------------------------------------------------
 
+/// Kongying item types the progress importer does not use but that carry pin videos, with the
+/// HoYoLAB label of the same collectible (92-100 % sit on such a pin, measured 2026-12-24).
+const KONGYING_VIDEO_EXTRA_ITEMS: &[(&str, i64)] = &[
+    ("陶匣", 596),       // Natlan Mora Chest
+    ("臻冰匣", 838),     // Snezhnaya Mora Chest
+    ("月矩匣", 723),     // Nod-Krai Mora Chest
+    ("古月匣", 819),     // Frost Moon Mora Chest
+    ("石堆", 359),       // Stone Pile Mora Chest
+    ("金属盒", 366),     // Fontaine Mora Chest
+    ("木匣", 129),       // Wooden Mora Chest
+    ("石匣", 329),       // Gravel Mora Chest
+    ("影生翼滴", 834),   // Shadow Wingdrop
+    ("技忆团块", 791),   // Mnemonic Cluster
+    ("世界任务", WORLD_QUEST_LABEL),
+];
+const WORLD_QUEST_LABEL: i64 = 52;
+
+/// HoYoLAB files a chest under the puzzle that opens it ("Mini Puzzle", "Sealed Chest", ...),
+/// Kongying under the chest's own tier. These are the children of HoYoLAB's "Puzzle Chest"
+/// category that have no exact Kongying counterpart. HoYoLAB pins also carry the parent id, so
+/// puzzles added later still match; AppSample pins only carry the label.
+const HOYOLAB_PUZZLE_CHEST_PARENT: i64 = 186;
+const HOYOLAB_PUZZLE_CHEST_LABELS: &[i64] = &[
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 79, 83, 155, 216, 225, 226, 230, 231, 258,
+    259, 270, 353, 354, 369, 396, 397, 398, 399, 407, 444, 445, 446, 447, 448, 459, 460, 461, 464,
+    473, 474, 475, 476, 477, 478, 479, 480, 481, 482, 483, 484, 485, 499, 520, 542, 543, 544, 547,
+    550, 551, 552, 559, 560, 561, 562, 576, 578, 579, 580, 581, 582, 583, 588, 590, 591, 592, 593,
+    594, 598, 599, 663, 666, 667, 668, 680, 681, 683, 688, 711, 712, 713, 714, 715, 716, 717, 718,
+    719, 720, 721, 722, 781, 782, 783, 784, 785, 786, 787, 796, 797, 798, 799, 800, 801, 802, 803,
+    804, 805, 806, 807, 808, 836, 879, 880, 885,
+];
+/// Chests whose tier the two maps sometimes disagree on, and the challenges that open one.
+const HOYOLAB_CHEST_LABELS: &[i64] = &[17, 44, 45, 46, 269, 18, 148, 205, 64, 600];
+const KONGYING_CHEST_GROUPS: &[&str] = &[
+    "CommonChest",
+    "ExquisiteChest",
+    "PreciousChest",
+    "LuxuriousChest",
+    "RemarkableChest",
+    "Seelie",
+    "TimeTrial",
+];
+
+/// Item names may end with the game version: `陶匣（5.0）`.
+fn video_extra_label(item_name: &str) -> Option<i64> {
+    let base = item_name.split(['（', '(']).next().unwrap_or("").trim();
+    KONGYING_VIDEO_EXTRA_ITEMS
+        .iter()
+        .find(|(name, _)| *name == base)
+        .map(|(_, label)| *label)
+}
+
+pub(crate) fn is_kongying_video_extra_item(item_name: &str) -> bool {
+    video_extra_label(item_name).is_some()
+}
+
+pub(crate) fn kongying_video_extra_file_name(map_id: i64) -> String {
+    format!("crossmap_kongying_video_extra_map{map_id}_v1.json")
+}
+
+/// The local video lists are fetched again after this long, so pins of a new game version get
+/// their videos.
+const VIDEO_LISTS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// One Kongying marker in HoYoLAB coordinates. Markers without a video stay in the index: a pin
+/// that sits on one must not get the video of its neighbour.
 #[derive(Debug, Clone)]
 struct CalibratedKongyingVideoEntry {
     wx: f64,
     wy: f64,
     is_underground: bool,
-    all_groups: Vec<String>,
-    video: VerifiedVideoUrl,
+    labels: Vec<i64>,
+    is_chest: bool,
+    video: Option<VerifiedVideoUrl>,
+}
+
+/// Start times of all pins that share one video page. Many videos walk through a whole route.
+type VideoStarts = HashMap<(String, Option<u16>), BTreeSet<u32>>;
+
+/// Two pins closer than this are shown in one go, so the part goes on to the next start.
+const MIN_PART_SECS: u32 = 8;
+
+/// Kongying's timestamp is the moment of arrival; the seconds before show how to get there.
+const LEAD_IN_SECS: u32 = 5;
+/// The pin before is done by then: its own lead-out must not become this pin's lead-in.
+const PREVIOUS_PIN_SECS: u32 = 6;
+/// A pick-up that opens nothing is over this soon after the arrival (0-6 s seen).
+const PICK_UP_SECS: u32 = 10;
+
+/// Limits `video` to its pin's part. The player ends it earlier when it sees the chest counter in
+/// the picture go up (`guide_video_player.js`).
+fn set_part(starts: &VideoStarts, video: &mut VerifiedVideoUrl, is_pick_up: bool) {
+    let Some(times) = starts.get(&(video.video_id.clone(), video.page)) else {
+        return;
+    };
+    let at = video.start_secs;
+    let previous = times.range(..at).next_back();
+    let from = previous.map_or(0, |p| p + PREVIOUS_PIN_SECS);
+    video.from_secs = Some(at.saturating_sub(LEAD_IN_SECS).max(from).min(at));
+    let next = times.range(at.saturating_add(MIN_PART_SECS)..).next().copied();
+    let taken = is_pick_up.then(|| at + PICK_UP_SECS);
+    video.end_secs = next.into_iter().chain(taken).min();
+}
+
+struct LoadedVideoMap {
+    entries: Vec<CalibratedKongyingVideoEntry>,
+    up_to_date: bool,
 }
 
 #[derive(Deserialize)]
@@ -454,23 +591,15 @@ struct MapCatalogDisk {
 
 /// Calibrated per-map lookup from HoYoLAB world coordinates to verified Kongying `videoPath` URLs.
 ///
-/// Built lazily from the local `crossmap_kongying_ref_v1.json` and
-/// `crossmap_kongying_catalog_map{id}_v1.json` caches (zero blocking network I/O on lookup).
+/// Built lazily from the local `crossmap_kongying_*` caches (zero blocking network I/O on lookup).
+#[derive(Default)]
 pub struct KongyingVideoIndex {
-    maps: Mutex<HashMap<i32, Option<Vec<CalibratedKongyingVideoEntry>>>>,
-}
-
-impl Default for KongyingVideoIndex {
-    fn default() -> Self {
-        Self::new()
-    }
+    maps: Mutex<HashMap<i32, LoadedVideoMap>>,
 }
 
 impl KongyingVideoIndex {
     pub fn new() -> Self {
-        Self {
-            maps: Mutex::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     pub fn invalidate_map(&self, map_id: i32) {
@@ -480,43 +609,34 @@ impl KongyingVideoIndex {
             .remove(&map_id);
     }
 
-    /// Returns `true` when `map_id` has a loaded calibrated catalog with at least one video entry.
-    pub fn has_videos_for_map(&self, map_id: i32) -> bool {
-        self.maps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&map_id)
-            .and_then(Option::as_ref)
-            .is_some_and(|v| !v.is_empty())
+    /// Returns `false` while a video list of `map_id` is missing on disk or older than a week.
+    pub fn is_up_to_date(&self, cache_dir: &Path, db: &MultimapDb, map_id: i32) -> bool {
+        self.with_loaded_map(cache_dir, db, map_id, |m| m.up_to_date)
+            .unwrap_or(false)
     }
 
-    /// Ensures the local cache for `map_id` is calibrated into RAM, returning whether videos are
-    /// available locally (`false` means cache is missing or predates `video_path` hydration).
-    pub fn ensure_loaded_from_disk(&self, cache_dir: &Path, db: &MultimapDb, map_id: i32) -> bool {
-        {
-            let guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = guard.get(&map_id) {
-                return slot.as_ref().is_some_and(|v| !v.is_empty());
-            }
+    fn with_loaded_map<R>(
+        &self,
+        cache_dir: &Path,
+        db: &MultimapDb,
+        map_id: i32,
+        f: impl FnOnce(&LoadedVideoMap) -> R,
+    ) -> Option<R> {
+        let mut maps = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        if let std::collections::hash_map::Entry::Vacant(slot) = maps.entry(map_id) {
+            slot.insert(load_calibrated_kongying_videos_from_disk(cache_dir, db, map_id)?);
         }
-        let built = load_calibrated_kongying_videos_from_disk(cache_dir, db, map_id);
-        let ready = built.as_ref().is_some_and(|v| !v.is_empty());
-        if ready {
-            self.maps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(map_id, built);
-        }
-        ready
+        maps.get(&map_id).map(f)
     }
 
     /// Looks up a verified Kongying video for a HoYoLAB/AppSample pin at `(wx, wy)` on `map_id`.
     ///
     /// Anti-false-match policy:
-    /// - When `label_id` maps to a known canonical Kongying group, requires BOTH tight distance
-    ///   (`<= 22w` on Teyvat, `<= 14w` on sub-maps) AND exact canonical group membership.
-    /// - When `label_id` is absent/unmapped, requires ultra-tight distance (`<= 9w`) AND a clean
-    ///   uniqueness margin (second-nearest entry `>= 26w`).
+    /// - A category both maps have: the nearest marker of that category (`<= 22w` on Teyvat,
+    ///   `<= 14w` on sub-maps), and only that one, with or without a video.
+    /// - A chest that HoYoLAB files under its puzzle: the nearest chest marker (`<= 12w` / `<= 9w`),
+    ///   if no other chest is about as close, or that one is shown in the same minute of the video.
+    /// - Anything else: ultra-tight distance (`<= 9w`) AND no other video nearby (`>= 26w`).
     #[allow(clippy::too_many_arguments)]
     pub fn lookup(
         &self,
@@ -527,24 +647,68 @@ impl KongyingVideoIndex {
         wy: f64,
         is_underground: bool,
         label_id: Option<i64>,
+        parent_label_id: Option<i64>,
     ) -> Option<VerifiedVideoUrl> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        if !self.ensure_loaded_from_disk(cache_dir, db, map_id) {
-            return None;
+        self.with_loaded_map(cache_dir, db, map_id, |m| {
+            match_calibrated_video(&m.entries, map_id, wx, wy, is_underground, label_id, parent_label_id)
+                .cloned()
+        })?
+    }
+
+    /// Limits a video that came with the pin itself to the pin's part.
+    pub fn with_part(
+        &self,
+        cache_dir: &Path,
+        db: &MultimapDb,
+        map_id: i32,
+        mut video: VerifiedVideoUrl,
+    ) -> VerifiedVideoUrl {
+        let part = self.with_loaded_map(cache_dir, db, map_id, |m| {
+            let same = m
+                .entries
+                .iter()
+                .filter_map(|e| e.video.as_ref())
+                .find(|v| v.canonical_url == video.canonical_url)?;
+            Some((same.from_secs, same.end_secs))
+        });
+        if let Some(Some((from, end))) = part {
+            (video.from_secs, video.end_secs) = (from, end);
         }
-        let guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
-        let entries = guard.get(&map_id)?.as_ref()?;
-        match_calibrated_video(entries, map_id, wx, wy, is_underground, label_id)
+        video
     }
 }
 
-fn entry_matches_label_id(entry: &CalibratedKongyingVideoEntry, label_id: i64) -> bool {
-    entry
-        .all_groups
-        .iter()
-        .any(|g| hoyolab_labels_for_kongying_group(g).contains(&label_id))
+/// An entry and its distance to the pin.
+type Near<'a> = (f64, &'a CalibratedKongyingVideoEntry);
+
+/// The two entries closest to the pin among those `keep` accepts, nearest first.
+fn nearest_two(
+    entries: &[CalibratedKongyingVideoEntry],
+    dist: impl Fn(&CalibratedKongyingVideoEntry) -> f64,
+    keep: impl Fn(&CalibratedKongyingVideoEntry) -> bool,
+) -> (Option<Near<'_>>, Option<Near<'_>>) {
+    let mut best: Option<Near<'_>> = None;
+    let mut second: Option<Near<'_>> = None;
+    for e in entries.iter().filter(|e| keep(e)) {
+        let d = dist(e);
+        if best.is_none_or(|(bd, _)| d < bd) {
+            second = best;
+            best = Some((d, e));
+        } else if second.is_none_or(|(sd, _)| d < sd) {
+            second = Some((d, e));
+        }
+    }
+    (best, second)
+}
+
+/// Both markers are covered by the same minute of the same video.
+fn same_scene(a: &CalibratedKongyingVideoEntry, b: &CalibratedKongyingVideoEntry) -> bool {
+    a.video.as_ref().zip(b.video.as_ref()).is_some_and(|(a, b)| {
+        a.video_id == b.video_id && a.page == b.page && a.start_secs.abs_diff(b.start_secs) <= 60
+    })
 }
 
 fn match_calibrated_video(
@@ -554,74 +718,72 @@ fn match_calibrated_video(
     wy: f64,
     is_underground: bool,
     label_id: Option<i64>,
-) -> Option<VerifiedVideoUrl> {
-    let max_dist = if map_id == 2 { 22.0 } else { 14.0 };
-    let lid = label_id.filter(|&id| id > 0);
+    parent_label_id: Option<i64>,
+) -> Option<&VerifiedVideoUrl> {
+    let (max_exact, max_chest, max_unknown) = if map_id == 2 { (22.0, 12.0, 9.0) } else { (14.0, 9.0, 6.5) };
+    let dist = |e: &CalibratedKongyingVideoEntry| (e.wx - wx).hypot(e.wy - wy);
+    let label = label_id.filter(|&id| id > 0);
 
-    // Track whether ANY entry on this map knows about `lid` (if yes, enforce semantic group match).
-    let label_known = lid.is_some_and(|id| entries.iter().any(|e| entry_matches_label_id(e, id)));
-
-    if let Some(id) = lid
-        && label_known
+    if let Some(id) = label
+        && entries.iter().any(|e| e.labels.contains(&id))
     {
-        let mut best: Option<(f64, &CalibratedKongyingVideoEntry)> = None;
-        for e in entries {
-            if !entry_matches_label_id(e, id) {
-                continue;
-            }
-            let d = (e.wx - wx).hypot(e.wy - wy);
-            if d > max_dist {
-                continue;
-            }
-            // Prefer same underground/surface flag on near-ties (penalty 3w for mismatch).
-            let eff = d + if e.is_underground == is_underground { 0.0 } else { 3.0 };
-            if best.is_none_or(|(bd, _)| eff < bd) {
-                best = Some((eff, e));
-            }
+        // Prefer the same underground/surface flag on near-ties (penalty 3w for a mismatch).
+        let eff = |e: &CalibratedKongyingVideoEntry| {
+            dist(e) + if e.is_underground == is_underground { 0.0 } else { 3.0 }
+        };
+        let (best, _) = nearest_two(entries, eff, |e| e.labels.contains(&id) && dist(e) <= max_exact);
+        if let Some((_, e)) = best {
+            return e.video.as_ref();
         }
-        return best.map(|(_, e)| e.video.clone());
+        if !HOYOLAB_CHEST_LABELS.contains(&id) {
+            return None;
+        }
     }
 
-    // Unmapped label fallback: require ultra-tight proximity AND unique nearest candidate.
-    let tight_max = if map_id == 2 { 9.0 } else { 6.5 };
-    let mut best_d = f64::INFINITY;
-    let mut second_d = f64::INFINITY;
-    let mut best_entry: Option<&CalibratedKongyingVideoEntry> = None;
-    for e in entries {
-        let d = (e.wx - wx).hypot(e.wy - wy);
-        if d < best_d {
-            second_d = best_d;
-            best_d = d;
-            best_entry = Some(e);
-        } else if d < second_d {
-            second_d = d;
-        }
+    let is_chest_pin = parent_label_id == Some(HOYOLAB_PUZZLE_CHEST_PARENT)
+        || label.is_some_and(|id| {
+            HOYOLAB_CHEST_LABELS.contains(&id) || HOYOLAB_PUZZLE_CHEST_LABELS.contains(&id)
+        });
+    if is_chest_pin {
+        let (best, second) = nearest_two(entries, dist, |e| e.is_chest);
+        return best
+            .filter(|(d, e)| {
+                *d <= max_chest
+                    && second.is_none_or(|(sd, other)| sd - d >= 4.0 || same_scene(e, other))
+            })
+            .and_then(|(_, e)| e.video.as_ref());
     }
-    if best_d <= tight_max && second_d >= 26.0 {
-        best_entry.map(|e| e.video.clone())
-    } else {
-        None
+
+    let (best, second) = nearest_two(entries, dist, |e| e.video.is_some());
+    best.filter(|(d, _)| *d <= max_unknown && second.is_none_or(|(sd, _)| sd >= 26.0))
+        .and_then(|(_, e)| e.video.as_ref())
+}
+
+fn read_cache_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<(T, bool)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    if raw.len() > 24 * 1024 * 1024 {
+        return None;
     }
+    let recent = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < VIDEO_LISTS_MAX_AGE));
+    Some((serde_json::from_str(&raw).ok()?, recent))
 }
 
 fn load_calibrated_kongying_videos_from_disk(
     cache_dir: &Path,
     db: &MultimapDb,
     map_id: i32,
-) -> Option<Vec<CalibratedKongyingVideoEntry>> {
-    let ref_path = cache_dir.join("crossmap_kongying_ref_v1.json");
-    let cat_path = cache_dir.join(format!("crossmap_kongying_catalog_map{map_id}_v1.json"));
-    let ref_raw = std::fs::read_to_string(&ref_path).ok()?;
-    let cat_raw = std::fs::read_to_string(&cat_path).ok()?;
-    if ref_raw.len() > 24 * 1024 * 1024 || cat_raw.len() > 24 * 1024 * 1024 {
-        return None;
-    }
-    let ref_disk: RefCacheDisk = serde_json::from_str(&ref_raw).ok()?;
-    let cat_disk: MapCatalogDisk = serde_json::from_str(&cat_raw).ok()?;
-    if cat_disk.markers.is_empty() {
-        return None;
-    }
+) -> Option<LoadedVideoMap> {
     let map_id_i64 = i64::from(map_id);
+    let (ref_disk, _): (RefCacheDisk, bool) =
+        read_cache_json(&cache_dir.join("crossmap_kongying_ref_v1.json"))?;
+    let (main, main_recent): (MapCatalogDisk, bool) =
+        read_cache_json(&cache_dir.join(format!("crossmap_kongying_catalog_map{map_id}_v1.json")))?;
+    let extra: Option<(MapCatalogDisk, bool)> =
+        read_cache_json(&cache_dir.join(kongying_video_extra_file_name(map_id_i64)));
+    let up_to_date = main_recent && extra.as_ref().is_some_and(|(_, recent)| *recent);
+
     let k_anchors: Vec<&KongyingMarkerLite> = ref_disk
         .anchor_markers
         .iter()
@@ -648,27 +810,55 @@ fn load_calibrated_kongying_videos_from_disk(
         return None;
     }
 
-    let mut out = Vec::new();
-    for m in cat_disk.markers {
-        if m.map_id != map_id_i64 || m.video_path.trim().is_empty() {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for m in main
+        .markers
+        .into_iter()
+        .chain(extra.into_iter().flat_map(|(c, _)| c.markers))
+    {
+        if m.map_id != map_id_i64 || !seen.insert(m.id) {
             continue;
         }
-        let Some(video) = parse_verified_video_url(&m.video_path) else {
-            continue;
-        };
         let (wx, wy) = affine.apply(m.x, m.y);
         if !wx.is_finite() || !wy.is_finite() {
             continue;
         }
-        out.push(CalibratedKongyingVideoEntry {
+        let mut labels: Vec<i64> = m
+            .all_groups
+            .iter()
+            .flat_map(|g| hoyolab_labels_for_kongying_group(g))
+            .copied()
+            .collect();
+        labels.extend(m.item_names.split(' ').filter_map(video_extra_label));
+        entries.push(CalibratedKongyingVideoEntry {
             wx,
             wy,
             is_underground: m.is_underground,
-            all_groups: m.all_groups,
-            video: video.with_source("kongying_crossmap"),
+            labels,
+            is_chest: m.all_groups.iter().any(|g| KONGYING_CHEST_GROUPS.contains(&g.as_str())),
+            video: parse_verified_video_url(&m.video_path).map(|v| v.with_source("kongying_crossmap")),
         });
     }
-    if out.is_empty() { None } else { Some(out) }
+    let mut starts = VideoStarts::new();
+    for v in entries.iter().filter_map(|e| e.video.as_ref()) {
+        starts
+            .entry((v.video_id.clone(), v.page))
+            .or_default()
+            .insert(v.start_secs);
+    }
+    for e in &mut entries {
+        let is_pick_up = e.labels.iter().any(|l| {
+            *l != WORLD_QUEST_LABEL && KONGYING_VIDEO_EXTRA_ITEMS.iter().any(|(_, id)| id == l)
+        });
+        if let Some(v) = e.video.as_mut() {
+            set_part(&starts, v, is_pick_up);
+        }
+    }
+    (!starts.is_empty()).then_some(LoadedVideoMap {
+        entries,
+        up_to_date,
+    })
 }
 
 #[cfg(test)]
@@ -707,6 +897,7 @@ mod tests {
             bili.canonical_url,
             "https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=153"
         );
+        assert_eq!(bili.url_at(0), "https://www.bilibili.com/video/BV1xx411c7mD?p=2");
 
         // Reject rickroll, non-allowlisted hosts, credentials, ports, javascript:, http youtube.
         assert!(parse_verified_video_url("https://youtu.be/dQw4w9WgXcQ").is_none());
@@ -741,38 +932,113 @@ mod tests {
     #[test]
     fn decode_guide_video_jpeg_rejects_non_jpeg_and_oversized_and_accepts_valid() {
         assert!(decode_guide_video_jpeg(b"not a jpeg").is_none());
-        let img = image::RgbImage::from_pixel(64, 36, image::Rgb([12, 180, 240]));
+        // The size guide_video_player.js sends.
+        let img = image::RgbImage::from_pixel(640, 360, image::Rgb([12, 180, 240]));
         let mut buf = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgb8(img)
             .write_to(&mut buf, image::ImageFormat::Jpeg)
             .unwrap();
         let bytes = buf.into_inner();
         let (w, h, rgba) = decode_guide_video_jpeg(&bytes).unwrap();
-        assert_eq!((w, h), (64, 36));
-        assert_eq!(rgba.len(), 64 * 36 * 4);
+        assert_eq!((w, h), (640, 360));
+        assert_eq!(rgba.len(), 640 * 360 * 4);
+    }
+
+    fn entry(wx: f64, labels: &[i64], is_chest: bool, vid: Option<&str>) -> CalibratedKongyingVideoEntry {
+        CalibratedKongyingVideoEntry {
+            wx,
+            wy: 200.0,
+            is_underground: false,
+            labels: labels.to_vec(),
+            is_chest,
+            video: vid.and_then(|v| parse_verified_video_url(&format!("https://www.bilibili.com/video/{v}?t=12"))),
+        }
+    }
+
+    fn match_id(
+        entries: &[CalibratedKongyingVideoEntry],
+        wx: f64,
+        label: Option<i64>,
+        parent: Option<i64>,
+    ) -> Option<&str> {
+        match_calibrated_video(entries, 2, wx, 200.0, false, label, parent).map(|v| v.video_id.as_str())
+    }
+
+    const CHEST: &str = "BV1aa411c7mA";
+    const OCULUS: &str = "BV1bb411c7mB";
+    const MORA: &str = "BV1cc411c7mC";
+
+    #[test]
+    fn a_shared_category_gets_its_own_nearest_marker_and_never_a_neighbours_video() {
+        let entries = vec![
+            entry(100.0, &[17], true, Some(CHEST)),
+            entry(108.0, &[5], false, Some(OCULUS)),
+            entry(300.0, &[17], true, None),
+            entry(315.0, &[17], true, Some(CHEST)),
+            entry(400.0, &[3], false, None),
+            entry(405.0, &[17], true, Some(CHEST)),
+        ];
+        // The Anemoculus pin takes the Anemoculus, not the closer chest.
+        assert_eq!(match_id(&entries, 101.0, Some(5), None), Some(OCULUS));
+        assert_eq!(match_id(&entries, 150.0, Some(5), None), None, "out of radius");
+        // Its own marker has no video: the chest next to it must not lend its own.
+        assert_eq!(match_id(&entries, 301.0, Some(17), None), None);
+        // A teleport next to a chest is not that chest.
+        assert_eq!(match_id(&entries, 401.0, Some(3), None), None);
     }
 
     #[test]
-    fn calibrated_video_match_enforces_semantic_group_and_radius() {
-        let make_entry = |wx, wy, grp: &str, vid: &str| CalibratedKongyingVideoEntry {
-            wx,
-            wy,
-            is_underground: false,
-            all_groups: vec![grp.to_owned()],
-            video: parse_verified_video_url(&format!("https://www.bilibili.com/video/{vid}?t=12"))
-                .unwrap()
-                .with_source("kongying_crossmap"),
-        };
+    fn puzzle_chests_match_the_chest_at_their_place_unless_another_is_as_close() {
+        let mini_puzzle = Some(77);
         let entries = vec![
-            make_entry(100.0, 200.0, "CommonChest", "BV1aa411c7mA"),
-            make_entry(108.0, 200.0, "Anemoculus", "BV1bb411c7mB"),
+            entry(100.0, &[44], true, Some(CHEST)),
+            entry(103.0, &[5], false, Some(OCULUS)),
+            entry(200.0, &[17], true, Some(CHEST)),
+            entry(210.0, &[45], true, Some(CHEST)),
+            entry(300.0, &[17], true, None),
+            entry(400.0, &[17], true, Some(CHEST)),
+            entry(410.0, &[45], true, Some(MORA)),
         ];
-        // Query for Anemoculus (HoYoLAB label 5) at (101, 200) must pick BV1bb411c7mB, NOT the
-        // closer CommonChest!
-        let m = match_calibrated_video(&entries, 2, 101.0, 200.0, false, Some(5)).unwrap();
-        assert_eq!(m.video_id, "BV1bb411c7mB");
+        assert_eq!(match_id(&entries, 404.0, mini_puzzle, None), None, "two chests are about as close");
+        assert_eq!(match_id(&entries, 105.0, mini_puzzle, None), Some(CHEST));
+        assert_eq!(match_id(&entries, 105.0, Some(99_999), Some(186)), Some(CHEST), "a puzzle newer than this list");
+        assert_eq!(match_id(&entries, 113.0, mini_puzzle, None), None, "too far");
+        assert_eq!(match_id(&entries, 204.0, mini_puzzle, None), Some(CHEST), "same scene of one video");
+        assert_eq!(match_id(&entries, 301.0, mini_puzzle, None), None, "that chest has no video");
+        // Tier disagreement: HoYoLAB says Luxurious, Kongying has one chest right there.
+        assert_eq!(match_id(&entries, 102.0, Some(46), None), Some(CHEST));
+        // An artifact pin near a chest, with another video close by, stays without a video.
+        assert_eq!(match_id(&entries, 101.0, Some(114), None), None);
+    }
 
-        // Out of radius (> 22w) must return None.
-        assert!(match_calibrated_video(&entries, 2, 150.0, 200.0, false, Some(5)).is_none());
+    #[test]
+    fn mora_chests_are_known_by_their_kongying_item_names() {
+        assert_eq!(video_extra_label("陶匣（5.0）"), Some(596));
+        assert_eq!(video_extra_label("臻冰匣"), Some(838));
+        assert_eq!(video_extra_label("臻冰匣的碎片"), None);
+        let entries = vec![entry(100.0, &[596], false, Some(MORA)), entry(104.0, &[17], true, Some(CHEST))];
+        assert_eq!(match_id(&entries, 103.0, Some(596), None), Some(MORA));
+        assert_eq!(match_id(&entries, 103.0, Some(17), None), Some(CHEST));
+    }
+
+    #[test]
+    fn a_pins_part_starts_just_before_it_and_ends_where_the_next_pin_begins() {
+        let at = |page: u16, t: u32| {
+            parse_verified_video_url(&format!("https://www.bilibili.com/video/{CHEST}?p={page}&t={t}")).unwrap()
+        };
+        let mut starts = VideoStarts::new();
+        for v in [at(3, 40), at(3, 43), at(3, 75), at(4, 50)] {
+            starts.entry((v.video_id, v.page)).or_default().insert(v.start_secs);
+        }
+        let part = |mut v: VerifiedVideoUrl, is_pick_up| {
+            set_part(&starts, &mut v, is_pick_up);
+            (v.from_secs, v.end_secs)
+        };
+        assert_eq!(part(at(3, 40), false), (Some(35), Some(75)), "43 is the same scene");
+        assert_eq!(part(at(3, 43), false), (Some(43), Some(75)), "40 is still going on before it");
+        assert_eq!(part(at(3, 75), false), (Some(70), None), "last pin: no known end");
+        assert_eq!(part(at(3, 75), true), (Some(70), Some(85)), "a pick-up is over soon");
+        assert_eq!(part(at(4, 50), true), (Some(45), Some(60)));
+        assert_eq!(part(at(5, 40), false), (None, None), "not in the list");
     }
 }

@@ -301,7 +301,7 @@
   "popup.nav_hud.capture_desc": "OBS, Win+Shift+S (автоскрытие)",
   "popup.nav_hud.capture_tooltip": "Если включено, мини-HUD виден на скриншотах, в OBS и демонстрации экрана, но скрывается при Alt+Tab к окну поверх игры. Для записи NVIDIA Alt+F9: Alt+Z → Настройки → Контроль конфиденциальности → Захват рабочего стола.",
   "popup.nav_hud.guide_video_title": "Видео-гайд",
-  "popup.nav_hud.guide_video_tooltip": "Выкл. по умолчанию. При вкл. Alt+H сначала покажет проверенное видео (если есть), удерж. Alt — кнопки, Alt+N — офиц. фото. Использует 1 фоновую вкладку и сам её закрывает.",
+  "popup.nav_hud.guide_video_tooltip": "Выкл. по умолчанию. При вкл. Alt+H сначала покажет проверенное видео (если есть), удерж. Alt — кнопки, Alt+N — офиц. фото. Использует 1 скрытый плеер и сам его закрывает.",
   "popup.nav_hud.guide_video_perm_denied": "Для видео-гайдов в игре нужно разрешение для YouTube/Bilibili.",
   "popup.nav_hud.guide_zoom_label": "Карточка",
   "popup.nav_hud.guide_zoom_tooltip": "Режим клавиши карточки-гида (Alt+H): Цикл открывает компактную → большую → закрывает",

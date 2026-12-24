@@ -357,6 +357,7 @@ function Select-CheckPlan {
             $_ -like 'extension/*' -or
             $_ -eq 'tests/extension_browser_smoke.mjs' -or
             $_ -eq 'tests/extension_dom_fixtures.mjs' -or
+            $_ -eq 'tests/guide_video_smoke.mjs' -or
             $_ -like 'tests/fixtures/hoyolab_popup/*'
         }
     )
@@ -2602,10 +2603,12 @@ function Build-RealExecutors {
                 $outcome.ExitCode = 1
                 return
             }
-            $domRc = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\extension_dom_fixtures.mjs'))
-            if ($domRc -ne 0) {
-                $outcome.ExitCode = $domRc
-                return
+            foreach ($script in @('tests\extension_dom_fixtures.mjs', 'tests\guide_video_smoke.mjs')) {
+                $rc = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot $script))
+                if ($rc -ne 0) {
+                    $outcome.ExitCode = $rc
+                    return
+                }
             }
             $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\extension_browser_smoke.mjs'))
         }.GetNewClosure()

@@ -692,7 +692,10 @@ async fn async_main() {
         suppress_ctx: Arc::clone(&suppress_ctx),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher,
-        guide_video_state: Mutex::new(gh_app::state::GuideVideoRuntimeState::default()),
+        guide_video_state: Mutex::new(gh_app::state::GuideVideoRuntimeState {
+            runtime: Some(tokio::runtime::Handle::current()),
+            ..Default::default()
+        }),
         kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog,
         live_assets: Arc::new(RwLock::new(gh_app::state::LiveMapAssets {
