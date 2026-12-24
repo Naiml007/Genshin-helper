@@ -1457,7 +1457,7 @@
           <div class="info-box">
             <h3 data-i18n="s6.safe_t">An toàn khi chạy tuyến &amp; Tiện ích tự động</h3>
             <ul>
-              <li data-i18n="s6.safe_l1"><b>Tự qua điểm farm (~5m) mặc định TẮT:</b> Giúp bạn tự quyết định khi nào nhặt xong bằng <kbd>Alt+F</kbd>, tránh bị nhảy sớm khi chỉ vừa lướt ngang qua điểm.</li>
+              <li data-i18n="s6.safe_l1"><b>Tự qua điểm farm (~5m) mặc định BẬT:</b> Với tuyến farm lặp lại, tới sát điểm là tự tính xong, khỏi bấm <kbd>Alt+F</kbd> từng điểm. Lỡ qua nhầm thì bấm <kbd>Alt+T</kbd> để lùi lại; muốn tự đánh dấu thì tắt trong Trung tâm Route. Ghim HoYoLAB không bao giờ bị tự đánh dấu.</li>
               <li data-i18n="s6.safe_l2"><b>Tự bắt ghim gần (≤ 15m) &amp; <kbd>Alt+V</kbd>:</b> Tự gợi ý rẽ ngang sang ghim gần ngay cạnh tuyến hoặc bấm <kbd>Alt+V</kbd> để tạm chuyển sang nhặt rương lẻ rồi tự nối lại tuyến.</li>
               <li data-i18n="s6.safe_l3"><b>Ảnh <kbd>Alt+H</kbd> tự khớp &amp; điểm dẫn đường sạch:</b> <kbd>Alt+H</kbd> tự đổi ảnh hướng dẫn theo đúng điểm sắp nhặt; các điểm dẫn đường dọc tuyến chỉ tự bỏ qua cục bộ nên không đánh dấu nhầm ghim cá nhân. Khi dùng HoYoLAB, <kbd>Alt+F</kbd> đánh dấu trực tiếp điểm thu thập trên tuyến dù đang tắt filter.</li>
             </ul>
@@ -1850,7 +1850,7 @@
         's6.pick_l2': 'Inside the right-side <code>#gh-route-drawer</code>, uncheck individual locked sections independently and export only the selected sections.',
         's6.pick_l3': 'Completed sections show elapsed timestamps and highlight green at the right respawn interval (<code>12h/24h/48h/72h</code> by route type). Click <code>↺</code> beside any row to <b>reset just that section to 0%</b>, or use the top <b>Reset 0%</b> button (2-click confirm) for the whole route.',
         's6.safe_t': 'Safe Route Tracking &amp; Smart Helpers',
-        's6.safe_l1': '<b>Auto-pass farm spots (~5m) defaults OFF:</b> Keeps full control with <kbd>Alt+F</kbd> so grazing near a spot never advances your route early.',
+        's6.safe_l1': '<b>Auto-pass farm spots (~5m) defaults ON:</b> On repeatable farm routes, reaching a spot checks it off, so you do not press <kbd>Alt+F</kbd> at each one. Passed one by mistake? <kbd>Alt+T</kbd> steps back. Prefer marking yourself? Turn it off in Route Center. HoYoLAB pins are never marked automatically.',
         's6.safe_l2': '<b>Auto-snap nearby pins (≤ 15m) &amp; <kbd>Alt+V</kbd>:</b> Suggests close off-route pins or press <kbd>Alt+V</kbd> to grab a side chest and snap straight back.',
         's6.safe_l3': '<b>Auto <kbd>Alt+H</kbd> photo guides &amp; clean waypoints:</b> <kbd>Alt+H</kbd> auto-matches the next pickup screenshot, while navigation waypoints advance locally without marking personal pins. On HoYoLAB, <kbd>Alt+F</kbd> marks route collectibles directly even with web filters turned OFF.',
         's6.exp_t': 'Create &amp; Export Personal Route Files (.ghroute.json)',
@@ -2053,7 +2053,7 @@
         's6.pick_l2': 'マップ右側の <code>#gh-route-drawer</code> ドロワーで未開放エリアの区間を個別にOFFへ切り替えたり、選択区間のみを書き出せます。',
         's6.pick_l3': '完了した区間には経過時間と種別ごとの復活強調（<code>12h/24h/48h/72h</code>）を表示。各行の <code>↺</code> で<b>その1区間だけ0%リセット</b>、上部の <b>0% リセット</b>（2クリック確認）でルート全体を初期化できます。',
         's6.safe_t': '安全な追従設定 ＆ 自動アシスト機能',
-        's6.safe_l1': '<b>回収地点の自動通過 (~5m) は既定 OFF:</b> 通過しただけで誤って次へ進まないよう、既定では <kbd>Alt+F</kbd> による手動完了を優先します。',
+        's6.safe_l1': '<b>回収地点の自動通過 (~5m) は既定 ON:</b> 周回ルートでは地点に着くと自動で完了になり、毎回 <kbd>Alt+F</kbd> を押す必要はありません。誤って通過した時は <kbd>Alt+T</kbd> で戻せます。手動がよければルートセンターでOFFに。HoYoLAB のピンが自動で標記されることはありません。',
         's6.safe_l2': '<b>近くへ自動切替 (≤ 15m) ＆ <kbd>Alt+V</kbd>:</b> ルート付近の未取得ピンへの自動切替提案に加え、<kbd>Alt+V</kbd> で寄り道してからすぐ元のルートへ復帰できます。',
         's6.safe_l3': '<b><kbd>Alt+H</kbd> 画像自動マッチング＆純粋な案内点:</b> 次の収集ポイントに合わせて攻略画像を自動選定し、中継案内点はローカル通過のみで個人Webピンを汚しません。HoYoLAB 利用時はフィルターOFFでも <kbd>Alt+F</kbd> でルート上の収集ピンを直接標記できます。',
         's6.exp_t': '個人ルートの作成＆ファイル書出し (.ghroute.json)',
@@ -2256,7 +2256,7 @@
         's6.pick_l2': 'В боковой панели <code>#gh-route-drawer</code> можно отключать отдельные участки (если регион ещё закрыт) и экспортировать только выбранные.',
         's6.pick_l3': 'Завершённые этапы показывают время и зелёную подсветку по своему циклу респавна (<code>12ч/24ч/48ч/72ч</code>). Кнопка <code>↺</code> сбрасывает <b>0% только одного сегмента</b>, а <b>Сброс 0%</b> сверху (в 2 клика) — весь маршрут.',
         's6.safe_t': 'Безопасное прохождение и умные помощники',
-        's6.safe_l1': '<b>Автопереход (~5м) по умолчанию ВЫКЛ:</b> вы сами подтверждаете сбор по <kbd>Alt+F</kbd>, чтобы случайный проход мимо не перелистывал точку.',
+        's6.safe_l1': '<b>Автопереход (~5м) по умолчанию ВКЛ:</b> на повторяемых маршрутах фарма точка засчитывается, когда вы к ней подошли, и не нужно каждый раз жать <kbd>Alt+F</kbd>. Прошли по ошибке — <kbd>Alt+T</kbd> вернёт назад; отключить можно в Центре маршрутов. Метки HoYoLAB автоматически не отмечаются.',
         's6.safe_l2': '<b>Подхват рядом (≤ 15м) и <kbd>Alt+V</kbd>:</b> подсказывает близкие метки по пути или позволяет временно свернуть за сундуком по <kbd>Alt+V</kbd> и вернуться.',
         's6.safe_l3': '<b>Авто-фото <kbd>Alt+H</kbd> и чистые путевые точки:</b> <kbd>Alt+H</kbd> подбирает скриншот следующей цели, а путевые маркеры пропускаются локально. На HoYoLAB <kbd>Alt+F</kbd> отмечает ресурсы маршрута даже при выключенных фильтрах.',
         's6.exp_t': 'Создание и экспорт личных маршрутов (.ghroute.json)',
