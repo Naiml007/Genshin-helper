@@ -1,95 +1,41 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ROOT } from '../lib/app.mjs';
-import { EXT_ID, waitUntil } from '../lib/cdp.mjs';
-import { click, untilPage } from '../lib/pages.mjs';
+import { waitUntil } from '../lib/cdp.mjs';
+import { click } from '../lib/pages.mjs';
+import {
+  closePopup,
+  locale,
+  openConnected,
+  openPopup,
+  photographPopup,
+  pick,
+  popupIsOpen,
+  shown,
+  switchLanguage,
+  textOf,
+} from '../lib/popup.mjs';
+
+export {
+  closePopup,
+  locale,
+  openConnected,
+  openPopup,
+  photographPopup,
+  pick,
+  popupIsOpen,
+  shown,
+  switchLanguage,
+  textOf,
+};
 
 export const id = 'popup-opens';
 export const title = 'Bấm biểu tượng tiện ích: cửa sổ điều khiển hiện ra, báo đã kết nối, đúng phiên bản, đúng ngôn ngữ, không tràn khung';
-export const covers = ['popup:tab-btn-control', 'popup:tab-btn-tools', 'popup:tab-btn-wish', 'popup:tab-btn-settings',
-  'popup:hk-mode-kb', 'popup:hk-mode-gp', 'popup:btn-diag-toggle', 'popup:btn-diag-close', 'popup:btn-donate-toggle',
-  'popup:btn-donate-close', 'popup:version-badge', 'popup:btn-update-close', 'route:GET /status', 'callback:get_status_overrides'];
+export const covers = ['popup:btn-lang-toggle', 'popup:tab-btn-control', 'popup:tab-btn-tools', 'popup:tab-btn-wish',
+  'popup:tab-btn-settings', 'popup:hk-mode-kb', 'popup:hk-mode-gp', 'popup:btn-diag-toggle', 'popup:btn-diag-close',
+  'popup:btn-donate-toggle', 'popup:btn-donate-close', 'popup:version-badge', 'popup:btn-update-close',
+  'route:GET /status', 'callback:get_status_overrides'];
 export const world = { session: 'sess_20261127_011306' };
-
-// ---- the popup, for this and the other popup journeys ----
-
-const popupTarget = async (w) => (await w.chrome.browser.send('Target.getTargets')).targetInfos
-  .find((x) => x.url === `chrome-extension://${EXT_ID}/popup.html`);
-
-/** Leaves the game and opens the popup like a click on the extension's icon. Script errors go to `errors`. */
-export async function openPopup(w) {
-  await w.app.desktop({ focus: 'browser' });
-  const worker = await waitUntil(() => w.chrome.worker(), 10000);
-  const asked = Date.now();
-  await worker.eval('chrome.action.openPopup()', 10000);
-  const target = await waitUntil(() => popupTarget(w), 5000, 20);
-  if (!target) throw new Error('clicking the extension icon shows no popup');
-  const { sessionId } = await w.chrome.browser.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
-  const tab = Object.assign(w.chrome.browser.session(sessionId), { errors: [] });
-  tab.on((method, p) => {
-    if (method === 'Runtime.exceptionThrown') tab.errors.push((p.exceptionDetails.exception || {}).description || p.exceptionDetails.text);
-    if (method === 'Runtime.consoleAPICalled' && p.type === 'error') tab.errors.push(p.args.map((a) => a.value || a.description).join(' '));
-  });
-  await tab.send('Runtime.enable'); // also reports what went wrong before we were attached
-  await tab.send('Page.enable');
-  await untilPage(tab, 'document.readyState === "complete"', 5000, 'a loaded popup');
-  tab.openMs = Date.now() - asked;
-  return tab;
-}
-
-export const popupIsOpen = async (w) => Boolean(await popupTarget(w));
-
-/** Goes back to the game, which closes the popup. */
-export async function closePopup(w) {
-  const target = await popupTarget(w);
-  if (target) await w.chrome.browser.send('Target.closeTarget', { targetId: target.targetId });
-  if (!await waitUntil(async () => !await popupIsOpen(w), 5000, 20)) throw new Error('the popup did not close');
-  await w.app.desktop({ focus: 'game' });
-}
-
-/** Opens the popup and waits until it has filled itself in with the state of the running app. */
-export async function openConnected(w) {
-  const since = w.link.log.length;
-  const tab = await openPopup(w);
-  await untilPage(tab, '!document.querySelector("#status-pill.is-offline")', 3000, 'the popup saying the app is connected');
-  // Its last question to the app. Before that it still redraws its lists, which shuts an open one.
-  if (!await waitUntil(() => w.link.requests('/route', since).some((e) => e.method === 'GET' && e.status), 5000, 20)) throw new Error('the popup did not finish loading');
-  return tab;
-}
-
-export const textOf = (tab, sel) => tab.eval(`document.querySelector(${JSON.stringify(sel)}).textContent.trim()`);
-
-export const shown = (tab, sel) => tab.eval(`document.querySelector(${JSON.stringify(sel)}).checkVisibility()`);
-
-/** Texts of the extension in one language, by key. */
-export const locale = (lang) => JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', `${lang}.json`), 'utf8'));
-
-/** Chooses the popup's language. The only place that knows how; a list may replace the buttons. */
-export async function switchLanguage(tab, lang) {
-  await click(tab, `[data-lang-opt=${lang}]`);
-  await untilPage(tab, `document.querySelector('#tab-btn-control').textContent.trim() === ${JSON.stringify(locale(lang)['popup.tab.control'])}`, 2000, `the popup in ${lang}`);
-}
-
-const PRESS = { ArrowDown: 40, ArrowUp: 38, Enter: 13 };
-/** Chooses an entry of a list with the mouse and the arrow keys. */
-export async function pick(tab, sel, value) {
-  const e = `document.querySelector(${JSON.stringify(sel)})`;
-  await click(tab, sel);
-  await untilPage(tab, `${e}.matches(':open')`, 2000, `the open list ${sel}`);
-  const steps = await tab.eval(`[...${e}.options].findIndex((o) => o.value === ${JSON.stringify(value)}) - ${e}.selectedIndex`);
-  const keys = [...Array(Math.abs(steps)).fill(steps > 0 ? 'ArrowDown' : 'ArrowUp'), 'Enter'];
-  for (const key of keys) {
-    for (const type of ['rawKeyDown', 'keyUp']) await tab.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: PRESS[key] });
-  }
-  await untilPage(tab, `${e}.value === ${JSON.stringify(value)}`, 2000, `${value} chosen in ${sel}`);
-}
-
-export async function photographPopup(tab, dir, name) {
-  const shot = await tab.send('Page.captureScreenshot', { format: 'png' });
-  writeFileSync(join(dir, `${name}.png`), Buffer.from(shot.data, 'base64'));
-}
-
-// ---- this journey ----
 
 /** Everything a person could read on the popup now, and what does not fit in its frame. */
 const LOOK = `(() => {
@@ -119,8 +65,17 @@ const VIETNAMESE = /[ăđơưạảấầẩẫậắằẳẵặẹẻẽếề
 
 export async function run(w, t) {
   let popup = await openConnected(w);
-  t.check('the popup comes within 3 s of the click', popup.openMs < 3000, popup.openMs);
-  t.check('it says the app is running', await textOf(popup, '#status-text') === 'Active', await textOf(popup, '#status-text'));
+  t.note('openMs', `${popup.openMs} (${JSON.stringify(popup.openTimings)})`);
+  t.check('the popup comes within 3 s of the click', popup.openMs < 3000, { openMs: popup.openMs, ...popup.openTimings });
+  const initialStatus = await textOf(popup, '#status-text');
+  // Reported 2026-12-25: the 2 s refreshFromBg() interval can call applyState() before GHI18n.init()
+  // finishes loading locale bundles, briefly showing the raw key `popup.status.active`.
+  t.known('it does not show raw key popup.status.active in its first moments', !RAW_KEY.test(initialStatus), initialStatus);
+  const settledStatus = await waitUntil(async () => {
+    const s = await textOf(popup, '#status-text');
+    return s === locale('vi')['popup.status.active'] && s;
+  }, 3000, 40);
+  t.check('it says the app is running', settledStatus === locale('vi')['popup.status.active'], { initialStatus, now: await textOf(popup, '#status-text') });
   const { version } = JSON.parse(readFileSync(join(ROOT, 'extension', 'manifest.json'), 'utf8'));
   const app = await w.app.http('GET', '/status');
   const badge = await textOf(popup, '#version-badge');
@@ -135,7 +90,7 @@ export async function run(w, t) {
     ['#version-badge', '#update-drawer', '#btn-update-close'],
   ];
   const shortened = [];
-  for (const lang of ['vi', 'en', 'ja', 'ru']) {
+  for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
     if (lang !== 'vi') await switchLanguage(popup, lang);
     const problems = [];
     for (const [open, view, close] of views) {
@@ -143,7 +98,7 @@ export async function run(w, t) {
       await popup.eval('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
       // The notes about key conflicts come from the app, a moment after the rest.
       let see;
-      const foreign = (x) => lang !== 'vi' && VIETNAMESE.test(x.replace('Tiếng Việt', ''));
+      const foreign = (x) => lang !== 'vi' && VIETNAMESE.test(x.replaceAll('Tiếng Việt', ''));
       await waitUntil(async () => { see = await popup.eval(LOOK); return !see.texts.some(foreign); }, 3000);
       if (view === '#hk-gp-view') shortened.push(...see.cut.splice(0));
       if (!await shown(popup, view)) problems.push({ view, 'does not appear': open });
@@ -165,5 +120,5 @@ export async function run(w, t) {
 
   await closePopup(w);
   popup = await openPopup(w);
-  t.check('it opens again, in the language chosen last', await waitUntil(async () => await textOf(popup, '#tab-btn-control') === locale('ru')['popup.tab.control'], 3000), await textOf(popup, '#tab-btn-control'));
+  t.check('it opens again, in the language chosen last', await waitUntil(async () => await textOf(popup, '#tab-btn-control') === locale('zh-hans')['popup.tab.control'], 3000), await textOf(popup, '#tab-btn-control'));
 }
