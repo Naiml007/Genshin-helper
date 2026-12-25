@@ -175,7 +175,7 @@ async function runRouteBar(w, t, downloads, hijacks) {
   t.check('drawer export requests enabled-sections export from desktop app', Boolean(expRes1), expRes1);
   const started1 = await waitUntil(() => downloads.count() > dlBefore1 || hijacks.length > hjBefore1, 3000, 50);
   const drawerDl = downloads.count() > dlBefore1 ? await downloads.next(5000) : null;
-  (hijacks.length > hjBefore1 && !drawerDl ? t.known : t.check)('drawer export downloads .ghroute.json without HoYoLAB hijacking <a download> into window.open',
+  t.check('drawer export downloads .ghroute.json without HoYoLAB hijacking <a download> into window.open',
     Boolean(drawerDl && /\.json$/i.test(drawerDl.name) && drawerDl.json && drawerDl.json.sections && drawerDl.json.sections.length === 2),
     { started1, dl: drawerDl && drawerDl.name, hijacked: hijacks.slice(hjBefore1) });
 
@@ -197,7 +197,7 @@ async function runRouteBar(w, t, downloads, hijacks) {
   t.check('route bar Export button requests route export from desktop app', Boolean(expRes2), expRes2);
   await waitUntil(() => downloads.count() > dlBefore2 || hijacks.length > hjBefore2, 3000, 50);
   const barDl = downloads.count() > dlBefore2 ? await downloads.next(5000) : null;
-  (hijacks.length > hjBefore2 && !barDl ? t.known : t.check)('route bar Export downloads .ghroute.json without HoYoLAB hijacking <a download> into window.open',
+  t.check('route bar Export downloads .ghroute.json without HoYoLAB hijacking <a download> into window.open',
     Boolean(barDl && /\.json$/i.test(barDl.name) && barDl.json && barDl.json.title === 'Mora Line'),
     { dl: barDl && barDl.name, hijacked: hijacks.slice(hjBefore2) });
 
