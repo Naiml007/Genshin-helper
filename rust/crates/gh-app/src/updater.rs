@@ -1400,6 +1400,7 @@ impl AppState {
                 g.phase,
                 UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::Installing
             ) {
+                drop(g);
                 let mode = self.current_app_update_mode();
                 return Ok(self.updater.snapshot_json(&mode));
             }
@@ -1802,6 +1803,7 @@ impl AppState {
         let (verified, latest_ver) = {
             let g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.phase == UpdatePhase::Installing {
+                drop(g);
                 let mode = self.current_app_update_mode();
                 return Ok(self.updater.snapshot_json(&mode));
             }
@@ -1941,13 +1943,12 @@ impl AppState {
 
     /// Handles System Tray "Check for Updates / Restart to Update" clicks cleanly.
     pub fn handle_tray_update_click(self: &Arc<Self>) {
-        let (phase, can_one_click, has_update, release_url) = {
+        let (phase, can_one_click, has_update) = {
             let g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 g.phase,
                 can_one_click_from_check(g.latest_check.as_ref()),
                 g.latest_check.as_ref().is_some_and(|r| r.has_update),
-                self.updater.release_page_url(),
             )
         };
 
@@ -1969,6 +1970,7 @@ impl AppState {
                 }
             }
             UpdatePhase::Available if has_update => {
+                let release_url = self.updater.release_page_url();
                 let _ = open_https_url_in_browser(&release_url, &self.updater.client_config.repo);
             }
             _ => {
@@ -2998,5 +3000,103 @@ mod tests {
         assert!(!should_allow_install_on_exit(false, RuntimeMode::Installed, false));
         assert!(!should_allow_install_on_exit(true, RuntimeMode::Installed, true));
         assert!(!should_allow_install_on_exit(false, RuntimeMode::Dev, true));
+    }
+
+    #[test]
+    fn tray_update_click_does_not_deadlock_on_updater_mutex() {
+        let root = temp_root("tray_click_no_deadlock");
+        let state = make_test_state_with_db(&root, None, None, None);
+        {
+            let mut g = state.updater.inner.lock().unwrap();
+            g.phase = UpdatePhase::Checking;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let st_worker = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            st_worker.handle_tray_update_click();
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("handle_tray_update_click deadlocked on updater.inner mutex");
+        handle.join().expect("tray click worker panicked");
+
+        // Verify /status and /app_update snapshots still acquire updater.inner immediately.
+        let summary = state.updater.status_summary_json("notify");
+        assert_eq!(summary["phase"], "checking");
+        let snap = state.updater.snapshot_json("notify");
+        assert_eq!(snap["phase"], "checking");
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_verified_download_in_progress_does_not_deadlock() {
+        let root = temp_root("start_dl_no_deadlock");
+        let state = make_test_state_with_db(&root, None, None, None);
+        {
+            let mut g = state.updater.inner.lock().unwrap();
+            g.phase = UpdatePhase::Downloading;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let st_worker = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let res = st_worker.start_verified_download(false, false, false);
+            let _ = tx.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("start_verified_download deadlocked while already downloading");
+        handle.join().expect("start_verified_download worker panicked");
+        let snap = res.expect("should return current snapshot when already downloading");
+        assert_eq!(snap["phase"], "downloading");
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_verified_update_install_while_installing_does_not_deadlock() {
+        let root = temp_root("launch_inst_no_deadlock");
+        let state = make_test_state_with_db(&root, None, None, None);
+        {
+            let mut g = state.updater.inner.lock().unwrap();
+            g.phase = UpdatePhase::Installing;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let st_worker = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let res = st_worker.launch_verified_update_install(InstallTrigger::RestartNow, true);
+            let _ = tx.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("launch_verified_update_install deadlocked while already installing");
+        handle
+            .join()
+            .expect("launch_verified_update_install worker panicked");
+        let snap = res.expect("should return current snapshot when already installing");
+        assert_eq!(snap["phase"], "installing");
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

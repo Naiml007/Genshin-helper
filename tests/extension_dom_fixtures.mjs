@@ -1513,6 +1513,100 @@ async function main() {
       }
     });
 
+    await runExtraCheck('popup_feedback_error_does_not_block_save_or_reset_buttons', async () => {
+      const localeBundles = {
+        vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
+        en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
+        ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
+        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+        'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
+      };
+      await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: pathToFileURL(join(ROOT, 'extension', 'popup.html')).href });
+      await lp;
+      await sleep(250);
+      const res = await hubPage.eval(`(async () => {
+        const bundles = ${JSON.stringify(localeBundles)};
+        if (window.GHI18n && typeof window.GHI18n.setBundles === 'function') {
+          window.GHI18n.setBundles(bundles);
+        }
+        document.getElementById('tab-btn-settings').click();
+        await new Promise((r) => setTimeout(r, 60));
+        document.getElementById('hk-mode-kb').click();
+        await new Promise((r) => setTimeout(r, 60));
+
+        const fb = document.getElementById('popup-feedback');
+        const tray = document.getElementById('hotkey-conflicts-tray');
+        const viewport = document.querySelector('.tab-viewport');
+        const saveBtn = document.getElementById('btn-save-hotkeys');
+        const resetBtn = document.getElementById('btn-reset-hotkeys');
+        const perLang = {};
+        const overlaps = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+
+        // Simulate the real duplicate-hotkey state: conflict card appears in #hotkey-conflicts-tray,
+        // pushing .hk-save-row (Save & Reset) down to the bottom of the Settings viewport.
+        if (tray) {
+          tray.hidden = false;
+          const card = document.createElement('div');
+          card.className = 'conflict-card is-error';
+          card.textContent = 'Duplicate key ALT+F';
+          tray.replaceChildren(card);
+        }
+
+        for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
+          if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
+            await window.GHI18n.setLang(lang, { persist: false });
+          }
+          if (window.GHI18n && typeof window.GHI18n.applyDom === 'function') {
+            window.GHI18n.applyDom(document);
+          }
+          if (viewport) viewport.scrollTop = viewport.scrollHeight;
+          fb.hidden = false;
+          fb.className = 'feedback-bar is-error';
+          fb.textContent = window.GHI18n.t('popup.hotkeys.duplicate_error', { key: 'ALT+F' });
+          await new Promise((r) => setTimeout(r, 40));
+
+          const fbR = fb.getBoundingClientRect();
+          const saveR = saveBtn.getBoundingClientRect();
+          const resetR = resetBtn.getBoundingClientRect();
+          const hitSave = document.elementFromPoint(saveR.left + saveR.width / 2, saveR.top + saveR.height / 2);
+          const hitReset = document.elementFromPoint(resetR.left + resetR.width / 2, resetR.top + resetR.height / 2);
+
+          perLang[lang] = {
+            fbVisible: fbR.width > 100 && fbR.height >= 20,
+            fbRect: { top: Math.round(fbR.top), bottom: Math.round(fbR.bottom), left: Math.round(fbR.left), right: Math.round(fbR.right) },
+            saveRect: { top: Math.round(saveR.top), bottom: Math.round(saveR.bottom) },
+            resetRect: { top: Math.round(resetR.top), bottom: Math.round(resetR.bottom) },
+            overlapsSave: overlaps(fbR, saveR),
+            overlapsReset: overlaps(fbR, resetR),
+            saveClickable: Boolean(hitSave && saveBtn.contains(hitSave)),
+            resetClickable: Boolean(hitReset && resetBtn.contains(hitReset)),
+            hitSaveId: hitSave ? hitSave.id || hitSave.className : null,
+            hitResetId: hitReset ? hitReset.id || hitReset.className : null,
+            scrollWidth: document.documentElement.scrollWidth,
+            scrollHeight: document.documentElement.scrollHeight
+          };
+        }
+        return { perLang, errors: window.__ghMockErrors };
+      })()`);
+      if (res.errors.length > 0) throw new Error('Uncaught popup feedback errors: ' + res.errors.join('; '));
+      for (const [lang, cur] of Object.entries(res.perLang)) {
+        if (!cur.fbVisible) {
+          throw new Error(`Feedback bar not visible in [${lang}]: ` + JSON.stringify(cur));
+        }
+        if (cur.overlapsSave || !cur.saveClickable) {
+          throw new Error(`Feedback bar blocks Save button in [${lang}]: ` + JSON.stringify(cur));
+        }
+        if (cur.overlapsReset || !cur.resetClickable) {
+          throw new Error(`Feedback bar blocks Reset button in [${lang}]: ` + JSON.stringify(cur));
+        }
+        if (cur.scrollWidth > 520 || cur.scrollHeight > 580) {
+          throw new Error(`Popup overflowed 520x580 while feedback bar shown in [${lang}]: ` + JSON.stringify(cur));
+        }
+      }
+    });
+
     await runExtraCheck('paimon_import_automator_safety', async () => {
       const bgSrc = readFileSync(join(ROOT, 'extension', 'background.js'), 'utf8');
       const fnSrc = extractFunctionSource(bgSrc, 'automatePaimonImportOnPage');

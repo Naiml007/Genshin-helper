@@ -6853,9 +6853,12 @@ impl NavMiniHud {
     }
 
     pub fn set_gamepad_mode(&self, enabled: bool) {
-        let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
-        g.gamepad_mode = enabled;
-        g.state_version += 1;
+        {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.gamepad_mode = enabled;
+            g.state_version += 1;
+        }
+        let _ = self.request_update();
     }
 
     pub fn user_scale(&self) -> f64 {
@@ -10691,6 +10694,73 @@ mod tests {
         assert!(hud.update(tracking_to("p1", 25.0), rect, wa, None, None, None, None, 0.0, None, None));
         assert!(hud.want_visible());
         assert!(hud.render_offscreen(&mut off, 1.3, (1920, 1080)).is_some());
+        hud.close();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_gamepad_mode_triggers_immediate_redraw_and_moves_hud() {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let hud = NavMiniHud::new(NavHudConfig {
+            position_mode: PositionMode::UnderMinimap,
+            gamepad_mode: false,
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        });
+        let rect = Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 });
+        let wa = Some((0, 0, 1920, 1080));
+
+        // Idle guidance has no active needle/distance smoothers, so TIMER_RENDER stops immediately
+        // after the initial paint (no background timer hides a missing request_update()).
+        let settled_guidance = NavGuidance {
+            state: NavState::Idle,
+            route_target_name: "Ready".to_owned(),
+            ..Default::default()
+        };
+        assert!(hud.update(
+            settled_guidance,
+            rect,
+            wa,
+            Some(false),
+            Some("under_minimap"),
+            Some("en"),
+            None,
+            0.0,
+            None,
+            None,
+        ));
+        assert!(
+            hud.wait_until_render(Duration::from_secs(3), || hud.is_visible()),
+            "initial Mini-HUD paint did not become visible"
+        );
+
+        let hwnd = HWND(hud.hwnd().expect("HUD HWND") as *mut core::ffi::c_void);
+        let mut before_rect = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut before_rect).expect("GetWindowRect before");
+        }
+        let before_seq = hud.shared.lock().unwrap().render_seq;
+
+        // Switching controller HUD Safe-Area must trigger an immediate redraw and reposition.
+        hud.set_gamepad_mode(true);
+        assert!(
+            hud.wait_until_render(Duration::from_millis(800), || {
+                hud.shared.lock().unwrap().render_seq > before_seq
+            }),
+            "set_gamepad_mode(true) must immediately trigger a HUD redraw"
+        );
+
+        let mut after_rect = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut after_rect).expect("GetWindowRect after");
+        }
+        assert_ne!(
+            (after_rect.left, after_rect.top),
+            (before_rect.left, before_rect.top),
+            "Mini-HUD window must move to gamepad safe-area coordinates after set_gamepad_mode(true)"
+        );
         hud.close();
     }
 }
