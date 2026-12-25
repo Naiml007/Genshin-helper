@@ -3,7 +3,7 @@ import { waitUntil } from '../lib/cdp.mjs';
 import { choose, click, type, untilPage } from '../lib/pages.mjs';
 import { CHESTS, startAtChests, untilTargeted } from '../lib/pins.mjs';
 import { backToGame, fixture, importRoute, openRoutePage, openTools, untilBar, untilRead, walk } from '../lib/routes.mjs';
-import { closePopup } from './popup_opens.mjs';
+import { closePopup, photographPopup } from '../lib/popup.mjs';
 
 export const id = 'lan-controls';
 export const title = 'Các nút còn lại trên trang điện thoại LAN: Theo dõi, Ngôn ngữ, Thu nhỏ, Bộ lọc, Tuyến đường, Hoàn tác, Đóng bảng tầng, Hủy khóa mục tiêu và Thử kết nối lại khi mất mạng';
@@ -62,6 +62,13 @@ export async function run(w, t) {
   const relay = await startWifiRelay(lanPort);
   const phone = await w.chrome.newPage();
   try {
+    const tileZooms = new Set();
+    await phone.send('Network.enable');
+    phone.on((event, p) => {
+      if (event !== 'Network.requestWillBeSent') return;
+      const tile = new URL(p.request.url).pathname.match(/^\/api\/tile\/2\/(-?\d+)\//);
+      if (tile) tileZooms.add(Number(tile[1]));
+    });
     await phone.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await phone.send('Emulation.setTouchEmulationEnabled', { enabled: true });
     await phone.send('Page.navigate', { url: `http://127.0.0.1:${relay.port}/` });
@@ -106,7 +113,9 @@ export async function run(w, t) {
       await phone.eval(`new Promise((r) => requestAnimationFrame(r))`);
       return (await phone.eval(`document.querySelector('#hdCanvas').toDataURL('image/png')`)) !== canvasZoomedIn;
     }, 3000, 60);
-    t.check('#btnZoomOut zooms the HD phone canvas back out', Boolean(canvasChanged));
+    const zoomedOut = await waitUntil(() => tileZooms.has(-1), 3000, 50);
+    t.check('#btnZoomOut shrinks the rendered map and requests coarser tiles',
+      Boolean(canvasChanged && zoomedOut && tileZooms.has(0)), [...tileZooms]);
 
     // 4. Filter toggle (#filterToggleBtn): opens category chip bar, toggles a chip, then closes it.
     await click(phone, '#filterToggleBtn');
@@ -173,19 +182,20 @@ export async function run(w, t) {
     const routeClosed = await untilPage(phone, `document.querySelector('#routeChipsBar').hidden`, 3000, 'route chips closed');
     t.check('#btnRouteHd opens route section chips and switches section in app & HUD',
       Boolean(routeChips && switchedToS2 && hudS2 && routeClosed));
-    await app.http('POST', '/route', { action: 'clear' });
+    await app.press('alt+f7');
 
     // 9. Reconnect retry button (#connBannerRetry): drop the phone's Wi-Fi relay so WS disconnects,
     // wait for the offline banner + retry button, restore Wi-Fi, click Retry and verify live reconnect.
     relay.drop();
-    await untilPage(phone, `!document.querySelector('#connBanner').hidden && !document.querySelector('#connBannerRetry').hidden`, 8000, 'offline banner and retry button');
-    t.check('dropping network shows #connBanner and #connBannerRetry', true);
-    await t.photo('phone_offline');
+    const offline = await untilPage(phone, `!document.querySelector('#connBanner').hidden && !document.querySelector('#connBannerRetry').hidden`, 8000, 'offline banner and retry button');
+    t.check('dropping network shows #connBanner and #connBannerRetry', offline);
+    await photographPopup(phone, t.dir, 'phone_offline');
 
     relay.restore();
+    const retryAt = Date.now();
     await click(phone, '#connBannerRetry');
     const reconnected = await untilPage(phone, `document.querySelector('#connBanner').hidden && document.querySelector('#statusDot.ok')`, 8000, 'phone reconnected after Retry');
-    t.check('#connBannerRetry reconnects the phone WebSocket and clears the offline banner', Boolean(reconnected));
+    t.check('#connBannerRetry reconnects the phone WebSocket and clears the offline banner', Boolean(reconnected) && Date.now() - retryAt < 900, Date.now() - retryAt);
   } finally {
     await phone.send('Page.close').catch((err) => void err);
     relay.close();
