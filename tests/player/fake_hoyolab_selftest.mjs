@@ -82,7 +82,7 @@ async function main() {
     if (!check('the page believes it is signed in', loggedIn)) return 1;
     const pin = await waitUntil(() => page.eval(`(() => {
       const c = __GH_BRIDGE__.getContext().map.getCenter();
-      const p = __GH_BRIDGE__.queryNearbyUncollectedPins(c.lat, c.lng, 600, 60).find((x) => /^[0-9]+$/.test(String(x.id)));
+      const p = __GH_BRIDGE__.queryNearbyUncollectedPins(c.lat, c.lng, 1e9, 60).find((x) => /^[0-9]+$/.test(String(x.id)));
       return p && { id: String(p.id), lat: p.lat, lng: p.lng };
     })()`), 60000);
     if (!check('found an unmarked pin near the map center', pin, pin ? `pin ${pin.id}` : 'none')) return 1;

@@ -1,0 +1,220 @@
+// Shared steps of the journeys about hotkeys: pins switched on by hand, the target as the web map and
+// the game show it, and pictures of the overlays compared by pixels.
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { App, PATHS, plain } from './app.mjs';
+import { waitUntil } from './cdp.mjs';
+import { click, untilPage } from './pages.mjs';
+import { untilLeadsTo, walk } from './routes.mjs';
+
+/** Common chests around the Snezhnaya walk (recording 011306, frames 97-450), from HoYoLAB's public pin list. */
+export const CHESTS = {
+  shipment: { id: '106870', lat: -7201.7, lng: -5118.8 }, // 16 m from frame 110; "Hidden behind the batch of shipments."
+  containers: { id: '106902', lat: -7247, lng: -5110.8 }, // 13 m from frame 171; "Hiding behind containers"
+};
+
+export const metresTo = (at, pin) => Math.hypot(at.lat - pin.lat, at.lng - pin.lng);
+
+/** Largest share (0..1) of `expected` found in one place of an OCR text: OCR swaps single letters of Vietnamese words. */
+export function likeness(seen, expected) {
+  const a = plain(expected).replaceAll(' ', ''), b = plain(seen).replaceAll(' ', '');
+  let row = new Array(b.length + 1).fill(0); // a match may start anywhere in `seen`
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return 1 - Math.min(...row) / a.length;
+}
+
+/** Waits until an overlay reads like `expected`; false when it does not in time. */
+export function untilReads(app, surface, expected, timeoutMs = 2500) {
+  return waitUntil(async () => likeness(await app.read(surface), expected) >= 0.7, timeoutMs, 40);
+}
+
+/** Switches a pin type on in the filter panel of the web map, as the player does with the mouse. */
+export async function showPins(w, name) {
+  await click(w.page, '.filter-item', { text: name });
+  await untilPage(w.page, `[...document.querySelectorAll('.filter-item--selected')].some((e) => e.textContent.includes(${JSON.stringify(name)}))`, 3000, `the ${name} filter switched on`);
+}
+
+/** Zooms the web map with the wheel over a free spot of the map until one metre is at least 2 px. */
+export async function zoomIn(w) {
+  const zoom = () => w.page.eval('window.__GH_BRIDGE__.getContext().map.getZoom()');
+  for (let i = 0; i < 12 && await zoom() < 1; i++) {
+    const before = await zoom();
+    const { marker } = await w.web();
+    await w.page.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: marker.x, y: marker.y, deltaX: 0, deltaY: -240 });
+    await waitUntil(async () => await zoom() > before, 1500, 50);
+  }
+  if (await zoom() < 1) throw new Error('the web map does not zoom in with the wheel');
+}
+
+/** The target marker on the web map: which pin, locked or not, and how far it is drawn from that pin. */
+export function reticle(w, pin) {
+  return w.page.eval(`(() => {
+    const e = document.querySelector('.gh-target-reticle-wrap');
+    if (!e) return null;
+    const pill = document.querySelector('.gh-lock-pill-name');
+    const r = e.getBoundingClientRect(), map = window.__GH_BRIDGE__.getContext().map;
+    const box = map.getContainer().getBoundingClientRect(), p = map.latLngToContainerPoint([${pin.lat}, ${pin.lng}]);
+    return { id: e.dataset.targetId, locked: e.classList.contains('is-locked'), pill: pill && pill.textContent,
+      off: Math.hypot(r.x + r.width / 2 - box.x - p.x, r.y + r.height / 2 - box.y - p.y) };
+  })()`);
+}
+
+/** Waits until the web map marks `pin` as the target. The marker sits on the pin's picture, above its point. */
+export async function untilTargeted(w, pin, locked, timeoutMs = 5000) {
+  let last = null;
+  const ok = await waitUntil(async () => {
+    last = await reticle(w, pin);
+    return last && last.id === pin.id && last.locked === locked && last.off < 40;
+  }, timeoutMs, 60);
+  if (!ok) throw new Error(`the web map does not show pin ${pin.id} as the ${locked ? 'locked ' : ''}target within ${timeoutMs} ms; it shows ${JSON.stringify(last)}`);
+  return last;
+}
+
+/** Picture of one overlay (or of the whole game screen) as RGB bytes. */
+export async function picture(w, dir, surface) {
+  const path = join(dir, `${surface || 'game'}_pixels.png`);
+  await w.app.screenshot(path, surface);
+  return decode(path);
+}
+
+/** Picture of a part of the web page, centred on a page position. */
+export async function webPicture(w, x, y, size) {
+  const { data } = await w.page.send('Page.captureScreenshot', { format: 'png', clip: { x: x - size / 2, y: y - size / 2, width: size, height: size, scale: 1 } });
+  return decode('pipe:0', Buffer.from(data, 'base64'));
+}
+
+function decode(source, input) {
+  const run = (args) => spawnSync(PATHS.ffmpeg, ['-v', 'error', '-i', source, ...args, 'pipe:1'], { input, windowsHide: true, maxBuffer: 1 << 28 });
+  const png = input || readFileSync(source);
+  const [width, height] = [png.readUInt32BE(16), png.readUInt32BE(20)];
+  const data = run(['-f', 'rawvideo', '-pix_fmt', 'rgb24']).stdout;
+  if (data.length !== width * height * 3) throw new Error(`cannot read the picture ${source}`);
+  return { width, height, data };
+}
+
+/** Share (0..1) of pixels that clearly differ between two pictures of the same size. */
+export function difference(a, b) {
+  if (a.width !== b.width || a.height !== b.height) return 1;
+  let n = 0;
+  for (let i = 0; i < a.data.length; i += 3) {
+    if (Math.abs(a.data[i] - b.data[i]) + Math.abs(a.data[i + 1] - b.data[i + 1]) + Math.abs(a.data[i + 2] - b.data[i + 2]) > 60) n++;
+  }
+  return n / (a.width * a.height);
+}
+
+// Middle and radius of the compass at the left of the Mini-HUD, at size 100 % on a 1440p game.
+const COMPASS = { x: 37, y: 32, r: 22 };
+
+/**
+ * Where the compass of the Mini-HUD points, in degrees clockwise from straight ahead, read from its
+ * pixels: near a pin it is a white-rimmed dot around the player, farther away a dart.
+ */
+export async function compass(w, dir) {
+  const { width, data } = await picture(w, dir, 'nav_hud');
+  const bright = [];
+  const white = [];
+  for (let y = -COMPASS.r; y <= COMPASS.r; y++) {
+    for (let x = -COMPASS.r; x <= COMPASS.r; x++) {
+      if (Math.hypot(x, y) > COMPASS.r) continue;
+      const i = ((COMPASS.y + y) * width + COMPASS.x + x) * 3;
+      const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
+      if (r > 160 && g > 130 && Math.hypot(x, y) < 18) bright.push([x, y]);
+      if (r > 245 && g > 245 && b > 245) white.push([x, y]);
+    }
+  }
+  const mean = (pts) => pts.reduce(([a, b], [x, y]) => [a + x / pts.length, b + y / pts.length], [0, 0]);
+  const angle = ([x, y]) => (Math.atan2(x, -y) * 180 / Math.PI + 360) % 360;
+  const dist = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  const farthest = (from) => bright.reduce((best, p) => (from(p) > from(best) ? p : best));
+  const dot = mean(white);
+  // The dot is a ring of white well away from the middle; the dart covers the middle.
+  if (Math.hypot(...dot) > 8) return { shape: 'dot', degrees: angle(dot) };
+  if (!bright.length) throw new Error('the compass of the Mini-HUD is empty');
+  const a = farthest((p) => dist(p, mean(bright)));
+  const b = farthest((p) => dist(p, a));
+  const c = farthest((p) => Math.abs((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])));
+  // The dart is long and narrow: its tip is the corner opposite the shortest side.
+  const [tip, left, right] = [[a, b, c], [b, a, c], [c, a, b]].sort((s, t) => dist(s[1], s[2]) - dist(t[1], t[2]))[0];
+  const back = mean([left, right]);
+  return { shape: 'dart', degrees: angle([tip[0] - back[0], tip[1] - back[1]]) };
+}
+
+/** Same angle computed from the web map: where the pin lies as seen from the player, relative to the camera. */
+export const bearing = (player, pin) => (Math.atan2(pin.lng - player.lng, player.lat - pin.lat) * 180 / Math.PI - player.camera_heading + 720) % 360;
+
+export const turn = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
+
+/**
+ * Walks the stretch until the web map shows the player. A walk that ends before the page listens
+ * leaves the map without an arrow (reported fault: it only comes with the next move), so walk again.
+ */
+export async function walkIntoView(w, from, to) {
+  for (let i = 0; i < 6; i++) {
+    await walk(w.app, from, to);
+    if (await waitUntil(async () => (await w.web()).player, 2500, 60)) return;
+  }
+  throw new Error(`the web map shows no player after walking frames ${from}-${to} six times`);
+}
+
+/**
+ * The player stands 16 m from the shipment chest (frame 110) with common chests switched on, and the
+ * HUD leads to it. Returns false when the HUD needed another step to notice the filter (reported
+ * fault: pins that appear on the page more than 0.2 s after the click are only sent with the next move).
+ */
+export async function startAtChests(w) {
+  await walkIntoView(w, 97, 110);
+  await showPins(w, 'Rương Thường');
+  const leads = () => untilLeadsTo(w.app, '', 3000).then(() => true, () => false);
+  if (await leads()) return true;
+  await walk(w.app, 97, 110);
+  if (!await leads()) throw new Error('the HUD shows no chest though the filter is on');
+  return false;
+}
+
+/** Part of a picture. */
+export function crop(pic, x, y, width, height) {
+  const data = Buffer.alloc(width * height * 3);
+  for (let row = 0; row < height; row++) pic.data.copy(data, row * width * 3, ((y + row) * pic.width + x) * 3, ((y + row) * pic.width + x + width) * 3);
+  return { width, height, data };
+}
+
+/** The photo on the open guide card (Mini-HUD at 100 %), or null when that place shows no photo. */
+export async function guidePhoto(w, dir) {
+  const hud = await picture(w, dir, 'nav_hud');
+  if (hud.height < 300) return null;
+  const photo = crop(hud, 14, 84, 380, 200);
+  const shades = new Set();
+  for (let i = 0; i < photo.data.length; i += 3) shades.add((photo.data[i] >> 4) << 8 | (photo.data[i + 1] >> 4) << 4 | photo.data[i + 2] >> 4);
+  return shades.size > 60 ? photo : null; // the empty card has a few shades: its fill and grey text
+}
+
+/** One overlay as the game screen shows it, or null while it is hidden. */
+export async function overlay(app, name) {
+  const s = (await app.state()).surfaces.find((x) => x.name === name);
+  return s && s.visible ? s : null;
+}
+
+const ALT = 0x12;
+
+/** Drags with Alt held (the game shows its cursor only then) from one screen position to another. */
+export async function altDrag(app, from, to) {
+  await app.send('key', { vk: ALT, down: true });
+  await app.mouse(from.x, from.y, 'move');
+  await app.mouse(from.x, from.y, 'down');
+  for (let i = 1; i <= 12; i++) await app.mouse(Math.round(from.x + (to.x - from.x) * i / 12), Math.round(from.y + (to.y - from.y) * i / 12), 'move');
+  await app.mouse(to.x, to.y, 'up');
+  await app.send('key', { vk: ALT, down: false });
+}
+
+/** Closes the app and starts it again with the same settings, while the browser stays open. */
+export async function restartApp(w) {
+  const { home, session } = w.app;
+  await w.app.close({ keepHome: true });
+  w.app = await App.start({ session: basename(session), home });
+  w.link.pointTo(w.app);
+}

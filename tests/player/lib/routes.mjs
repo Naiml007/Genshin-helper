@@ -1,0 +1,95 @@
+// Shared steps of the route journeys: walking a stretch of a recording, reading the Mini-HUD,
+// bringing a route file in through the real Route page.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { waitUntil } from './cdp.mjs';
+import { click, pickFiles, type, untilPage } from './pages.mjs';
+import { openConnected } from '../journeys/popup_opens.mjs';
+
+export const fixture = (name) => fileURLToPath(new URL(`../fixtures/${name}`, import.meta.url));
+
+/** Where the character stands and the camera looks at a frame, from the blessed replay (tests/qa_baseline.json guards it). */
+export function standsAt(app, frame) {
+  app.blessed ||= readFileSync(join(app.session, 'blessed_poses.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const p = app.blessed[frame - 1];
+  return { lat: p.world_y, lng: p.world_x, camera_heading: p.camera_heading };
+}
+
+/** Plays frames from..to and returns once the character stands still on the last one. */
+export async function walk(app, from, to, speed = 1) {
+  const since = app.mark();
+  await app.play(from, to, speed);
+  await app.waitEvent((e) => e.ev === 'play_done', 60000, `the walk to frame ${to}`, since);
+}
+
+/** Reads an overlay until its text matches; the match is returned, a hidden overlay counts as no text. */
+export async function untilRead(app, surface, pattern, timeoutMs, what) {
+  let seen = '';
+  const hit = await waitUntil(async () => {
+    seen = (await app.read(surface).catch((e) => `(${e.message})`)).replace(/\b[Oo](?=\s?m\b)/g, '0');
+    return seen.match(pattern);
+  }, timeoutMs, 60);
+  if (!hit) throw new Error(`${surface} does not show ${what} within ${timeoutMs} ms; it reads ${JSON.stringify(seen)}`);
+  return hit;
+}
+
+/** The Mini-HUD leads to `name`; returns the distance it shows. */
+export async function untilLeadsTo(app, name, timeoutMs = 5000) {
+  const hit = await untilRead(app, 'nav_hud', new RegExp(`${name}\\W+(\\d+)\\s?m`, 'i'), timeoutMs, `"${name}" with a distance`);
+  return Number(hit[1]);
+}
+
+/** Leaves the game and opens the Route page on one of its tabs: library, import, builder or community. */
+export async function openRoutePage(w, tabName) {
+  await w.app.desktop({ focus: 'browser' });
+  const page = await w.openExtensionPage('routes.html');
+  // With an empty library the page jumps to the community tab once it has asked the app, whatever
+  // tab was clicked before that.
+  await untilPage(page, `document.querySelector('#lib-list .route-item-card') || document.querySelector('.hub-tab.is-active').dataset.tab === 'community'`, 10000, 'the filled Route page');
+  await click(page, `.hub-tab[data-tab="${tabName}"]`);
+  return page;
+}
+
+/** Closes a page and goes back to the game, with the web map (slowed down while behind a tab) on show. */
+export async function backToGame(w, page) {
+  await page.send('Page.close');
+  await w.page.send('Page.bringToFront');
+  await w.app.desktop({ focus: 'game' });
+}
+
+export const banner = (page, pattern, timeoutMs = 5000) => untilPage(page, `(() => {
+  const b = document.querySelector('#global-banner');
+  return !b.hidden && ${pattern}.test(b.textContent) && b.textContent;
+})()`, timeoutMs, `a message like ${pattern}`);
+
+/** Imports route files the way a player does: pick them, name the route, press the button. */
+export async function importRoute(page, files, title) {
+  await pickFiles(page, '#import-files', files);
+  await untilPage(page, `!document.querySelector('#btn-import-merge').disabled`, 3000, 'the picked files');
+  if (title) await type(page, '#import-title', title);
+  await click(page, '#btn-import-merge');
+  await banner(page, /Đã nạp/);
+}
+
+/** Waits for the route bar over the web map to read e.g. "Lake Loop S1/2 1/3" (spots of the section). */
+export const untilBar = (w, text) => untilPage(w.page, `(() => {
+  const b = document.querySelector('#gh-route-bar');
+  return b && b.innerText.replace(/[^\\w/]+/g, ' ').includes(${JSON.stringify(text)});
+})()`, 4000, `"${text}" on the route bar`);
+
+export const untilNoRoute = (w) => untilPage(w.page, `!document.querySelector('#gh-route-bar')
+  && !document.querySelector('#gh-tsp-route-svg .gh-tsp-stop')`, 4000, 'a web map without the route');
+
+/** Opens the popup on its Tools tab, connected to the app. */
+export async function openTools(w) {
+  const popup = await openConnected(w);
+  await click(popup, '#tab-btn-tools');
+  return popup;
+}
+
+/** Waits for the message strip of the popup to match; returns what it says. */
+export const popupSays = (popup, pattern, timeoutMs = 5000) => untilPage(popup, `(() => {
+  const b = document.querySelector('#popup-feedback');
+  return !b.hidden && ${pattern}.test(b.textContent) && b.textContent;
+})()`, timeoutMs, `a popup message like ${pattern}`);

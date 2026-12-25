@@ -146,6 +146,9 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
     `--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, `--window-size=${windowSize.join(',')}`,
     // Headless Chromium's own screen is 800x600, which cuts off the bottom of the extension's popup.
     `--screen-info={${windowSize.join('x')}}`,
+    // Without Chromium's built-in Hangouts extension: its service worker would be paused by the
+    // auto-attach below, and one that Chromium stops while it is paused never answers.
+    '--disable-component-extensions-with-background-pages',
     '--no-first-run', '--no-default-browser-check', `--lang=${lang}`, ...extraArgs, 'about:blank',
   ], { stdio: 'ignore', windowsHide: true });
 
@@ -158,8 +161,12 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
     if (browser) browser.close();
     if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     else proc.kill('SIGKILL');
-    try { rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }); } catch (e) {
-      console.log(`[warn] could not delete the temp profile ${profile}: ${e.message}`);
+    // The killed processes hold (and even write) files for a moment longer. No await: this also runs on exit.
+    for (let i = 0; ; i += 1) {
+      try { rmSync(profile, { recursive: true, force: true }); break; } catch (e) {
+        if (i === 60) { console.log(`[warn] could not delete the temp profile ${profile}: ${e.message}`); break; }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+      }
     }
   };
   process.once('exit', close);
@@ -175,21 +182,30 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
     await browser.ready;
 
     let worker = null;
+    // Lets a paused worker run. Repeated until it answers: the command can get lost while Chromium is
+    // still setting the worker up, and a worker left paused hangs its whole extension or site.
+    const resume = async (session) => {
+      for (let i = 0; ; i += 1) {
+        try { return await session.send('Runtime.runIfWaitingForDebugger', {}, 1000); } catch (e) {
+          if (i === 40 || !e.message.includes('timed out')) throw e;
+        }
+      }
+    };
     const startWorker = async (session, paused) => {
       if (onWorker) await onWorker(session);
-      if (paused) await session.send('Runtime.runIfWaitingForDebugger');
+      if (paused) await resume(session);
       worker = session;
     };
     browser.on((method, p) => {
       if (method === 'Target.detachedFromTarget' && worker && worker.sessionId === p.sessionId) worker = null;
       if (method !== 'Target.attachedToTarget' || p.targetInfo.type !== 'service_worker') return;
       const session = browser.session(p.sessionId);
-      const warn = (e) => console.log(`[warn] attaching to service worker ${p.targetInfo.url}: ${e.message}`);
+      const warn = (e) => { if (!closed) console.log(`[warn] attaching to service worker ${p.targetInfo.url}: ${e.message}`); };
       if (!p.targetInfo.url.includes(EXT_ID)) {
-        // A site's worker, or the one of Chromium's built-in Hangouts extension: let it run, then leave
-        // it alone. In this order, because a session that is detached first never answers.
+        // The worker of a site: let it run, then leave it alone. In this order, because a session that
+        // is detached first never answers.
         (async () => {
-          if (p.waitingForDebugger) await session.send('Runtime.runIfWaitingForDebugger');
+          if (p.waitingForDebugger) await resume(session);
           await browser.send('Target.detachFromTarget', { sessionId: p.sessionId });
         })().catch(warn);
         return;
@@ -219,17 +235,21 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
       return session;
     };
     const page = await newPage();
-    if (!await waitUntil(() => worker, 5000, 50)) {
-      // Chromium sometimes stops the worker right after install: a message from an extension page wakes it.
-      const { targetId } = await browser.send('Target.createTarget', { url: `chrome-extension://${EXT_ID}/manifest.json` });
-      const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
-      const woken = await waitUntil(async () => {
-        await browser.session(sessionId).eval(`chrome.runtime.sendMessage({ kind: 'GET_STATE' })`, 3000);
-        return worker;
-      }, 15000, 200);
-      await browser.send('Target.closeTarget', { targetId });
-      if (!woken) throw new Error('extension service worker not found (extension failed to load?)');
-    }
+    // On a busy machine Chromium leaves a worker without any page of its extension hanging in the middle
+    // of its start, or stops it: an open extension page and a message get it running every time.
+    const { targetId } = await browser.send('Target.createTarget', { url: `chrome-extension://${EXT_ID}/manifest.json` });
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+    let messages = 0;
+    const t0 = Date.now();
+    await waitUntil(() => {
+      if (!worker && Date.now() - t0 >= messages * 1000) {
+        messages += 1; // one a second: the first can come before the page is ready or get lost in the start
+        browser.session(sessionId).eval(`chrome.runtime.sendMessage({ kind: 'GET_STATE' })`).catch(() => {});
+      }
+      return worker;
+    }, 40000, 50);
+    await browser.send('Target.closeTarget', { targetId });
+    if (!worker) throw new Error('extension service worker not found (extension failed to load?)');
     return { browser, page, worker: () => worker, newPage, profile, close };
   } catch (e) {
     close();

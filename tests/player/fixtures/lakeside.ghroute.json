@@ -1,0 +1,30 @@
+{
+  "format": "genshin-helper-route",
+  "version": 1,
+  "title": "Lake Loop",
+  "description": "Route for tests/player/journeys: its stops lie on the walk of sess_20261127_012040, frames 148-402.",
+  "map_id": 2,
+  "source": { "provider": "manual", "path_id": "gh-journey-lakeside" },
+  "sections": [
+    {
+      "name": "Lake Shore",
+      "color": "#E8A33D",
+      "stops": [
+        { "id": "journey:stone", "kind": "waypoint", "name": "Old Stone", "lat": 3592.6, "lng": -10549.0 },
+        { "id": "journey:tree", "kind": "waypoint", "name": "Tall Tree", "lat": 3637.0, "lng": -10559.0 },
+        { "id": "journey:amber", "kind": "collectible", "name": "Amber Chest", "note": "Behind the rock", "lat": 3653.8, "lng": -10509.2 },
+        { "id": "journey:violet", "kind": "collectible", "name": "Violet Chest", "lat": 3686.3, "lng": -10509.1 },
+        { "id": "journey:green", "kind": "collectible", "name": "Green Chest", "lat": 3669.4, "lng": -10484.0 }
+      ],
+      "edges": [[0, 1], [1, 2], [2, 3], [3, 4]]
+    },
+    {
+      "name": "Hill Top",
+      "color": "#4DA3FF",
+      "stops": [
+        { "id": "journey:last", "kind": "collectible", "name": "Last Chest", "lat": 3699.8, "lng": -10512.5 }
+      ],
+      "edges": []
+    }
+  ]
+}
