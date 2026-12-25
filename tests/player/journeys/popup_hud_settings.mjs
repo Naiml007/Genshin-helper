@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { waitUntil } from '../lib/cdp.mjs';
 import { click, untilPage } from '../lib/pages.mjs';
-import { closePopup, openConnected, photographPopup, pick, textOf } from './popup_opens.mjs';
+import { closePopup, openConnected, photographPopup, pick, textOf } from '../lib/popup.mjs';
 
 export const id = 'popup-hud-settings';
 export const title = 'Bật, tắt, dời, chỉnh cỡ Mini-HUD, bật Radar, cho quay phim thấy HUD: trong game đổi theo và nhớ lại';
