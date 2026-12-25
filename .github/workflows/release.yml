@@ -1,4 +1,6 @@
 name: Release Setup Installer
+# Without this GitHub shows the message of the tagged commit.
+run-name: ${{ github.ref_type == 'tag' && format('Release {0}', github.ref_name) || 'Release build (manual)' }}
 
 on:
   push:
