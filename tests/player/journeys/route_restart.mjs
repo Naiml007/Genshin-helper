@@ -33,7 +33,7 @@ export async function run(w, t) {
   w.link.pointTo(w.app);
   if (!await waitUntil(() => w.link.requests('/poll', since).some((e) => e.status === 200), 40000, 20)) throw new Error('the web map never came back');
   const back = Date.now() - opened;
-  t.known('the web map follows again within 5 s of reopening the app', back < 5000, `${back} ms`);
+  t.check('the web map follows again within 5 s of reopening the app', back < 5000, `${back} ms`);
   await walk(w.app, 215, 232, 2);
   await untilBar(w, 'Mora Line S1/2 2/3');
   t.check('the route goes on where it was after a restart', await untilRead(w.app, 'nav_hud', /\]\s*L\S+\W+\d+\s?m/, 4000, 'the same waypoint'));

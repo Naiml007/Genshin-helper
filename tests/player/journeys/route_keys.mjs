@@ -57,7 +57,7 @@ export async function run(w, t) {
   await untilRead(w.app, 'nav_hud', /Route/, 3000, 'that the route is stopped');
   await untilNoRoute(w);
   const after = (await w.app.state()).nav.target_id;
-  t.known('the HUD stops leading to the stopped route', !after || !after.startsWith('bgi:'), after);
+  t.check('the HUD stops leading to the stopped route', !after || !after.startsWith('bgi:'), after);
   popup = await openTools(w);
   const [saved] = await untilPage(popup, `(() => {
     const o = [...document.querySelector('#select-saved-route').options].filter((x) => x.value).map((x) => [x.value, x.textContent]);
@@ -73,7 +73,7 @@ export async function run(w, t) {
   since = w.app.mark();
   await walk(w.app, 233, 268, 2);
   await untilBar(w, 'S2/2 0/2');
-  t.known('the last spot of a section beeps like the others', beeps(w.app, since).length === 1, beeps(w.app, since));
+  t.check('the last spot of a section beeps like the others', beeps(w.app, since).length === 1, beeps(w.app, since));
   await walk(w.app, 269, 364, 2);
   t.check('the HUD says the route is finished', await untilRead(w.app, 'nav_hud', /S2[^]*\(2\/2\)/, 4000, 'the finished section'));
   await untilBar(w, 'S2/2 2/2');

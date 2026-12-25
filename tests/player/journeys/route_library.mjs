@@ -47,7 +47,7 @@ export async function run(w, t) {
   await pickFiles(page, '#import-files', [fixture('lakeside.ghroute.json')]);
   await untilPage(page, `document.querySelector('#import-title').value`, 3000, 'a name for the picked file');
   const name = await page.eval(`document.querySelector('#import-title').value`);
-  t.known('the page offers the name the route has in its file', name === 'Lake Loop', name);
+  t.check('the page offers the name the route has in its file', name === 'Lake Loop', name);
   await type(page, '#import-title', 'Lake Loop');
   await click(page, '#btn-import-merge');
   await banner(page, /Đã nạp/);
@@ -64,7 +64,7 @@ export async function run(w, t) {
   // A map filter that fits none of the files says so.
   await choose(page, '#import-map-filter', '7');
   await click(page, '#btn-import-merge');
-  await banner(page, /No matching/);
+  await banner(page, /Không có chặng tuyến nào khớp/);
   await choose(page, '#import-map-filter', '');
   // Remove one file, run the other.
   await click(page, '#import-chip-row .file-chip-rm');
@@ -112,7 +112,7 @@ export async function run(w, t) {
     t.check(`the file exported from ${where} is the route that was imported`, /^lake-loop-.*\.ghroute\.json$/.test(file.name) && same(file.json, original), { name: file.name, got: file.json && essence(file.json) });
   }
   const colours = (doc) => doc.sections.map((s) => s.color).join();
-  t.known('a single imported route keeps the colours of its sections', colours(file.json) === colours(original), colours(file.json));
+  t.check('a single imported route keeps the colours of its sections', colours(file.json) === colours(original), colours(file.json));
   await closePopup(w);
 
   // Progress shows on the card and goes back to zero on the second click only.
