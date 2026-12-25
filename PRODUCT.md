@@ -24,7 +24,7 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 - Runs as a Manifest V3 browser extension (Chrome, Edge, Brave, and Mozilla-signed Firefox `140+` `.xpi`) talking strictly to the local pure-Rust desktop companion (`GenshinHelper.exe` + `GenshinHelperHost.exe`, 7-crate Cargo workspace in `rust/`) over `http://127.0.0.1:8765` and Native Messaging (`com.genshinhelper.host`).
 - Browser popup sits directly above the HoYoLAB Interactive Map (`https://act.hoyolab.com/ys/app/interactive-map/*`); Chromium caps popup height at 600 px while permitting up to 800 px width.
 - Operated alongside Genshin Impact in Borderless Windowed mode on 1080p/1440p/4K displays (including Map 37 Temple of Space, Dynamic Focus Mode `★` stars, 16 auto-TSP Oculi packs + character-name search, and browser-local Overwolf Travel Guide `.ldb`/`.log`/`.json` import), often in low-light gaming environments (dark surface context).
-- 4-language runtime switching (`VI | EN | JA | RU | 简`) synchronized live across the Extension Popup, Route Center, Multi-Way Importer, injected map scripts, localized pin labels, System Tray, and in-game Win32 Mini-HUD (`tiny-skia` + `cosmic-text`).
+- 5-language runtime switching (`VI | EN | JA | RU | 简`) synchronized live across the Extension Popup, Route Center, Multi-Way Importer, injected map scripts, localized pin labels, System Tray, and in-game Win32 Mini-HUD (`tiny-skia` + `cosmic-text`).
 
 ## Capabilities and Constraints
 
@@ -55,5 +55,5 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 
 ## Accessibility & Inclusion
 
-- Keyboard-accessible tablist (`role="tablist"`), 5-button `role="radiogroup"` language selectors, `aria-labelledby` + tooltips across all 32 KB/GP hotkey slots, focus-trapped/inert drawers, global `:focus-visible` rings, and `@media (prefers-reduced-motion: reduce)` across Popup, Route Center, Importer, WebMap, Paimon Bar, Mobile LAN Companion, and Illustrated Encyclopedia.
-- Full 4-language `VI | EN | JA | RU | 简` UI switching synchronized live across the Extension, full dark-mode Win32 System Tray (status header, HUD/Radar toggles, language submenu, update progress), and in-game Win32 overlays (`tiny-skia` + `cosmic-text` with CJK fallback).
+- Keyboard-accessible tablist (`role="tablist"`), native language dropdowns, `aria-labelledby` + tooltips across all 32 KB/GP hotkey slots, focus-trapped/inert drawers, global `:focus-visible` rings, and `@media (prefers-reduced-motion: reduce)` across Popup, Route Center, Importer, WebMap, Paimon Bar, Mobile LAN Companion, and Illustrated Encyclopedia.
+- Full 5-language `VI | EN | JA | RU | 简` UI switching synchronized live across the Extension, full dark-mode Win32 System Tray (status header, HUD/Radar toggles, language submenu, update progress), and in-game Win32 overlays (`tiny-skia` + `cosmic-text` with CJK fallback).

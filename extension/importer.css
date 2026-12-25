@@ -152,39 +152,30 @@ body {
 }
 
 .lang-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 999px;
-  background: var(--obs-surface);
-  border: 1px solid var(--obs-border);
-  color: var(--obs-ink-secondary);
-}
-
-.lang-opt {
   appearance: none;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font-family: inherit;
-  min-height: 24px;
-  padding: 3px 9px;
+  color-scheme: dark;
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 23px 0 27px;
+  border: 1px solid var(--obs-border);
   border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
-  cursor: pointer;
-  line-height: 1;
-}
-
-.lang-opt:hover:not(.is-active) {
   color: var(--obs-ink);
-  background: rgba(211, 188, 142, 0.1);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23D3BC8E' stroke-width='1.25'%3E%3Ccircle cx='8' cy='8' r='6.5'/%3E%3Cellipse cx='8' cy='8' rx='3' ry='6.5'/%3E%3Cpath d='M1.5 8h13'/%3E%3C/svg%3E") left 8px center / 14px no-repeat,
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23D3BC8E' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E") right 7px center / 12px no-repeat var(--obs-surface);
 }
 
-.lang-opt.is-active {
-  background: var(--obs-brass);
-  color: #141822;
+.lang-toggle:hover, .lang-toggle:focus-visible {
+  border-color: var(--obs-brass);
+}
+
+.lang-toggle:focus-visible {
+  outline: 2px solid var(--obs-brass);
+  outline-offset: 2px;
 }
 
 .card {

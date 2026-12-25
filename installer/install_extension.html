@@ -137,36 +137,30 @@
     }
 
     .lang-switch {
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-      background: rgba(14, 17, 24, 0.88);
+      appearance: none;
+      color-scheme: dark;
+      flex-shrink: 0;
+      height: 32px;
+      padding: 0 23px 0 27px;
       border: 1px solid var(--border);
       border-radius: 999px;
-      padding: 3px;
-    }
-    .lang-globe {
-      font-size: 12.5px;
-      padding: 0 4px 0 6px;
-      user-select: none;
-      opacity: 0.85;
-    }
-    .lang-pill {
-      border: none;
-      background: transparent;
-      color: var(--muted);
-      font-size: 11.5px;
+      color: var(--text);
+      font: inherit;
+      font-size: 12px;
       font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 999px;
       cursor: pointer;
-      transition: all 0.15s ease;
+      background:
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23D3BC8E' stroke-width='1.25'%3E%3Ccircle cx='8' cy='8' r='6.5'/%3E%3Cellipse cx='8' cy='8' rx='3' ry='6.5'/%3E%3Cpath d='M1.5 8h13'/%3E%3C/svg%3E") left 8px center / 14px no-repeat,
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23D3BC8E' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E") right 7px center / 12px no-repeat #141822;
     }
-    .lang-pill:hover { color: var(--text); }
-    .lang-pill.is-active {
-      background: rgba(211, 188, 142, 0.22);
-      color: var(--gold-hi);
-      box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.42);
+
+    .lang-switch:hover, .lang-switch:focus-visible {
+      border-color: var(--gold-hi);
+    }
+
+    .lang-switch:focus-visible {
+      outline: 2px solid var(--gold-hi);
+      outline-offset: 2px;
     }
 
     .status-chip {
@@ -714,14 +708,13 @@
             <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 20.5s-7.5-4.7-9.6-9C.6 7.9 3.1 4.5 6.8 4.5c2 0 3.7 1.1 5.2 2.9 1.5-1.8 3.2-2.9 5.2-2.9 3.7 0 6.2 3.4 4.4 7-2.1 4.3-9.6 9-9.6 9Z"/></svg>
             <span id="btn-top-support-label">Support</span>
           </button>
-          <div class="lang-switch" role="group" aria-label="Language switcher">
-            <span class="lang-globe" aria-hidden="true">🌐</span>
-            <button id="lang-btn-vi" class="lang-pill" type="button">Tiếng Việt</button>
-            <button id="lang-btn-en" class="lang-pill" type="button">English</button>
-            <button id="lang-btn-ja" class="lang-pill" type="button">日本語</button>
-            <button id="lang-btn-ru" class="lang-pill" type="button">Русский</button>
-            <button id="lang-btn-zh-hans" class="lang-pill" type="button" lang="zh-Hans">简体中文</button>
-          </div>
+          <select id="language" class="lang-switch" aria-label="Language">
+            <option id="lang-btn-vi" value="vi" lang="vi">Tiếng Việt</option>
+            <option id="lang-btn-en" value="en" lang="en">English</option>
+            <option id="lang-btn-ja" value="ja" lang="ja">日本語</option>
+            <option id="lang-btn-ru" value="ru" lang="ru">Русский</option>
+            <option id="lang-btn-zh-hans" value="zh-hans" lang="zh-Hans">简体中文</option>
+          </select>
         </div>
         <button id="server-chip" class="status-chip" type="button" title="Click to re-check Desktop Server">
           <span id="server-dot" class="dot"></span>
@@ -1706,16 +1699,7 @@
         document.getElementById('modal-momo-desc').textContent = L.momoDesc;
         document.getElementById('modal-btn-kofi').textContent = L.kofiBtn;
         renderHotkeys(L);
-        var btnVi = document.getElementById('lang-btn-vi');
-        var btnEn = document.getElementById('lang-btn-en');
-        var btnJa = document.getElementById('lang-btn-ja');
-        var btnRu = document.getElementById('lang-btn-ru');
-        var btnZhHans = document.getElementById('lang-btn-zh-hans');
-        if (btnVi) btnVi.classList.toggle('is-active', lang === 'vi');
-        if (btnEn) btnEn.classList.toggle('is-active', lang === 'en');
-        if (btnJa) btnJa.classList.toggle('is-active', lang === 'ja');
-        if (btnRu) btnRu.classList.toggle('is-active', lang === 'ru');
-        if (btnZhHans) btnZhHans.classList.toggle('is-active', lang === 'zh-hans');
+        document.getElementById('language').value = lang;
         applyMode();
         applyTab();
       }
@@ -1755,33 +1739,8 @@
         applyMode();
       });
 
-      document.getElementById('lang-btn-vi').addEventListener('click', function () {
-        if (lang === 'vi') return;
-        lang = 'vi';
-        applyLang();
-        checkServer();
-      });
-      document.getElementById('lang-btn-en').addEventListener('click', function () {
-        if (lang === 'en') return;
-        lang = 'en';
-        applyLang();
-        checkServer();
-      });
-      document.getElementById('lang-btn-ja').addEventListener('click', function () {
-        if (lang === 'ja') return;
-        lang = 'ja';
-        applyLang();
-        checkServer();
-      });
-      document.getElementById('lang-btn-ru').addEventListener('click', function () {
-        if (lang === 'ru') return;
-        lang = 'ru';
-        applyLang();
-        checkServer();
-      });
-      document.getElementById('lang-btn-zh-hans').addEventListener('click', function () {
-        if (lang === 'zh-hans') return;
-        lang = 'zh-hans';
+      document.getElementById('language').addEventListener('change', function () {
+        lang = this.value;
         applyLang();
         checkServer();
       });

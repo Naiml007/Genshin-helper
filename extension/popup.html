@@ -56,13 +56,13 @@
           </svg>
           <span class="btn-label" data-i18n="popup.header.guide_btn">Hướng dẫn</span>
         </button>
-        <div id="btn-lang-toggle" class="lang-toggle" role="radiogroup" data-lang="vi" data-i18n-title="popup.lang.toggle_title" data-i18n-aria-label="popup.lang.toggle_title" title="Đổi ngôn ngữ giao diện (Tiếng Việt / English / 日本語 / Русский / 简体中文)">
-          <button type="button" role="radio" aria-checked="true" class="lang-opt is-active" data-lang-opt="vi">VI</button>
-          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="en">EN</button>
-          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="ja">JA</button>
-          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="ru">RU</button>
-          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="zh-hans" lang="zh-Hans">简</button>
-        </div>
+        <select id="btn-lang-toggle" class="lang-toggle" data-i18n-title="popup.lang.toggle_title" aria-label="Language">
+          <option value="vi" lang="vi">Tiếng Việt</option>
+          <option value="en" lang="en">English</option>
+          <option value="ja" lang="ja">日本語</option>
+          <option value="ru" lang="ru">Русский</option>
+          <option value="zh-hans" lang="zh-Hans">简体中文</option>
+        </select>
       </div>
     </header>
 
