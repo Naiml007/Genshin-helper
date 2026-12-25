@@ -375,7 +375,9 @@ async function main() {
   let w = null;
   let routeFile = null;
   try {
-    w = await World.start({ session: PLAYLIST[0].session, mapId: 40, account: {}, extDir });
+    // Real frames: the .ghfc cache holds only the screen regions its own replay asked for, so after a
+    // change of recording the app can look at a big map it cannot see.
+    w = await World.start({ session: PLAYLIST[0].session, mapId: 40, account: {}, extDir, frames: 'full' });
     w.page.on((method, p) => {
       if (method === 'Runtime.exceptionThrown') pageErrors.push((p.exceptionDetails.exception || {}).description || p.exceptionDetails.text);
       if (method === 'Runtime.consoleAPICalled' && p.type === 'error') {
@@ -488,6 +490,7 @@ async function main() {
     if (!CALIBRATE) {
       const m = summary.metrics;
       check(`finished within ${MAX_WALL_SECONDS} s`, elapsedS <= MAX_WALL_SECONDS, { elapsedS });
+      check('the app saw every frame it asked for', !checkpoints.some((c) => c.roi_cache_miss));
       check('app private memory delta bounded', m.app_priv_mb.delta <= LIMITS.appPrivateGrowthMb, m.app_priv_mb);
       check('app private memory slope bounded', m.app_priv_mb.slope <= LIMITS.appPrivateSlopeMbPerCp, m.app_priv_mb);
       check('app working set delta bounded', m.app_ws_mb.delta <= LIMITS.appWsGrowthMb, m.app_ws_mb);
