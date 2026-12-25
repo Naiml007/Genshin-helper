@@ -14,11 +14,12 @@
 // Browsers: GH_CHROME=<chrome.exe>, else Playwright's Chromium; GH_FIREFOX=<firefox.exe>, else the
 // installed one. Exit code 0 = pass, 1 = fail, 2 = skipped.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findFirefox, launchFirefox, stageFirefox, waitFor } from './firefox_bidi.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const EXT_ID = 'nfkijdoblmphmdljfogooajhbldkeojh';
@@ -42,25 +43,10 @@ function findChrome() {
   return null;
 }
 
-function findFirefox() {
-  const places = [process.env.GH_FIREFOX, 'C:/Program Files/Mozilla Firefox/firefox.exe', '/usr/bin/firefox', '/Applications/Firefox.app/Contents/MacOS/firefox'];
-  return places.find((p) => p && existsSync(p)) || null;
-}
-
 const results = [];
 function report(name, cond, detail) {
   results.push(Boolean(cond));
   console.log(`  [${cond ? 'OK' : 'FAIL'}] ${name}${cond ? '' : `  -> ${JSON.stringify(detail)}`}`);
-}
-
-async function waitFor(pred, timeoutMs = 10000) {
-  const t0 = Date.now();
-  for (;;) {
-    const v = await Promise.resolve().then(pred).catch(() => null); // e.g. a file still being written
-    if (v) return v;
-    if (Date.now() - t0 > timeoutMs) return null;
-    await sleep(20);
-  }
 }
 
 // The mock desktop app: hands out queued events and records every frame.
@@ -209,11 +195,7 @@ const FIREFOX_TEST_HOOK = `
 // The real Firefox package. Offline, the two player sites are this test's own server: Firefox has
 // no way to answer a request of the background page in their place.
 function makeFirefoxCopy(work, dir, appPort) {
-  const venv = join(ROOT, '.venv', 'Scripts', 'python.exe');
-  const built = spawnSync(existsSync(venv) ? venv : 'python3', [
-    join(ROOT, 'scripts', 'build_firefox_xpi.py'), '--stage-dir', dir, '--out', join(work, 'ext.zip'),
-  ], { encoding: 'utf8' });
-  if (built.status !== 0) throw new Error(`build_firefox_xpi.py failed: ${built.stderr}`);
+  stageFirefox(work, dir);
   const mfPath = join(dir, 'manifest.json');
   const mf = JSON.parse(readFileSync(mfPath, 'utf8'));
   mf.host_permissions.push('http://127.0.0.1/*', ...mf.optional_host_permissions);
@@ -375,48 +357,11 @@ async function startFirefox(firefox) {
   const app = await startMockApp();
   const extDir = join(work, 'ext');
   makeFirefoxCopy(work, extDir, app.port);
-  const profile = join(work, 'profile');
-  mkdirSync(profile);
-  const prefs = {
-    'remote.prefs.recommended': false, // keep Firefox's own media rules
-    'app.update.enabled': false,
-    'datareporting.policy.dataSubmissionEnabled': false,
-    // Offline: https goes to the mock app as a proxy, which hangs up at once.
-    ...(LIVE ? {} : { 'network.proxy.type': 1, 'network.proxy.ssl': '127.0.0.1', 'network.proxy.ssl_port': app.port }),
-  };
-  writeFileSync(join(profile, 'user.js'), Object.entries(prefs).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(''));
-  const proc = spawn(firefox, ['--headless', '--no-remote', '-wait-for-browser', '--profile', profile, '--remote-debugging-port=0', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
-  let ws = null;
-  killers.push(async () => {
-    if (ws) ws.close();
-    app.close();
-    if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
-    else proc.kill('SIGKILL');
-    for (let i = 0; i < 150 && existsSync(work); i++) { // Windows lets go of the files late
-      try { rmSync(work, { recursive: true, force: true }); } catch (e) { await sleep(100); }
-    }
-  });
-  let log = '';
-  proc.stderr.on('data', (d) => { log += d; });
-  const address = await waitFor(() => (log.match(/ws:\/\/\S+/) || [])[0], 20000);
-  if (!address) throw new Error('Firefox did not open its remote port');
-  ws = new WebSocket(`${address}/session`);
-  await new Promise((r, j) => { ws.onopen = r; ws.onerror = () => j(new Error('BiDi socket error')); });
-  let nextId = 0;
-  const pending = new Map();
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
-    if (pending.has(m.id)) pending.get(m.id)(m);
-    pending.delete(m.id);
-  };
-  const send = (method, params) => new Promise((r, j) => {
-    const id = ++nextId;
-    const timer = setTimeout(() => { pending.delete(id); j(new Error(`BiDi ${method} timed out`)); }, 15000);
-    pending.set(id, (m) => { clearTimeout(timer); if (m.type === 'error') j(new Error(`${method}: ${m.message}`)); else r(m.result); });
-    ws.send(JSON.stringify({ id, method, params }));
-  });
-  await send('session.new', { capabilities: {} });
-  await send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
+  killers.push(() => app.close());
+  // Offline: https goes to the mock app as a proxy, which hangs up at once.
+  await launchFirefox(firefox, work, extDir, LIVE ? {} : {
+    'network.proxy.type': 1, 'network.proxy.ssl': '127.0.0.1', 'network.proxy.ssl_port': app.port,
+  }, killers);
   if (!(await waitFor(() => app.waiting, 30000))) throw new Error('extension did not start polling');
   return { app, embeds: app.embeds, tabs: () => app.ask('tabs'), players: () => app.ask('players'), popupState: () => app.ask('popup') };
 }
