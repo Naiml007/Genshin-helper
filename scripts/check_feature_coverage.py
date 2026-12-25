@@ -179,36 +179,48 @@ def phone_controls(root: Path) -> list[str]:
 
 
 def web_controls(root: Path) -> list[str]:
-    interactive = re.compile(r"""['"](?:button|input|select|textarea)['"]""")
-    create_re = re.compile(r"\b(\w+)\s*=\s*document\.createElement\(([^)\n]+)\)")
-    mk_re = re.compile(r"""mkEl\(\s*['"](?:button|input|select|textarea)['"][^\n]*?\{\s*id:\s*['"]([a-z0-9_-]+)['"]""")
+    create = re.compile(r"\b(\w+)\s*=\s*document\.createElement(?:NS)?\(\s*([^)]*)\)")
+    control = re.compile(r"""['"](?:button|input|select|textarea)['"]""")
+    attr = r"""['"]([\w -]+)['"]"""
+    mk = re.compile(r"""mkEl\(\s*['"](?:button|input|select|textarea)['"]\s*,[^{}]*\{([^}]+)\}""")
     names: set[str] = set()
     for rel in (PAGE_MAIN, PROVIDER_RUNTIME):
         text = read(root, rel)
-        mk_ids = found(mk_re.findall(text), "mkEl controls", rel)
-        created: list[str] = []
-        lines = text.splitlines()
-        for i, line in enumerate(lines):
-            m = create_re.search(line)
-            if not m or not interactive.search(m.group(2)):
+        for props in found(mk.findall(text), "mkEl controls", rel):
+            key = re.search(r"\bid:\s*" + attr, props) or re.search(r"\bclassName:\s*" + attr, props)
+            if not key:
+                raise ExtractError(f"{rel}: unrecognized mkEl control properties {props}")
+            names.add(key[1].split()[0])
+
+        # Include clickable labels, section rows and SVG hit targets as well as native controls.
+        svg_targets = set()
+        for bind in re.finditer(r"bindOverviewEvents\((\w+),", text):
+            decl = rf"\b{bind[1]}\s*=\s*document\.createElementNS\("
+            matches = list(re.finditer(decl, text[:bind.start()]))
+            if not matches:
+                raise ExtractError(f"{rel}: missing SVG control for {bind[1]}")
+            svg_targets.add(matches[-1].start())
+        elements = list(create.finditer(text))
+        created = []
+        for i, m in enumerate(elements):
+            var = re.escape(m[1])
+            end = elements[i + 1].start() if i + 1 < len(elements) else len(text)
+            setup = text[m.end():end]
+            if not control.search(m[2]) and m.start() not in svg_targets:
+                click = rf"""\b{var}\.addEventListener\(['"]click['"]"""
+                # A section row has role=option and installs its click listener after its children.
+                if not re.search(click, setup) and not re.search(rf"""{var}\.setAttribute\(['"]role['"],\s*['"]option['"]""", setup):
+                    continue
+            key = re.search(rf"\b{var}\.id\s*=\s*" + attr, setup)
+            if key:
+                created.append(key[1])
                 continue
-            var = re.escape(m.group(1))
-            window = []
-            for nxt in lines[i + 1:i + 7]:
-                if "createElement(" in nxt:
-                    break
-                window.append(nxt)
-            chunk = "\n".join(window)
-            id_m = re.search(rf"\b{var}\.id\s*=\s*['\"]([a-z0-9_-]+)['\"]", chunk)
-            if id_m:
-                created.append(id_m.group(1))
-                continue
-            cls_m = re.search(rf"\b{var}\.className\s*=\s*['\"]([^'\"]+)['\"]", chunk)
-            if cls_m:
-                gh = [c for c in re.findall(r"\bgh-[a-z0-9-]+\b", cls_m.group(1)) if c != "gh-root"]
-                if gh:
-                    created.append(gh[-1])
-        names |= set(mk_ids) | set(found(created, "createElement controls", rel))
+            cls = re.search(rf"""\b{var}\.(?:className\s*=|setAttribute\(['"]class['"],)\s*""" + attr, setup)
+            if cls:
+                stable = [c for c in cls[1].split() if c.startswith("gh-") and c != "gh-root"]
+                if stable:
+                    created.append(stable[-1])
+        names.update(found(created, "createElement controls", rel))
     return [f"web:{n}" for n in sorted(names)]
 
 
@@ -551,6 +563,17 @@ def self_test() -> int:
         raises("web provider_runtime without controls fails loudly", "no mkEl controls", lambda: web_controls(root))
         write(PROVIDER_RUNTIME, sample_web)
         expect("web controls extraction", web_controls(root) == ["web:gh-one", "web:gh-route-sec-btn", "web:gh-two"],
+               web_controls(root))
+        write(PROVIDER_RUNTIME, sample_web + """
+            const label = document.createElement("span"); label.className = 'gh-click';
+            label.addEventListener('click', go);
+            const hit = document.createElementNS(SVG_NS, 'path');
+            hit.setAttribute('class', 'gh-hit');
+            bindOverviewEvents(hit, idx);
+            const plain = document.createElement('div'); plain.id = 'gh-static';
+        """)
+        expect("clickable labels and SVG, no decorations",
+               set(web_controls(root)) == {"web:gh-click", "web:gh-hit", "web:gh-one", "web:gh-route-sec-btn", "web:gh-two"},
                web_controls(root))
         write(SYNC_SERVER, 'fn is_mutating_route(path: &str) -> bool { "/a" }\n'
                            'fn is_read_only_route(path: &str) -> bool { "/b" }\n'
