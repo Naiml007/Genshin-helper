@@ -375,13 +375,27 @@ def _skip_rust_literal_or_comment(text: str, i: int) -> int:
     return i
 
 
+_RUST_TEST_ATTR_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+# `virtual_desktop::active()` is a constant `None` in every shipped build.
+_RUST_VIRTUAL_DESKTOP_RE = re.compile(
+    r"^[ \t]*if let Some\(\w+\) = (?:crate::|gh_win32::)?virtual_desktop::active\(\) (?=\{)", re.M)
+
+
 def _strip_rust_tests(text: str) -> str:
+    return _strip_rust_blocks(text, _RUST_TEST_ATTR_RE)
+
+
+def _shipped_rust(text: str) -> str:
+    """The part of a Rust file that reaches the shipped program, with all whitespace removed."""
+    return "".join(_strip_rust_blocks(_strip_rust_tests(text), _RUST_VIRTUAL_DESKTOP_RE).split())
+
+
+def _strip_rust_blocks(text: str, start_re: re.Pattern[str]) -> str:
     out: list[str] = []
     pos = 0
     n = len(text)
-    attr_re = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
     while True:
-        m = attr_re.search(text, pos)
+        m = start_re.search(text, pos)
         if not m:
             out.append(text[pos:])
             break
@@ -667,7 +681,16 @@ def changed_files(root: Path, base: str) -> list[str]:
     if base.startswith("-"):
         raise ExtractError(f"not a git ref: {base}")
     tracked = git_lines(root, "diff", "--name-only", "--no-renames", "-z", base, "--")
-    return sorted(set(tracked) | set(git_lines(root, "ls-files", "--others", "--exclude-standard", "-z")))
+    untracked = git_lines(root, "ls-files", "--others", "--exclude-standard", "-z")
+    return sorted({p for p in tracked if not _only_test_code_changed(root, base, p)} | set(untracked))
+
+
+def _only_test_code_changed(root: Path, base: str, path: str) -> bool:
+    if not path.endswith(".rs") or not (root / path).is_file():
+        return False
+    old = subprocess.run(["git", "-C", str(root), "show", f"{base}:{path}"], capture_output=True)
+    return old.returncode == 0 and _shipped_rust(old.stdout.decode("utf-8", "replace")) \
+        == _shipped_rust((root / path).read_text(encoding="utf-8", errors="replace"))
 
 
 # --- self-test -------------------------------------------------------------------------------
@@ -755,6 +778,15 @@ def self_test() -> int:
                checks, ["src/deep/z.js"],
            ))
     expect("hand list: nothing to do", hand_list(entries, checks, ["docs/x.md"]) == "Không có gì cần thử tay.")
+
+    shipped = "fn focus() -> isize {\n    real()\n}\n"
+    virtual = shipped.replace("{\n", "{\n    if let Some(desk) = crate::virtual_desktop::active() {\n"
+                              "        return desk.at(\"}\");\n    }\n", 1)
+    expect("hand list: test-only code is not a change", _shipped_rust(virtual) == _shipped_rust(shipped)
+           and _shipped_rust(shipped + "#[cfg(test)]\nmod tests { fn t() {} }\n") == _shipped_rust(shipped))
+    expect("hand list: shipped code is a change", _shipped_rust(virtual.replace("real()", "other()")) != _shipped_rust(shipped)
+           and _shipped_rust(shipped.replace("    real()", "    if let Some(d) = real() { return d; }\n    real()"))
+           != _shipped_rust(shipped))
 
     def raises(name: str, needle: str, fn) -> None:
         try:
