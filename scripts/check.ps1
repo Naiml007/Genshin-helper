@@ -20,8 +20,12 @@ Canonical check order & default parallel schedule:
   Stage 2 (serial):   clippy
   Stage 3 (alone):    nextest (isolated for real WH_KEYBOARD_LL/WH_MOUSE_LL hooks)
   Stage 4 (parallel): Track A [frames -> blackbox -> qa] || Track B [provider-fixtures -> ext-smoke]
-  Stage 5 (alone):    web-bench
-  Stage 6 (alone):    provider-live
+  Stage 5 (alone):    player
+  Stage 6 (alone):    web-bench
+  Stage 7 (alone):    provider-live
+
+`player` runs tests/player: the whole app and the real extension, played against recorded games in
+real time. After the summary the script lists what this change still needs a person in the game for.
 
 Additional parameters:
   -QaOnly <session>
@@ -133,6 +137,7 @@ $script:CheckOrder = @(
     'ext-smoke'
     'blackbox'
     'qa'
+    'player'
     'web-bench'
     'provider-live'
 )
@@ -383,7 +388,7 @@ function Select-CheckPlan {
             $_ -like 'tests/blackbox_contracts/*'
         }
     )
-    # Files replay never executes: the binary entry point and the config watcher (main.rs only),
+    # Files replay never executes: the binary entry point, app start-up and the config watcher,
     # the minimap recorder (replay leaves AppState::minimap_recorder None), the M-Map overlay
     # guide scene builder (only tracking_loop calls build_mmap_guide_scene), the cross-map
     # importer, the translator (toast text only; nextest covers it), and offline CLI tools/video
@@ -393,6 +398,7 @@ function Select-CheckPlan {
     $qaExcludedPaths = @(
         'rust/crates/gh-app/src/config_watcher.rs'
         'rust/crates/gh-app/src/main.rs'
+        'rust/crates/gh-app/src/app_main.rs'
         'rust/crates/gh-app/src/minimap_recorder.rs'
         'rust/crates/gh-app/src/mmap_guide.rs'
         'rust/crates/gh-core/src/cross_map_import.rs'
@@ -401,6 +407,7 @@ function Select-CheckPlan {
         'rust/crates/gh-sim/src/compact.rs'
         'rust/crates/gh-sim/src/compositor.rs'
         'rust/crates/gh-sim/src/import_diag.rs'
+        'rust/crates/gh-sim/src/play.rs'
         'rust/crates/gh-sim/src/video.rs'
     )
     # Pure nav/route/state/callback edits without CV/tracking/locator/sim/dataset changes run the
@@ -427,6 +434,15 @@ function Select-CheckPlan {
                 $_ -eq 'tests/verified_gt.json' -or
                 $_ -like 'tests/scenarios/*'
             )
+        }
+    )
+    # The virtual player runs the whole app and extension, so any of their files can break it.
+    $playerMatches = @(
+        $paths | Where-Object {
+            $_ -like 'extension/*' -or
+            $_ -like 'assets/*' -or
+            $_ -like 'tests/player/*' -or
+            ($_ -like 'rust/*' -and $_ -notlike 'rust/crates/gh-linux/*' -and $_ -notlike 'rust/crates/gh-host/*' -and $_ -ne 'rust/crates/gh-sim/src/qa.rs')
         }
     )
     $webBenchRecommendMatches = @(
@@ -533,6 +549,12 @@ function Select-CheckPlan {
                         } else {
                             $reason = Format-MatchReason -MatchedPaths $qaMatches
                         }
+                    }
+                }
+                'player' {
+                    if ($playerMatches.Count -gt 0) {
+                        $selected = $true
+                        $reason = Format-MatchReason -MatchedPaths $playerMatches
                     }
                 }
                 'web-bench' {
@@ -904,7 +926,7 @@ function Format-Duration {
 # CPU-heavy checks apply BelowNormal priority strictly to their child processes (their descendants
 # inherit it on Windows), keeping the coordinator and parallel browser track at Normal.
 $script:LowPriorityChecks = @('clippy', 'nextest', 'frames', 'qa')
-$script:BrowserTrackChecks = @('provider-fixtures', 'ext-smoke', 'provider-live', 'web-bench')
+$script:BrowserTrackChecks = @('provider-fixtures', 'ext-smoke', 'player', 'provider-live', 'web-bench')
 $script:RustTrackChecks = @('clippy', 'nextest', 'frames', 'blackbox', 'qa')
 $script:BrowserReservedCpus = 4
 $script:MinRustCpus = 2
@@ -1570,6 +1592,7 @@ function Get-CheckSchedule {
                 [PSCustomObject]@{ Names = @('provider-fixtures', 'ext-smoke') }
             )
         }
+        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('player') }) }
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('web-bench') }) }
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('provider-live') }) }
     )
@@ -2496,13 +2519,16 @@ function Build-RealExecutors {
             # reference across manifests, Rust, JS, HTML, Inno, and READMEs must match cleanly.
             $localeExit = 1
             $versionExit = 1
+            $coverageExit = 1
             if ([string]::IsNullOrWhiteSpace($EnvInfo.PythonExe)) {
                 [Console]::Out.WriteLine('[guards] FAIL: .venv\Scripts\python.exe not found; cannot check app locale keys or version sync.')
             } else {
                 $localeExit = Invoke-NativeStream -FilePath $EnvInfo.PythonExe -ArgumentList @('-I', (Join-Path $repoRoot 'scripts\check_locale_keys.py'), '--repo', $repoRoot)
                 $versionExit = Invoke-NativeStream -FilePath $EnvInfo.PythonExe -ArgumentList @('-I', (Join-Path $repoRoot 'scripts\bump_version.py'), '--check', '--repo', $repoRoot)
+                # Every hotkey, button, route and tray item must name the test that covers it.
+                $coverageExit = Invoke-NativeStream -FilePath $EnvInfo.PythonExe -ArgumentList @('-I', (Join-Path $repoRoot 'scripts\check_feature_coverage.py'), '--repo', $repoRoot)
             }
-            $outcome.ExitCode = if ($res.Passed -and $localeExit -eq 0 -and $versionExit -eq 0) { 0 } else { 1 }
+            $outcome.ExitCode = if ($res.Passed -and $localeExit -eq 0 -and $versionExit -eq 0 -and $coverageExit -eq 0) { 0 } else { 1 }
         }.GetNewClosure()
 
         'audit' = {
@@ -2715,6 +2741,26 @@ function Build-RealExecutors {
             [Console]::Out.WriteLine(('[qa] outer phases: build={0} | sandbox_copy={1} | build_lock={2:F2}s | qa_lock={3:F2}s | gh_sim={4:F2}s' -f $buildTag, $copyTag, $bin.BuildLockWaitSeconds, $qaLockWaitS, $qaRunS))
         }.GetNewClosure()
 
+        'player' = {
+            param($outcome)
+            if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+                [Console]::Out.WriteLine('[player] FAIL: node not found on PATH.')
+                $outcome.ExitCode = 1
+                return
+            }
+            $bin = & $getSharedSimExe 'player'
+            if ($bin.ExitCode -ne 0) {
+                $outcome.ExitCode = $bin.ExitCode
+                return
+            }
+            $env:GH_PLAYER_SIM = $bin.Exes[0]
+            try {
+                $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\player\run.mjs'))
+            } finally {
+                Remove-Item Env:\GH_PLAYER_SIM -ErrorAction SilentlyContinue
+            }
+        }.GetNewClosure()
+
         'web-bench' = {
             param($outcome)
             if ([string]::IsNullOrWhiteSpace($EnvInfo.WebScenarioFile)) {
@@ -2776,13 +2822,13 @@ function Invoke-SelfTest {
         @{
             Name     = 'extension/** -> ext-i18n, multimap-unit, provider-fixtures, ext-smoke + web-bench recommendation'
             Paths    = @('extension/popup.js')
-            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'provider-fixtures', 'ext-smoke')
+            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'provider-fixtures', 'ext-smoke', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'assets/locales/** -> ext-i18n, clippy, nextest (bundles are include_str! into gh-core)'
             Paths    = @('assets/locales/en.json')
-            Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'nextest')
+            Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'nextest', 'player')
             RecWb    = $false
         }
         @{
@@ -2794,7 +2840,7 @@ function Invoke-SelfTest {
         @{
             Name     = 'assets/zoom_thumb_template.png -> clippy, nextest, frames, qa (CV template compiled into gh-cv)'
             Paths    = @('assets/zoom_thumb_template.png')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa', 'player')
             RecWb    = $false
         }
         @{
@@ -2824,7 +2870,7 @@ function Invoke-SelfTest {
         @{
             Name     = 'rust/crates/gh-core/src/map_bridge.rs -> multimap-unit, clippy, nextest, qa'
             Paths    = @('rust/crates/gh-core/src/map_bridge.rs')
-            Expected = @('guards', 'audit', 'multimap-unit', 'clippy', 'nextest', 'qa')
+            Expected = @('guards', 'audit', 'multimap-unit', 'clippy', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
@@ -2848,139 +2894,139 @@ function Invoke-SelfTest {
         @{
             Name     = 'rust/** (gh-hud) -> clippy, nextest only'
             Paths    = @('rust/crates/gh-hud/src/lib.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-net/** (sync_server) -> clippy, nextest, blackbox + web-bench rec'
             Paths    = @('rust/crates/gh-net/src/sync_server.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'rust/crates/gh-net/src/hd_assets* -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-net/src/hd_assets.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/tracking_loop.rs -> clippy, nextest, blackbox, qa + web-bench rec'
             Paths    = @('rust/crates/gh-app/src/tracking_loop.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'rust/crates/gh-app/src/callbacks.rs -> clippy, nextest, blackbox, qa + web-bench rec'
             Paths    = @('rust/crates/gh-app/src/callbacks.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'rust/crates/gh-app/src/state.rs (kept in qa) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/state.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/tracking_stack.rs (kept in qa) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/tracking_stack.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/mmap_view.rs (kept in qa) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/mmap_view.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/session_recorder.rs (kept in qa) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/session_recorder.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/diagnostics.rs (kept in qa: on the replay path) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/diagnostics.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/config_watcher.rs (qa-excluded) -> clippy, nextest, blackbox (no qa)'
             Paths    = @('rust/crates/gh-app/src/config_watcher.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/log_buffer.rs (kept in qa: on the replay path) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/log_buffer.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/main.rs (qa-excluded) -> clippy, nextest, blackbox (no qa)'
             Paths    = @('rust/crates/gh-app/src/main.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/minimap_recorder.rs (qa-excluded) -> clippy, nextest, blackbox (no qa)'
             Paths    = @('rust/crates/gh-app/src/minimap_recorder.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/mmap_guide.rs (qa-excluded) -> clippy, nextest, blackbox (no qa)'
             Paths    = @('rust/crates/gh-app/src/mmap_guide.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-sim/src/video.rs (qa-excluded) -> clippy, nextest, frames (no qa)'
             Paths    = @('rust/crates/gh-sim/src/video.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/updater.rs (kept in qa: on the replay path) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/updater.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/cross_map_import.rs (qa-excluded) -> clippy, nextest (no qa)'
             Paths    = @('rust/crates/gh-core/src/cross_map_import.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/gamepad.rs (qa-excluded) -> clippy, nextest (no qa)'
             Paths    = @('rust/crates/gh-core/src/gamepad.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/i18n.rs (qa-excluded locale-only) -> clippy, nextest (no qa)'
             Paths    = @('rust/crates/gh-core/src/i18n.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'assets/locales/vi.json (locale-only) -> ext-i18n, clippy, nextest (no qa)'
             Paths    = @('assets/locales/vi.json')
-            Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'nextest')
+            Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/nav_controller.rs (kept in qa) -> clippy, nextest, qa'
             Paths    = @('rust/crates/gh-core/src/nav_controller.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-win32/src/win_ocr.rs (replay reads map names by OCR) -> clippy, nextest, qa'
             Paths    = @('rust/crates/gh-win32/src/win_ocr.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
@@ -2998,19 +3044,19 @@ function Invoke-SelfTest {
         @{
             Name     = 'rust/crates/gh-cv/** -> clippy, nextest, frames, qa'
             Paths    = @('rust/crates/gh-cv/src/locator.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/** (non-ui_layout) -> clippy, nextest, qa'
             Paths    = @('rust/crates/gh-core/src/lib.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/ui_layout.rs -> clippy, nextest, frames, qa'
             Paths    = @('rust/crates/gh-core/src/ui_layout.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa', 'player')
             RecWb    = $false
         }
         @{
@@ -3046,13 +3092,13 @@ function Invoke-SelfTest {
         @{
             Name     = 'mixed paths (README + extension + gh-cv)'
             Paths    = @('README.md', 'extension/i18n.js', 'rust/crates/gh-cv/src/minimap_tracker.rs')
-            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'clippy', 'nextest', 'frames', 'provider-fixtures', 'ext-smoke', 'qa')
+            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'clippy', 'nextest', 'frames', 'provider-fixtures', 'ext-smoke', 'qa', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'Windows backslash separators'
             Paths    = @('extension\page_main.js', 'rust\crates\gh-net\src\hd_assets_cache.rs', 'tests\blackbox_contracts\sandbox.py', 'tests\scenarios\s1.json')
-            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'clippy', 'nextest', 'provider-fixtures', 'ext-smoke', 'blackbox', 'qa')
+            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'clippy', 'nextest', 'provider-fixtures', 'ext-smoke', 'blackbox', 'qa', 'player')
             RecWb    = $true
         }
     )
@@ -3069,7 +3115,7 @@ function Invoke-SelfTest {
     # Tier full, -WebBench, -ProviderLive, explicit -Checks ordering
     $fullPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full'
     $fullGot = (@($fullPlan.Plan | Where-Object { $_.Selected } | ForEach-Object { $_.Name }) -join ',')
-    $fullExp = 'guards,audit,ext-i18n,multimap-unit,clippy,nextest,frames,provider-fixtures,ext-smoke,blackbox,qa'
+    $fullExp = 'guards,audit,ext-i18n,multimap-unit,clippy,nextest,frames,provider-fixtures,ext-smoke,blackbox,qa,player'
     Assert-True ($fullGot -eq $fullExp) "tier full without -WebBench/-ProviderLive: expected=[$fullExp] got=[$fullGot]"
 
     $fullWbPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full' -WebBench
@@ -3089,7 +3135,7 @@ function Invoke-SelfTest {
 
     $autoWbPlan = Select-CheckPlan -ChangedPaths @('extension/popup.js') -Tier 'auto' -WebBench
     $autoWbGot = (@($autoWbPlan.Plan | Where-Object { $_.Selected } | ForEach-Object { $_.Name }) -join ',')
-    Assert-True ($autoWbGot -eq 'guards,audit,ext-i18n,multimap-unit,provider-fixtures,ext-smoke,web-bench') "auto with -WebBench: got=[$autoWbGot]"
+    Assert-True ($autoWbGot -eq 'guards,audit,ext-i18n,multimap-unit,provider-fixtures,ext-smoke,player,web-bench') "auto with -WebBench: got=[$autoWbGot]"
     Assert-True (-not $autoWbPlan.RecommendWebBench) 'auto with -WebBench should not duplicate recommendation'
 
     $autoPlPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'auto' -ProviderLive
@@ -3210,7 +3256,7 @@ function Invoke-SelfTest {
 
     # 3. Runner tests (-Serial equivalence + parallel schedule + fail-fast + priority + buffering + history)
     $runnerPlan = (Select-CheckPlan -ChangedPaths @('rust/crates/gh-cv/src/lib.rs') -Tier 'auto').Plan
-    # Selected: guards, audit, clippy, nextest, frames, qa
+    # Selected: guards, audit, clippy, nextest, frames, qa, player
 
     $passInvoked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     $passExecs = @{}
@@ -3226,7 +3272,7 @@ function Invoke-SelfTest {
     Assert-True ($passRun.ExitCode -eq 0) "runner serial all-pass: ExitCode expected=0 got=$($passRun.ExitCode)"
     Assert-True ($passRun.ResultLine -eq 'RESULT: PASS') "runner serial all-pass: ResultLine expected='RESULT: PASS' got='$($passRun.ResultLine)'"
     Assert-True ($passRun.SummaryLines[-1] -eq 'RESULT: PASS') "runner serial all-pass: last summary line is RESULT: PASS"
-    Assert-True (($passInvoked.ToArray() -join ',') -eq 'guards,audit,clippy,nextest,frames,qa') "runner serial all-pass: invoked=[$($passInvoked.ToArray() -join ',')]"
+    Assert-True (($passInvoked.ToArray() -join ',') -eq 'guards,audit,clippy,nextest,frames,qa,player') "runner serial all-pass: invoked=[$($passInvoked.ToArray() -join ',')]"
 
     # Seeded fault under -Serial: flip clippy from 0 -> 1
     $failInvoked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
@@ -3266,7 +3312,7 @@ function Invoke-SelfTest {
         'clippy' = 40; 'nextest' = 50
         'frames' = 50; 'blackbox' = 50; 'qa' = 50
         'provider-fixtures' = 75; 'ext-smoke' = 75
-        'web-bench' = 35; 'provider-live' = 35
+        'player' = 35; 'web-bench' = 35; 'provider-live' = 35
     }
     $parExecs = @{}
     foreach ($name in $script:CheckOrder) {
@@ -3310,8 +3356,9 @@ function Invoke-SelfTest {
     Assert-True ($parTimings['provider-fixtures'].End -le $parTimings['ext-smoke'].Start) 'parallel Stage 4 Browser track order: provider-fixtures -> ext-smoke'
     $stage4CrossOverlap = (& $overlaps $parTimings['frames'] $parTimings['provider-fixtures']) -or (& $overlaps $parTimings['blackbox'] $parTimings['ext-smoke']) -or (& $overlaps $parTimings['frames'] $parTimings['ext-smoke']) -or (& $overlaps $parTimings['blackbox'] $parTimings['provider-fixtures'])
     Assert-True $stage4CrossOverlap 'parallel Stage 4: Rust track overlapped Browser track'
-    Assert-True ($parTimings['qa'].End -le $parTimings['web-bench'].Start -and $parTimings['ext-smoke'].End -le $parTimings['web-bench'].Start) 'parallel Stage 4->5: Stage 4 completed before web-bench'
-    Assert-True ($parTimings['web-bench'].End -le $parTimings['provider-live'].Start) 'parallel Stage 5->6: web-bench completed before provider-live'
+    Assert-True ($parTimings['qa'].End -le $parTimings['player'].Start -and $parTimings['ext-smoke'].End -le $parTimings['player'].Start) 'parallel Stage 4->5: Stage 4 completed before player'
+    Assert-True ($parTimings['player'].End -le $parTimings['web-bench'].Start) 'parallel Stage 5->6: player completed before web-bench'
+    Assert-True ($parTimings['web-bench'].End -le $parTimings['provider-live'].Start) 'parallel Stage 6->7: web-bench completed before provider-live'
     $parRowNames = (@($parRun.Rows | ForEach-Object { $_.Name }) -join ',')
     Assert-True ($parRowNames -eq ($script:CheckOrder -join ',')) "parallel summary preserves canonical order: [$parRowNames]"
     $parSummaryJoined = $parRun.SummaryLines -join "`n"
@@ -3543,8 +3590,8 @@ function Invoke-SelfTest {
         Remove-Item -LiteralPath $prioDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     Assert-True (@(@('clippy', 'nextest', 'frames', 'qa') | Where-Object { $script:LowPriorityChecks -notcontains $_ }).Count -eq 0) 'priority: clippy, nextest, frames, qa are low-priority checks'
-    Assert-True (@(@('ext-smoke', 'provider-fixtures', 'provider-live', 'blackbox', 'web-bench') | Where-Object { $script:LowPriorityChecks -contains $_ }).Count -eq 0) 'priority: browser/timing checks stay at normal priority'
-    Assert-True (@(@('provider-fixtures', 'ext-smoke', 'provider-live', 'web-bench') | Where-Object { $script:BrowserTrackChecks -notcontains $_ }).Count -eq 0) 'affinity: browser-track list covers all browser checks'
+    Assert-True (@(@('ext-smoke', 'provider-fixtures', 'player', 'provider-live', 'blackbox', 'web-bench') | Where-Object { $script:LowPriorityChecks -contains $_ }).Count -eq 0) 'priority: browser/timing checks stay at normal priority'
+    Assert-True (@(@('provider-fixtures', 'ext-smoke', 'player', 'provider-live', 'web-bench') | Where-Object { $script:BrowserTrackChecks -notcontains $_ }).Count -eq 0) 'affinity: browser-track list covers all browser checks'
     Assert-True ($script:RustTrackChecks -contains 'blackbox' -and $script:RustTrackChecks -contains 'frames' -and $script:RustTrackChecks -contains 'qa') 'affinity: rust-track list covers frames, blackbox, qa'
 
     # 3f. Non-interleaved buffered output across 4 concurrent Stage 1 checks
@@ -3874,6 +3921,12 @@ try {
     } catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.Security.SecurityException], [System.InvalidOperationException] {
         # Safe: history persistence is non-critical telemetry and must not fail the gate.
         [Console]::Error.WriteLine("[history] WARN: could not write check history: $($_.Exception.Message)")
+    }
+
+    # What a machine cannot see (real capture, real controllers, sound...) and this change touches.
+    if ($runResult.ExitCode -eq 0 -and $null -ne $envInfo.PythonExe) {
+        [Console]::Out.WriteLine('')
+        $null = Invoke-NativeStream -FilePath $envInfo.PythonExe -ArgumentList @('-I', (Join-Path $RepoRoot 'scripts\check_feature_coverage.py'), '--repo', $RepoRoot, '--hand-list', '--base', $mergeBase)
     }
 
     exit $runResult.ExitCode

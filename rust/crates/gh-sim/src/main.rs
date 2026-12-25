@@ -28,6 +28,28 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Run the whole app on a virtual desktop showing a recorded game (driven by tests/player).
+    #[cfg(windows)]
+    PlayHost {
+        /// Recorded session directory (video.mkv + meta.jsonl).
+        #[arg(long)]
+        session: PathBuf,
+
+        /// Explicit absolute path to ffmpeg.exe (never resolved via PATH).
+        #[arg(long)]
+        ffmpeg: PathBuf,
+
+        #[arg(long)]
+        port: u16,
+
+        #[arg(long)]
+        lan_port: u16,
+
+        /// Start the app in standby, as with GenshinHelper.exe --standby.
+        #[arg(long)]
+        standby: bool,
+    },
+
     /// Replay a recorded session or diagnostic bundle synchronously through production run_tick_worker.
     Replay {
         /// Path to session directory (minimap_rec, lossless video session, or diag_* bundle).
@@ -420,14 +442,32 @@ fn opt_out_of_efficiency_mode() {
 }
 
 fn main() {
+    let cli = Cli::parse();
+    // The app sets up its own logging, so it must run before the subscriber below exists.
+    #[cfg(windows)]
+    if let Cmd::PlayHost { session, ffmpeg, port, lan_port, standby } = cli.cmd {
+        opt_out_of_efficiency_mode();
+        if let Err(err) = gh_sim::play::run_play_host(gh_sim::play::PlayHostOptions {
+            session,
+            ffmpeg,
+            port,
+            lan_port,
+            standby,
+        }) {
+            eprintln!("[gh-sim play-host] ERROR: {err}");
+            std::process::exit(2);
+        }
+        return;
+    }
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt().with_env_filter(env_filter).try_init();
     #[cfg(windows)]
     opt_out_of_efficiency_mode();
 
-    let cli = Cli::parse();
     match cli.cmd {
+        #[cfg(windows)]
+        Cmd::PlayHost { .. } => unreachable!("handled above"),
         Cmd::Replay {
             source,
             data_dir,

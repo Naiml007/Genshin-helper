@@ -1,0 +1,138 @@
+// The whole setup a player has: the app with the game on screen, plus a browser with the extension
+// on the web map. One call starts it, one call takes it down.
+import http from 'node:http';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { App, ROOT } from './app.mjs';
+import { EXT_ID, launchChromium, waitUntil } from './cdp.mjs';
+import { installFakeAccount } from './fake_hoyolab.mjs';
+
+export const MAP_URL = (mapId = 2, lang = 'vi-vn') =>
+  `https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=${lang}#/map/${mapId}`;
+
+/**
+ * The extension always talks to 127.0.0.1:8765, where the user's own app may be running. Chromium is
+ * told to connect here instead; requests are passed on to the app under test and kept in `log`.
+ */
+function startLink(app) {
+  const log = [];
+  const answers = new Map();
+  let target = app.port;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      const entry = { t: Date.now(), method: req.method, path: req.url, body: body.toString('utf8').slice(0, 20000), status: 0 };
+      log.push(entry);
+      const own = answers.get(req.url.split('?')[0]);
+      if (own !== undefined && req.method !== 'OPTIONS') {
+        entry.status = 200;
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+        res.end(JSON.stringify(own));
+        return;
+      }
+      const out = http.request({
+        host: '127.0.0.1', port: target, method: req.method, path: req.url,
+        headers: { ...req.headers, host: `127.0.0.1:${target}` },
+      }, (r) => { entry.status = r.statusCode; res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+      out.on('error', () => { entry.status = -1; res.destroy(); }); // app closed: same as a refused connection
+      res.on('close', () => out.destroy());
+      out.end(body);
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
+    log,
+    port: server.address().port,
+    pointTo: (newApp) => { target = newApp.port; },
+    /** Answers `path` here instead of passing it on, for requests that would act on the real desktop. */
+    answer: (path, body) => { answers.set(path, body); },
+    /** Requests from the extension to `path`, parsed, from index `since` on. */
+    requests: (path, since = 0) => log.slice(since).filter((e) => e.path.split('?')[0] === path)
+      .map((e) => { try { return { ...e, body: JSON.parse(e.body) }; } catch { return e; } }),
+    close: () => { server.closeAllConnections(); server.close(); },
+  })));
+}
+
+export class World {
+  /**
+   * @param {object} o
+   * @param {string} o.session       recorded game session
+   * @param {object} [o.config]      app config.json values
+   * @param {number} [o.mapId]       map the web page opens on
+   * @param {string|null} [o.url]    page to open instead of the HoYoLAB map (null: none)
+   * @param {object|false} [o.account] fake HoYoLAB account options, or false for a guest
+   * @param {boolean} [o.offline]    no web site loads, only the app and the extension's own pages
+   */
+  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false }) {
+    const w = new World();
+    try {
+      w.app = await App.start({ session, config, env });
+      w.link = await startLink(w.app);
+      w.chrome = await launchChromium({
+        extDir: join(ROOT, 'extension'), lang,
+        extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${w.link.port}${offline ? ',MAP * ~NOTFOUND' : ''}`],
+      });
+      w.page = w.chrome.page;
+      if (url !== null) {
+        if (account && !url) w.account = await installFakeAccount(w.page, account);
+        await w.page.send('Page.navigate', { url: url || MAP_URL(mapId, lang === 'vi' ? 'vi-vn' : 'en-us') });
+        if (!url) await w.mapReady();
+      }
+      return w;
+    } catch (e) {
+      await w.close();
+      throw e;
+    }
+  }
+
+  /** The HoYoLAB page has booted the extension and shows its map. */
+  async mapReady(timeoutMs = 45000) {
+    const ok = await waitUntil(() => this.page.eval('!!(window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext() && window.__GH_BRIDGE__.getContext().map)'), timeoutMs);
+    if (!ok) throw new Error(`the HoYoLAB map did not load within ${timeoutMs} ms`);
+  }
+
+  /** What the web map shows: current map, view centre, and the player marker if there is one. */
+  web() {
+    return this.page.eval(`(() => {
+      const b = window.__GH_BRIDGE__, c = b && b.getContext();
+      if (!c || !c.map) return null;
+      const m = document.querySelector('.gh-player-marker-wrap');
+      const r = m && m.getBoundingClientRect();
+      const ll = c.map.getCenter();
+      return { mapId: b.getCurrentMapId(), center: { lat: ll.lat, lng: ll.lng }, zoom: c.map.getZoom(),
+        player: b.getPlayerState(), marker: r && r.width ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null,
+        size: { w: innerWidth, h: innerHeight } };
+    })()`);
+  }
+
+  async untilWeb(pred, timeoutMs, what) {
+    let last = null;
+    const v = await waitUntil(async () => { last = await this.web(); return last && pred(last); }, timeoutMs, 60);
+    if (!v) throw new Error(`web map: no sign of ${what} within ${timeoutMs} ms; last ${JSON.stringify(last)}`);
+    return v;
+  }
+
+  /** Opens the extension's popup page (or another extension page) in its own tab. */
+  async openExtensionPage(name = 'popup.html') {
+    const tab = await this.chrome.newPage();
+    await tab.send('Page.navigate', { url: `chrome-extension://${EXT_ID}/${name}` });
+    if (!await waitUntil(() => tab.eval('document.readyState === "complete"'), 10000)) throw new Error(`${name} did not load`);
+    return tab;
+  }
+
+  /** Saves what is on the game screen and in the browser, for a person (or agent) to look at. */
+  async photograph(dir, name) {
+    await this.app.screenshot(join(dir, `${name}_game.png`)).catch(() => {});
+    if (this.page) {
+      const shot = await this.page.send('Page.captureScreenshot', { format: 'png' }).catch(() => null);
+      if (shot) writeFileSync(join(dir, `${name}_web.png`), Buffer.from(shot.data, 'base64'));
+    }
+  }
+
+  async close(opts) {
+    if (this.chrome) this.chrome.close();
+    if (this.link) this.link.close();
+    if (this.app) await this.app.close(opts);
+  }
+}

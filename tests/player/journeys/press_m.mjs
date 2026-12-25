@@ -1,0 +1,33 @@
+export const id = 'press-m';
+export const title = 'Đang đi thì bấm M: nghe bíp, thấy thông báo tên vùng, web map nhảy tới đúng chỗ';
+export const covers = ['play:open_map', 'overlay:GenshinHelperHudToast', 'callback:on_action_feedback', 'route:POST /action_feedback'];
+// Snezhnaya: walk, press M at frame 451, close it at 487.
+export const world = { session: 'sess_20261127_011306' };
+
+const OPENED = 451;
+const HERE = { lat: -7144, lng: -5063 };
+
+export async function run(w, t) {
+  await w.app.play(400, 485);
+  const walking = await w.untilWeb((s) => s.player && s, 15000, 'the player arrow');
+  t.check('the arrow is on Teyvat', walking.player.map_id === 2, walking.player);
+  await w.app.until((s) => s.frame >= OPENED - 2, 15000, 'the moment M is pressed');
+  const since = w.app.mark();
+  const pressed = w.app.events.length ? Date.now() : 0;
+
+  const sound = await w.app.waitEvent((e) => e.ev === 'sound', 4000, 'the sync beep', since);
+  t.check('one sync beep', sound.kind === 'info', sound);
+  await w.app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 5000, 'the toast', since);
+  t.check('the toast comes within 4 s of pressing M', Date.now() - pressed < 4000, Date.now() - pressed);
+  t.check('the Mini-HUD leaves the big map alone', !(await w.app.state()).surfaces.find((s) => s.name === 'nav_hud').visible);
+
+  const { toast } = await w.app.state();
+  t.check('the toast names the region', /Snezhnaya/.test(toast.subtitle || ''), toast);
+  const seen = await w.app.read('toast');
+  t.check('the region is readable on screen', /Snezhnaya/i.test(seen), seen);
+
+  const web = await w.untilWeb((s) => Math.hypot(s.center.lat - HERE.lat, s.center.lng - HERE.lng) < 15 && s, 4000, 'the web map centred on the player');
+  t.check('the web map shows Teyvat', web.mapId === 2, web.mapId);
+  await w.app.waitEvent((e) => e.ev === 'play_done', 10000, 'the end of the clip', since);
+  t.check('it beeps once per opening', w.app.events.slice(since).filter((e) => e.ev === 'sound').length === 1, w.app.events.slice(since));
+}

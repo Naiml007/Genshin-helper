@@ -7,6 +7,7 @@ use gh_win32::capture::{
     WindowFinder, ensure_default_desktop, ensure_dpi_awareness, BITBLT_ROP_SRCCOPY,
 };
 use gh_win32::game_settings::refresh_exclude_from_capture;
+use gh_win32::virtual_desktop;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -32,7 +33,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetCursorInfo, GetCursorPos, GetMessageW,
+    DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorInfo, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_TOPMOST, IDC_HAND,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW,
@@ -249,12 +250,80 @@ pub fn alt_interact_hit_local(
         && local_pt.1 < rect.y.saturating_add(rect.height)
 }
 
+/// Copies what this window now shows into the virtual desktop, in game-screen coordinates.
+fn record_virtual_present(
+    desk: &virtual_desktop::VirtualDesktop,
+    snap: &SurfaceSnapshot,
+    hwnd: HWND,
+    dst_pos: Option<(i32, i32)>,
+    alpha: u8,
+    shown: bool,
+) {
+    let row = snap.width as usize * 4;
+    let mut bgra = Vec::with_capacity(row * snap.height as usize);
+    for y in 0..snap.height as usize {
+        // SAFETY: `bits` is the live DIBSection of `stride_px * height * 4` bytes owned by this
+        // UI thread, and every row is `width <= stride_px` pixels long.
+        bgra.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(snap.bits.add(y * snap.stride_px as usize * 4), row)
+        });
+    }
+    let (ox, oy) = OFFSCREEN_TEST_OFFSET;
+    desk.on_present(
+        hwnd.0 as isize,
+        &window_class_name(hwnd),
+        dst_pos.map(|(x, y)| (x - ox, y - oy)),
+        (snap.width, snap.height),
+        alpha,
+        shown,
+        bgra,
+    );
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: Writable stack buffer for a window owned by this thread.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn hide_window(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: Valid HWND on owning UI thread; zero borrows held across Win32 dispatch.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    if let Some(desk) = virtual_desktop::active() {
+        desk.on_hide(hwnd.0 as isize);
+    }
+}
+
+fn cursor_screen_pos() -> Option<POINT> {
+    if let Some(desk) = virtual_desktop::active() {
+        let (x, y) = desk.cursor()?;
+        let (ox, oy) = OFFSCREEN_TEST_OFFSET;
+        return Some(POINT { x: x + ox, y: y + oy });
+    }
+    let mut pt = POINT::default();
+    // SAFETY: Plain Win32 read-only cursor query.
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some(pt)
+}
+
 fn is_alt_key_down() -> bool {
+    if let Some(desk) = virtual_desktop::active() {
+        return desk.is_key_down(i32::from(VK_MENU.0));
+    }
     // SAFETY: Read-only Win32 key state query.
     unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 }
 }
 
 fn visible_cursor_local_pos(hwnd: HWND) -> Option<(i32, i32)> {
+    if let Some(desk) = virtual_desktop::active() {
+        return desk.cursor_in_surface(hwnd.0 as isize);
+    }
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
@@ -269,6 +338,9 @@ fn visible_cursor_local_pos(hwnd: HWND) -> Option<(i32, i32)> {
 }
 
 fn is_visible_cursor_over_hwnd(hwnd: HWND) -> bool {
+    if let Some(desk) = virtual_desktop::active() {
+        return desk.is_cursor_over_surface(hwnd.0 as isize);
+    }
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
@@ -307,10 +379,14 @@ fn read_pointer(hwnd: HWND) -> PointerSample {
     {
         return *sample;
     }
-    // SAFETY: Read-only Win32 metric and key state queries.
-    let button = unsafe {
-        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
-        GetAsyncKeyState(i32::from(vk.0)) < 0
+    let button = if let Some(desk) = virtual_desktop::active() {
+        desk.is_key_down(i32::from(VK_LBUTTON.0))
+    } else {
+        // SAFETY: Read-only Win32 metric and key state queries.
+        unsafe {
+            let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+            GetAsyncKeyState(i32::from(vk.0)) < 0
+        }
     };
     PointerSample {
         alt: is_alt_key_down(),
@@ -430,6 +506,10 @@ pub fn premultiplied_rgba_to_bgra(pm_rgba: &[u8]) -> HudResult<Vec<u8>> {
 
 /// Queries the Win32 monitor work area `(left, top, right, bottom)` containing `(point_x, point_y)`.
 pub fn query_monitor_work_area(point_x: i32, point_y: i32) -> (i32, i32, i32, i32) {
+    if let Some(desk) = virtual_desktop::active() {
+        let (w, h) = desk.screen();
+        return (0, 0, w, h);
+    }
     // SAFETY: `MonitorFromPoint` and `GetMonitorInfoW` operate on stack structs with `cbSize` set.
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: point_x, y: point_y }, MONITOR_DEFAULTTONEAREST);
@@ -455,6 +535,10 @@ pub fn query_monitor_work_area(point_x: i32, point_y: i32) -> (i32, i32, i32, i3
 /// Queries the full Win32 monitor bounds (`rcMonitor`, including the taskbar strip covered by
 /// Borderless Fullscreen games) containing `(point_x, point_y)`.
 pub fn query_monitor_bounds(point_x: i32, point_y: i32) -> (i32, i32, i32, i32) {
+    if let Some(desk) = virtual_desktop::active() {
+        let (w, h) = desk.screen();
+        return (0, 0, w, h);
+    }
     // SAFETY: `MonitorFromPoint` and `GetMonitorInfoW` operate on stack structs with `cbSize` set.
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: point_x, y: point_y }, MONITOR_DEFAULTTONEAREST);
@@ -764,6 +848,8 @@ impl LayeredDibSurface {
         }
         Some(SurfaceSnapshot {
             memdc: self.memdc,
+            bits: self.bits_ptr,
+            stride_px: self.alloc_width,
             width: self.width,
             height: self.height,
         })
@@ -811,6 +897,9 @@ impl LayeredDibSurface {
             .is_ok()
         };
 
+        if let Some(desk) = virtual_desktop::active() {
+            record_virtual_present(desk, &snap, hwnd, dst_pos, global_alpha, show_topmost);
+        }
         if ok && show_topmost {
             if let Some((x, y)) = dst_pos {
                 // SAFETY: Shows the layered window non-activating and topmost.
@@ -1156,6 +1245,8 @@ pub(crate) fn join_with_timeout(handle: JoinHandle<()>, timeout: Duration) {
 #[derive(Clone, Copy)]
 struct SurfaceSnapshot {
     memdc: HDC,
+    bits: *const u8,
+    stride_px: i32,
     width: i32,
     height: i32,
 }
@@ -1420,12 +1511,7 @@ impl<'a> LayeredWindowCtx<'a> {
 
     /// Hides the layered window without destroying its DIBSection.
     pub fn hide(&mut self) {
-        if !self.hwnd.0.is_null() {
-            // SAFETY: Valid HWND on owning UI thread; zero borrows held across Win32 dispatch.
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-        }
+        hide_window(self.hwnd);
         self.inner.visible.set(false);
         self.inner.sync_hover_timer(self.hwnd);
         self.inner.sync_alt_interact_timer(self.hwnd);
@@ -1434,12 +1520,7 @@ impl<'a> LayeredWindowCtx<'a> {
 
     /// Hides the layered window AND releases its GDI `DIBSection` backing memory.
     pub fn hide_and_release_surface(&mut self) {
-        if !self.hwnd.0.is_null() {
-            // SAFETY: Valid HWND on owning UI thread; zero borrows held across Win32 dispatch.
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-        }
+        hide_window(self.hwnd);
         if let Ok(mut surf) = self.inner.surface.try_borrow_mut() {
             surf.release();
         }
@@ -1864,6 +1945,9 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
 
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if msg == WM_NCDESTROY {
+            if let Some(desk) = virtual_desktop::active() {
+                desk.on_hide(hwnd.0 as isize);
+            }
             state.inner.destroyed.set(true);
             if let Ok(mut surf) = state.inner.surface.try_borrow_mut() {
                 surf.release();
@@ -2008,10 +2092,11 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                         let hit = if let Some(drag) = state.inner.direct_drag.get() {
                             drag.hit
                         } else {
-                            let mut pt = POINT::default();
                             let mut rc = RECT::default();
                             // SAFETY: Valid HWND on owning UI thread.
-                            if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() } {
+                            if let Some(pt) = cursor_screen_pos()
+                                && unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
+                            {
                                 let rect = RectI32 {
                                     x: rc.left,
                                     y: rc.top,
@@ -2075,10 +2160,11 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                     return LRESULT(0);
                 }
                 if state.inner.edit_mode.get() && state.inner.shared.config.resizable {
-                    let mut pt = POINT::default();
                     let mut rc = RECT::default();
                     // SAFETY: Valid HWND on owning UI thread.
-                    if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() } {
+                    if let Some(pt) = cursor_screen_pos()
+                        && unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
+                    {
                         let (ox, oy) = state
                             .inner
                             .shared
@@ -2146,9 +2232,7 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                         }
                         return LRESULT(0);
                     }
-                    let mut pt = POINT::default();
-                    // SAFETY: Plain Win32 read-only cursor query.
-                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                    if let Some(pt) = cursor_screen_pos() {
                         let dx = pt.x - drag.start_cursor.0;
                         let dy = pt.y - drag.start_cursor.1;
                         let next_rect = apply_direct_drag_resize(

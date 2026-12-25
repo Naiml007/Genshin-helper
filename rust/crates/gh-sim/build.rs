@@ -204,6 +204,8 @@ fn hash_qa_sources(manifest_dir: &Path) -> String {
                     | "rust/crates/gh-sim/src/video.rs"
                     | "rust/crates/gh-app/src/config_watcher.rs"
                     | "rust/crates/gh-app/src/main.rs"
+                    | "rust/crates/gh-app/src/app_main.rs"
+                    | "rust/crates/gh-sim/src/play.rs"
                     | "rust/crates/gh-app/src/minimap_recorder.rs"
                     | "rust/crates/gh-app/src/mmap_guide.rs"
                     | "rust/crates/gh-core/src/cross_map_import.rs"

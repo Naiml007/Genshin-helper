@@ -1400,6 +1400,18 @@ pub fn launch_genshin_borderless(
         };
     }
 
+    if let Some(desk) = crate::virtual_desktop::active() {
+        desk.on_open("genshin-borderless");
+        return BorderlessLaunchResult {
+            ok: true,
+            dry_run: false,
+            exe_path: None,
+            cmd: Vec::new(),
+            pid: None,
+            error: None,
+        };
+    }
+
     let registry_exe = find_genshin_executable();
     let target_exe = match exe_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => {

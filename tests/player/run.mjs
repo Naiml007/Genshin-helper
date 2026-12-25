@@ -1,0 +1,129 @@
+// Virtual player: plays the app the way a person does and checks what that person would see.
+//
+//   node tests/player/run.mjs                 every journey
+//   node tests/player/run.mjs --only press-m,popup-settings
+//   node tests/player/run.mjs --list
+//   --jobs N (default 4)   --out DIR (pictures and logs of failed journeys)   --photos (keep all)
+//
+// Each file in journeys/ exports:
+//   id, title       short name; one line in Vietnamese saying what the player does
+//   covers          surfaces it proves end to end (scripts/check_feature_coverage.py reads them)
+//   world           World.start() options: which recorded game session, app config, page...
+//   run(w, t)       plays. t.check(name, ok, detail) records one thing the player would notice.
+//                   t.known(name, ok, detail) is the same for a reported fault that is not fixed yet:
+//                   it is printed, but does not fail the run. t.note(name, value) prints a number.
+//
+// Needs Windows, ffmpeg on PATH, Playwright's Chromium and the network (the web map is the real one).
+// Never opens a window, plays a sound, touches the user's app, files, browser or keyboard.
+// Exit codes: 0 pass, 1 fail, 2 skipped (a tool is missing).
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { PATHS, ROOT } from './lib/app.mjs';
+import { findChrome } from './lib/cdp.mjs';
+import { World } from './lib/world.mjs';
+
+const JOURNEY_TIMEOUT_MS = 180000;
+const argv = process.argv.slice(2);
+const has = (f) => argv.includes(f);
+const val = (f, d) => (has(f) ? argv[argv.indexOf(f) + 1] : d);
+
+function buildSim() {
+  const manifest = ['--manifest-path', join(ROOT, 'rust', 'Cargo.toml')];
+  const run = (args, stdio) => spawnSync('cargo', args, { cwd: ROOT, stdio, encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 28 });
+  if (run(['build', '--quiet', ...manifest, '--profile', 'cv-bench', '-p', 'gh-sim'], 'inherit').status !== 0) throw new Error('gh-sim did not build');
+  const meta = JSON.parse(run(['metadata', ...manifest, '--no-deps', '--format-version', '1'], ['ignore', 'pipe', 'inherit']).stdout);
+  return join(meta.target_directory, 'cv-bench', 'gh-sim.exe');
+}
+
+async function playJourney(j, outDir) {
+  const started = Date.now();
+  const checks = [];
+  const notes = [];
+  const dir = join(outDir, j.id);
+  mkdirSync(dir, { recursive: true });
+  let world = null;
+  const t = {
+    dir,
+    check(name, ok, detail) { checks.push({ name, ok: Boolean(ok), detail }); return Boolean(ok); },
+    known(name, ok, detail) { checks.push({ name, ok: true, known: ok ? 'fixed?' : 'known fault', detail }); },
+    note(name, value) { notes.push(`${name} ${value}`); },
+    photo: (name) => world && world.photograph(dir, name),
+  };
+  let error = null;
+  let timer;
+  try {
+    await Promise.race([
+      (async () => {
+        world = await World.start(j.world);
+        await j.run(world, t);
+      })(),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`journey took longer than ${JOURNEY_TIMEOUT_MS / 1000} s`)), JOURNEY_TIMEOUT_MS); }),
+    ]);
+  } catch (e) { error = e; }
+  clearTimeout(timer);
+  const ok = !error && checks.length > 0 && checks.every((c) => c.ok);
+  if (world && !ok) {
+    await t.photo('at_failure');
+    writeFileSync(join(dir, 'app.log'), world.app ? world.app.log.join('\n') : '');
+    writeFileSync(join(dir, 'events.json'), JSON.stringify({ app: world.app && world.app.events, web: world.link && world.link.log }, null, 1));
+  }
+  if (world) await world.close().catch((e) => { error ||= e; });
+  if (ok && !has('--photos')) rmSync(dir, { recursive: true, force: true });
+  return { id: j.id, title: j.title, ok: ok && !error, checks, notes, error, seconds: (Date.now() - started) / 1000, dir };
+}
+
+function report(r, note = '') {
+  const lines = [`[${r.ok ? 'PASS' : 'FAIL'}] ${r.id} (${r.seconds.toFixed(1)} s, ${r.checks.length} checks)${note} ${r.title}`];
+  for (const c of r.checks) if (!c.ok) lines.push(`    [FAIL] ${c.name}  -> ${JSON.stringify(c.detail)}`);
+  for (const c of r.checks) if (c.known) lines.push(`    [${c.known.toUpperCase()}] ${c.name}  -> ${JSON.stringify(c.detail)}`);
+  for (const n of r.notes) lines.push(`    ${n}`);
+  if (r.error) lines.push(`    [ERROR] ${r.error.message}`);
+  if (!r.ok) lines.push(`    pictures and logs: ${r.dir}`);
+  console.log(lines.join('\n'));
+}
+
+async function main() {
+  const dir = join(dirname(fileURLToPath(import.meta.url)), 'journeys');
+  let journeys = await Promise.all(readdirSync(dir).filter((f) => f.endsWith('.mjs')).sort()
+    .map((f) => import(pathToFileURL(join(dir, f)).href)));
+  if (has('--list')) { for (const j of journeys) console.log(`${j.id.padEnd(26)} ${j.title}`); return 0; }
+  const only = val('--only', '').split(',').filter(Boolean);
+  if (only.length) {
+    const unknown = only.filter((id) => !journeys.some((j) => j.id === id));
+    if (unknown.length) throw new Error(`no such journey: ${unknown.join(', ')}`);
+    journeys = journeys.filter((j) => only.includes(j.id));
+  }
+  const missing = [[process.platform === 'win32', 'Windows'], [findChrome(), 'Playwright Chromium'], [PATHS.ffmpeg, 'ffmpeg on PATH'],
+    [PATHS.sessions, 'recorded sessions (scratch/qa_sessions)'], [PATHS.data, 'map data (data/)']].filter(([ok]) => !ok);
+  if (missing.length) { console.log(`[SKIP] missing: ${missing.map(([, n]) => n).join(', ')}`); return 2; }
+  PATHS.sim ||= buildSim();
+
+  const outDir = val('--out') || mkdtempSync(join(tmpdir(), 'gh-player-out-'));
+  const started = Date.now();
+  const queue = [...journeys];
+  const results = [];
+  await Promise.all(Array.from({ length: Math.min(Number(val('--jobs', 4)), queue.length) }, async () => {
+    while (queue.length) {
+      const r = await playJourney(queue.shift(), outDir);
+      results.push(r);
+      report(r);
+    }
+  }));
+  // Several apps and browsers at once can starve one of them; a real fault also fails alone.
+  for (const [i, r] of results.entries()) {
+    if (r.ok || journeys.length === 1) continue;
+    const again = await playJourney(journeys.find((j) => j.id === r.id), join(outDir, 'alone'));
+    results[i] = again;
+    report(again, again.ok ? ' [WARN: failed once while others ran]' : ' [played again alone]');
+  }
+  const failed = results.filter((r) => !r.ok);
+  const checks = results.reduce((n, r) => n + r.checks.length, 0);
+  console.log(`${failed.length ? `FAILED ${failed.length}/${results.length} journeys` : `ALL ${results.length} JOURNEYS PASSED`} (${checks} checks, ${((Date.now() - started) / 1000).toFixed(0)} s)`);
+  if (!failed.length && !has('--photos') && !has('--out')) rmSync(outDir, { recursive: true, force: true });
+  return failed.length ? 1 : 0;
+}
+
+main().then((code) => process.exit(code), (e) => { console.error(`[ERROR] ${e.stack}`); process.exit(1); });

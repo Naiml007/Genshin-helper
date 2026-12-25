@@ -325,12 +325,12 @@ pub struct ReplayReport {
 }
 
 #[derive(Debug, Clone)]
-struct MetaRecord {
-    idx: usize,
-    ts: f64,
-    frame_w: i32,
-    frame_h: i32,
-    cursor_client: Option<(f64, f64)>,
+pub(crate) struct MetaRecord {
+    pub(crate) idx: usize,
+    pub(crate) ts: f64,
+    pub(crate) frame_w: i32,
+    pub(crate) frame_h: i32,
+    pub(crate) cursor_client: Option<(f64, f64)>,
     capture_path: Option<String>,
     base_state: Option<String>,
     base_match: Option<String>,
@@ -418,7 +418,7 @@ fn detect_session_kind(source_dir: &Path) -> Result<SessionKind, String> {
     ))
 }
 
-fn load_meta_jsonl(path: &Path) -> Result<Vec<MetaRecord>, String> {
+pub(crate) fn load_meta_jsonl(path: &Path) -> Result<Vec<MetaRecord>, String> {
     let f = std::fs::File::open(path)
         .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let reader = BufReader::new(f);
@@ -1259,7 +1259,7 @@ fn compute_regression(
 
 /// The session's frame rate: `fps` from `info.json` when it is there, else the median spacing of
 /// the recorded frames, else 20.
-fn session_fps(source_dir: &Path, records: &[MetaRecord]) -> f64 {
+pub(crate) fn session_fps(source_dir: &Path, records: &[MetaRecord]) -> f64 {
     let from_info = std::fs::read_to_string(source_dir.join("info.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

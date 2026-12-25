@@ -627,6 +627,12 @@ impl WindowFinder {
         titles: &[&str],
         allow_screen_fallback: bool,
     ) -> Option<(isize, i32, i32, i32, i32)> {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            let (sw, sh) = desk.screen();
+            return desk
+                .game_window()
+                .or(allow_screen_fallback.then_some((0, 0, 0, sw, sh)));
+        }
         ensure_default_desktop();
         let titles_lower: Vec<String> = titles.iter().map(|t| t.to_lowercase()).collect();
 
@@ -696,6 +702,9 @@ impl WindowFinder {
     /// Mouse cursor hotspot in screen coordinates (read-only; `None` if the call fails, e.g. on
     /// a secure desktop).
     pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.cursor();
+        }
         let mut pt = POINT { x: 0, y: 0 };
         // SAFETY: `pt` is a valid, writable POINT for the duration of the call.
         unsafe { GetCursorPos(&mut pt) }.ok()?;
@@ -703,6 +712,9 @@ impl WindowFinder {
     }
 
     pub fn is_window_foreground(hwnd: isize) -> bool {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.foreground() == hwnd;
+        }
         let Some(target) = to_hwnd(hwnd) else {
             return false;
         };
@@ -712,6 +724,9 @@ impl WindowFinder {
 
     /// Returns true if the current foreground window is the game window or one of our own overlays.
     pub fn is_foreground_game_or_own(titles: &[&str], own_hwnds: &[isize]) -> bool {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.foreground() == crate::virtual_desktop::VIRTUAL_GAME_HWND;
+        }
         // SAFETY: Querying current Win32 foreground window handle.
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() {
@@ -731,6 +746,9 @@ impl WindowFinder {
 
     /// Returns true if the current foreground window is an interactive map browser window.
     pub fn is_foreground_map_browser(preferred_provider: Option<&str>) -> bool {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.foreground() == crate::virtual_desktop::VIRTUAL_BROWSER_HWND;
+        }
         // SAFETY: Querying current Win32 foreground window handle.
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() {
@@ -769,6 +787,9 @@ impl WindowFinder {
         keep_when_unfocused: bool,
     ) -> bool {
         let _ = keep_when_unfocused;
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.game_visible();
+        }
         let Some(target) = to_hwnd(hwnd) else {
             return false;
         };
@@ -809,17 +830,27 @@ impl WindowFinder {
     }
 
     pub fn get_screen_dimensions() -> (i32, i32) {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.screen();
+        }
         // SAFETY: Plain `GetSystemMetrics` screen dimension queries.
         unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
     }
 
     pub fn get_monitor_count() -> usize {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.monitors();
+        }
         // SAFETY: Plain `GetSystemMetrics(SM_CMONITORS)` query.
         let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
         count.max(1) as usize
     }
 
     pub fn get_browser_window() -> Option<(isize, i32, i32, i32, i32)> {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            let (sw, sh) = desk.screen();
+            return desk.browser_window().map(|h| (h, 0, 0, sw, sh));
+        }
         let mut specific: Option<(i64, isize, i32, i32, i32, i32)> = None;
         let mut generic: Option<(i64, isize, i32, i32, i32, i32)> = None;
 
@@ -871,6 +902,9 @@ impl WindowFinder {
     }
 
     pub fn find_game_window_any_state(titles: &[&str]) -> Option<isize> {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.game_window_any_state();
+        }
         ensure_default_desktop();
         let titles_lower: Vec<String> = titles.iter().map(|t| t.to_lowercase()).collect();
 
@@ -945,6 +979,9 @@ impl WindowFinder {
         preferred_provider: Option<&str>,
         specific_only: bool,
     ) -> Option<isize> {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.browser_window();
+        }
         let pref = preferred_provider
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -1050,6 +1087,9 @@ impl WindowFinder {
     /// Focuses `hwnd` via `AllowSetForegroundWindow(ASFW_ANY)` and `AttachThreadInput`
     /// without injecting any synthetic keyboard/mouse events (zero `SendInput`).
     pub fn focus_window(hwnd: isize) -> bool {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.focus_window(hwnd);
+        }
         let Some(target) = to_hwnd(hwnd) else {
             return false;
         };
