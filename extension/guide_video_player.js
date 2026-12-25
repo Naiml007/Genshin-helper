@@ -46,6 +46,7 @@
   let pinSecs = 0; // the player character arrives at the pin
   let endSecs = 0; // the pin's part is over here; 0 = play on
   let lastSecs = 0;
+  let userPastEnd = false; // the user's own seek went beyond the pin's part
   let firstReadyAt = 0;
   let settled = false; // the site has built its page; until then it blocks everything for ~0.3 s
   let runningSince = 0;
@@ -92,7 +93,7 @@
       if (queuedSeekSecs !== null && !next.seeking) {
         const target = queuedSeekSecs;
         queuedSeekSecs = null;
-        seekTo(target);
+        userSeek(target);
       }
     };
     const events = ['loadeddata', 'seeked', 'play', 'pause', 'volumechange'];
@@ -113,6 +114,11 @@
       if (ON_YOUTUBE) document.dispatchEvent(new CustomEvent('gh-guide-video-seek', { detail: secs }));
       else video.currentTime = secs;
     } catch (e) {}
+  }
+
+  function userSeek(secs) {
+    userPastEnd = endSecs > 0 && secs >= endSecs;
+    seekTo(secs);
   }
 
   function tryPlay() {
@@ -358,9 +364,10 @@
     }
 
     // Repeat the pin's part when the video runs into the next one, not when the user seeks there.
+    // No time limit: when the page stalls our timers, the video plays on far past the end meanwhile.
     if (ready) {
       const secs = video.currentTime;
-      const ranIntoNext = endSecs > 0 && lastSecs < endSecs && secs >= endSecs && secs - lastSecs < 3;
+      const ranIntoNext = endSecs > 0 && lastSecs < endSecs && secs >= endSecs && !userPastEnd;
       lastSecs = secs;
       if (ranIntoNext) {
         seekTo(startSecs);
@@ -424,6 +431,7 @@
       startSecs = msg.startSecs;
       pinSecs = Number(msg.pinSecs) || 0;
       endSecs = Number(msg.endSecs) || 0;
+      userPastEnd = false;
       startApplied = false;
       resetCount();
     }
@@ -463,7 +471,7 @@
         return;
       }
       queuedSeekSecs = null;
-      seekTo(target);
+      userSeek(target);
     }
   }
 

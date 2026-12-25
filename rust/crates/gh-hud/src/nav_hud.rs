@@ -5339,6 +5339,7 @@ struct NavHudShared {
     guidance: Option<NavGuidance>,
     hold_progress: f32,
     spot_image: Option<Arc<Vec<u8>>>,
+    user_enabled: bool,
     want_visible: bool,
     state_version: u64,
     force_invalidate: bool,
@@ -5947,7 +5948,7 @@ impl NavHandler {
             let need_snap = self.cached_snap.is_none() || g.state_version != self.cached_state_ver;
             let refreshed = if need_snap {
                 Some(CachedNavSnapshot {
-                    want_visible: g.want_visible,
+                    want_visible: g.want_visible && g.user_enabled,
                     guidance: g.guidance.clone(),
                     window_rect: g.window_rect,
                     work_area: g.work_area,
@@ -6166,6 +6167,20 @@ impl NavHandler {
             snap.work_area,
             snap.custom_pos,
         );
+        let still_allowed = {
+            let g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.edit_mode || (g.want_visible && g.user_enabled)
+        };
+        if !still_allowed {
+            self.clear_video_controls(ctx);
+            if ctx.is_visible() {
+                ctx.hide();
+                self.last_uploaded_sig = None;
+            }
+            self.stop_guide_anim(ctx);
+            self.set_render_timer(ctx, 0);
+            return;
+        }
         if ctx
             .present_premultiplied_rgba(
                 x,
@@ -6240,6 +6255,8 @@ impl LayeredHandler for NavHandler {
                     self.render_cv.notify_all();
                     return Some(0);
                 }
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                self.update_coalescer.consume_immediate();
                 self.set_render_timer(ctx, 0);
                 self.stop_guide_anim(ctx);
                 self.clear_video_controls(ctx);
@@ -6432,6 +6449,7 @@ impl NavMiniHud {
             guidance: None,
             hold_progress: 0.0,
             spot_image: None,
+            user_enabled: true,
             want_visible: false,
             state_version: 0,
             force_invalidate: false,
@@ -6628,6 +6646,39 @@ impl NavMiniHud {
         self.host.is_visible()
     }
 
+    /// True while the Mini-HUD is enabled by user/engine config and currently expects to show.
+    pub fn want_visible(&self) -> bool {
+        let g = self.shared.lock().expect("nav hud shared lock poisoned");
+        g.user_enabled && g.want_visible
+    }
+
+    pub fn is_user_enabled(&self) -> bool {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .user_enabled
+    }
+
+    /// Atomically enables or disables the Mini-HUD under the shared state lock so stale/in-flight
+    /// tracking ticks cannot resurrect the window after it has been switched off.
+    pub fn set_user_enabled(&self, enabled: bool) {
+        let should_hide = {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.user_enabled = enabled;
+            g.state_version += 1;
+            if !enabled {
+                g.want_visible = false;
+                g.guide_zoomed = false;
+                !g.edit_mode
+            } else {
+                false
+            }
+        };
+        if should_hide {
+            let _ = self.host.post_message(WM_APP_HIDE, 0, 0);
+        }
+    }
+
     pub fn is_edit_mode(&self) -> bool {
         self.shared
             .lock()
@@ -6802,9 +6853,12 @@ impl NavMiniHud {
     }
 
     pub fn set_gamepad_mode(&self, enabled: bool) {
-        let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
-        g.gamepad_mode = enabled;
-        g.state_version += 1;
+        {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.gamepad_mode = enabled;
+            g.state_version += 1;
+        }
+        let _ = self.request_update();
     }
 
     pub fn user_scale(&self) -> f64 {
@@ -6984,7 +7038,7 @@ impl NavMiniHud {
         let inputs = {
             let g = self.shared.lock().expect("nav hud shared lock poisoned");
             OffscreenInputs {
-                visible: g.want_visible,
+                visible: g.want_visible && g.user_enabled,
                 guidance: g.guidance.clone(),
                 win_rect: g.window_rect,
                 work_area: g.work_area,
@@ -7315,11 +7369,17 @@ impl NavMiniHud {
         spot_image: Option<&[u8]>,
         guide_hotkey_label: Option<&str>,
     ) -> bool {
+        if !self.is_user_enabled() && !self.is_edit_mode() {
+            return false;
+        }
         let Some(_) = self.ensure_started() else {
             return false;
         };
         {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if !g.user_enabled && !g.edit_mode {
+                return false;
+            }
             g.guidance = Some(guidance);
             if let Some(wr) = window_rect {
                 g.window_rect = Some(wr);
@@ -10436,7 +10496,8 @@ mod tests {
         use crate::layered::{PointerSample, TEST_POINTERS};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, WM_LBUTTONDOWN, WS_EX_TRANSPARENT,
+            GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+            WM_LBUTTONDOWN, WS_EX_TRANSPARENT,
         };
         let hud = NavMiniHud::new(NavHudConfig {
             screen_offset: (-20000, -20000),
@@ -10473,7 +10534,6 @@ mod tests {
         wait_render(&hud, || hud.last_render_meta().video_seek_track.is_some(), "seek bar");
         let track = hud.last_render_meta().video_seek_track.unwrap();
         let hwnd = hud.host.raw_hwnd().expect("window");
-        let foreground = unsafe { GetForegroundWindow() };
         let click_through = || {
             let st = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut std::ffi::c_void), GWL_EXSTYLE) };
             (st as u32 & WS_EX_TRANSPARENT.0) != 0
@@ -10541,7 +10601,10 @@ mod tests {
         assert!(hud.hide());
         wait_until(wait, click_through, "hidden HUD is click-through");
 
-        assert_eq!(unsafe { GetForegroundWindow() }, foreground, "focus never moves");
+        // Other programs may bring a window to the front meanwhile; only ours must not.
+        let mut front_pid = 0;
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut front_pid)) };
+        assert_ne!(front_pid, std::process::id(), "the HUD never takes the focus");
         TEST_POINTERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -10603,6 +10666,104 @@ mod tests {
         wait_until(Duration::from_secs(5), || paints() > idle, "update without pictures");
         let (arrived, painted) = hud.guide_video_gaps_ms();
         assert!(arrived.is_some() && painted.is_some());
+        hud.close();
+    }
+
+    #[test]
+    fn user_enabled_false_blocks_update_and_re_enabling_allows_redraw() {
+        let hud = NavMiniHud::new(NavHudConfig {
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        });
+        let mut off = hud.offscreen();
+        let rect = Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 });
+        let wa = Some((0, 0, 1920, 1080));
+
+        assert!(hud.update(tracking_to("p1", 10.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.0, (1920, 1080)).is_some());
+
+        // Switching user_enabled off hides immediately and blocks any concurrent/stale update().
+        hud.set_user_enabled(false);
+        assert!(!hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.1, (1920, 1080)).is_none());
+        assert!(!hud.update(tracking_to("p1", 25.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(!hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.2, (1920, 1080)).is_none());
+
+        // Re-enabling keeps want_visible=false until the next update() redraws it.
+        hud.set_user_enabled(true);
+        assert!(!hud.want_visible());
+        assert!(hud.update(tracking_to("p1", 25.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.3, (1920, 1080)).is_some());
+        hud.close();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_gamepad_mode_triggers_immediate_redraw_and_moves_hud() {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let hud = NavMiniHud::new(NavHudConfig {
+            position_mode: PositionMode::UnderMinimap,
+            gamepad_mode: false,
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        });
+        let rect = Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 });
+        let wa = Some((0, 0, 1920, 1080));
+
+        // Idle guidance has no active needle/distance smoothers, so TIMER_RENDER stops immediately
+        // after the initial paint (no background timer hides a missing request_update()).
+        let settled_guidance = NavGuidance {
+            state: NavState::Idle,
+            route_target_name: "Ready".to_owned(),
+            ..Default::default()
+        };
+        assert!(hud.update(
+            settled_guidance,
+            rect,
+            wa,
+            Some(false),
+            Some("under_minimap"),
+            Some("en"),
+            None,
+            0.0,
+            None,
+            None,
+        ));
+        assert!(
+            hud.wait_until_render(Duration::from_secs(3), || hud.is_visible()),
+            "initial Mini-HUD paint did not become visible"
+        );
+
+        let hwnd = HWND(hud.hwnd().expect("HUD HWND") as *mut core::ffi::c_void);
+        let mut before_rect = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut before_rect).expect("GetWindowRect before");
+        }
+        let before_seq = hud.shared.lock().unwrap().render_seq;
+
+        // Switching controller HUD Safe-Area must trigger an immediate redraw and reposition.
+        hud.set_gamepad_mode(true);
+        assert!(
+            hud.wait_until_render(Duration::from_millis(800), || {
+                hud.shared.lock().unwrap().render_seq > before_seq
+            }),
+            "set_gamepad_mode(true) must immediately trigger a HUD redraw"
+        );
+
+        let mut after_rect = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut after_rect).expect("GetWindowRect after");
+        }
+        assert_ne!(
+            (after_rect.left, after_rect.top),
+            (before_rect.left, before_rect.top),
+            "Mini-HUD window must move to gamepad safe-area coordinates after set_gamepad_mode(true)"
+        );
         hud.close();
     }
 }

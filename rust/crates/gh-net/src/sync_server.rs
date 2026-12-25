@@ -185,6 +185,15 @@ impl Default for SyncServerConfig {
     }
 }
 
+/// Bounded grace windows for delivering `SHUTDOWN` to waiting and arriving `/poll` clients
+/// before closing the HTTP listener (stays well inside the app's 1.5 s shutdown budget).
+const SHUTDOWN_POST_NO_POLL_CAP: Duration = Duration::from_millis(750);
+const SHUTDOWN_POST_QUIET_TAIL: Duration = Duration::from_millis(300);
+const SHUTDOWN_POST_TOTAL_CAP: Duration = Duration::from_millis(900);
+const SHUTDOWN_STOP_QUIET_TAIL: Duration = Duration::from_millis(250);
+const SHUTDOWN_STOP_TOTAL_CAP: Duration = Duration::from_millis(550);
+const SHUTDOWN_PRE_ACCEPT_DRAIN_CAP: Duration = Duration::from_millis(150);
+
 struct PollState {
     event_seq: u64,
     event_log: VecDeque<(u64, Bytes)>,
@@ -194,6 +203,8 @@ struct PollState {
     last_sync_info: Option<Value>,
     last_client_poll_ts: Option<Instant>,
     shutdown_requested: bool,
+    shutdown_since: Option<Instant>,
+    last_shutdown_poll_at: Option<Instant>,
 }
 
 impl PollState {
@@ -207,6 +218,8 @@ impl PollState {
             last_sync_info: None,
             last_client_poll_ts: None,
             shutdown_requested: false,
+            shutdown_since: None,
+            last_shutdown_poll_at: None,
         }
     }
 
@@ -294,6 +307,21 @@ fn heartbeat_bytes(seq: u64) -> Bytes {
     )
 }
 
+fn ephemeral_bytes_with_seq(payload: &Bytes, payload_seq: u64, target_seq: u64) -> Bytes {
+    if payload_seq == target_seq {
+        return payload.clone();
+    }
+    if let Ok(mut val) = serde_json::from_slice::<Value>(payload)
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("_seq".to_owned(), json!(target_seq));
+        if let Ok(encoded) = serde_json::to_vec(&val) {
+            return Bytes::from(encoded);
+        }
+    }
+    payload.clone()
+}
+
 struct FeedbackSeenEntry {
     seq: i64,
     event_type: String,
@@ -309,6 +337,8 @@ struct StandaloneNavState {
 }
 
 struct ServerLifecycle {
+    accept_stop_tx: Option<watch::Sender<bool>>,
+    accept_closed_rx: Option<oneshot::Receiver<()>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
     bg_stop_tx: Option<oneshot::Sender<()>>,
@@ -344,6 +374,8 @@ struct SyncInner {
 
     poll_state: Mutex<PollState>,
     poll_notify: Notify,
+    shutdown_drain_notify: Notify,
+    pending_pre_accepts: std::sync::atomic::AtomicUsize,
     browser_state: Mutex<Map<String, Value>>,
     feedback_seen: Mutex<VecDeque<FeedbackSeenEntry>>,
     tab_visibility: Mutex<HashMap<String, TabVisibility>>,
@@ -731,6 +763,8 @@ impl SyncServer {
                 heavy_job_sem: Arc::new(tokio::sync::Semaphore::new(HEAVY_JOB_CONCURRENCY)),
                 poll_state: Mutex::new(PollState::new()),
                 poll_notify: Notify::new(),
+                shutdown_drain_notify: Notify::new(),
+                pending_pre_accepts: std::sync::atomic::AtomicUsize::new(0),
                 browser_state: Mutex::new(Map::new()),
                 feedback_seen: Mutex::new(VecDeque::with_capacity(FEEDBACK_SEEN_MAXLEN)),
                 tab_visibility: Mutex::new(HashMap::new()),
@@ -743,6 +777,8 @@ impl SyncServer {
                     edit_mode: false,
                 }),
                 lifecycle: Mutex::new(ServerLifecycle {
+                    accept_stop_tx: None,
+                    accept_closed_rx: None,
                     shutdown_tx: None,
                     server_task: None,
                     bg_stop_tx: None,
@@ -932,13 +968,21 @@ impl SyncServer {
                 .lock()
                 .expect("poll_state lock poisoned");
             st.shutdown_requested = false;
+            st.shutdown_since = None;
+            st.last_shutdown_poll_at = None;
         }
 
+        let (accept_stop_tx, accept_stop_rx) = watch::channel(false);
+        let (accept_closed_tx, accept_closed_rx) = oneshot::channel::<()>();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let app = build_router(Arc::clone(&self.inner));
         let make_svc = app.into_make_service_with_connect_info::<PeerAddr>();
-        let wrapped_listener =
-            OptionsPreListener::new(listener, shutdown_rx.clone(), Arc::clone(&self.inner));
+        let wrapped_listener = OptionsPreListener::new(
+            listener,
+            accept_stop_rx,
+            accept_closed_tx,
+            Arc::clone(&self.inner),
+        );
         let server = axum::serve(wrapped_listener, make_svc).with_graceful_shutdown(async move {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
@@ -953,6 +997,8 @@ impl SyncServer {
 
         {
             let mut lc = self.inner.lifecycle.lock().expect("lifecycle lock poisoned");
+            lc.accept_stop_tx = Some(accept_stop_tx);
+            lc.accept_closed_rx = Some(accept_closed_rx);
             lc.shutdown_tx = Some(shutdown_tx);
             lc.server_task = Some(task);
         }
@@ -970,21 +1016,34 @@ impl SyncServer {
                 .lock()
                 .expect("poll_state lock poisoned");
             st.shutdown_requested = true;
+            st.shutdown_since.get_or_insert_with(Instant::now);
             st.event_queue.clear();
             st.event_log.clear();
             st.ephemeral_events.clear();
         }
         self.inner.poll_notify.notify_waiters();
 
-        let (shutdown_tx, server_task) = {
-            let mut lc = self.inner.lifecycle.lock().expect("lifecycle lock poisoned");
-            (lc.shutdown_tx.take(), lc.server_task.take())
+        drain_shutdown_polls(
+            &self.inner,
+            SHUTDOWN_STOP_QUIET_TAIL,
+            SHUTDOWN_STOP_TOTAL_CAP,
+            SHUTDOWN_STOP_TOTAL_CAP,
+            true,
+        )
+        .await;
+
+        close_listener_and_serve(&self.inner).await;
+
+        let server_task = {
+            self.inner
+                .lifecycle
+                .lock()
+                .expect("lifecycle lock poisoned")
+                .server_task
+                .take()
         };
-        if let Some(tx) = shutdown_tx {
-            let _ = tx.send(true);
-        }
         if let Some(mut task) = server_task
-            && tokio::time::timeout(Duration::from_millis(1500), &mut task)
+            && tokio::time::timeout(Duration::from_millis(800), &mut task)
                 .await
                 .is_err()
         {
@@ -1156,21 +1215,145 @@ impl AsyncWrite for PrefixedStream {
     }
 }
 
+struct PreAcceptGuard {
+    inner: Arc<SyncInner>,
+}
+
+impl Drop for PreAcceptGuard {
+    fn drop(&mut self) {
+        if self
+            .inner
+            .pending_pre_accepts
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.inner.shutdown_drain_notify.notify_waiters();
+        }
+    }
+}
+
+async fn drain_shutdown_polls(
+    inner: &Arc<SyncInner>,
+    quiet_tail: Duration,
+    no_poll_cap: Duration,
+    total_cap: Duration,
+    wait_only_if_recent_client: bool,
+) {
+    let start = {
+        let st = inner.poll_state.lock().expect("poll_state lock poisoned");
+        let has_waiters = st.active_waiters > 0;
+        let has_recent = st
+            .last_client_poll_ts
+            .is_some_and(|ts| ts.elapsed().as_secs_f64() <= 20.0);
+        if wait_only_if_recent_client && !has_waiters && !has_recent {
+            return;
+        }
+        st.shutdown_since.unwrap_or_else(Instant::now)
+    };
+    let hard_deadline = tokio::time::Instant::from_std(start) + total_cap;
+    loop {
+        let notified = inner.shutdown_drain_notify.notified();
+        tokio::pin!(notified);
+        let next_wake = {
+            let lc = inner.lifecycle.lock().expect("lifecycle lock poisoned");
+            if lc.accept_stop_tx.is_none() && lc.shutdown_tx.is_none() {
+                return;
+            }
+            drop(lc);
+            let st = inner.poll_state.lock().expect("poll_state lock poisoned");
+            let now_tok = tokio::time::Instant::now();
+            if now_tok >= hard_deadline {
+                return;
+            }
+            if st.active_waiters > 0 {
+                notified.as_mut().enable();
+                hard_deadline
+            } else if let Some(last_served) = st.last_shutdown_poll_at {
+                let target = (tokio::time::Instant::from_std(last_served) + quiet_tail)
+                    .min(hard_deadline);
+                if now_tok >= target {
+                    return;
+                }
+                notified.as_mut().enable();
+                target
+            } else {
+                let target = (tokio::time::Instant::from_std(start) + no_poll_cap)
+                    .min(hard_deadline);
+                if now_tok >= target {
+                    return;
+                }
+                notified.as_mut().enable();
+                target
+            }
+        };
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = tokio::time::sleep_until(next_wake) => {}
+        }
+    }
+}
+
+async fn close_listener_and_serve(inner: &Arc<SyncInner>) {
+    let (accept_tx, accept_closed_rx) = {
+        let mut lc = inner.lifecycle.lock().expect("lifecycle lock poisoned");
+        (lc.accept_stop_tx.take(), lc.accept_closed_rx.take())
+    };
+    if let Some(tx) = accept_tx {
+        let _ = tx.send(true);
+    }
+    let drain_deadline = tokio::time::Instant::now() + SHUTDOWN_PRE_ACCEPT_DRAIN_CAP;
+    if let Some(closed_rx) = accept_closed_rx {
+        let _ = tokio::time::timeout_at(drain_deadline, closed_rx).await;
+    }
+    loop {
+        let notified = inner.shutdown_drain_notify.notified();
+        tokio::pin!(notified);
+        if inner.pending_pre_accepts.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        notified.as_mut().enable();
+        if inner.pending_pre_accepts.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        if tokio::time::Instant::now() >= drain_deadline {
+            break;
+        }
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = tokio::time::sleep_until(drain_deadline) => break,
+        }
+    }
+    tokio::task::yield_now().await;
+    let serve_tx = {
+        inner
+            .lifecycle
+            .lock()
+            .expect("lifecycle lock poisoned")
+            .shutdown_tx
+            .take()
+    };
+    if let Some(tx) = serve_tx {
+        let _ = tx.send(true);
+    }
+    inner.shutdown_drain_notify.notify_waiters();
+}
+
 struct OptionsPreListener {
     local_addr: SocketAddr,
-    rx: mpsc::Receiver<(PrefixedStream, SocketAddr)>,
+    rx: mpsc::Receiver<(PrefixedStream, SocketAddr, PreAcceptGuard)>,
 }
 
 impl OptionsPreListener {
     fn new(
         listener: TcpListener,
         mut shutdown_rx: watch::Receiver<bool>,
+        accept_closed_tx: oneshot::Sender<()>,
         inner: Arc<SyncInner>,
     ) -> Self {
         let local_addr = listener
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
-        let (tx, rx) = mpsc::channel::<(PrefixedStream, SocketAddr)>(64);
+        let (tx, rx) = mpsc::channel::<(PrefixedStream, SocketAddr, PreAcceptGuard)>(64);
 
         tokio::spawn(async move {
             let expected_port = local_addr.port();
@@ -1186,6 +1369,10 @@ impl OptionsPreListener {
                         let Ok((mut stream, addr)) = accepted else {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             continue;
+                        };
+                        inner.pending_pre_accepts.fetch_add(1, Ordering::AcqRel);
+                        let pre_guard = PreAcceptGuard {
+                            inner: Arc::clone(&inner),
                         };
                         let tx_conn = tx.clone();
                         let inner_conn = Arc::clone(&inner);
@@ -1227,6 +1414,7 @@ impl OptionsPreListener {
 
                             if is_options {
                                 handle_raw_options(stream, addr, &prefix[..len], expected_port, inner_conn).await;
+                                drop(pre_guard);
                             } else {
                                 let prefixed = PrefixedStream {
                                     prefix,
@@ -1234,12 +1422,14 @@ impl OptionsPreListener {
                                     prefix_pos: 0,
                                     inner: stream,
                                 };
-                                let _ = tx_conn.send((prefixed, addr)).await;
+                                let _ = tx_conn.send((prefixed, addr, pre_guard)).await;
                             }
                         });
                     }
                 }
             }
+            drop(listener);
+            let _ = accept_closed_tx.send(());
         });
 
         Self { local_addr, rx }
@@ -1473,7 +1663,7 @@ impl axum::serve::Listener for OptionsPreListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.rx.recv().await {
-            Some(pair) => pair,
+            Some((stream, addr, _guard)) => (stream, addr),
             None => std::future::pending().await,
         }
     }
@@ -3100,7 +3290,11 @@ async fn handle_tab_visibility(
             .tab_visibility
             .lock()
             .expect("tab_visibility lock poisoned");
-        tabs.insert(tab_id, TabVisibility { visible, ts: now });
+        if closing {
+            tabs.remove(&tab_id);
+        } else {
+            tabs.insert(tab_id, TabVisibility { visible, ts: now });
+        }
         tabs.retain(|_, t| now.saturating_duration_since(t.ts).as_secs_f64() <= TAB_VISIBLE_TTL_SECS * 6.0);
         while tabs.len() > TAB_VISIBILITY_MAXLEN {
             let Some(oldest) = tabs
@@ -3317,38 +3511,51 @@ async fn handle_shutdown(
         );
     }
 
+    if !request_ext_uninstall {
+        inner.is_running.store(false, Ordering::Release);
+        {
+            let mut st = inner
+                .poll_state
+                .lock()
+                .expect("poll_state lock poisoned");
+            st.shutdown_requested = true;
+            st.shutdown_since.get_or_insert_with(Instant::now);
+        }
+        inner.poll_notify.notify_waiters();
+    }
+
     let cb_opt = inner
         .callbacks
         .read()
         .expect("callbacks lock poisoned")
         .clone();
     let inner_clone = Arc::clone(&inner);
-    let shutdown_delay_ms = if request_ext_uninstall { 180 } else { 10 };
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(shutdown_delay_ms)).await;
+        if request_ext_uninstall {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            inner_clone.is_running.store(false, Ordering::Release);
+            {
+                let mut st = inner_clone
+                    .poll_state
+                    .lock()
+                    .expect("poll_state lock poisoned");
+                st.shutdown_requested = true;
+                st.shutdown_since.get_or_insert_with(Instant::now);
+            }
+            inner_clone.poll_notify.notify_waiters();
+        }
         if let Some(cb) = cb_opt {
             let _ = tokio::task::spawn_blocking(move || cb.on_shutdown()).await;
         }
-        inner_clone.is_running.store(false, Ordering::Release);
-        {
-            let mut st = inner_clone
-                .poll_state
-                .lock()
-                .expect("poll_state lock poisoned");
-            st.shutdown_requested = true;
-        }
-        inner_clone.poll_notify.notify_waiters();
-        let tx = {
-            inner_clone
-                .lifecycle
-                .lock()
-                .expect("lifecycle lock poisoned")
-                .shutdown_tx
-                .take()
-        };
-        if let Some(shutdown_tx) = tx {
-            let _ = shutdown_tx.send(true);
-        }
+        drain_shutdown_polls(
+            &inner_clone,
+            SHUTDOWN_POST_QUIET_TAIL,
+            SHUTDOWN_POST_NO_POLL_CAP,
+            SHUTDOWN_POST_TOTAL_CAP,
+            false,
+        )
+        .await;
+        close_listener_and_serve(&inner_clone).await;
     });
 
     let payload = if request_ext_uninstall {
@@ -6299,6 +6506,9 @@ async fn handle_cross_map_export(
         tokio::task::spawn_blocking(move || cb.on_cross_map_export(&req_val))
             .await
             .unwrap_or_else(|e| Err(CoreError::Sync(e.to_string())))
+    } else if crate::cross_map_service::request_uses_cached_kongying_export(&req_val) {
+        let cache_dir = gh_core::paths::AppPaths::resolve().cache_dir;
+        crate::cross_map_service::export_hoyolab_to_kongying_cached(&req_val, &cache_dir).await
     } else {
         tokio::task::spawn_blocking(move || execute_cross_map_export(&req_val, None, None))
             .await
@@ -6604,12 +6814,18 @@ struct WaiterGuard {
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        let mut st = self
-            .inner
-            .poll_state
-            .lock()
-            .expect("poll_state lock poisoned");
-        st.active_waiters = st.active_waiters.saturating_sub(1);
+        let notify_drain = {
+            let mut st = self
+                .inner
+                .poll_state
+                .lock()
+                .expect("poll_state lock poisoned");
+            st.active_waiters = st.active_waiters.saturating_sub(1);
+            st.shutdown_requested && st.active_waiters == 0
+        };
+        if notify_drain {
+            self.inner.shutdown_drain_notify.notify_waiters();
+        }
     }
 }
 
@@ -6631,12 +6847,24 @@ async fn handle_poll(
     if let Some(since) = since_seq
         && since < 0
     {
-        let current_seq = inner
-            .poll_state
-            .lock()
-            .expect("poll_state lock poisoned")
-            .event_seq;
-        return bytes_json_response(StatusCode::OK, heartbeat_bytes(current_seq));
+        let (body, served_shutdown) = {
+            let mut st = inner
+                .poll_state
+                .lock()
+                .expect("poll_state lock poisoned");
+            if st.shutdown_requested {
+                st.last_shutdown_poll_at = Some(Instant::now());
+                (Bytes::from_static(br#"{"type":"SHUTDOWN"}"#), true)
+            } else if let Some((pos_seq, pos_bytes)) = st.ephemeral_events.get("MINIMAP_POSITION") {
+                (ephemeral_bytes_with_seq(pos_bytes, *pos_seq, st.event_seq), false)
+            } else {
+                (heartbeat_bytes(st.event_seq), false)
+            }
+        };
+        if served_shutdown {
+            inner.shutdown_drain_notify.notify_waiters();
+        }
+        return bytes_json_response(StatusCode::OK, body);
     }
 
     let timeout = inner.poll_timeout;
@@ -6650,7 +6878,7 @@ async fn handle_poll(
         tokio::pin!(notified);
 
         enum PollStep {
-            Respond(Bytes),
+            Respond(Bytes, bool),
             TooManyWaiters,
             Wait(WaiterGuard),
         }
@@ -6663,32 +6891,40 @@ async fn handle_poll(
                 .lock()
                 .expect("poll_state lock poisoned");
             if st.shutdown_requested {
-                PollStep::Respond(Bytes::from_static(br#"{"type":"SHUTDOWN"}"#))
+                st.last_shutdown_poll_at = Some(Instant::now());
+                PollStep::Respond(Bytes::from_static(br#"{"type":"SHUTDOWN"}"#), true)
             } else if let Some(since) = since_seq {
-                let next = if want_batch {
-                    st.drain_events_since(since as u64, MAX_POLL_BATCH_EVENTS)
-                        .map(|(max_seq, events)| encode_batch_events_bytes(max_seq, &events))
+                let since_u64 = since as u64;
+                if since_u64 > st.event_seq {
+                    // Server restarted with a lower monotonic counter: answer at once so the
+                    // client resyncs instead of hanging until POLL_TIMEOUT_SECS.
+                    PollStep::Respond(heartbeat_bytes(st.event_seq), false)
                 } else {
-                    st.next_event_since(since as u64)
-                };
-                if let Some(ev) = next {
-                    PollStep::Respond(ev)
-                } else if st.active_waiters >= MAX_POLL_WAITERS {
-                    PollStep::TooManyWaiters
-                } else {
-                    st.active_waiters += 1;
-                    notified.as_mut().enable();
-                    PollStep::Wait(WaiterGuard {
-                        inner: Arc::clone(&inner),
-                    })
+                    let next = if want_batch {
+                        st.drain_events_since(since_u64, MAX_POLL_BATCH_EVENTS)
+                            .map(|(max_seq, events)| encode_batch_events_bytes(max_seq, &events))
+                    } else {
+                        st.next_event_since(since_u64)
+                    };
+                    if let Some(ev) = next {
+                        PollStep::Respond(ev, false)
+                    } else if st.active_waiters >= MAX_POLL_WAITERS {
+                        PollStep::TooManyWaiters
+                    } else {
+                        st.active_waiters += 1;
+                        notified.as_mut().enable();
+                        PollStep::Wait(WaiterGuard {
+                            inner: Arc::clone(&inner),
+                        })
+                    }
                 }
             } else if let Some((_, ev)) = st.event_queue.pop_front() {
-                PollStep::Respond(ev)
+                PollStep::Respond(ev, false)
             } else if let Some(start_seq) = legacy_start_seq
                 && st.event_seq > start_seq
                 && let Some(ev) = st.next_event_since(start_seq)
             {
-                PollStep::Respond(ev)
+                PollStep::Respond(ev, false)
             } else {
                 if legacy_start_seq.is_none() {
                     legacy_start_seq = Some(st.event_seq);
@@ -6706,7 +6942,12 @@ async fn handle_poll(
         };
 
         let _guard = match step {
-            PollStep::Respond(body) => return bytes_json_response(StatusCode::OK, body),
+            PollStep::Respond(body, served_shutdown) => {
+                if served_shutdown {
+                    inner.shutdown_drain_notify.notify_waiters();
+                }
+                return bytes_json_response(StatusCode::OK, body);
+            }
             PollStep::TooManyWaiters => {
                 return bytes_json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -6723,11 +6964,25 @@ async fn handle_poll(
             }
             _ = sleep => {
                 drop(_guard);
-                let current_seq = inner
-                    .poll_state
-                    .lock()
-                    .expect("poll_state lock poisoned")
-                    .event_seq;
+                let (shutting_down, current_seq) = {
+                    let mut st = inner
+                        .poll_state
+                        .lock()
+                        .expect("poll_state lock poisoned");
+                    if st.shutdown_requested {
+                        st.last_shutdown_poll_at = Some(Instant::now());
+                        (true, st.event_seq)
+                    } else {
+                        (false, st.event_seq)
+                    }
+                };
+                if shutting_down {
+                    inner.shutdown_drain_notify.notify_waiters();
+                    return bytes_json_response(
+                        StatusCode::OK,
+                        Bytes::from_static(br#"{"type":"SHUTDOWN"}"#),
+                    );
+                }
                 return bytes_json_response(StatusCode::OK, heartbeat_bytes(current_seq));
             }
         }
@@ -10999,5 +11254,271 @@ mod tests {
         assert_eq!(shut_poll, serde_json::to_value(PollEnvelope::shutdown()).unwrap());
 
         srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn poll_since_negative_delivers_latest_minimap_position_immediately() {
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            poll_timeout: Duration::from_millis(250),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // Before any position exists, since=-1 returns HEARTBEAT.
+        let initial_hb: Value = cli
+            .get(format!("{base}/poll?since=-1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(initial_hb["type"], "HEARTBEAT");
+        assert_eq!(initial_hb["_seq"], 0);
+
+        // Character stands still after first MINIMAP_POSITION, followed by another event.
+        srv.broadcast_ephemeral(json!({
+            "type": "MINIMAP_POSITION",
+            "map_id": 2,
+            "lat": 123.4,
+            "lng": -456.7,
+            "heading": 90.0,
+        }));
+        let tip_seq = srv.broadcast(
+            json!({"type": "AUTO_SYNC_UPDATED", "auto_sync_m": true}),
+            false,
+            false,
+        );
+        assert_eq!(tip_seq, 2);
+
+        // A newly opened or reloaded tab polling since=-1 gets the current position at once,
+        // stamped with the current tip seq so it does not replay older durable events.
+        for qs in ["since=-1", "since=-1&batch=1"] {
+            let ev: Value = cli
+                .get(format!("{base}/poll?{qs}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(ev["type"], "MINIMAP_POSITION", "query={qs} got {ev}");
+            assert_eq!(ev["lat"], 123.4);
+            assert_eq!(ev["lng"], -456.7);
+            assert_eq!(ev["_seq"], tip_seq);
+        }
+
+        // Next poll at tip_seq does not replay seq 1 or seq 2.
+        let next: Value = cli
+            .get(format!("{base}/poll?since={tip_seq}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(next["type"], "HEARTBEAT");
+        assert_eq!(next["_seq"], tip_seq);
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn poll_since_ahead_of_server_seq_resyncs_immediately() {
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            poll_timeout: Duration::from_secs(10),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // New server starts at seq 0; an existing tab from before restart polls since=500.
+        let t0 = Instant::now();
+        let res0: Value = cli
+            .get(format!("{base}/poll?since=500&batch=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "since > event_seq must respond immediately instead of waiting for poll_timeout (took {:?})",
+            t0.elapsed()
+        );
+        assert_eq!(res0["type"], "HEARTBEAT");
+        assert_eq!(res0["_seq"], 0);
+
+        // After a new event arrives (seq=1), an old tab polling since=500 still resyncs at once,
+        // without consuming the event for another tab polling since=0.
+        let seq1 = srv.broadcast_ephemeral(json!({
+            "type": "MINIMAP_POSITION",
+            "map_id": 2,
+            "lat": 10.0,
+            "lng": 20.0,
+        }));
+        assert_eq!(seq1, 1);
+
+        let t1 = Instant::now();
+        let res1: Value = cli
+            .get(format!("{base}/poll?since=500"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "since > event_seq must respond immediately at seq=1 (took {:?})",
+            t1.elapsed()
+        );
+        assert_eq!(res1["type"], "HEARTBEAT");
+        assert_eq!(res1["_seq"], seq1);
+
+        // Second tab at since=0 still receives seq1 losslessly.
+        let tab2: Value = cli
+            .get(format!("{base}/poll?since=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tab2["type"], "MINIMAP_POSITION");
+        assert_eq!(tab2["_seq"], seq1);
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_answers_waiting_and_subsequent_polls_with_shutdown_within_budget() {
+        // 1. POST /shutdown must wake already-waiting polls AND answer subsequent polls arriving
+        //    after a busy-PC delay (> 10 ms) with SHUTDOWN, while still exiting within 1.5 s.
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            poll_timeout: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        let wait_seq = srv.latest_seq();
+        let cli_w = cli.clone();
+        let u_w = format!("{base}/poll?since={wait_seq}");
+        let waiting = tokio::spawn(async move {
+            cli_w
+                .get(u_w)
+                .send()
+                .await
+                .expect("waiting poll send")
+                .json::<Value>()
+                .await
+                .expect("waiting poll json")
+        });
+        let dl = Instant::now() + Duration::from_secs(5);
+        while srv.active_poll_waiters() < 1 {
+            assert!(Instant::now() < dl, "timed out waiting for poller to park");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let t_shut = Instant::now();
+        let shut_resp = cli.post(format!("{base}/shutdown")).send().await.unwrap();
+        assert_eq!(shut_resp.status(), StatusCode::OK);
+
+        let ev_wait = waiting.await.expect("waiting poll task");
+        assert_eq!(ev_wait["type"], "SHUTDOWN");
+
+        // Simulate busy CPU delay (60 ms > old 10 ms grace) before next map tab polls.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let ev_next: Value = cli
+            .get(format!("{base}/poll?since={wait_seq}"))
+            .send()
+            .await
+            .expect("subsequent /poll after /shutdown must not reset/refuse")
+            .json()
+            .await
+            .expect("subsequent /poll json");
+        assert_eq!(ev_next["type"], "SHUTDOWN");
+
+        let ev_neg: Value = cli
+            .get(format!("{base}/poll?since=-1"))
+            .send()
+            .await
+            .expect("since=-1 /poll after /shutdown must return SHUTDOWN")
+            .json()
+            .await
+            .expect("since=-1 json");
+        assert_eq!(ev_neg["type"], "SHUTDOWN");
+
+        srv.stop().await;
+        assert!(
+            t_shut.elapsed() < Duration::from_millis(1500),
+            "shutdown exceeded 1.5 s budget: {:?}",
+            t_shut.elapsed()
+        );
+
+        // 2. Direct stop() (tray quit without POST /shutdown) must also answer a waiting poller
+        //    and a map tab that starts its next poll shortly after stop() begins, within 1.5 s.
+        let srv2 = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            poll_timeout: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let port2 = srv2.start().await.expect("start srv2");
+        let base2 = format!("http://127.0.0.1:{port2}");
+
+        let cli_w2 = cli.clone();
+        let u_w2 = format!("{base2}/poll?since=0");
+        let waiting2 = tokio::spawn(async move {
+            cli_w2
+                .get(u_w2)
+                .send()
+                .await
+                .expect("srv2 waiting poll send")
+                .json::<Value>()
+                .await
+                .expect("srv2 waiting poll json")
+        });
+        let dl2 = Instant::now() + Duration::from_secs(5);
+        while srv2.active_poll_waiters() < 1 {
+            assert!(Instant::now() < dl2, "timed out waiting for srv2 poller");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let cli_next2 = cli.clone();
+        let u_next2 = format!("{base2}/poll?since=0");
+        let next2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            cli_next2
+                .get(u_next2)
+                .send()
+                .await
+                .expect("srv2 follow-up poll during stop() must receive SHUTDOWN")
+                .json::<Value>()
+                .await
+                .expect("srv2 follow-up json")
+        });
+
+        let t_stop = Instant::now();
+        srv2.stop().await;
+        assert!(
+            t_stop.elapsed() < Duration::from_millis(1500),
+            "srv2 stop() exceeded 1.5 s budget: {:?}",
+            t_stop.elapsed()
+        );
+        assert_eq!(waiting2.await.unwrap()["type"], "SHUTDOWN");
+        assert_eq!(next2.await.unwrap()["type"], "SHUTDOWN");
     }
 }

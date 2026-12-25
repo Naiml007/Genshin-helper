@@ -14,7 +14,8 @@ use windows::Win32::Security::{
     TokenElevation, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory,
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW,
+    WTSFreeMemory,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
@@ -261,24 +262,61 @@ pub fn inspect_process_identity(pid: u32) -> Option<LoopbackPeerInfo> {
 /// `PROCESS_QUERY_LIMITED_INFORMATION` even to an elevated administrator without `SeDebugPrivilege`.
 fn process_session_ids<const N: usize>(pids: [u32; N]) -> [Option<u32>; N] {
     let mut out = [None; N];
-    let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
-    let mut count = 0u32;
-    // SAFETY: On success `info` points to `count` entries owned by us until `WTSFreeMemory`.
-    unsafe {
-        if WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
-            .is_err()
-            || info.is_null()
-        {
-            return out;
+    // Fast in-kernel path: avoids TermService RPC for self and same-account processes.
+    for (slot, &pid) in out.iter_mut().zip(pids.iter()) {
+        if pid == 0 {
+            continue;
         }
-        for entry in std::slice::from_raw_parts(info, count as usize) {
-            for (slot, &pid) in out.iter_mut().zip(pids.iter()) {
-                if entry.ProcessId == pid {
-                    *slot = Some(entry.SessionId);
+        let mut sid = 0u32;
+        // SAFETY: `sid` is a valid writable `u32` out-parameter.
+        if unsafe { ProcessIdToSessionId(pid, &mut sid) }.is_ok() {
+            *slot = Some(sid);
+        }
+    }
+    if out
+        .iter()
+        .zip(pids.iter())
+        .all(|(slot, &pid)| pid == 0 || slot.is_some())
+    {
+        return out;
+    }
+
+    // Cross-account fallback (e.g. PID 4 System or a standard-user browser talking to an elevated
+    // admin app): WTSEnumerateProcessesW talks to TermService and can fail transiently under heavy
+    // process churn, so retry briefly only when the API call itself fails or returns empty.
+    const MAX_WTS_ATTEMPTS: u32 = 5;
+    for attempt in 0..MAX_WTS_ATTEMPTS {
+        let mut info: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+        let mut count = 0u32;
+        // SAFETY: On success `info` points to `count` entries owned by us until `WTSFreeMemory`.
+        let ok = unsafe {
+            WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
+                .is_ok()
+                && !info.is_null()
+        };
+        if ok && count > 0 {
+            // SAFETY: `info` is non-null with `count` valid entries; freed right after the scan.
+            unsafe {
+                for entry in std::slice::from_raw_parts(info, count as usize) {
+                    for (slot, &pid) in out.iter_mut().zip(pids.iter()) {
+                        if slot.is_none() && pid != 0 && entry.ProcessId == pid {
+                            *slot = Some(entry.SessionId);
+                        }
+                    }
                 }
+                WTSFreeMemory(info.cast());
+            }
+            break;
+        }
+        if !info.is_null() {
+            // SAFETY: `WTSEnumerateProcessesW` allocated `info` even when `count == 0`.
+            unsafe {
+                WTSFreeMemory(info.cast());
             }
         }
-        WTSFreeMemory(info.cast());
+        if attempt + 1 < MAX_WTS_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(1u64 << attempt));
+        }
     }
     out
 }
@@ -308,6 +346,27 @@ mod tests {
         let [system, own] = process_session_ids([4, self_pid]);
         assert_eq!(system, Some(0));
         assert_eq!(is_process_in_current_session(4), own == Some(0));
+    }
+
+    #[test]
+    fn session_lookup_remains_reliable_under_concurrent_load() {
+        let self_pid = std::process::id();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        assert!(is_process_in_current_session(self_pid));
+                        assert!(!is_process_in_current_session(u32::MAX));
+                        let [system, own] = process_session_ids([4, self_pid]);
+                        assert_eq!(system, Some(0));
+                        assert!(own.is_some());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("concurrent session lookup worker panicked");
+        }
     }
 
     #[test]

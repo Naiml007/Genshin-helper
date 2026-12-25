@@ -2321,6 +2321,7 @@ pub fn merge_route_documents(
     filter_map_id: Option<i32>,
     db: Option<&MultimapDb>,
 ) -> CoreResult<RouteDocument> {
+    let single_input = docs.len() == 1;
     let mut filtered: Vec<RouteDocument> = docs
         .into_iter()
         .filter(|d| !d.sections.is_empty())
@@ -2330,6 +2331,26 @@ pub fn merge_route_documents(
         return Err(CoreError::InvalidArgument(
             "No matching route sections to merge".to_owned(),
         ));
+    }
+
+    if single_input && filtered.len() == 1 {
+        let mut doc = filtered.remove(0);
+        if doc.sections.len() > MAX_ROUTE_SECTIONS {
+            return Err(CoreError::InvalidArgument(format!(
+                "Merged route exceeds maximum sections ({MAX_ROUTE_SECTIONS})"
+            )));
+        }
+        let total_stops: usize = doc.sections.iter().map(|s| s.stops.len()).sum();
+        if total_stops > MAX_ROUTE_NODES {
+            return Err(CoreError::InvalidArgument(format!(
+                "Merged route exceeds maximum stops ({total_stops} > {MAX_ROUTE_NODES})"
+            )));
+        }
+        if !title.trim().is_empty() {
+            doc.title = title.trim().to_owned();
+        }
+        doc.normalize_and_enrich(db);
+        return Ok(doc);
     }
 
     let map_id = filter_map_id.unwrap_or(filtered[0].map_id);
@@ -3347,6 +3368,80 @@ mod tests {
         let filtered = merge_route_documents("Filtered", vec![d1, d2, d_enka], Some(2), Some(&db))
             .expect("filtered merge keeps map 2 only");
         assert_eq!(filtered.sections.len(), 2);
+    }
+
+    #[test]
+    fn merge_route_documents_preserves_single_document_metadata_and_colors() {
+        let db = mock_db();
+        let single = RouteDocument {
+            format: ROUTE_FORMAT.to_owned(),
+            version: ROUTE_SCHEMA_VERSION,
+            title: "Liyue Crystal Custom".to_owned(),
+            description: "Bring Zhongli + claymore".to_owned(),
+            map_id: 2,
+            map_name: "Teyvat".to_owned(),
+            source: RouteSource {
+                provider: "hoyolab".to_owned(),
+                path_id: Some("path_42".to_owned()),
+                share_url: Some("https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=42".to_owned()),
+                author: Some("Traveler".to_owned()),
+            },
+            sections: vec![
+                RouteSection {
+                    index: 0,
+                    name: "Mt. Aocang".to_owned(),
+                    color: "#abcdef".to_owned(),
+                    stops: vec![RouteStop {
+                        id: "s1_1".to_owned(),
+                        kind: RouteStopKind::Collectible,
+                        lat: 100.0,
+                        lng: 100.0,
+                        name: "Crystal Chunk".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                RouteSection {
+                    index: 1,
+                    name: "Guyun Stone Forest".to_owned(),
+                    color: "#123456".to_owned(),
+                    stops: vec![RouteStop {
+                        id: "s2_1".to_owned(),
+                        kind: RouteStopKind::Collectible,
+                        lat: 120.0,
+                        lng: 130.0,
+                        name: "Crystal Chunk 2".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let out = merge_route_documents("", vec![single.clone()], None, Some(&db))
+            .expect("single-doc import");
+        assert_eq!(out.title, "Liyue Crystal Custom");
+        assert_eq!(out.description, "Bring Zhongli + claymore");
+        assert_eq!(out.source.provider, "hoyolab");
+        assert_eq!(out.source.path_id.as_deref(), Some("path_42"));
+        assert_eq!(
+            out.source.share_url.as_deref(),
+            Some("https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=42")
+        );
+        assert_eq!(out.source.author.as_deref(), Some("Traveler"));
+        assert_eq!(out.sections[0].color, "#abcdef");
+        assert_eq!(out.sections[1].color, "#123456");
+
+        // Merging multiple files keeps today's behaviour (palette re-coloring, cleared description/source links).
+        let merged = merge_route_documents("Combined", vec![single.clone(), single], None, Some(&db))
+            .expect("multi-doc merge");
+        assert_eq!(merged.title, "Combined");
+        assert!(merged.description.is_empty());
+        assert!(merged.source.path_id.is_none());
+        assert!(merged.source.share_url.is_none());
+        assert!(merged.source.author.is_none());
+        assert_eq!(merged.sections[0].color, palette_color(0, 0));
+        assert_eq!(merged.sections[1].color, palette_color(0, 1));
     }
 
     #[test]

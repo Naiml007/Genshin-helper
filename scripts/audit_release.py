@@ -88,6 +88,9 @@ COOKIE_SECRET_VALUE = re.compile(
 PRIVATE_KEY_HEADER = re.compile(
     rb"-----" + rb"BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----"
 )
+# Written into gh-sim by gh_win32::virtual_desktop. A shipped program that has it was built with the
+# test feature on and would accept a fake desktop.
+VIRTUAL_DESKTOP_MARKER = re.compile(rb"GH_VIRTUAL_DESKTOP" + rb"_TEST_BUILD")
 
 COPYRIGHTED_IP_FILENAMES = {
     "paimon_master.png",
@@ -169,6 +172,8 @@ def inspect_file(
         ("private key material", PRIVATE_KEY_HEADER),
         ("UID value", UID_WITH_VALUE),
     ]
+    if artifact and suffix == ".exe":
+        checks.append(("test-only virtual desktop in a shipped program", VIRTUAL_DESKTOP_MARKER))
     if not (artifact and suffix in BINARY_SKIP_AUTH_SUFFIXES):
         checks.insert(0, ("hardcoded Windows user path", HARDCODED_USERS_PATH))
 

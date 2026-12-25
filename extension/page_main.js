@@ -130,6 +130,7 @@
     let tspSvgEl = null;
     let tspMapRef = null;
     let tspRedrawRaf = null;
+    let renderedOverviewHits = [];
     let activeWebRoute = null;
     let routeInspecting = false;
     let ghRouteBarEl = null;
@@ -262,10 +263,15 @@
     let popupNavDebounceTimer = null;
     let lastOpenedPopupRef = null;
     let lastEnabledCatSig = null;
+    let lastNearbyPushedSig = null;
     const preRoutePinSnapshotByMap = new Map();
     let routeDetailWasOpen = false;
     let routeOverlayRedrawTimers = [];
-    let filterRefreshTimer = null;
+    let filterRefreshTimers = [];
+    let pendingMinimapPos = null;
+    let pendingMinimapPosTimer = null;
+    let pendingMinimapPosTries = 0;
+    let lastReportedMarkersCount = null;
     try {
         const savedDebug = localStorage.getItem('gh_hotkey_debug_display');
         if (savedDebug) currentHotkeyDebugDisplay = savedDebug;
@@ -1055,10 +1061,66 @@
                 cursor: pointer;
                 user-select: none;
             }
-            .gh-manual-lock-toggle input {
-                margin: 0;
-                accent-color: #D3BC8E;
+            /* Our own checkbox look: HoYoLAB's stylesheet strips native checkboxes to 0x0 or a bare box. */
+            #gh-manual-loc-banner .gh-manual-lock-chk,
+            #gh-route-drawer .gh-drawer-chk {
+                -webkit-appearance: none !important;
+                appearance: none !important;
+                display: inline-grid !important;
+                place-content: center;
+                box-sizing: border-box !important;
+                width: 14px !important;
+                height: 14px !important;
+                min-width: 14px !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                border: 1.5px solid rgba(211, 188, 142, 0.72) !important;
+                border-radius: 3px !important;
+                background: #151923 !important;
+                opacity: 1 !important;
+                visibility: visible !important;
+                flex-shrink: 0;
                 cursor: pointer;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk::before,
+            #gh-route-drawer .gh-drawer-chk::before {
+                content: '';
+                width: 7px;
+                height: 3px;
+                border-left: 2px solid #1A1E28;
+                border-bottom: 2px solid #1A1E28;
+                transform: translateY(-1px) rotate(-45deg);
+                visibility: hidden;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:checked,
+            #gh-route-drawer .gh-drawer-chk:checked {
+                background: #D3BC8E !important;
+                border-color: #E4CF9F !important;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:checked::before,
+            #gh-route-drawer .gh-drawer-chk:checked::before {
+                visibility: visible;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:hover:not(:disabled),
+            #gh-route-drawer .gh-drawer-chk:hover:not(:disabled) {
+                border-color: #E4CF9F !important;
+                box-shadow: 0 0 0 3px rgba(228, 207, 159, 0.22);
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:focus-visible,
+            #gh-route-drawer .gh-drawer-chk:focus-visible {
+                outline: 2px solid #E4CF9F !important;
+                outline-offset: 2px;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:disabled,
+            #gh-route-drawer .gh-drawer-chk:disabled {
+                border-style: dashed !important;
+                border-color: rgba(176, 168, 154, 0.5) !important;
+                background: transparent !important;
+                cursor: not-allowed;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:checked:disabled,
+            #gh-route-drawer .gh-drawer-chk:checked:disabled {
+                background: rgba(176, 168, 154, 0.5) !important;
             }
             .gh-manual-banner-cancel {
                 border: 1px solid rgba(248, 113, 113, 0.55);
@@ -1446,14 +1508,6 @@
             #gh-route-drawer .gh-drawer-row.is-done {
                 opacity: 0.76;
             }
-            #gh-route-drawer .gh-drawer-chk {
-                width: 14px;
-                height: 14px;
-                margin: 0;
-                accent-color: #D3BC8E;
-                flex-shrink: 0;
-                cursor: pointer;
-            }
             #gh-route-drawer .gh-drawer-dot {
                 width: 8px;
                 height: 8px;
@@ -1571,18 +1625,17 @@
             .gh-route-overview-leg.is-hovered {
                 opacity: 1;
             }
-            .gh-route-overview-hit {
+            #gh-tsp-route-svg .gh-route-overview-hit {
                 fill: none;
                 stroke: transparent;
                 stroke-width: 14;
                 stroke-linecap: round;
                 stroke-linejoin: round;
-                pointer-events: stroke;
-                cursor: pointer;
+                pointer-events: none;
             }
-            .gh-route-sec-badge {
-                pointer-events: all;
-                cursor: pointer;
+            #gh-tsp-route-svg .gh-route-sec-badge,
+            #gh-tsp-route-svg .gh-route-sec-badge * {
+                pointer-events: none;
             }
             .gh-route-sec-badge.is-disabled {
                 opacity: 0.45;
@@ -3828,6 +3881,11 @@
         }
     };
     window.addEventListener('message', onWindowMessage);
+    try {
+        window.postMessage({ __gh_ext: true, dir: 'to-isolated', kind: 'PAGE_READY' }, window.location.origin);
+    } catch (err) {
+        void err;
+    }
 
     function sendActionFeedback(eventType, status, title = '', detail = '', seq = 0) {
         apiRequest('/action_feedback', {
@@ -3952,6 +4010,20 @@
             const center = ctx.map.getCenter();
             const zoom = ctx.map.getZoom();
             const markersCount = (ctx.markerList && ctx.markerList.length) || countRbushItems(ctx.ciLayer && ctx.ciLayer._latlngMarkers);
+            if (lastReportedMarkersCount !== null && markersCount !== lastReportedMarkersCount) {
+                lastReportedMarkersCount = markersCount;
+                if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+                    pushNearbyPinsToServer(
+                        playerLastState.lat,
+                        playerLastState.lng,
+                        getCurrentWebMapId(),
+                        playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
+                        { force: true, userInitiated: false, filterChanged: false, onlyIfPinsChanged: true, preserveSelection: true }
+                    );
+                }
+            } else if (lastReportedMarkersCount === null) {
+                lastReportedMarkersCount = markersCount;
+            }
             const gisVm = resolveGisVm(ctx);
             const st = gisVm && gisVm.$store && gisVm.$store.state ? gisVm.$store.state : {};
             const areaInfo = st.areaInfo || {};
@@ -4677,11 +4749,49 @@
         scheduleMinimapAuxTimer(refreshNearby, 1600);
     }
 
+    function clearPendingMinimapPos() {
+        pendingMinimapPos = null;
+        pendingMinimapPosTries = 0;
+        if (pendingMinimapPosTimer) {
+            clearTimeout(pendingMinimapPosTimer);
+            pendingMinimapPosTimer = null;
+        }
+    }
+
+    function schedulePendingMinimapPos(data) {
+        pendingMinimapPos = data;
+        if (pendingMinimapPosTimer) return;
+        const retry = () => {
+            pendingMinimapPosTimer = null;
+            const latest = pendingMinimapPos;
+            if (!latest) return;
+            const c = findMapContext();
+            if (c && c.map) {
+                pendingMinimapPos = null;
+                pendingMinimapPosTries = 0;
+                handleContinuousMinimapUpdate(latest);
+                return;
+            }
+            pendingMinimapPosTries += 1;
+            if (pendingMinimapPosTries < 75) {
+                pendingMinimapPosTimer = setTimeout(retry, 200);
+            } else {
+                pendingMinimapPos = null;
+                pendingMinimapPosTries = 0;
+            }
+        };
+        pendingMinimapPosTimer = setTimeout(retry, 200);
+    }
+
     function handleContinuousMinimapUpdate(data) {
         try {
             if (!data || typeof data.lat !== 'number' || typeof data.lng !== 'number') return;
             const ctx = findMapContext();
-            if (!ctx || !ctx.map) return;
+            if (!ctx || !ctx.map) {
+                schedulePendingMinimapPos(data);
+                return;
+            }
+            clearPendingMinimapPos();
             _ensureMarkRedrawHooks(ctx);
             bindDragUnpinListeners(ctx);
             const targetMapId = data.map_id ? parseInt(data.map_id, 10) : 2;
@@ -4874,8 +4984,11 @@
         });
     }
 
+    let mapSwitchSeq = 0;
+
     function performAutoSyncAndMark(data, eventSeq = 0) {
         try {
+            const swSeq = ++mapSwitchSeq;
             const targetMapId = data.map_id ? parseInt(data.map_id) : 2;
             const currentMapId = getCurrentWebMapId();
 
@@ -4901,6 +5014,7 @@
 
                 // Fallback: If SPA router fails to load target map within 700ms, reload to force HoYoLAB to mount target map
                 setTimeout(() => {
+                    if (swSeq !== mapSwitchSeq) return;
                     if (getCurrentWebMapId() !== targetMapId) {
                         const url = new URL(window.location.href);
                         url.hash = `#/map/${targetMapId}`;
@@ -4910,6 +5024,7 @@
                 }, 700);
 
                 waitForSwitchedMapReady(oldMap, 4000).then((newCtx) => {
+                    if (swSeq !== mapSwitchSeq) return;
                     setLog(tr('page.sync.map_opened', { name: mapName }), '#22c55e');
                     executeSyncAndMarkOnContext(newCtx, data, eventSeq);
                 });
@@ -7980,6 +8095,8 @@
                 ? String(floorId)
                 : null;
             const force = Boolean(opts && opts.force);
+            const skipIfUnchanged = Boolean(opts && opts.onlyIfPinsChanged);
+            const preserveSelection = Boolean(opts && opts.preserveSelection);
             const now = Date.now();
             const elapsed = now - lastNearbyPushTs;
             const moved = (lastNearbyPushLat !== null && lastNearbyPushLng !== null)
@@ -7996,12 +8113,6 @@
                 }
             }
 
-            lastNearbyPushTs = now;
-            lastNearbyPushLat = lat;
-            lastNearbyPushLng = lng;
-            lastNearbyPushMapId = resolvedMapId;
-            lastNearbyPushFloorId = resolvedFloorId;
-
             // Keep authoritative HoYoLAB mark_map_point_list cache fresh (auto-re-pushes if marked set updates)
             _refreshMarkedPinIds(resolvedMapId, false);
 
@@ -8013,9 +8124,13 @@
             let autoFilterChanged = false;
             if (!inRouteDetail && curCatSig !== null && curCatSig !== lastEnabledCatSig) {
                 lastEnabledCatSig = curCatSig;
-                autoFilterChanged = true;
+                if (!preserveSelection) {
+                    autoFilterChanged = true;
+                }
             }
-            const filterChanged = Boolean(((opts && opts.filterChanged) && !inRouteDetail) || autoFilterChanged);
+            const filterChanged = preserveSelection
+                ? false
+                : Boolean(((opts && opts.filterChanged) && !inRouteDetail) || autoFilterChanged);
 
             const bridge = window.__GH_BRIDGE__;
             const canReuseCollected = Boolean(
@@ -8095,7 +8210,20 @@
                 description: p.description || ''
             }));
 
-            const userInitiated = Boolean(opts && (opts.userInitiated || opts.force));
+            const pinsSig = `${resolvedMapId}|${resolvedFloorId || ''}|${pins.map((p) => `${p.id}@${Number(p.lat).toFixed(2)},${Number(p.lng).toFixed(2)}`).join(',')}`;
+            if (skipIfUnchanged && pinsSig === lastNearbyPushedSig) {
+                return false;
+            }
+            lastNearbyPushedSig = pinsSig;
+            lastNearbyPushTs = now;
+            lastNearbyPushLat = lat;
+            lastNearbyPushLng = lng;
+            lastNearbyPushMapId = resolvedMapId;
+            lastNearbyPushFloorId = resolvedFloorId;
+
+            const userInitiated = (opts && typeof opts.userInitiated === 'boolean')
+                ? opts.userInitiated
+                : Boolean(opts && opts.force);
             extRequest('/nearby_pins', {
                 method: 'POST',
                 body: {
@@ -8331,7 +8459,7 @@
                     provider_id: 'hoyolab',
                     tab_visible: !document.hidden,
                     tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
-                    user_initiated: Boolean(userInitiated || force),
+                    user_initiated: (typeof userInitiated === 'boolean') ? userInitiated : Boolean(force),
                     map_id: resolvedMapId,
                     names,
                     icon_urls: iconUrls,
@@ -8356,6 +8484,7 @@
             }
             if (tspMapRef && typeof tspMapRef.off === 'function') {
                 tspMapRef.off('move zoom viewreset zoomend', _scheduleTspRouteRedraw);
+                tspMapRef.off('click', _onRouteOverviewMapClick);
             }
             if (tspSvgEl) {
                 tspSvgEl.remove();
@@ -8365,6 +8494,7 @@
             if (stray) stray.remove();
             const hadRoute = Boolean(activeTspRoute);
             activeTspRoute = null;
+            renderedOverviewHits = [];
             tspMapRef = null;
             if (opts && opts.notifyToast && hadRoute) {
                 setLog(tr('page.tsp.cleared'), '#94a3b8');
@@ -8407,8 +8537,143 @@
         return { fLat, fLng, tLat, tLng };
     }
 
+    function _pickOverviewBadgePoint(pts) {
+        if (!Array.isArray(pts) || pts.length === 0) return null;
+        if (pts.length === 1) return pts[0];
+        let totalLen = 0;
+        const segLens = [];
+        for (let i = 0; i < pts.length - 1; i++) {
+            const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+            segLens.push(len);
+            totalLen += len;
+        }
+        if (totalLen < 16) return pts[0];
+        const targetDist = Math.min(segLens[0] >= 16 ? segLens[0] * 0.5 : totalLen * 0.5, 28);
+        let acc = 0;
+        for (let i = 0; i < segLens.length; i++) {
+            const len = segLens[i];
+            if (len > 0 && acc + len >= targetDist) {
+                const t = (targetDist - acc) / len;
+                return {
+                    x: pts[i].x + (pts[i + 1].x - pts[i].x) * t,
+                    y: pts[i].y + (pts[i + 1].y - pts[i].y) * t
+                };
+            }
+            acc += len;
+        }
+        return pts[0];
+    }
+
+    function _pointToSegDistSq(px, py, ax, ay, bx, by) {
+        const dx = bx - ax;
+        const dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq <= 0) {
+            const ex = px - ax;
+            const ey = py - ay;
+            return ex * ex + ey * ey;
+        }
+        let t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const cx = ax + t * dx;
+        const cy = ay + t * dy;
+        const ex = px - cx;
+        const ey = py - cy;
+        return ex * ex + ey * ey;
+    }
+
+    function _hitTestOverviewSection(layerPt, hitEntries) {
+        if (!layerPt || !Array.isArray(hitEntries) || hitEntries.length === 0) return null;
+        const BADGE_R_SQ = 11 * 11;
+        const LINE_R_SQ = 8 * 8;
+        let bestBadge = null;
+        let bestBadgeDist = BADGE_R_SQ;
+        for (let i = hitEntries.length - 1; i >= 0; i--) {
+            const entry = hitEntries[i];
+            if (!entry || !entry.badgePt) continue;
+            const dx = layerPt.x - entry.badgePt.x;
+            const dy = layerPt.y - entry.badgePt.y;
+            const dSq = dx * dx + dy * dy;
+            if (dSq <= bestBadgeDist) {
+                bestBadgeDist = dSq;
+                bestBadge = { secIdx: entry.secIdx, kind: 'badge', distSq: dSq };
+            }
+        }
+        if (bestBadge) return bestBadge;
+        let bestLine = null;
+        let bestLineDist = LINE_R_SQ;
+        for (let i = hitEntries.length - 1; i >= 0; i--) {
+            const entry = hitEntries[i];
+            const pts = entry && entry.pts;
+            if (!Array.isArray(pts) || pts.length < 2) continue;
+            for (let k = 0; k < pts.length - 1; k++) {
+                const dSq = _pointToSegDistSq(layerPt.x, layerPt.y, pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y);
+                if (dSq <= bestLineDist) {
+                    bestLineDist = dSq;
+                    bestLine = { secIdx: entry.secIdx, kind: 'line', distSq: dSq };
+                }
+            }
+        }
+        return bestLine;
+    }
+
+    function _hasHoyolabPinAtPoint(ctx, cPt) {
+        try {
+            const ci = ctx && ctx.ciLayer;
+            const tree = ci && ci._markers;
+            if (!tree || typeof tree.search !== 'function' || !cPt) return false;
+            const found = tree.search({
+                minX: cPt.x,
+                minY: cPt.y + 12,
+                maxX: cPt.x,
+                maxY: cPt.y + 22
+            });
+            return Array.isArray(found) && found.some((item) =>
+                item && item.data && (!item.data.options || item.data.options.opacity !== 0)
+            );
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function _onRouteOverviewMapClick(ev) {
+        try {
+            if (!activeWebRoute || !activeWebRoute.active || renderedOverviewHits.length === 0 || manualPickMode || !tspMapRef) return;
+            const oe = ev && ev.originalEvent;
+            if (oe) {
+                if (oe.button !== undefined && oe.button !== 0) return;
+                if (oe.defaultPrevented) return;
+                const target = oe.target;
+                if (target && typeof target.closest === 'function' && target.closest(
+                    '.leaflet-marker-icon, .marker-cluster, .leaflet-popup, .map-popup, .expand-popup, .gt-modal, .gt-popup-root, #gh-route-bar, #gh-route-drawer, #gh-route-reset-menu, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-recenter-btn, #gh-focus-clear-btn'
+                )) {
+                    return;
+                }
+            }
+            const cPt = (ev && ev.containerPoint)
+                ? ev.containerPoint
+                : ((ev && ev.latlng && typeof tspMapRef.latLngToContainerPoint === 'function')
+                    ? tspMapRef.latLngToContainerPoint(ev.latlng)
+                    : null);
+            const lPt = (ev && ev.layerPoint)
+                ? ev.layerPoint
+                : ((cPt && typeof tspMapRef.containerPointToLayerPoint === 'function')
+                    ? tspMapRef.containerPointToLayerPoint(cPt)
+                    : ((ev && ev.latlng && typeof tspMapRef.latLngToLayerPoint === 'function')
+                        ? tspMapRef.latLngToLayerPoint(ev.latlng)
+                        : null));
+            const hit = _hitTestOverviewSection(lPt, renderedOverviewHits);
+            if (!hit) return;
+            const ctx = findMapContext();
+            if (cPt && _hasHoyolabPinAtPoint(ctx, cPt)) return;
+            sendRouteSectionSelect(hit.secIdx, { focus: true });
+        } catch (e) {}
+    }
+
     function _drawTspRouteSvg() {
         try {
+            renderedOverviewHits = [];
             if (!activeTspRoute) return false;
             const ctx = findMapContext();
             if (!ctx || !ctx.map || typeof ctx.map.latLngToLayerPoint !== 'function') return false;
@@ -8454,10 +8719,12 @@
             if (tspMapRef !== map) {
                 if (tspMapRef && typeof tspMapRef.off === 'function') {
                     tspMapRef.off('move zoom viewreset zoomend', _scheduleTspRouteRedraw);
+                    tspMapRef.off('click', _onRouteOverviewMapClick);
                 }
                 tspMapRef = map;
                 if (typeof map.on === 'function') {
                     map.on('move zoom viewreset zoomend', _scheduleTspRouteRedraw);
+                    map.on('click', _onRouteOverviewMapClick);
                 }
             }
 
@@ -8576,19 +8843,6 @@
             const arrowsGroup = document.createElementNS(SVG_NS, 'g');
             const stopsGroup = document.createElementNS(SVG_NS, 'g');
 
-            const bindOverviewEvents = (node, sIdx) => {
-                node.addEventListener('mouseenter', () => setHoveredRouteSection(sIdx));
-                node.addEventListener('mouseleave', () => {
-                    if (hoveredRouteSectionIdx === sIdx) setHoveredRouteSection(-1);
-                });
-                node.addEventListener('mousedown', (ev) => { ev.stopPropagation(); });
-                node.addEventListener('click', (ev) => {
-                    ev.stopPropagation();
-                    ev.preventDefault();
-                    sendRouteSectionSelect(sIdx, { focus: true });
-                });
-            };
-
             for (const entry of overviewGeom) {
                 const { sec, pts } = entry;
                 const sIdx = Number(sec.index);
@@ -8618,11 +8872,11 @@
                     hit.setAttribute('class', 'gh-route-overview-hit');
                     hit.setAttribute('data-sec-idx', String(sIdx));
                     hit.setAttribute('d', pathD);
-                    bindOverviewEvents(hit, sIdx);
                     overviewGroup.appendChild(hit);
                 }
 
-                const bPt = pts[0];
+                const bPt = _pickOverviewBadgePoint(pts);
+                renderedOverviewHits.push({ secIdx: sIdx, badgePt: bPt, pts });
                 const badge = document.createElementNS(SVG_NS, 'g');
                 badge.setAttribute('class', 'gh-route-sec-badge' + stateCls);
                 badge.setAttribute('data-sec-idx', String(sIdx));
@@ -8643,7 +8897,6 @@
                 bt.setAttribute('dominant-baseline', 'central');
                 bt.textContent = `S${sIdx + 1}`;
                 badge.append(bc, bt);
-                bindOverviewEvents(badge, sIdx);
                 overviewGroup.appendChild(badge);
             }
 
@@ -8941,18 +9194,77 @@
     // 7.2 1-Click HoYoLAB Cross-Map Pin Exporter (F8)
     // =========================================================================
     function _triggerClientFileDownload(filename, contentStr, mimeType) {
-        const blob = new Blob([contentStr], { type: mimeType });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = filename;
-        link.style.display = 'none';
-        (document.body || document.documentElement).appendChild(link);
-        link.click();
-        setTimeout(() => {
-            try { link.remove(); } catch (e) {}
-            try { URL.revokeObjectURL(url); } catch (e) {}
-        }, 4000);
+        if (!filename || typeof contentStr !== 'string' || contentStr.length === 0) {
+            return Promise.resolve({ ok: false, error: 'Empty download content' });
+        }
+        const safeMime = mimeType || 'application/json;charset=utf-8';
+        if (
+            typeof window !== 'undefined' &&
+            typeof window.postMessage === 'function' &&
+            typeof window.addEventListener === 'function'
+        ) {
+            const reqId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+            return new Promise((resolve) => {
+                let settled = false;
+                const finish = (result) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    try { window.removeEventListener('message', onMsg); } catch (err) { void err; }
+                    resolve(result);
+                };
+                const onMsg = (e) => {
+                    if (
+                        e.source !== window ||
+                        e.origin !== window.location.origin ||
+                        !e.data ||
+                        e.data.__gh_ext !== true ||
+                        e.data.dir !== 'to-page' ||
+                        e.data.kind !== 'TRIGGER_DOWNLOAD_RESULT' ||
+                        e.data.reqId !== reqId
+                    ) {
+                        return;
+                    }
+                    finish(e.data.ok
+                        ? { ok: true, filename: e.data.filename || filename }
+                        : { ok: false, error: e.data.error || 'Download failed' });
+                };
+                const timer = setTimeout(() => {
+                    finish({ ok: false, error: 'Download bridge unavailable' });
+                }, 2500);
+                window.addEventListener('message', onMsg);
+                window.postMessage(
+                    {
+                        __gh_ext: true,
+                        dir: 'to-isolated',
+                        kind: 'TRIGGER_DOWNLOAD',
+                        reqId,
+                        filename,
+                        content: contentStr,
+                        mimeType: safeMime
+                    },
+                    window.location.origin
+                );
+            });
+        }
+        try {
+            const blob = new Blob([contentStr], { type: safeMime });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = filename;
+            const notCanceled = link.dispatchEvent(new MouseEvent('click', {
+                bubbles: false,
+                cancelable: true,
+                composed: false
+            }));
+            setTimeout(() => {
+                try { URL.revokeObjectURL(url); } catch (err) { void err; }
+            }, 10000);
+            return Promise.resolve(notCanceled ? { ok: true, filename } : { ok: false, error: 'Download canceled' });
+        } catch (err) {
+            return Promise.resolve({ ok: false, error: (err && err.message) ? err.message : 'Download failed' });
+        }
     }
 
     async function _fetchHoyolabOriginJson(url) {
@@ -8973,9 +9285,14 @@
         if (exportInProgress) {
             return { ok: false, busy: true };
         }
-        const allowedFormats = ['kongying', 'appsample', 'genshinmap', 'canonical'];
+        const allowedFormats = ['kongying', 'appsample', 'canonical'];
         const normalizedFmt = String(targetFormat || 'canonical').trim().toLowerCase();
-        const fmt = allowedFormats.includes(normalizedFmt) ? normalizedFmt : 'canonical';
+        if (!allowedFormats.includes(normalizedFmt)) {
+            const msg = tr('page.export.err_format_unavailable', { format: normalizedFmt });
+            setLog(tr('page.export.error', { error: msg }), '#ef4444');
+            return { ok: false, error: msg };
+        }
+        const fmt = normalizedFmt;
         const mapId = getCurrentWebMapId();
         const apiLang = _ghHoyolabApiLang();
         const apiBase = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
@@ -9002,7 +9319,7 @@
 
             const res = await extRequest('/cross_map_export', {
                 method: 'POST',
-                timeoutMs: 30000,
+                timeoutMs: 60000,
                 body: {
                     point_list: pointListEnvelope,
                     marked_list: markedListEnvelope,
@@ -9012,7 +9329,18 @@
             });
 
             if (!res || res.ok === false) {
-                throw new Error((res && res.error) ? String(res.error) : 'Export failed');
+                const errCode = res && typeof res.error_code === 'string' ? res.error_code : '';
+                if (errCode === 'kongying_catalog_unavailable') {
+                    throw new Error(tr('page.export.err_kongying_offline'));
+                }
+                if (errCode === 'no_calibrated_affine') {
+                    throw new Error(tr('page.export.err_format_unavailable', { format: fmt }));
+                }
+                const rawErr = (res && res.error) ? String(res.error) : '';
+                if (/No calibrated affine transform available/i.test(rawErr)) {
+                    throw new Error(tr('page.export.err_format_unavailable', { format: fmt }));
+                }
+                throw new Error(rawErr || tr('page.export.err_format_unavailable', { format: fmt }));
             }
 
             const rawPayload = (res.content !== undefined)
@@ -9024,9 +9352,7 @@
                         : (res.output !== undefined ? res.output : res.data)));
 
             const isTextFormat = (
-                fmt === 'genshinmap' ||
-                (typeof rawPayload === 'string' && rawPayload.startsWith('GM_007~')) ||
-                (typeof res.filename === 'string' && res.filename.toLowerCase().endsWith('.txt'))
+                typeof res.filename === 'string' && res.filename.toLowerCase().endsWith('.txt')
             );
             const ext = isTextFormat ? 'txt' : 'json';
             const mimeType = isTextFormat ? 'text/plain;charset=utf-8' : 'application/json;charset=utf-8';
@@ -9038,7 +9364,10 @@
                 ? rawPayload
                 : JSON.stringify(rawPayload !== undefined ? rawPayload : res, null, 2);
 
-            _triggerClientFileDownload(filename, fileContent, mimeType);
+            const dl = await _triggerClientFileDownload(filename, fileContent, mimeType);
+            if (!dl || !dl.ok) {
+                throw new Error(tr('page.export.err_download_blocked'));
+            }
 
             const stats = (res.stats && typeof res.stats === 'object')
                 ? res.stats
@@ -9060,7 +9389,7 @@
             setLog(tr('page.export.done', { format: fmt, matched, unmatched, missing }), '#22c55e');
             return { ok: true, filename, matched, unmatched, missing };
         } catch (err) {
-            const errMsg = (err && err.message) ? err.message : 'Export failed';
+            const errMsg = (err && err.message) ? err.message : tr('page.export.err_download_blocked');
             setLog(tr('page.export.error', { error: errMsg }), '#ef4444');
             return { ok: false, error: errMsg };
         } finally {
@@ -9107,6 +9436,14 @@
     let pendingRouteFitTimer = null;
     let pendingRouteFitTries = 0;
     let routeSecToggleBusy = false;
+    let routeSecWantedDisabled = null;
+    let routeSecToggleQueued = false;
+    let routeSecToggleGen = 0;
+    let routeActionSeq = 0;
+    let routeExportInFlight = false;
+    let pendingRouteSectionIdx = null;
+    let routeSectionInFlight = false;
+    let routeSectionQueued = null;
     let routeDrawerKeyHandler = null;
     let routeResetMenuKeyHandler = null;
     let routeResetMenuClickHandler = null;
@@ -9150,11 +9487,16 @@
         if (!activeWebRoute || !activeWebRoute.active) return;
         routeResetMenuOpen = false;
         _syncRouteResetMenuListeners(false);
+        const seq = ++routeActionSeq;
+        pendingRouteSectionIdx = null;
+        routeSectionInFlight = false;
+        routeSectionQueued = null;
         const body = scope === 'section'
             ? (Number.isInteger(sectionIndex) ? { action: 'reset_section', section_index: sectionIndex } : { action: 'reset_section' })
             : { action: 'reset' };
         extRequest('/route', { method: 'POST', body })
             .then((res) => {
+                if (seq !== routeActionSeq) return;
                 if (res && res.active) {
                     handleRouteUpdatedEvent(res);
                     if (scope === 'section') {
@@ -9221,45 +9563,206 @@
         }
     }
 
+    function stepRouteSection(delta, opts = {}) {
+        if (!activeWebRoute || !activeWebRoute.active) return;
+        const count = Math.max(1, Number(activeWebRoute.section_count || 1));
+        const base = pendingRouteSectionIdx !== null
+            ? pendingRouteSectionIdx
+            : Number(activeWebRoute.active_section || 0);
+        const targetIdx = (((base + delta) % count) + count) % count;
+        sendRouteSectionSelect(targetIdx, opts);
+    }
+
     function sendRouteSectionSelect(nextIdx, opts = {}) {
         if (!activeWebRoute || !activeWebRoute.active) return;
         const count = Math.max(1, Number(activeWebRoute.section_count || 1));
-        const targetIdx = ((nextIdx % count) + count) % count;
+        const targetIdx = ((Number(nextIdx) % count) + count) % count;
         const shouldFocus = Boolean((opts && opts.focus) || routeInspecting);
-        extRequest('/route', {
-            method: 'POST',
-            body: { action: 'section', section_index: targetIdx }
-        })
-            .then((res) => {
-                if (res && res.active) {
-                    handleRouteUpdatedEvent(res, { fit: shouldFocus });
-                }
+        pendingRouteSectionIdx = targetIdx;
+        if (routeSectionInFlight) {
+            routeSectionQueued = { idx: targetIdx, focus: shouldFocus };
+            return;
+        }
+        const seq = ++routeActionSeq;
+        routeSectionInFlight = true;
+        const drain = (curIdx, curFocus) => {
+            extRequest('/route', {
+                method: 'POST',
+                body: { action: 'section', section_index: curIdx }
             })
-            .catch(() => {});
+                .then((res) => {
+                    if (seq !== routeActionSeq) return;
+                    if (routeSectionQueued) {
+                        const next = routeSectionQueued;
+                        routeSectionQueued = null;
+                        drain(next.idx, next.focus);
+                        return;
+                    }
+                    routeSectionInFlight = false;
+                    pendingRouteSectionIdx = null;
+                    if (res && res.active) {
+                        handleRouteUpdatedEvent(res, { fit: curFocus });
+                    }
+                })
+                .catch(() => {
+                    if (seq !== routeActionSeq) return;
+                    if (routeSectionQueued) {
+                        const next = routeSectionQueued;
+                        routeSectionQueued = null;
+                        drain(next.idx, next.focus);
+                        return;
+                    }
+                    routeSectionInFlight = false;
+                    pendingRouteSectionIdx = null;
+                });
+        };
+        drain(targetIdx, shouldFocus);
     }
 
-    function sendRouteSectionsEnabled(disabledIndices) {
-        if (!activeWebRoute || !activeWebRoute.active || routeSecToggleBusy) return;
-        const cleaned = Array.isArray(disabledIndices)
-            ? Array.from(new Set(disabledIndices.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v >= 0)))
-            : [];
+    function _normalizeDisabledSections(list) {
+        if (!Array.isArray(list)) return [];
+        return Array.from(new Set(list.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v >= 0)))
+            .sort((a, b) => a - b);
+    }
+
+    function _currentDisabledSections(routeStatus) {
+        if (routeSecWantedDisabled !== null) return routeSecWantedDisabled.slice();
+        const sums = (routeStatus && Array.isArray(routeStatus.sections_summary)) ? routeStatus.sections_summary : [];
+        return _normalizeDisabledSections(
+            sums.filter((sec) => sec && sec.enabled === false).map((sec) => sec.index)
+        );
+    }
+
+    function _syncRouteDrawerDisabledUi(disabledArr) {
+        if (!routeDrawerEl || !routeDrawerEl._refs || !activeWebRoute || !activeWebRoute.active) return;
+        const refs = routeDrawerEl._refs;
+        const summaries = Array.isArray(activeWebRoute.sections_summary) ? activeWebRoute.sections_summary : [];
+        const totalSec = Math.max(summaries.length, Number(activeWebRoute.section_count || 1));
+        const disabledSet = new Set(disabledArr);
+        const enabledCount = summaries.length > 0
+            ? Math.max(0, summaries.length - disabledSet.size)
+            : Number(activeWebRoute.enabled_section_count !== undefined ? activeWebRoute.enabled_section_count : totalSec);
+        const secByIdx = new Map();
+        summaries.forEach((sec, idx) => {
+            const sIdx = Number(sec && sec.index !== undefined ? sec.index : idx);
+            secByIdx.set(sIdx, sec);
+        });
+        refs.listEl.querySelectorAll('.gh-drawer-row').forEach((row) => {
+            const sIdx = Number(row.getAttribute('data-sec-idx'));
+            const sec = secByIdx.get(sIdx);
+            const sDone = Number((sec && sec.done) || 0);
+            const sTotal = Number((sec && sec.total) || 0);
+            const isDone = sTotal > 0 && sDone >= sTotal;
+            const isEnabled = !disabledSet.has(sIdx);
+            row.classList.toggle('is-disabled', !isEnabled);
+            const chk = row.querySelector('.gh-drawer-chk');
+            if (chk) chk.checked = isEnabled;
+            const progEl = row.querySelector('.gh-drawer-prog');
+            if (progEl) {
+                progEl.textContent = !isEnabled
+                    ? tr('page.route.drawer_disabled_tag')
+                    : (isDone ? `${sDone}/${sTotal} ✓` : `${sDone}/${sTotal}`);
+            }
+        });
+        refs.countEl.textContent = tr('page.route.drawer_count', { enabled: enabledCount, total: totalSec });
+        const disabledCount = disabledSet.size;
+        refs.hintEl.hidden = disabledCount === 0;
+        if (disabledCount > 0) {
+            refs.hintEl.textContent = tr('page.route.drawer_disabled_hint', { count: disabledCount });
+        }
+        refs.exportBtn.textContent = tr('page.route.drawer_export_enabled', { count: enabledCount });
+        refs.exportBtn.disabled = enabledCount === 0;
+    }
+
+    function _routeIdentityKey(routeStatus) {
+        if (!routeStatus || !routeStatus.active) return '';
+        const sums = Array.isArray(routeStatus.sections_summary) ? routeStatus.sections_summary : [];
+        const sig = sums
+            .map((s, idx) => `${s && s.index !== undefined ? s.index : idx}:${(s && s.name) || ''}:${Number((s && s.total) || 0)}`)
+            .join('|');
+        return [
+            String(routeStatus.provider || ''),
+            String(routeStatus.path_id || ''),
+            String(routeStatus.title || ''),
+            String(Number(routeStatus.map_id || 0)),
+            String(Number(routeStatus.section_count || sums.length || 0)),
+            sig
+        ].join('\x1f');
+    }
+
+    function _flushRouteSectionsEnabled() {
+        if (!activeWebRoute || !activeWebRoute.active || routeSecWantedDisabled === null) {
+            routeSecToggleBusy = false;
+            routeSecToggleQueued = false;
+            routeSecWantedDisabled = null;
+            return;
+        }
         routeSecToggleBusy = true;
+        routeSecToggleQueued = false;
+        const gen = routeSecToggleGen;
+        const payload = routeSecWantedDisabled.slice();
         extRequest('/route', {
             method: 'POST',
-            body: { action: 'set_sections_enabled', disabled_indices: cleaned }
+            body: { action: 'set_sections_enabled', disabled_indices: payload }
         })
             .then((res) => {
-                if (res && res.active) {
+                if (gen !== routeSecToggleGen) return;
+                if (!activeWebRoute || !activeWebRoute.active) {
+                    routeSecToggleBusy = false;
+                    routeSecToggleQueued = false;
+                    routeSecWantedDisabled = null;
+                    return;
+                }
+                const ok = Boolean(res && res.active);
+                if (ok && _routeIdentityKey(res) !== _routeIdentityKey(activeWebRoute)) {
                     handleRouteUpdatedEvent(res, { fit: false });
+                    return;
+                }
+                if (ok) activeWebRoute = res;
+                if (routeSecToggleQueued) {
+                    _flushRouteSectionsEnabled();
+                    return;
+                }
+                routeSecToggleBusy = false;
+                routeSecWantedDisabled = null;
+                if (ok) {
+                    handleRouteUpdatedEvent(res, { fit: false });
+                } else {
+                    _renderRouteDrawerBody(activeWebRoute);
                 }
             })
-            .catch(() => {})
-            .finally(() => {
+            .catch(() => {
+                if (gen !== routeSecToggleGen) return;
+                if (!activeWebRoute || !activeWebRoute.active) {
+                    routeSecToggleBusy = false;
+                    routeSecToggleQueued = false;
+                    routeSecWantedDisabled = null;
+                    return;
+                }
+                if (routeSecToggleQueued) {
+                    _flushRouteSectionsEnabled();
+                    return;
+                }
                 routeSecToggleBusy = false;
+                routeSecWantedDisabled = null;
+                _renderRouteDrawerBody(activeWebRoute);
             });
     }
 
+    function sendRouteSectionsEnabled(disabledIndices) {
+        if (!activeWebRoute || !activeWebRoute.active) return;
+        routeSecWantedDisabled = _normalizeDisabledSections(disabledIndices);
+        _syncRouteDrawerDisabledUi(routeSecWantedDisabled);
+        if (routeSecToggleBusy) {
+            routeSecToggleQueued = true;
+            return;
+        }
+        _flushRouteSectionsEnabled();
+    }
+
     async function handleRouteExportCommand(opts = {}) {
+        if (routeExportInFlight) return { ok: false, busy: true };
+        routeExportInFlight = true;
         try {
             const body = { action: 'export' };
             if (opts && opts.onlyEnabled) {
@@ -9271,12 +9774,17 @@
             });
             if (res && res.doc) {
                 const fname = String(res.filename || 'route.ghroute.json');
-                _triggerClientFileDownload(fname, JSON.stringify(res.doc, null, 2), 'application/json');
+                const dl = await _triggerClientFileDownload(fname, JSON.stringify(res.doc, null, 2), 'application/json');
+                if (!dl || !dl.ok) {
+                    return { ok: false, error: (dl && dl.error) || 'Download failed' };
+                }
                 return { ok: true, filename: fname };
             }
             return { ok: false, error: (res && res.error) || 'No active route' };
         } catch (err) {
             return { ok: false, error: (err && err.message) ? err.message : 'Export failed' };
+        } finally {
+            routeExportInFlight = false;
         }
     }
 
@@ -9344,9 +9852,7 @@
         const summaries = Array.isArray(routeStatus.sections_summary) ? routeStatus.sections_summary : [];
         const totalSec = Math.max(summaries.length, Number(routeStatus.section_count || 1));
         const activeIdx = Number(routeStatus.active_section || 0);
-        const disabledList = summaries
-            .filter((sec) => sec && sec.enabled === false)
-            .map((sec) => Number(sec.index));
+        const disabledList = _currentDisabledSections(routeStatus);
         const disabledSet = new Set(disabledList);
         const enabledCount = summaries.length > 0
             ? Math.max(0, summaries.length - disabledSet.size)
@@ -9371,7 +9877,7 @@
             const sDone = Number((sec && sec.done) || 0);
             const sTotal = Number((sec && sec.total) || 0);
             const isDone = sTotal > 0 && sDone >= sTotal;
-            const isEnabled = !sec || sec.enabled !== false;
+            const isEnabled = !disabledSet.has(sIdx);
             const secTitle = sec && sec.name ? String(sec.name) : `Section ${sIdx + 1}`;
             if (routeDrawerHideDone && isDone && sIdx !== activeIdx) return;
             if (q && !secTitle.toLowerCase().includes(q) && !`s${sIdx + 1}`.includes(q)) return;
@@ -9394,7 +9900,7 @@
             chk.addEventListener('click', (ev) => { ev.stopPropagation(); });
             chk.addEventListener('change', (ev) => {
                 ev.stopPropagation();
-                const nextDisabled = new Set(disabledList);
+                const nextDisabled = new Set(_currentDisabledSections(activeWebRoute));
                 if (chk.checked) nextDisabled.delete(sIdx);
                 else nextDisabled.add(sIdx);
                 sendRouteSectionsEnabled(Array.from(nextDisabled));
@@ -9679,7 +10185,7 @@
         const prevBtn = iconBtn('chevron-left', tr('page.route.prev_sec_title'));
         prevBtn.disabled = secCount <= 1;
         prevBtn.addEventListener('click', () => {
-            sendRouteSectionSelect(secIdx - 1, { focus: true });
+            stepRouteSection(-1, { focus: true });
         });
 
         // "S1/7" (section) + "0/7" (collected in this section) — toggles persistent section drawer
@@ -9714,7 +10220,7 @@
         const nextBtn = iconBtn('chevron-right', tr('page.route.next_sec_title'));
         nextBtn.disabled = secCount <= 1;
         nextBtn.addEventListener('click', () => {
-            sendRouteSectionSelect(secIdx + 1, { focus: true });
+            stepRouteSection(1, { focus: true });
         });
 
         const viewRouteBtn = document.createElement('button');
@@ -9806,11 +10312,16 @@
         stopBtn.className = 'gh-route-btn is-stop';
         stopBtn.textContent = tr('page.route.stop_btn');
         stopBtn.addEventListener('click', () => {
+            const seq = ++routeActionSeq;
+            pendingRouteSectionIdx = null;
+            routeSectionInFlight = false;
+            routeSectionQueued = null;
             userClearedRouteSig = lastSyncedRouteSig || '__manual_stop__';
             _clearPendingRouteLoad();
             closeNativeRouteUi();
             extRequest('/route', { method: 'POST', body: { action: 'clear' } })
                 .then((res) => {
+                    if (seq !== routeActionSeq) return;
                     handleRouteUpdatedEvent(res || { active: false }, { closeNative: true });
                     setLog(tr('page.route.cleared'), '#94a3b8');
                 })
@@ -10162,10 +10673,25 @@
 
     function handleRouteUpdatedEvent(statusData, opts = {}) {
         const prevSecIdx = (activeWebRoute && activeWebRoute.active) ? Number(activeWebRoute.active_section || 0) : null;
+        const prevRouteKey = _routeIdentityKey(activeWebRoute);
+        const hadActiveRoute = Boolean(activeWebRoute && activeWebRoute.active);
         const hadActiveHoyolabRoute = Boolean(
-            activeWebRoute && activeWebRoute.active && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab')
+            hadActiveRoute && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab')
         );
         activeWebRoute = (statusData && statusData.active) ? statusData : null;
+        const nextRouteKey = _routeIdentityKey(activeWebRoute);
+        if (!activeWebRoute || prevRouteKey !== nextRouteKey) {
+            routeActionSeq += 1;
+            pendingRouteSectionIdx = null;
+            routeSectionInFlight = false;
+            routeSectionQueued = null;
+        }
+        if (prevRouteKey !== nextRouteKey) {
+            routeSecToggleGen += 1;
+            routeSecToggleBusy = false;
+            routeSecToggleQueued = false;
+            routeSecWantedDisabled = null;
+        }
         if (!activeWebRoute) {
             _clearPendingRouteFit();
             routeInspecting = false;
@@ -10173,6 +10699,9 @@
             clearTspRouteFromMap();
             if (hadActiveHoyolabRoute || (opts && opts.closeNative)) {
                 closeNativeRouteUi();
+            }
+            if (hadActiveRoute || (opts && opts.closeNative)) {
+                scheduleFilterPinRefresh(false, false);
             }
             return;
         }
@@ -11183,26 +11712,49 @@
     _refreshMarkedPinIds(getCurrentWebMapId(), false);
     syncInitialRouteState();
     tryCaptureOpenRouteFromVue();
+    function clearFilterRefreshTimers() {
+        for (let i = 0; i < filterRefreshTimers.length; i++) {
+            clearTimeout(filterRefreshTimers[i]);
+        }
+        filterRefreshTimers.length = 0;
+    }
+
     const scheduleFilterPinRefresh = (userInitiated = true, filterChanged = true) => {
-        if (filterRefreshTimer) clearTimeout(filterRefreshTimer);
-        filterRefreshTimer = setTimeout(() => {
-            filterRefreshTimer = null;
-            try {
-                const midNow = getCurrentWebMapId();
-                const c = findMapContext();
-                if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
-                    pushNearbyPinsToServer(
-                        playerLastState.lat,
-                        playerLastState.lng,
-                        midNow,
-                        playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
-                        { force: true, userInitiated: Boolean(userInitiated), filterChanged: Boolean(filterChanged) }
-                    );
-                } else {
-                    pushLanPinsSnapshot(c, midNow, true, Boolean(userInitiated));
+        clearFilterRefreshTimers();
+        const delays = filterChanged ? [220, 750, 1600, 3000] : [220, 900];
+        for (let i = 0; i < delays.length; i++) {
+            const isFollowUp = i > 0;
+            const id = setTimeout(() => {
+                const idx = filterRefreshTimers.indexOf(id);
+                if (idx >= 0) filterRefreshTimers.splice(idx, 1);
+                try {
+                    const midNow = getCurrentWebMapId();
+                    const c = findMapContext();
+                    const effUserInitiated = isFollowUp ? false : Boolean(userInitiated);
+                    const effFilterChanged = isFollowUp ? false : Boolean(filterChanged);
+                    if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+                        pushNearbyPinsToServer(
+                            playerLastState.lat,
+                            playerLastState.lng,
+                            midNow,
+                            playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
+                            {
+                                force: true,
+                                userInitiated: effUserInitiated,
+                                filterChanged: effFilterChanged,
+                                onlyIfPinsChanged: isFollowUp,
+                                preserveSelection: isFollowUp
+                            }
+                        );
+                    } else {
+                        pushLanPinsSnapshot(c, midNow, !isFollowUp, effUserInitiated);
+                    }
+                } catch (err) {
+                    void err;
                 }
-            } catch (e) {}
-        }, 220);
+            }, delays[i]);
+            filterRefreshTimers.push(id);
+        }
     };
     // Refresh marked pin cache after popup clicks, and force nearby/radar pin sync on filter toggles.
     const onDocClick = (ev) => {
@@ -11249,6 +11801,7 @@
         cachedMapCtx = null;
         lastOpenedPopupRef = null;
         lastEnabledCatSig = null;
+        lastNearbyPushedSig = null;
         preRoutePinSnapshotByMap.clear();
         routeDetailWasOpen = false;
         _clearRouteOverlayRedrawTimers();
@@ -11263,10 +11816,9 @@
                 clearTimeout(popupNavDebounceTimer);
                 popupNavDebounceTimer = null;
             }
-            if (filterRefreshTimer) {
-                clearTimeout(filterRefreshTimer);
-                filterRefreshTimer = null;
-            }
+            clearFilterRefreshTimers();
+            clearPendingMinimapPos();
+            lastReportedMarkersCount = null;
         } catch (e) {}
         try { window.removeEventListener('message', onWindowMessage); } catch (e) {}
         try { document.removeEventListener('visibilitychange', onVisibilityChange); } catch (e) {}
@@ -11348,6 +11900,13 @@
                 playerMarkerLayer.remove();
             }
         } catch (e) {}
+        try {
+            if (tspMapRef && typeof tspMapRef.off === 'function') {
+                tspMapRef.off('move zoom viewreset zoomend', _scheduleTspRouteRedraw);
+                tspMapRef.off('click', _onRouteOverviewMapClick);
+            }
+        } catch (e) {}
+        renderedOverviewHits = [];
         try {
             if (playerDomMapRef && typeof playerDomMapRef.off === 'function') {
                 playerDomMapRef.off('move zoom viewreset zoomend', _repositionDomPlayerMarker);

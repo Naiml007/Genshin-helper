@@ -551,6 +551,7 @@ let connected = false;
 let engineActive = true;
 let lastStatus = null;
 let lastSync = null;
+let lastLivePosEvent = null;
 let lastUpdateState = null;
 let postUpdateReconnectTimer = null;
 let postUpdateReconnectUntil = 0;
@@ -559,6 +560,25 @@ let pollTimer = null;
 let pollAbortController = null;
 let pollGeneration = 0;
 let consecutivePollErrors = 0;
+const SHUTDOWN_GUARD_MS = 1600;
+let shutdownGuardUntil = 0;
+
+function isShutdownGuardActive() {
+  return shutdownGuardUntil > Date.now();
+}
+
+function beginShutdownGuard(durationMs = SHUTDOWN_GUARD_MS) {
+  shutdownGuardUntil = Math.max(shutdownGuardUntil, Date.now() + durationMs);
+}
+
+function clearShutdownGuard() {
+  shutdownGuardUntil = 0;
+}
+
+function isShutdownPayload(path, data) {
+  return String(path || '').startsWith('/shutdown')
+    || Boolean(data && typeof data === 'object' && (data.shutting_down === true || data.type === 'SHUTDOWN'));
+}
 let cachedI18nBundles = null;
 let firefoxAuthToken = null;
 let firefoxTokenInflight = null;
@@ -734,11 +754,18 @@ function broadcastToTabs(payload) {
   }
 }
 
-function setConnectionState(nextConnected) {
+function setConnectionState(nextConnected, opts = {}) {
   const normalized = Boolean(nextConnected);
   const changed = connected !== normalized;
   connected = normalized;
-  if (!connected) {
+  if (normalized) {
+    if (ports.size > 0) {
+      ensurePolling({ immediate: !pollInFlight });
+    }
+    if (changed && !engineActive && !(opts && opts.fromStatus)) {
+      refreshStatusQuietly();
+    }
+  } else {
     // One slow request also lands here: only a lost app may end the video.
     setTimeout(() => { if (!connected) closeGuideVideoPlayerNow(); }, 8000);
   }
@@ -802,21 +829,27 @@ function syncStatusCacheFromEvent(data) {
   }
 
   if (data.type === 'AUTO_SYNC_UPDATED' && typeof data.auto_sync_m === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, auto_sync_m: data.auto_sync_m };
   } else if (data.type === 'SINGLE_MONITOR_UPDATED' && typeof data.single_monitor_mode === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, single_monitor_mode: data.single_monitor_mode };
   } else if (data.type === 'ENGINE_STATE_UPDATED' && typeof data.engine_active === 'boolean') {
+    apiMutationSeq += 1;
     setEngineActiveState(data.engine_active);
   } else if (data.type === 'LANGUAGE_UPDATED' && typeof data.language === 'string' && data.language) {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, language: data.language };
   } else if (data.type === 'MINIMAP_TRACKING_UPDATED') {
     const val = typeof data.minimap_tracking === 'boolean'
       ? data.minimap_tracking
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
     if (val !== null) {
+      apiMutationSeq += 1;
       lastStatus = { ...lastStatus, minimap_tracking: val };
     }
   } else if (data.type === 'NAV_HUD_UPDATED') {
+    apiMutationSeq += 1;
     const val = typeof data.nav_hud_enabled === 'boolean'
       ? data.nav_hud_enabled
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
@@ -829,6 +862,7 @@ function syncStatusCacheFromEvent(data) {
       closeGuideVideoPlayerNow();
     }
   } else if (data.type === 'RADAR_UPDATED') {
+    apiMutationSeq += 1;
     const next = { ...lastStatus };
     const enabled = typeof data.radar_enabled === 'boolean'
       ? data.radar_enabled
@@ -839,6 +873,7 @@ function syncStatusCacheFromEvent(data) {
     if (Array.isArray(data.radar_rect)) next.radar_rect = data.radar_rect;
     lastStatus = next;
   } else if (data.type === 'LAN_COMPANION_UPDATED') {
+    apiMutationSeq += 1;
     const running = typeof data.lan_companion_running === 'boolean'
       ? data.lan_companion_running
       : (typeof data.is_running === 'boolean'
@@ -854,6 +889,7 @@ function syncStatusCacheFromEvent(data) {
     }
     lastStatus = next;
   } else if (data.type === 'AUDIO_UPDATED') {
+    apiMutationSeq += 1;
     const next = { ...lastStatus };
     if (typeof data.audio_enabled === 'boolean') next.audio_enabled = data.audio_enabled;
     else if (typeof data.enabled === 'boolean') next.audio_enabled = data.enabled;
@@ -869,10 +905,12 @@ function syncStatusCacheFromEvent(data) {
       : Boolean(data.uipi_blocked || data.needs_elevation);
     lastStatus = { ...lastStatus, uipi_mismatch: mismatch };
   } else if (data.type === 'APP_UPDATE_UPDATED') {
+    apiMutationSeq += 1;
     applyAppUpdateSnapshot(data);
   } else if (data.type === 'HOTKEY_UPDATED') {
     const act = String(data.action || '').trim().toLowerCase();
     if (act) {
+      apiMutationSeq += 1;
       const next = { ...lastStatus };
       if (data.hotkey) next[`hotkey_${act}`] = data.hotkey;
       if (data.display_name) next[`display_name_${act}`] = data.display_name;
@@ -880,6 +918,7 @@ function syncStatusCacheFromEvent(data) {
     }
   } else if (data.type === 'GAMEPAD_UPDATED') {
     if (data.gamepad && typeof data.gamepad === 'object') {
+      apiMutationSeq += 1;
       lastStatus = { ...lastStatus, gamepad: data.gamepad };
     }
   } else if (data.type === 'SYNC_POSITION_ONLY' && data.has_world_coords === true) {
@@ -1077,9 +1116,18 @@ function maybeAutoReloadForAppUpgrade(serverVersion) {
   triggerOnce();
 }
 
-function syncStatusCacheFromApi(path, ok, data) {
+let apiMutationSeq = 0;
+
+function syncStatusCacheFromApi(path, ok, data, statusStartMutSeq = apiMutationSeq) {
   if (!ok || !data || typeof data !== 'object') return;
   if (path.startsWith('/status')) {
+    if (statusStartMutSeq !== apiMutationSeq) {
+      // A newer mutation finished after this /status request began; do not revert lastStatus.
+      if (typeof data.version === 'string' && data.version) {
+        maybeAutoReloadForAppUpgrade(data.version);
+      }
+      return;
+    }
     const normalized = { ...data };
     if (typeof normalized.uipi_mismatch !== 'boolean' && typeof normalized.uipi_blocked === 'boolean') {
       normalized.uipi_mismatch = normalized.uipi_blocked;
@@ -1103,27 +1151,34 @@ function syncStatusCacheFromApi(path, ok, data) {
       lastSync = data.last_sync || null;
     }
     if (typeof data.latest_seq === 'number') {
-      if (lastEventSeq < 0 || data.latest_seq < lastEventSeq) {
-        lastEventSeq = data.latest_seq;
+      if (lastEventSeq >= 0 && data.latest_seq < lastEventSeq) {
+        lastEventSeq = -1;
+        lastLivePosEvent = null;
       }
     }
   } else if (path.startsWith('/set_engine_state') && typeof data.engine_active === 'boolean') {
+    apiMutationSeq += 1;
     engineActive = data.engine_active;
     lastStatus = { ...(lastStatus || {}), engine_active: engineActive };
   } else if (path.startsWith('/set_auto_sync') && typeof data.auto_sync_m === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), auto_sync_m: data.auto_sync_m };
   } else if (path.startsWith('/set_single_monitor') && typeof data.single_monitor_mode === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), single_monitor_mode: data.single_monitor_mode };
   } else if (path.startsWith('/set_language') && typeof data.language === 'string' && data.language) {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), language: data.language };
   } else if (path.startsWith('/set_minimap_tracking')) {
     const val = typeof data.minimap_tracking === 'boolean'
       ? data.minimap_tracking
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
     if (val !== null) {
+      apiMutationSeq += 1;
       lastStatus = { ...(lastStatus || {}), minimap_tracking: val };
     }
   } else if (path.startsWith('/set_nav_hud')) {
+    apiMutationSeq += 1;
     const val = typeof data.nav_hud_enabled === 'boolean'
       ? data.nav_hud_enabled
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
@@ -1132,6 +1187,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     }
     lastStatus = { ...(lastStatus || {}), ...pickNavHudExtras(data) };
   } else if (path.startsWith('/set_radar')) {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     const enabled = typeof data.radar_enabled === 'boolean'
       ? data.radar_enabled
@@ -1142,6 +1198,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     if (Array.isArray(data.radar_rect)) next.radar_rect = data.radar_rect;
     lastStatus = next;
   } else if (path.startsWith('/set_audio')) {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     if (typeof data.audio_enabled === 'boolean') next.audio_enabled = data.audio_enabled;
     if (typeof data.audio_volume === 'number') next.audio_volume = data.audio_volume;
@@ -1149,7 +1206,11 @@ function syncStatusCacheFromApi(path, ok, data) {
       next.audio_cues = { ...(next.audio_cues || {}), ...data.audio_cues };
     }
     lastStatus = next;
+  } else if (path.startsWith('/set_gamepad') && data.gamepad && typeof data.gamepad === 'object') {
+    apiMutationSeq += 1;
+    lastStatus = { ...(lastStatus || {}), gamepad: data.gamepad };
   } else if (path.startsWith('/lan_companion')) {
+    apiMutationSeq += 1;
     const info = (data.info && typeof data.info === 'object') ? data.info : data;
     const running = typeof data.lan_companion_running === 'boolean'
       ? data.lan_companion_running
@@ -1163,6 +1224,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     next.lan_companion = running === false ? { is_running: false } : info;
     lastStatus = next;
   } else if (path.startsWith('/set_hotkey') && data.results && typeof data.results === 'object') {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'nav_floor', 'radar_toggle', 'route_prev', 'route_next', 'route_stop']) {
       const r = data.results[act];
@@ -1175,12 +1237,14 @@ function syncStatusCacheFromApi(path, ok, data) {
   } else if (path.startsWith('/remap_external_hotkey') && data.ok && data.claim_updated && typeof data.claim_updated === 'object') {
     const cu = data.claim_updated;
     if (cu.action) {
+      apiMutationSeq += 1;
       const next = { ...(lastStatus || {}) };
       if (cu.hotkey) next[`hotkey_${cu.action}`] = cu.hotkey;
       if (cu.display_name) next[`display_name_${cu.action}`] = cu.display_name;
       lastStatus = next;
     }
   } else if (path.startsWith('/app_update')) {
+    apiMutationSeq += 1;
     applyAppUpdateSnapshot(data);
   }
 }
@@ -1193,6 +1257,8 @@ async function ensureFirefoxAuthToken(forceRefresh = false) {
     const res = await sendNativeHostMessage({ cmd: 'ping' });
     if (res && typeof res.firefox_token === 'string' && res.firefox_token.trim()) {
       firefoxAuthToken = res.firefox_token.trim();
+    } else if (forceRefresh) {
+      firefoxAuthToken = null;
     }
     return firefoxAuthToken;
   })();
@@ -1236,6 +1302,7 @@ async function fetchApi(
       return opts;
     };
 
+    const startMutSeq = apiMutationSeq;
     let res = await fetch(`${API_BASE}${path}`, buildOpts());
     if (IS_FIREFOX_EXT && res.status === 403) {
       const refreshed = await ensureFirefoxAuthToken(true);
@@ -1253,11 +1320,15 @@ async function fetchApi(
       }
     }
 
-    syncStatusCacheFromApi(path, res.ok, parsed);
-    if (path.startsWith('/status')) {
-      setConnectionState(res.ok);
-    } else if (res.ok || res.status !== 403) {
-      setConnectionState(true);
+    if (isShutdownPayload(path, parsed) || isShutdownGuardActive()) {
+      // Ignore drain/shutdown replies so a quitting app never flips the badge back to ON.
+    } else {
+      syncStatusCacheFromApi(path, res.ok, parsed, startMutSeq);
+      if (path.startsWith('/status')) {
+        setConnectionState(res.ok, { fromStatus: true });
+      } else if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 403)) {
+        setConnectionState(true);
+      }
     }
     return {
       ok: res.ok,
@@ -1266,6 +1337,9 @@ async function fetchApi(
       error: res.ok ? null : (parsed && parsed.error) || `HTTP ${res.status}`
     };
   } catch (err) {
+    if (!err || err.name !== 'AbortError') {
+      clearShutdownGuard();
+    }
     setConnectionState(false);
     return {
       ok: false,
@@ -1329,7 +1403,7 @@ async function handleSetEnginePower(active) {
   if (httpRes && httpRes.ok) {
     setEngineActiveState(Boolean(httpRes.data && typeof httpRes.data.engine_active === 'boolean' ? httpRes.data.engine_active : true));
     await refreshStatusQuietly();
-    ensurePolling();
+    ensurePolling({ immediate: true });
     return { ok: true, engine_active: engineActive, via: 'http' };
   }
 
@@ -1354,12 +1428,13 @@ async function handleSetEnginePower(active) {
   }
 
   if (statusRes && statusRes.ok) {
+    clearShutdownGuard();
     if (statusRes.data && statusRes.data.engine_active === false) {
       await fetchApi('/set_engine_state', 'POST', { active: true }, 2500);
     } else {
       setEngineActiveState(true);
     }
-    ensurePolling();
+    ensurePolling({ immediate: true });
     return { ok: true, engine_active: true, via: 'native_host' };
   }
 
@@ -1370,7 +1445,17 @@ async function handleSetEnginePower(active) {
 }
 
 async function handleHardShutdown(preferNative = false) {
+  beginShutdownGuard();
   stopPolling();
+  connected = false;
+  engineActive = false;
+  lastEventSeq = -1;
+  lastLivePosEvent = null;
+  if (lastStatus && typeof lastStatus === 'object') {
+    lastStatus = { ...lastStatus, engine_active: false };
+  }
+  updateBadge(false, false);
+  broadcastToTabs({ kind: 'CONNECTION_STATUS', connected: false, engineActive: false });
   let via = null;
   let httpRes = null;
   let nativeRes = null;
@@ -1389,9 +1474,11 @@ async function handleHardShutdown(preferNative = false) {
     }
   }
 
+  beginShutdownGuard();
   connected = false;
   engineActive = false;
   lastEventSeq = -1;
+  lastLivePosEvent = null;
   if (lastStatus && typeof lastStatus === 'object') {
     lastStatus = { ...lastStatus, engine_active: false };
   }
@@ -1399,11 +1486,8 @@ async function handleHardShutdown(preferNative = false) {
   broadcastToTabs({ kind: 'CONNECTION_STATUS', connected: false, engineActive: false });
 
   if (ports.size > 0) {
-    setTimeout(() => {
-      if (ports.size > 0 && !connected) {
-        ensurePolling();
-      }
-    }, 2000);
+    const gen = ++pollGeneration;
+    scheduleNextPoll(gen, 1000);
   }
 
   if (via) {
@@ -1418,6 +1502,8 @@ async function handleHardShutdown(preferNative = false) {
 
 function stopPolling() {
   pollGeneration += 1;
+  lastEventSeq = -1;
+  lastLivePosEvent = null;
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
@@ -1505,17 +1591,27 @@ async function focusBestMapTab(targetProvider = null) {
 function dispatchPollEvent(data) {
   if (!data || typeof data !== 'object') return false;
   if (data.type === 'SHUTDOWN') {
+    beginShutdownGuard();
     engineActive = false;
     setConnectionState(false);
     closeGuideVideoPlayerNow();
     lastEventSeq = -1;
+    lastLivePosEvent = null;
     return true;
   }
+  clearShutdownGuard();
   consecutivePollErrors = 0;
   if (typeof data.engine_active === 'boolean') {
     engineActive = data.engine_active;
   }
   if (data.type && data.type !== 'HEARTBEAT') {
+    if (
+      (data.type === 'MINIMAP_POSITION' || data.type === 'LIVE_POSITION') &&
+      typeof data.lat === 'number' &&
+      typeof data.lng === 'number'
+    ) {
+      lastLivePosEvent = data;
+    }
     syncStatusCacheFromEvent(data);
     setConnectionState(true);
     if (data.type === 'GUIDE_VIDEO_CMD') {
@@ -1584,8 +1680,13 @@ async function pollLoop(gen) {
 
     if (data && typeof data._seq === 'number') {
       if (data.type === 'HEARTBEAT') {
-        if (lastEventSeq < 0 || data._seq < lastEventSeq) {
+        if (lastEventSeq < 0) {
           lastEventSeq = data._seq;
+        } else if (data._seq < lastEventSeq) {
+          // App restarted with a lower event counter: reset to -1 so the next poll
+          // immediately fetches the restarted app's current MINIMAP_POSITION.
+          lastEventSeq = -1;
+          lastLivePosEvent = null;
         }
       } else {
         lastEventSeq = data._seq > lastEventSeq ? data._seq : lastEventSeq;
@@ -1615,6 +1716,9 @@ async function pollLoop(gen) {
     }
   } catch (err) {
     if (gen !== pollGeneration) return;
+    if (!controller.signal.aborted) {
+      clearShutdownGuard();
+    }
     setConnectionState(false);
     consecutivePollErrors += 1;
     nextDelay = consecutivePollErrors <= 3 ? 1000 : (consecutivePollErrors <= 8 ? 2500 : 4000);
@@ -1631,9 +1735,13 @@ async function pollLoop(gen) {
   }
 }
 
-function ensurePolling() {
-  if (ports.size === 0) return;
-  if (pollInFlight || pollTimer) return;
+function ensurePolling({ immediate = false } = {}) {
+  if (ports.size === 0 || pollInFlight) return;
+  if (pollTimer) {
+    if (!immediate) return;
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
   consecutivePollErrors = 0;
   const gen = ++pollGeneration;
   pollLoop(gen);
@@ -1731,6 +1839,12 @@ chrome.runtime.onConnect.addListener((port) => {
   const tabId = (port.sender && port.sender.tab && typeof port.sender.tab.id === 'number')
     ? port.sender.tab.id
     : null;
+  const portProvider = (
+    port.sender &&
+    port.sender.tab &&
+    typeof port.sender.tab.url === 'string' &&
+    GHMapProviders.detectProviderFromUrl(port.sender.tab.url)
+  ) || 'hoyolab';
   if (tabId !== null && (primaryMapTabId === null || (port.sender.tab && port.sender.tab.active))) {
     primaryMapTabId = tabId;
   }
@@ -1742,25 +1856,63 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener((msg) => {
     if (msg && msg.type === 'PING') {
       ensurePolling();
+    } else if (msg && msg.type === 'PAGE_READY') {
+      if (connected && lastLivePosEvent) {
+        try {
+          port.postMessage({ kind: 'SERVER_EVENT', data: lastLivePosEvent });
+        } catch (err) {
+          void err;
+        }
+      }
+      ensurePolling();
     }
   });
 
   port.onDisconnect.addListener(() => {
     ports.delete(port);
-    if (tabId !== null && primaryMapTabId === tabId) {
+    const wasPrimary = tabId !== null && primaryMapTabId === tabId;
+    const stillConnected = tabId !== null && Boolean(getConnectedPortForTab(tabId));
+    if (wasPrimary) {
       primaryMapTabId = null;
+    }
+    const notifyNextPrimary = () => {
       const nextPrimary = resolvePrimaryMapTabId();
-      if (nextPrimary !== null) {
-        const nextPort = getConnectedPortForTab(nextPrimary);
-        if (nextPort) {
-          try {
-            nextPort.postMessage({
-              kind: 'SERVER_EVENT',
-              data: { type: 'GH_CMD_REFRESH_PINS', _local_cmd: true }
-            });
-          } catch (e) {}
-        }
+      if (nextPrimary === null) return;
+      const nextPort = getConnectedPortForTab(nextPrimary);
+      if (!nextPort) return;
+      try {
+        nextPort.postMessage({
+          kind: 'SERVER_EVENT',
+          data: { type: 'GH_CMD_REFRESH_PINS', _local_cmd: true }
+        });
+      } catch (err) {
+        void err;
       }
+    };
+    if (tabId !== null && !stillConnected) {
+      const closingAuthTabId = getAuthoritativeTabId(tabId);
+      if (closingAuthTabId) {
+        fetchApi(
+          '/tab_visibility',
+          'POST',
+          {
+            tab_id: closingAuthTabId,
+            provider_id: portProvider,
+            visible: false,
+            focused: false,
+            interacted: false,
+            closing: true
+          },
+          4000,
+          { 'X-GH-Caller-Tier': 'map-tab' }
+        ).finally(() => {
+          notifyNextPrimary();
+        });
+      } else if (wasPrimary) {
+        notifyNextPrimary();
+      }
+    } else if (wasPrimary) {
+      notifyNextPrimary();
     }
     if (ports.size === 0) {
       stopPolling();
@@ -1790,7 +1942,7 @@ async function tabHasLiveBridge(tabId) {
         );
         if (alive && typeof window.__gh_bridge_reconnect_now === 'function') {
           try {
-            window.__gh_bridge_reconnect_now();
+            window.__gh_bridge_reconnect_now(true);
           } catch (e) {}
         }
         return alive;
@@ -2280,6 +2432,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const senderActive = Boolean(senderTab && senderTab.active);
 
     if (!trustedExt) {
+      if (senderTabId !== null && !getConnectedPortForTab(senderTabId)) {
+        reinjectOpenMapTabs();
+      }
       if (
         path === '/plan_tsp_route' &&
         requestBody &&
@@ -2365,11 +2520,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       routeAction === 'import_multi'
     )
       ? 120000
-      : ((path.startsWith('/cross_map_export') || routeAction === 'build_from_pins')
-          ? 30000
-          : ((path.startsWith('/trigger_diagnostic') || path.startsWith('/attach_diagnostic_browser'))
-              ? 25000
-              : (path.startsWith('/app_update') || path.startsWith('/cross_map_import_history') || path.startsWith('/wish_url') ? 25000 : 12000)));
+      : (path.startsWith('/cross_map_export')
+          ? 60000
+          : (routeAction === 'build_from_pins'
+              ? 30000
+              : ((path.startsWith('/trigger_diagnostic') || path.startsWith('/attach_diagnostic_browser'))
+                  ? 25000
+                  : (path.startsWith('/app_update') || path.startsWith('/cross_map_import_history') || path.startsWith('/wish_url') ? 25000 : 12000))));
     const extraHeaders = trustedExt ? null : { 'X-GH-Caller-Tier': 'map-tab' };
     fetchApi(path, method, requestBody, timeoutMs, extraHeaders).then((result) => {
       sendResponse(result);
@@ -4099,6 +4256,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     ensurePolling();
   } else {
     refreshStatusQuietly();
+    reinjectOpenMapTabs();
   }
 });
 

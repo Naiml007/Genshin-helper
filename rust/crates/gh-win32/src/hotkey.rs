@@ -7,7 +7,7 @@ use crate::hotkey_conflicts::{MODIFIER_VKS, hotkey_to_vk_combo, lookup_mouse_ali
 use gh_core::protocol::format_hotkey_display_name;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_APP_REARM_HOOK: u32 = WM_APP + 0x20;
+const WM_APP_VIRTUAL_KEY: u32 = WM_APP + 0x21;
 const HOTKEY_DISPATCH_WORKERS: usize = 2;
 const HOOK_JOIN_TIMEOUT_MS: u64 = 1000;
 const WORKER_JOIN_TIMEOUT_MS: u64 = 1000;
@@ -336,6 +337,8 @@ static ACTIVE_KB_VK_MASK: [AtomicU64; 4] = [
 /// Bitmask of valid `(alt | ctrl<<1 | shift<<2)` modifier combinations per trigger VK (`0..256`).
 static ACTIVE_KB_VK_MOD_MASK: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 static ACTIVE_MOUSE_MASK: AtomicU8 = AtomicU8::new(0);
+static VIRTUAL_KB_THREAD: AtomicU32 = AtomicU32::new(0);
+static VIRTUAL_KEY_REPLY: Mutex<Option<Sender<bool>>> = Mutex::new(None);
 /// Lock-free chat guard mirrored from the active OS-hooked `UnifiedHotkeyManager`.
 static ACTIVE_CHAT_GUARD: ChatUiHotkeyGuard = ChatUiHotkeyGuard::new();
 static LAST_KB_EVENT_MS: AtomicU64 = AtomicU64::new(0);
@@ -526,7 +529,18 @@ pub fn evaluate_kb_event(
     }
 }
 
+fn foreground_hwnd() -> isize {
+    if let Some(desk) = crate::virtual_desktop::active() {
+        return desk.foreground();
+    }
+    // SAFETY: Querying current foreground window handle.
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
 fn is_vk_down(vk: i32) -> bool {
+    if let Some(desk) = crate::virtual_desktop::active() {
+        return desk.is_key_down(vk);
+    }
     // SAFETY: Plain Win32 async/thread key-state queries.
     unsafe { GetAsyncKeyState(vk) < 0 || GetKeyState(vk) < 0 }
 }
@@ -677,6 +691,122 @@ fn set_suppressed_count(count: usize) {
     HOOK_SUPPRESSED_COUNT.with(|c| c.set(count.min(u8::MAX as usize) as u8));
 }
 
+/// Decides one keyboard event on the hook thread. `true` = swallow it before the game sees it.
+fn handle_kb_event(vk: u32, is_down: bool, is_up: bool, alt_flag: bool, injected: bool) -> bool {
+    let now_ms = monotonic_ms();
+    LAST_KB_EVENT_MS.store(now_ms, Ordering::Relaxed);
+    KB_EVENTS_SEEN.fetch_add(1, Ordering::Relaxed);
+    if vk == u32::from(VK_PACKET.0) || is_modifier_vk(vk) {
+        return false;
+    }
+    let was_suppressed = if HOOK_SUPPRESSED_COUNT.with(|c| c.get()) > 0 {
+        HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(vk))
+    } else {
+        false
+    };
+
+    // CRITICAL INVARIANT: Clear & swallow paired/orphaned KEYUP BEFORE `try_read()`
+    // AND BEFORE any chat-guard check so lock contention or chat opening can never
+    // leave `vk` permanently trapped suppressed.
+    if is_up && was_suppressed {
+        HOOK_SUPPRESSED_KEYS.with(|c| {
+            let mut tracker = c.borrow_mut();
+            tracker.release(vk);
+            set_suppressed_count(tracker.len());
+        });
+        return true;
+    }
+
+    // Lock-free Layer-1 chat-guard prime (`VK_RETURN` -> 280 ms) & immediate cancel
+    // (`VK_ESCAPE`), strictly before `vk_in_active_mask` early exit and ignoring injected keys.
+    if is_down && !injected {
+        ACTIVE_CHAT_GUARD.observe_key_down(vk, now_ms);
+    }
+
+    if was_suppressed || (is_down && vk_in_active_mask(vk)) {
+        let alt_pressed =
+            alt_flag || is_vk_down(i32::from(VK_MENU.0));
+        let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
+        let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
+        let mod_idx = kb_mod_combo_index(alt_pressed, ctrl_pressed, shift_pressed);
+        let mod_matches = is_down && vk_mod_in_active_mask(vk, mod_idx);
+
+        if was_suppressed || mod_matches {
+            let fg_hwnd = foreground_hwnd();
+
+            let still_suppressed = if is_down && was_suppressed {
+                !HOOK_SUPPRESSED_KEYS.with(|c| {
+                    let mut tracker = c.borrow_mut();
+                    let pruned = tracker.prune_stale_on_down(
+                        vk,
+                        now_ms,
+                        fg_hwnd,
+                        alt_pressed,
+                        ctrl_pressed,
+                        shift_pressed,
+                    );
+                    set_suppressed_count(tracker.len());
+                    pruned
+                })
+            } else {
+                was_suppressed
+            };
+
+            if still_suppressed || mod_matches {
+                let chat_active = ACTIVE_CHAT_GUARD.is_active_at(now_ms);
+                if let Some(state) = kb_state_slot()
+                    .try_read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(Arc::clone))
+                {
+                    if let Ok(bindings_guard) = state.bindings.try_read() {
+                        let bindings = Arc::clone(&*bindings_guard);
+                        drop(bindings_guard);
+                        let suppress_fn = state
+                            .should_suppress
+                            .try_read()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(Arc::clone));
+
+                        let decision = HOOK_SUPPRESSED_KEYS.with(|cell| {
+                            let mut tracker = cell.borrow_mut();
+                            let out = evaluate_kb_event_tracked(
+                                &bindings,
+                                &mut tracker,
+                                vk,
+                                is_down,
+                                is_up,
+                                alt_pressed,
+                                ctrl_pressed,
+                                shift_pressed,
+                                now_ms,
+                                fg_hwnd,
+                                suppress_fn.as_ref(),
+                                chat_active,
+                            );
+                            set_suppressed_count(tracker.len());
+                            out
+                        });
+
+                        for cb in decision.callbacks {
+                            state.dispatch_callback(cb);
+                        }
+
+                        if decision.action == KbHookAction::SuppressTrigger {
+                            return true;
+                        }
+                    } else {
+                        KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    false
+}
+
 unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     let hhook_raw = kb_hhook_slot().load(Ordering::Acquire);
     let hhook = if hhook_raw == 0 {
@@ -686,121 +816,17 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
     };
 
     if n_code >= 0 && l_param.0 != 0 {
-        let now_ms = monotonic_ms();
-        LAST_KB_EVENT_MS.store(now_ms, Ordering::Relaxed);
-        KB_EVENTS_SEEN.fetch_add(1, Ordering::Relaxed);
         // SAFETY: When `n_code >= 0` in `WH_KEYBOARD_LL`, `l_param` points to `KBDLLHOOKSTRUCT`.
         let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
-        let vk = kb.vkCode;
-        if vk != u32::from(VK_PACKET.0) && !is_modifier_vk(vk) {
-            let msg = w_param.0 as u32;
-            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-            let was_suppressed = if HOOK_SUPPRESSED_COUNT.with(|c| c.get()) > 0 {
-                HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(vk))
-            } else {
-                false
-            };
-
-            // CRITICAL INVARIANT: Clear & swallow paired/orphaned KEYUP BEFORE `try_read()`
-            // AND BEFORE any chat-guard check so lock contention or chat opening can never
-            // leave `vk` permanently trapped suppressed.
-            if is_up && was_suppressed {
-                HOOK_SUPPRESSED_KEYS.with(|c| {
-                    let mut tracker = c.borrow_mut();
-                    tracker.release(vk);
-                    set_suppressed_count(tracker.len());
-                });
-                return LRESULT(1);
-            }
-
-            // Lock-free Layer-1 chat-guard prime (`VK_RETURN` -> 280 ms) & immediate cancel
-            // (`VK_ESCAPE`), strictly before `vk_in_active_mask` early exit and ignoring injected keys.
-            if is_down && (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
-                ACTIVE_CHAT_GUARD.observe_key_down(vk, now_ms);
-            }
-
-            if was_suppressed || (is_down && vk_in_active_mask(vk)) {
-                let alt_pressed =
-                    (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
-                let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
-                let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
-                let mod_idx = kb_mod_combo_index(alt_pressed, ctrl_pressed, shift_pressed);
-                let mod_matches = is_down && vk_mod_in_active_mask(vk, mod_idx);
-
-                if was_suppressed || mod_matches {
-                    let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
-
-                    let still_suppressed = if is_down && was_suppressed {
-                        !HOOK_SUPPRESSED_KEYS.with(|c| {
-                            let mut tracker = c.borrow_mut();
-                            let pruned = tracker.prune_stale_on_down(
-                                vk,
-                                now_ms,
-                                fg_hwnd,
-                                alt_pressed,
-                                ctrl_pressed,
-                                shift_pressed,
-                            );
-                            set_suppressed_count(tracker.len());
-                            pruned
-                        })
-                    } else {
-                        was_suppressed
-                    };
-
-                    if still_suppressed || mod_matches {
-                        let chat_active = ACTIVE_CHAT_GUARD.is_active_at(now_ms);
-                        if let Some(state) = kb_state_slot()
-                            .try_read()
-                            .ok()
-                            .and_then(|g| g.as_ref().map(Arc::clone))
-                        {
-                            if let Ok(bindings_guard) = state.bindings.try_read() {
-                                let bindings = Arc::clone(&*bindings_guard);
-                                drop(bindings_guard);
-                                let suppress_fn = state
-                                    .should_suppress
-                                    .try_read()
-                                    .ok()
-                                    .and_then(|g| g.as_ref().map(Arc::clone));
-
-                                let decision = HOOK_SUPPRESSED_KEYS.with(|cell| {
-                                    let mut tracker = cell.borrow_mut();
-                                    let out = evaluate_kb_event_tracked(
-                                        &bindings,
-                                        &mut tracker,
-                                        vk,
-                                        is_down,
-                                        is_up,
-                                        alt_pressed,
-                                        ctrl_pressed,
-                                        shift_pressed,
-                                        now_ms,
-                                        fg_hwnd,
-                                        suppress_fn.as_ref(),
-                                        chat_active,
-                                    );
-                                    set_suppressed_count(tracker.len());
-                                    out
-                                });
-
-                                for cb in decision.callbacks {
-                                    state.dispatch_callback(cb);
-                                }
-
-                                if decision.action == KbHookAction::SuppressTrigger {
-                                    return LRESULT(1);
-                                }
-                            } else {
-                                KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else {
-                            KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
+        let msg = w_param.0 as u32;
+        if handle_kb_event(
+            kb.vkCode,
+            msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
+            msg == WM_KEYUP || msg == WM_SYSKEYUP,
+            kb.flags.0 & LLKHF_ALTDOWN.0 != 0,
+            kb.flags.0 & LLKHF_INJECTED.0 != 0,
+        ) {
+            return LRESULT(1);
         }
     }
 
@@ -972,8 +998,15 @@ fn start_hook_thread(
                 ll_mouse_proc as unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT
             };
 
-            // SAFETY: Installing global low-level hook on this dedicated Win32 message-pump thread.
-            let mut hhook = match unsafe { SetWindowsHookExW(hook_id, Some(proc), hmod, 0) } {
+            let virtual_desk = crate::virtual_desktop::active();
+            let installed = if virtual_desk.is_some() {
+                // No global hook: keys arrive as `WM_APP_VIRTUAL_KEY` messages instead.
+                Ok(HHOOK(std::ptr::dangling_mut()))
+            } else {
+                // SAFETY: Installing global low-level hook on this dedicated message-pump thread.
+                unsafe { SetWindowsHookExW(hook_id, Some(proc), hmod, 0) }
+            };
+            let mut hhook = match installed {
                 Ok(h) if !h.is_invalid() => h,
                 _ => {
                     let _ = tx.send(Err(()));
@@ -995,6 +1028,9 @@ fn start_hook_thread(
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             }
 
+            if virtual_desk.is_some() && is_keyboard {
+                VIRTUAL_KB_THREAD.store(tid, Ordering::Release);
+            }
             let _ = tx.send(Ok((raw, tid)));
 
             loop {
@@ -1003,12 +1039,25 @@ fn start_hook_thread(
                 if ret.0 <= 0 {
                     break;
                 }
+                if virtual_desk.is_some() && msg.hwnd.0.is_null() {
+                    if msg.message == WM_APP_VIRTUAL_KEY {
+                        let down = msg.lParam.0 != 0;
+                        let alt = is_vk_down(i32::from(VK_MENU.0));
+                        let swallowed = handle_kb_event(msg.wParam.0 as u32, down, !down, alt, false);
+                        if let Some(reply) =
+                            VIRTUAL_KEY_REPLY.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            let _ = reply.send(swallowed);
+                        }
+                    }
+                    continue;
+                }
                 if is_keyboard && msg.hwnd.0.is_null() && msg.message == WM_APP_REARM_HOOK {
                     let modifiers_down = is_vk_down(i32::from(VK_MENU.0))
                         || is_vk_down(i32::from(VK_CONTROL.0))
                         || is_vk_down(i32::from(VK_SHIFT.0));
                     let now_ms = monotonic_ms();
-                    let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+                    let fg_hwnd = foreground_hwnd();
                     let any_suppressed = HOOK_SUPPRESSED_KEYS.with(|c| {
                         let mut tracker = c.borrow_mut();
                         tracker.prune_all_stale(now_ms, fg_hwnd);
@@ -1046,9 +1095,11 @@ fn start_hook_thread(
                 }
             }
 
-            // SAFETY: Ensure current hook is unhooked before thread terminates and clear TLS set.
-            unsafe {
-                let _ = UnhookWindowsHookEx(hhook);
+            if virtual_desk.is_none() {
+                // SAFETY: Ensure current hook is unhooked before thread terminates and clear TLS set.
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hhook);
+                }
             }
             // Clear the slot only if it still holds this hook (a newer hook may already own it).
             if is_keyboard {
@@ -1079,6 +1130,23 @@ fn start_hook_thread(
             None
         }
     }
+}
+
+/// Sends one key event through the production hook handler and returns whether the app swallowed
+/// it. `None` when the app has no keyboard hook running. Only works on the virtual desktop.
+pub fn send_virtual_key(vk: u32, down: bool) -> Option<bool> {
+    let desk = crate::virtual_desktop::active()?;
+    desk.set_key(vk as i32, down);
+    let tid = VIRTUAL_KB_THREAD.load(Ordering::Acquire);
+    if tid == 0 {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    *VIRTUAL_KEY_REPLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    // SAFETY: Posting a thread message by id; a dead id only makes the call fail.
+    unsafe { PostThreadMessageW(tid, WM_APP_VIRTUAL_KEY, WPARAM(vk as usize), LPARAM(isize::from(down))) }
+        .ok()?;
+    rx.recv_timeout(Duration::from_secs(1)).ok()
 }
 
 fn clear_hook_state_slot(is_keyboard: bool, shared: &Arc<SharedHookState>) {

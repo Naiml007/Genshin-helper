@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Test-only: enabled by gh-sim, never by the shipped app (see src/virtual_desktop.rs).
+virtual-desktop = []
+
 # Empty crate off Windows (see lib.rs), so every dependency is Windows-only.
 [target.'cfg(windows)'.dependencies]
 gh-core.workspace = true

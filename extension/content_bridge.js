@@ -29,6 +29,7 @@
   window.__gh_bridge_alive = true;
 
   let port = null;
+  let pageReady = false;
   let keepaliveTimer = null;
   let reconnectTimer = null;
   let stableTimer = null;
@@ -68,6 +69,13 @@
     try {
       const nextPort = chrome.runtime.connect({ name: 'gh-map-tab' });
       port = nextPort;
+      if (pageReady) {
+        try {
+          nextPort.postMessage({ type: 'PAGE_READY' });
+        } catch (err) {
+          void err;
+        }
+      }
 
       stableTimer = setTimeout(() => {
         reconnectAttempt = 0;
@@ -118,7 +126,7 @@
     }
   }
 
-  function reconnectNow() {
+  function reconnectNow(force = false) {
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {
       window.__gh_bridge_alive = false;
       return false;
@@ -128,6 +136,16 @@
       reconnectTimer = null;
     }
     reconnectAttempt = 0;
+    if (force && port) {
+      const oldPort = port;
+      port = null;
+      clearPortTimers();
+      try {
+        oldPort.disconnect();
+      } catch (err) {
+        void err;
+      }
+    }
     if (!port) {
       connectPort();
     }
@@ -193,19 +211,111 @@
     return true;
   }
 
+  const MAX_CLIENT_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+  const ALLOWED_DOWNLOAD_MIMES = new Set([
+    'application/json',
+    'application/json;charset=utf-8',
+    'text/plain',
+    'text/plain;charset=utf-8'
+  ]);
+
+  function triggerIsolatedFileDownload(filename, content, mimeType) {
+    if (typeof filename !== 'string' || typeof content !== 'string' || content.length === 0) {
+      return { ok: false, error: 'Invalid download payload' };
+    }
+    if (content.length > MAX_CLIENT_DOWNLOAD_BYTES) {
+      return { ok: false, error: 'Download payload exceeds size limit' };
+    }
+    const rawBase = filename
+      .replace(/^.*[/\\]/, '')
+      .replace(/[\u0000-\u001f<>:"|?*]/g, '_')
+      .trim();
+    const safeName = /\.(json|txt)$/i.test(rawBase)
+      ? rawBase
+      : `${rawBase || 'genshin-helper-export'}.json`;
+    const normMime = String(mimeType || 'application/json;charset=utf-8')
+      .replace(/\s+/g, '')
+      .toLowerCase();
+    const safeMime = ALLOWED_DOWNLOAD_MIMES.has(normMime)
+      ? normMime
+      : 'application/json;charset=utf-8';
+    let url = null;
+    try {
+      const blob = new Blob([content], { type: safeMime });
+      url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = safeName;
+      link.rel = 'noopener';
+      // Dispatch on a detached anchor with bubbles:false/composed:false in the isolated world so
+      // map-page click listeners (capture or bubble on window/document/body) cannot intercept it.
+      const ev = new MouseEvent('click', {
+        bubbles: false,
+        cancelable: true,
+        composed: false
+      });
+      const notCanceled = link.dispatchEvent(ev);
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch (err) { void err; }
+      }, 10000);
+      return notCanceled
+        ? { ok: true, filename: safeName }
+        : { ok: false, error: 'Download canceled' };
+    } catch (err) {
+      if (url) {
+        try { URL.revokeObjectURL(url); } catch (revokeErr) { void revokeErr; }
+      }
+      return { ok: false, error: (err && err.message) ? err.message : 'Download failed' };
+    }
+  }
+
   window.addEventListener('message', (e) => {
     if (
       e.source !== window ||
       e.origin !== window.location.origin ||
       !e.data ||
-      e.data.__gh_ext !== true ||
-      e.data.dir !== 'to-bg'
+      e.data.__gh_ext !== true
     ) {
+      return;
+    }
+    if (e.data.dir === 'to-isolated' && e.data.kind === 'TRIGGER_DOWNLOAD') {
+      const dlRes = triggerIsolatedFileDownload(e.data.filename, e.data.content, e.data.mimeType);
+      window.postMessage(
+        {
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'TRIGGER_DOWNLOAD_RESULT',
+          reqId: e.data.reqId,
+          ok: Boolean(dlRes.ok),
+          filename: dlRes.filename || null,
+          error: dlRes.error || null
+        },
+        window.location.origin
+      );
+      return;
+    }
+    if (e.data.dir === 'to-isolated' && e.data.kind === 'PAGE_READY') {
+      pageReady = true;
+      if (!port) {
+        reconnectNow(false);
+      } else {
+        try {
+          port.postMessage({ type: 'PAGE_READY' });
+        } catch (err) {
+          void err;
+        }
+      }
+      return;
+    }
+    if (e.data.dir !== 'to-bg') {
       return;
     }
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {
       window.__gh_bridge_alive = false;
       return;
+    }
+    if (!port) {
+      reconnectNow(false);
     }
 
     const { reqId, kind, path, method, body } = e.data;

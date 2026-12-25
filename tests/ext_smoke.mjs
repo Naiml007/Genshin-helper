@@ -1,4 +1,4 @@
-// The `ext-smoke` check: three browser tests at once, each with its own browser, profile and port.
+// The `ext-smoke` check: browser tests at once, each with its own browser, profile and port.
 //
 // They play videos in real time, so other work on the machine (a build at 100 % CPU) can fail one
 // of them. A test that fails is therefore repeated alone, and that result counts: a real fault
@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const TESTS = ['extension_dom_fixtures.mjs', 'guide_video_smoke.mjs', 'extension_browser_smoke.mjs'];
+const TESTS = ['extension_dom_fixtures.mjs', 'guide_video_smoke.mjs', 'firefox_download_smoke.mjs', 'extension_browser_smoke.mjs', 'ext_faults_unit.test.mjs'];
 
 function run(name) {
   return new Promise((done) => {

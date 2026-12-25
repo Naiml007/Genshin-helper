@@ -1,0 +1,5 @@
+{"format":"genshin-helper-route","version":1,"title":"Pin Probe","map_id":2,"source":{"provider":"manual","path_id":"gh-probe"},
+"sections":[
+{"name":"Near","color":"#E8A33D","stops":[{"id":"p:a","kind":"waypoint","name":"A","lat":-7100.0,"lng":-5330.0},{"id":"p:b","kind":"waypoint","name":"B","lat":-7120.0,"lng":-5350.0}],"edges":[[0,1]]},
+{"name":"Pins","color":"#4DA3FF","stops":[{"id":"p:s","kind":"waypoint","name":"Start","lat":-7170.0,"lng":-5090.0},{"id":"p:c","kind":"collectible","name":"C","lat":-7201.7,"lng":-5118.8},{"id":"p:d","kind":"collectible","name":"D","lat":-7247.0,"lng":-5110.8},{"id":"p:e","kind":"waypoint","name":"End","lat":-7285.0,"lng":-5095.0}],"edges":[[0,1],[1,2],[2,3]]}
+]}

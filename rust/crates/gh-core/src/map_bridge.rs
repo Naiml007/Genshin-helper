@@ -3896,6 +3896,7 @@ pub fn execute_cross_map_export(
             "format": format_str,
             "payload": Value::Null,
             "report": Value::Null,
+            "error_code": "no_calibrated_affine",
             "error": format!("No calibrated affine transform available for target={format_str:?}, map_id={map_id}"),
         }));
     };

@@ -463,6 +463,10 @@ fn try_relaunch_via_elevated_task(current_exe: &Path, existing_args: &[String]) 
 /// falls back to UAC (`ShellExecuteW("runas")`) preserving all CLI arguments and `extra_args`.
 /// Returns `true` if Windows accepted the elevation request.
 pub fn relaunch_current_exe_elevated(extra_args: &[&str]) -> bool {
+    if let Some(desk) = crate::virtual_desktop::active() {
+        desk.on_open("relaunch-elevated");
+        return false;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -1395,6 +1399,18 @@ pub fn launch_genshin_borderless(
             dry_run: true,
             exe_path: Some(exe),
             cmd,
+            pid: None,
+            error: None,
+        };
+    }
+
+    if let Some(desk) = crate::virtual_desktop::active() {
+        desk.on_open("genshin-borderless");
+        return BorderlessLaunchResult {
+            ok: true,
+            dry_run: false,
+            exe_path: None,
+            cmd: Vec::new(),
             pid: None,
             error: None,
         };

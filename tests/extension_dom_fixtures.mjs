@@ -24,6 +24,9 @@ const MANIFEST_PATH = join(FIXTURES_DIR, 'manifest.json');
 const PAGE_MAIN_PATH = process.env.GH_PAGE_MAIN_PATH
   ? resolve(process.env.GH_PAGE_MAIN_PATH)
   : join(ROOT, 'extension', 'page_main.js');
+const EXT_DIR = process.env.GH_EXTENSION_DIR
+  ? resolve(process.env.GH_EXTENSION_DIR)
+  : join(ROOT, 'extension');
 
 const REQUIRED_FUNCTIONS = [
   'getText',
@@ -1350,6 +1353,10 @@ async function main() {
       const res = await hubPage.eval(`(() => {
         let lastBody = null;
         let activeWebRoute = { active: true, section_count: 3, active_section: 0 };
+        let routeActionSeq = 0;
+        let pendingRouteSectionIdx = null;
+        let routeSectionInFlight = false;
+        let routeSectionQueued = null;
         const routeInspecting = false;
         const setAutoPanPinned = () => {};
         const extRequest = (_p, opts) => { lastBody = opts.body; return Promise.resolve({ ok: true, data: {} }); };
@@ -1531,6 +1538,196 @@ async function main() {
       const tc = res.toggleCheck;
       if (tc.pressedBefore !== 'true' || tc.activeBefore !== true || tc.pressedAfter !== 'false' || tc.activeAfter !== false) {
         throw new Error('Clicking audio-cue-map_sync did not toggle aria-pressed/is-active: ' + JSON.stringify(tc));
+      }
+    });
+
+    await runExtraCheck('popup_gamepad_tab_520x580_no_clipping', async () => {
+      const localeBundles = {
+        vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
+        en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
+        ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
+        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+        'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
+      };
+      await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: pathToFileURL(join(ROOT, 'extension', 'popup.html')).href });
+      await lp;
+      await sleep(250);
+      const res = await hubPage.eval(`(async () => {
+        const bundles = ${JSON.stringify(localeBundles)};
+        if (window.GHI18n && typeof window.GHI18n.setBundles === 'function') {
+          window.GHI18n.setBundles(bundles);
+        }
+        document.getElementById('tab-btn-settings').click();
+        await new Promise((r) => setTimeout(r, 60));
+        document.getElementById('hk-mode-gp').click();
+        await new Promise((r) => setTimeout(r, 60));
+
+        const viewport = document.querySelector('.tab-viewport');
+        const perState = {};
+        for (const bound of [false, true]) {
+          // Simulate both unbound rows and Safe Preset bound rows (with x unbind button visible)
+          for (const grp of document.querySelectorAll('#gp-rec-grid [data-gp-group]')) {
+            const act = grp.getAttribute('data-gp-group');
+            const valEl = document.getElementById('gp-display-' + act);
+            const boxEl = document.getElementById('gp-box-' + act);
+            const unbindEl = grp.querySelector('.gp-unbind-btn');
+            if (bound) {
+              if (valEl) valEl.textContent = 'R3 + →';
+              if (boxEl) boxEl.classList.add('is-bound');
+              if (unbindEl) unbindEl.hidden = false;
+            } else {
+              if (valEl) valEl.textContent = '—';
+              if (boxEl) boxEl.classList.remove('is-bound');
+              if (unbindEl) unbindEl.hidden = true;
+            }
+          }
+          for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
+            if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
+              await window.GHI18n.setLang(lang, { persist: false });
+            }
+            if (window.GHI18n && typeof window.GHI18n.applyDom === 'function') {
+              window.GHI18n.applyDom(document);
+            }
+            await new Promise((r) => setTimeout(r, 40));
+            const clipped = [];
+            const tooSmall = [];
+            for (const titleEl of document.querySelectorAll('#gp-rec-grid .recorder-title')) {
+              const fs = parseFloat(getComputedStyle(titleEl).fontSize || '0');
+              if (fs < 10.9) tooSmall.push({ id: titleEl.id, fontSize: fs });
+              if (titleEl.scrollWidth > titleEl.clientWidth + 1) {
+                clipped.push({
+                  id: titleEl.id,
+                  text: titleEl.textContent,
+                  scrollWidth: titleEl.scrollWidth,
+                  clientWidth: titleEl.clientWidth
+                });
+              }
+            }
+            perState[(bound ? 'bound_' : 'unbound_') + lang] = {
+              clipped,
+              tooSmall,
+              scrollWidth: document.documentElement.scrollWidth,
+              scrollHeight: document.documentElement.scrollHeight,
+              vpScrollH: viewport ? viewport.scrollHeight : 0,
+              vpClientH: viewport ? viewport.clientHeight : 0
+            };
+          }
+        }
+        return { perState, errors: window.__ghMockErrors };
+      })()`);
+      if (res.errors.length > 0) throw new Error('Uncaught popup gamepad errors: ' + res.errors.join('; '));
+      const allClipped = {};
+      for (const [k, cur] of Object.entries(res.perState)) {
+        if (cur.tooSmall.length > 0) {
+          throw new Error(`Gamepad row font size below 11px floor in [${k}]: ` + JSON.stringify(cur.tooSmall));
+        }
+        if (cur.clipped.length > 0) {
+          allClipped[k] = cur.clipped;
+        }
+      }
+      if (Object.keys(allClipped).length > 0) {
+        throw new Error('Gamepad row title clipped: ' + JSON.stringify(allClipped));
+      }
+      for (const [k, cur] of Object.entries(res.perState)) {
+        if (cur.scrollHeight > 580 || cur.scrollWidth > 520) {
+          throw new Error(`Popup Controller tab overflowed 520x580 in [${k}]: ` + JSON.stringify(cur));
+        }
+      }
+    });
+
+    await runExtraCheck('popup_feedback_error_does_not_block_save_or_reset_buttons', async () => {
+      const localeBundles = {
+        vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
+        en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
+        ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
+        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+        'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
+      };
+      await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: pathToFileURL(join(ROOT, 'extension', 'popup.html')).href });
+      await lp;
+      await sleep(250);
+      const res = await hubPage.eval(`(async () => {
+        const bundles = ${JSON.stringify(localeBundles)};
+        if (window.GHI18n && typeof window.GHI18n.setBundles === 'function') {
+          window.GHI18n.setBundles(bundles);
+        }
+        document.getElementById('tab-btn-settings').click();
+        await new Promise((r) => setTimeout(r, 60));
+        document.getElementById('hk-mode-kb').click();
+        await new Promise((r) => setTimeout(r, 60));
+
+        const fb = document.getElementById('popup-feedback');
+        const tray = document.getElementById('hotkey-conflicts-tray');
+        const viewport = document.querySelector('.tab-viewport');
+        const saveBtn = document.getElementById('btn-save-hotkeys');
+        const resetBtn = document.getElementById('btn-reset-hotkeys');
+        const perLang = {};
+        const overlaps = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+
+        // Simulate the real duplicate-hotkey state: conflict card appears in #hotkey-conflicts-tray,
+        // pushing .hk-save-row (Save & Reset) down to the bottom of the Settings viewport.
+        if (tray) {
+          tray.hidden = false;
+          const card = document.createElement('div');
+          card.className = 'conflict-card is-error';
+          card.textContent = 'Duplicate key ALT+F';
+          tray.replaceChildren(card);
+        }
+
+        for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
+          if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
+            await window.GHI18n.setLang(lang, { persist: false });
+          }
+          if (window.GHI18n && typeof window.GHI18n.applyDom === 'function') {
+            window.GHI18n.applyDom(document);
+          }
+          if (viewport) viewport.scrollTop = viewport.scrollHeight;
+          fb.hidden = false;
+          fb.className = 'feedback-bar is-error';
+          fb.textContent = window.GHI18n.t('popup.hotkeys.duplicate_error', { key: 'ALT+F' });
+          await new Promise((r) => setTimeout(r, 40));
+
+          const fbR = fb.getBoundingClientRect();
+          const saveR = saveBtn.getBoundingClientRect();
+          const resetR = resetBtn.getBoundingClientRect();
+          const hitSave = document.elementFromPoint(saveR.left + saveR.width / 2, saveR.top + saveR.height / 2);
+          const hitReset = document.elementFromPoint(resetR.left + resetR.width / 2, resetR.top + resetR.height / 2);
+
+          perLang[lang] = {
+            fbVisible: fbR.width > 100 && fbR.height >= 20,
+            fbRect: { top: Math.round(fbR.top), bottom: Math.round(fbR.bottom), left: Math.round(fbR.left), right: Math.round(fbR.right) },
+            saveRect: { top: Math.round(saveR.top), bottom: Math.round(saveR.bottom) },
+            resetRect: { top: Math.round(resetR.top), bottom: Math.round(resetR.bottom) },
+            overlapsSave: overlaps(fbR, saveR),
+            overlapsReset: overlaps(fbR, resetR),
+            saveClickable: Boolean(hitSave && saveBtn.contains(hitSave)),
+            resetClickable: Boolean(hitReset && resetBtn.contains(hitReset)),
+            hitSaveId: hitSave ? hitSave.id || hitSave.className : null,
+            hitResetId: hitReset ? hitReset.id || hitReset.className : null,
+            scrollWidth: document.documentElement.scrollWidth,
+            scrollHeight: document.documentElement.scrollHeight
+          };
+        }
+        return { perLang, errors: window.__ghMockErrors };
+      })()`);
+      if (res.errors.length > 0) throw new Error('Uncaught popup feedback errors: ' + res.errors.join('; '));
+      for (const [lang, cur] of Object.entries(res.perLang)) {
+        if (!cur.fbVisible) {
+          throw new Error(`Feedback bar not visible in [${lang}]: ` + JSON.stringify(cur));
+        }
+        if (cur.overlapsSave || !cur.saveClickable) {
+          throw new Error(`Feedback bar blocks Save button in [${lang}]: ` + JSON.stringify(cur));
+        }
+        if (cur.overlapsReset || !cur.resetClickable) {
+          throw new Error(`Feedback bar blocks Reset button in [${lang}]: ` + JSON.stringify(cur));
+        }
+        if (cur.scrollWidth > 520 || cur.scrollHeight > 580) {
+          throw new Error(`Popup overflowed 520x580 while feedback bar shown in [${lang}]: ` + JSON.stringify(cur));
+        }
       }
     });
 
@@ -1884,6 +2081,510 @@ async function main() {
       })()`);
       if (Object.values(res).some((hits) => hits.length > 0)) {
         throw new Error('Set location button covers HoYoLAB controls: ' + JSON.stringify(res));
+      }
+    });
+
+    await runExtraCheck('hoyolab_route_drawer_rapid_section_toggles', async () => {
+      const pmSrc = readFileSync(PAGE_MAIN_PATH, 'utf8');
+      const needed = [
+        'sendRouteSectionsEnabled',
+        '_renderRouteDrawerBody',
+        'renderRouteDrawer',
+        'handleRouteUpdatedEvent',
+      ];
+      const optional = [
+        '_routeIdentityKey',
+        '_normalizeDisabledSections',
+        '_currentDisabledSections',
+        '_syncRouteDrawerDisabledUi',
+        '_flushRouteSectionsEnabled',
+      ];
+      const extracted = [
+        ...optional.filter((n) => new RegExp(`\\bfunction\\s+${n}\\s*\\(`).test(pmSrc)),
+        ...needed,
+      ].map((n) => extractFunctionSource(pmSrc, n)).join('\n');
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      const res = await hubPage.eval(`(async () => {
+        document.body.innerHTML = '';
+        const makeState = (disabled, title = 'Rapid Route', pathId = 'route-a') => {
+          const dis = new Set(disabled);
+          const sums = [0, 1, 2].map((i) => ({
+            index: i,
+            name: 'Section ' + (i + 1),
+            color: '#52C4A0',
+            done: 0,
+            total: 2,
+            enabled: !dis.has(i),
+            points: [[i, i]],
+          }));
+          return {
+            active: true,
+            provider: 'manual',
+            path_id: pathId,
+            map_id: 2,
+            title,
+            active_section: 0,
+            section_count: 3,
+            enabled_section_count: sums.filter((s) => s.enabled).length,
+            sections_summary: sums,
+          };
+        };
+        let activeWebRoute = makeState([]);
+        let routeSecPickerOpen = true;
+        let routeDrawerEl = null;
+        let routeDrawerQuery = '';
+        let routeDrawerHideDone = false;
+        let hoveredRouteSectionIdx = -1;
+        let routeSecToggleBusy = false;
+        let routeSecWantedDisabled = null;
+        let routeSecToggleQueued = false;
+        let routeSecToggleGen = 0;
+        let routeActionSeq = 0;
+        let pendingRouteSectionIdx = null;
+        let routeSectionInFlight = false;
+        let routeSectionQueued = null;
+        let routeResetMenuOpen = false;
+        let routeInspecting = false;
+        const injectThemeStyles = () => {};
+        const _syncRouteDrawerKeyListener = () => {};
+        const _syncRouteResetMenuListeners = () => {};
+        const _clearPendingRouteFit = () => {};
+        const renderWebRouteOverlay = () => {};
+        const clearTspRouteFromMap = () => {};
+        const closeNativeRouteUi = () => {};
+        const scheduleFilterPinRefresh = () => {};
+        const setHoveredRouteSection = () => {};
+        const focusAllRouteSectionsOnMap = () => {};
+        const focusActiveRouteOnMap = () => {};
+        const sendRouteSectionSelect = () => {};
+        const sendRouteReset = () => {};
+        const handleRouteExportCommand = () => {};
+        const renderRouteBar = (r) => {
+          if (r && r.active) {
+            if (routeSecPickerOpen) renderRouteDrawer(r);
+          } else if (routeDrawerEl) {
+            routeDrawerEl.remove();
+            routeDrawerEl = null;
+          }
+        };
+        const tr = (k, p) => (p ? k + ':' + JSON.stringify(p) : k);
+        const queue = [];
+        const sent = [];
+        const extRequest = (_path, opts) => {
+          const disabled = (opts && opts.body && Array.isArray(opts.body.disabled_indices))
+            ? [...opts.body.disabled_indices].sort((a, b) => a - b)
+            : [];
+          sent.push(disabled);
+          return new Promise((resolve, reject) => {
+            queue.push({ disabled, resolve, reject });
+          });
+        };
+        const flushMicro = () => new Promise((r) => setTimeout(r, 15));
+        const chkState = () => [0, 1, 2].map((i) => {
+          const row = document.querySelector('#gh-route-drawer .gh-drawer-row[data-sec-idx="' + i + '"]');
+          return {
+            checked: Boolean(row && row.querySelector('.gh-drawer-chk')?.checked),
+            disabled: Boolean(row && row.classList.contains('is-disabled')),
+          };
+        });
+        const toggleChk = (i, checked) => {
+          const chk = document.querySelector('#gh-route-drawer .gh-drawer-row[data-sec-idx="' + i + '"] .gh-drawer-chk');
+          chk.checked = checked;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+
+        ${extracted}
+
+        renderRouteDrawer(activeWebRoute);
+
+        // Case 1: two quick checkbox clicks while req 1 is slow -> [1] then [1, 2].
+        toggleChk(1, false);
+        toggleChk(2, false);
+        const c1PendingSent = sent.slice();
+        const c1PendingDom = chkState();
+        queue.shift().resolve(makeState([1]));
+        await flushMicro();
+        const c1AfterFirstSent = sent.slice();
+        if (queue.length > 0) queue.shift().resolve(makeState([1, 2]));
+        await flushMicro();
+        const c1FinalDom = chkState();
+
+        // Case 2: three quick clicks while req 1 is slow: All([]) -> Active only([1,2]) -> check S2([2]).
+        sent.length = 0;
+        const chips = document.querySelectorAll('#gh-route-drawer .gh-drawer-chip');
+        chips[1].click(); // All -> []
+        chips[2].click(); // Active only -> [1, 2]
+        toggleChk(1, true); // Re-check S2 -> [2]
+        const c2PendingDom = chkState();
+        if (queue.length > 0) queue.shift().resolve(makeState([]));
+        await flushMicro();
+        const c2Sent = sent.slice();
+        if (queue.length > 0) queue.shift().resolve(makeState([2]));
+        await flushMicro();
+        const c2FinalDom = chkState();
+
+        // Case 3: failed request reverts checkbox back to app's real state ([2]).
+        sent.length = 0;
+        toggleChk(1, false); // optimistic [1, 2]
+        const c3Optimistic = chkState();
+        if (queue.length > 0) queue.shift().reject(new Error('offline'));
+        await flushMicro();
+        const c3AfterFailDom = chkState();
+
+        // Case 4: stop A -> start B -> tick 2 sections on B -> A's late reply arrives.
+        // A's stale reply must NOT wipe B's busy/queued/wanted state.
+        queue.length = 0;
+        sent.length = 0;
+        handleRouteUpdatedEvent(makeState([], 'Route A', 'route-a'));
+        toggleChk(1, false); // A1 in-flight
+        const reqA1 = queue.shift();
+        handleRouteUpdatedEvent({ active: false }); // stop A
+        routeSecPickerOpen = true;
+        handleRouteUpdatedEvent(makeState([], 'Route B', 'route-b')); // start B
+        sent.length = 0;
+        toggleChk(1, false); // B1 in-flight [1]
+        toggleChk(2, false); // B2 queued [1, 2]
+        const reqB1 = queue.shift();
+        reqA1.resolve(makeState([1], 'Route A', 'route-a')); // stale A1 reply
+        await flushMicro();
+        const c4TitleAfterStaleA = activeWebRoute && activeWebRoute.title;
+        reqB1.resolve(makeState([1], 'Route B', 'route-b')); // finish B1 -> must flush [1, 2]
+        await flushMicro();
+        const c4SentB = sent.slice();
+        const reqB2 = queue.shift();
+        if (reqB2) reqB2.resolve(makeState([1, 2], 'Route B', 'route-b'));
+        await flushMicro();
+        const c4FinalDom = chkState();
+
+        // Case 5: direct switch A -> B without stop while A has in-flight + queued toggles.
+        // Neither A's late resolve nor reject may send A's wanted list to B.
+        queue.length = 0;
+        sent.length = 0;
+        handleRouteUpdatedEvent(makeState([], 'Route A2', 'route-a2'));
+        toggleChk(1, false); // A2-1 in-flight [1]
+        toggleChk(2, false); // A2-2 queued [1, 2]
+        const reqA2 = queue.shift();
+        sent.length = 0;
+        handleRouteUpdatedEvent(makeState([], 'Route B2', 'route-b2')); // direct switch (never null)
+        reqA2.resolve(makeState([1], 'Route A2', 'route-a2'));
+        await flushMicro();
+        const c5SentAfterResolve = sent.slice();
+        const c5Title = activeWebRoute && activeWebRoute.title;
+        const c5Dom = chkState();
+        // Repeat with late reject, then confirm a fresh click on B2 still works.
+        toggleChk(1, false);
+        const reqB2a = queue.shift();
+        toggleChk(2, false);
+        handleRouteUpdatedEvent(makeState([], 'Route C2', 'route-c2'));
+        sent.length = 0;
+        reqB2a.reject(new Error('late reject'));
+        await flushMicro();
+        const c5SentAfterReject = sent.slice();
+        toggleChk(2, false);
+        await flushMicro();
+        const c5FreshSent = sent.slice();
+        if (queue.length > 0) queue.shift().resolve(makeState([2], 'Route C2', 'route-c2'));
+        await flushMicro();
+
+        return {
+          c1PendingSent, c1PendingDom, c1AfterFirstSent, c1FinalDom,
+          c2PendingDom, c2Sent, c2FinalDom,
+          c3Optimistic, c3AfterFailDom,
+          c4TitleAfterStaleA, c4SentB, c4FinalDom,
+          c5SentAfterResolve, c5Title, c5Dom, c5SentAfterReject, c5FreshSent,
+        };
+      })()`);
+      const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      const ok =
+        eq(res.c1PendingSent, [[1]]) &&
+        eq(res.c1AfterFirstSent, [[1], [1, 2]]) &&
+        eq(res.c1FinalDom, [
+          { checked: true, disabled: false },
+          { checked: false, disabled: true },
+          { checked: false, disabled: true },
+        ]) &&
+        eq(res.c2Sent, [[], [2]]) &&
+        eq(res.c2FinalDom, [
+          { checked: true, disabled: false },
+          { checked: true, disabled: false },
+          { checked: false, disabled: true },
+        ]) &&
+        eq(res.c3AfterFailDom, [
+          { checked: true, disabled: false },
+          { checked: true, disabled: false },
+          { checked: false, disabled: true },
+        ]) &&
+        res.c4TitleAfterStaleA === 'Route B' &&
+        eq(res.c4SentB, [[1], [1, 2]]) &&
+        eq(res.c4FinalDom, [
+          { checked: true, disabled: false },
+          { checked: false, disabled: true },
+          { checked: false, disabled: true },
+        ]) &&
+        eq(res.c5SentAfterResolve, []) &&
+        res.c5Title === 'Route B2' &&
+        eq(res.c5Dom, [
+          { checked: true, disabled: false },
+          { checked: true, disabled: false },
+          { checked: true, disabled: false },
+        ]) &&
+        eq(res.c5SentAfterReject, []) &&
+        eq(res.c5FreshSent, [[2]]);
+      if (!ok) {
+        throw new Error('HoYoLAB rapid section toggles failed: ' + JSON.stringify(res));
+      }
+    });
+
+    await runExtraCheck('popup_edge_banners_sync_and_uninstall_buttons', async () => {
+      const mimeByExt = {
+        '.html': 'text/html; charset=utf-8',
+        '.js': 'text/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.json': 'application/json; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.webp': 'image/webp',
+      };
+      const extRoot = resolve(EXT_DIR);
+      const srv = createServer((req, res) => {
+        const reqPath = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname);
+        const target = resolve(extRoot, '.' + (reqPath === '/' ? '/popup.html' : reqPath));
+        if (!target.startsWith(extRoot) || !existsSync(target)) {
+          res.writeHead(404);
+          res.end('Not found');
+          return;
+        }
+        const dot = target.lastIndexOf('.');
+        const ext = dot >= 0 ? target.slice(dot).toLowerCase() : '';
+        res.writeHead(200, { 'Content-Type': mimeByExt[ext] || 'application/octet-stream' });
+        res.end(readFileSync(target));
+      });
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      const srvPort = srv.address().port;
+      const viBundle = JSON.parse(readFileSync(join(extRoot, 'locales', 'vi.json'), 'utf8'));
+
+      const popupTarget = await http('/json/new?about:blank', 'PUT');
+      const popupPage = new Cdp(popupTarget.webSocketDebuggerUrl);
+      sessions.push(popupPage);
+      await popupPage.ready;
+      await popupPage.send('Runtime.enable');
+      await popupPage.send('Page.enable');
+      await popupPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
+      await popupPage.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          const mode = new URL(location.href).searchParams.get('mode') || 'offline_native';
+          const isConnected = mode === 'connected_uipi';
+          window.__ghMockErrors = [];
+          window.__ghOpenedTabs = [];
+          window.__ghUninstallCalls = [];
+          window.__ghApiCalls = [];
+          window.__ghResolveSyncMap = null;
+          window.addEventListener('error', (e) => window.__ghMockErrors.push(e.message || 'error'));
+          window.addEventListener('unhandledrejection', (e) => window.__ghMockErrors.push(String(e.reason || 'rejection')));
+          const store = { gh_lang: 'vi' };
+          const statusData = {
+            ok: true,
+            version: ${JSON.stringify(extVersion)},
+            language: 'vi',
+            language_setting: 'vi',
+            engine_active: isConnected,
+            uipi_mismatch: mode === 'connected_uipi',
+            auto_sync_m: true,
+            minimap_tracking: true,
+            nav_hud_enabled: false,
+            radar_enabled: false,
+            app_update_mode: 'notify',
+            auto_check_app_updates: true,
+            app_update: {
+              phase: 'idle',
+              has_update: false,
+              latest_version: null,
+              can_one_click: false,
+              verified_ready: false,
+              progress_pct: 0,
+              app_update_mode: 'notify',
+              auto_check_app_updates: true,
+              map_data_phase: 'idle'
+            }
+          };
+          window.chrome = {
+            runtime: {
+              lastError: null,
+              id: 'test-ext-id',
+              getURL: (p) => new URL(p, location.href).href,
+              sendMessage: (msg, cb) => {
+                const reply = (val) => setTimeout(() => cb && cb(val), 0);
+                if (!msg || typeof msg !== 'object') return reply({ ok: true });
+                if (msg.kind === 'GET_STATE') {
+                  return reply({
+                    connected: isConnected,
+                    engineActive: isConnected,
+                    lastStatus: isConnected ? statusData : null,
+                    lastSync: null,
+                    lastUpdateState: null,
+                    tabCount: isConnected ? 1 : 0,
+                    activeProvider: 'hoyolab',
+                    providerCounts: {}
+                  });
+                }
+                if (msg.kind === 'SET_ENGINE_POWER') {
+                  if (mode === 'offline_native' && msg.active === true) {
+                    return reply({ ok: false, needNativeHost: true });
+                  }
+                  return reply({ ok: false });
+                }
+                if (msg.kind === 'API_REQUEST') {
+                  window.__ghApiCalls.push({ path: msg.path, method: msg.method || 'GET', body: msg.body || null });
+                  if (msg.path === '/status') return reply({ ok: isConnected, status: isConnected ? 200 : 0, data: isConnected ? statusData : null });
+                  if (msg.path === '/app_update' && (msg.method || 'GET') === 'POST' && msg.body && msg.body.action === 'sync_map_data') {
+                    window.__ghResolveSyncMap = () => {
+                      window.__ghResolveSyncMap = null;
+                      reply({
+                        ok: true,
+                        status: 200,
+                        data: {
+                          phase: 'idle',
+                          current_version: ${JSON.stringify(extVersion)},
+                          app_update_mode: 'notify',
+                          auto_check_app_updates: true,
+                          map_data: { phase: 'up_to_date', updated_maps: [], new_map_ids: [] }
+                        }
+                      });
+                    };
+                    return;
+                  }
+                  if (msg.path === '/app_update') {
+                    return reply({
+                      ok: isConnected,
+                      status: isConnected ? 200 : 0,
+                      data: isConnected ? {
+                        phase: 'idle',
+                        current_version: ${JSON.stringify(extVersion)},
+                        app_update_mode: 'notify',
+                        auto_check_app_updates: true,
+                        map_data: { phase: 'idle', updated_maps: [], new_map_ids: [] }
+                      } : null
+                    });
+                  }
+                  return reply({ ok: isConnected, status: isConnected ? 200 : 0, data: { ok: isConnected } });
+                }
+                return reply({ ok: true });
+              }
+            },
+            tabs: {
+              create: (opts) => { window.__ghOpenedTabs.push(opts); },
+              query: (_q, cb) => cb && cb([])
+            },
+            management: {
+              uninstallSelf: (opts, cb) => {
+                window.__ghUninstallCalls.push(opts || null);
+                if (cb) setTimeout(cb, 0);
+              }
+            },
+            storage: {
+              local: {
+                get: (k, cb) => cb && cb(typeof k === 'object' ? { ...k, ...store } : { ...store }),
+                set: (obj, cb) => { Object.assign(store, obj); if (cb) cb(); }
+              }
+            }
+          };
+        })();`,
+      });
+
+      const waitPopup = async (expr, label, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const val = await popupPage.eval(expr);
+          if (val) return val;
+          await sleep(40);
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+
+      const loadMode = async (mode) => {
+        const lp = popupPage.waitForEvent('Page.loadEventFired', 15000);
+        await popupPage.send('Page.navigate', { url: `http://127.0.0.1:${srvPort}/popup.html?mode=${mode}` });
+        await lp;
+        await waitPopup(`window.GHI18n && window.GHI18n.isReady()`, `i18n ready (${mode})`);
+      };
+
+      try {
+        // 1. popup:btn-native-host-download
+        await loadMode('offline_native');
+        const nhInitiallyHidden = await popupPage.eval(`document.getElementById('native-host-banner').hidden`);
+        if (!nhInitiallyHidden) throw new Error('native-host-banner must start hidden');
+        await popupPage.eval(`document.getElementById('btn-power-toggle').click()`);
+        await waitPopup(`!document.getElementById('native-host-banner').hidden`, 'native-host-banner visible');
+        await popupPage.eval(`document.getElementById('btn-native-host-download').click()`);
+        const nhTabs = await popupPage.eval(`window.__ghOpenedTabs`);
+        if (!nhTabs.some((tab) => tab.url === 'https://github.com/tuanminh26596/Genshin-helper/releases/latest' && tab.active === true)) {
+          throw new Error('btn-native-host-download did not open releases URL: ' + JSON.stringify(nhTabs));
+        }
+        const nhErrors = await popupPage.eval(`window.__ghMockErrors`);
+        if (nhErrors.length) throw new Error('offline_native popup errors: ' + nhErrors.join('; '));
+
+        // 2. popup:btn-uipi-help & 3. popup:btn-uipi-dismiss & 4. popup:btn-sync-map-data
+        await loadMode('connected_uipi');
+        await waitPopup(`!document.getElementById('uipi-warning-banner').hidden`, 'uipi-warning-banner visible');
+        await popupPage.eval(`document.getElementById('btn-uipi-help').click()`);
+        const uipiTabs = await popupPage.eval(`window.__ghOpenedTabs`);
+        if (!uipiTabs.some((tab) => tab.url === 'https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hotkeys' && tab.active === true)) {
+          throw new Error('btn-uipi-help did not open Vietnamese hotkey help URL: ' + JSON.stringify(uipiTabs));
+        }
+        await popupPage.eval(`document.getElementById('btn-uipi-dismiss').click()`);
+        const uipiHidden = await popupPage.eval(`document.getElementById('uipi-warning-banner').hidden`);
+        if (!uipiHidden) throw new Error('btn-uipi-dismiss did not hide uipi-warning-banner');
+        await popupPage.eval(`window.dispatchEvent(new Event('focus'))`);
+        await sleep(100);
+        const uipiStaysHidden = await popupPage.eval(`document.getElementById('uipi-warning-banner').hidden`);
+        if (!uipiStaysHidden) throw new Error('uipi-warning-banner reappeared after dismiss while uipi_mismatch stayed true');
+
+        await popupPage.eval(`document.getElementById('version-badge').click()`);
+        await waitPopup(`!document.getElementById('update-drawer').hidden`, 'update-drawer visible (connected)');
+        const uninstallHiddenConnected = await popupPage.eval(`document.getElementById('update-uninstall-row').hidden`);
+        if (!uninstallHiddenConnected) throw new Error('update-uninstall-row must stay hidden while app is connected');
+        await popupPage.eval(`document.getElementById('btn-sync-map-data').click()`);
+        await waitPopup(`typeof window.__ghResolveSyncMap === 'function'`, 'POST /app_update sync_map_data sent');
+        const syncPending = await popupPage.eval(`({
+          disabled: document.getElementById('btn-sync-map-data').disabled,
+          btnLabel: (document.querySelector('#btn-sync-map-data .btn-label') || document.getElementById('btn-sync-map-data')).textContent.trim(),
+          statusText: document.getElementById('update-map-status').textContent.trim(),
+          apiCalls: window.__ghApiCalls.filter((c) => c.path === '/app_update' && c.method === 'POST')
+        })`);
+        if (
+          !syncPending.disabled ||
+          syncPending.btnLabel !== viBundle['popup.update.map_syncing_btn'] ||
+          syncPending.statusText !== viBundle['popup.update.map_checking'] ||
+          !syncPending.apiCalls.some((c) => c.body && c.body.action === 'sync_map_data')
+        ) {
+          throw new Error('btn-sync-map-data pending UI/request mismatch: ' + JSON.stringify(syncPending));
+        }
+        await popupPage.eval(`window.__ghResolveSyncMap()`);
+        await waitPopup(`!document.getElementById('btn-sync-map-data').disabled && document.getElementById('update-map-status').classList.contains('is-success')`, 'sync_map_data completed UI');
+        const syncDoneText = await popupPage.eval(`document.getElementById('update-map-status').textContent.trim()`);
+        if (syncDoneText !== viBundle['popup.update.map_up_to_date']) {
+          throw new Error(`btn-sync-map-data done text mismatch: got "${syncDoneText}", expected "${viBundle['popup.update.map_up_to_date']}"`);
+        }
+        const uipiErrors = await popupPage.eval(`window.__ghMockErrors`);
+        if (uipiErrors.length) throw new Error('connected_uipi popup errors: ' + uipiErrors.join('; '));
+
+        // 5. popup:btn-uninstall-extension
+        await loadMode('offline_uninstall');
+        await popupPage.eval(`document.getElementById('version-badge').click()`);
+        await waitPopup(`!document.getElementById('update-drawer').hidden`, 'update-drawer visible (offline)');
+        const uninstallVisibleOffline = await popupPage.eval(`!document.getElementById('update-uninstall-row').hidden`);
+        if (!uninstallVisibleOffline) throw new Error('update-uninstall-row must be visible when offline and uninstallSelf exists');
+        await popupPage.eval(`document.getElementById('btn-uninstall-extension').click()`);
+        const uninstallCalls = await popupPage.eval(`window.__ghUninstallCalls`);
+        if (uninstallCalls.length !== 1 || !uninstallCalls[0] || uninstallCalls[0].showConfirmDialog !== true) {
+          throw new Error('btn-uninstall-extension did not call uninstallSelf({ showConfirmDialog: true }): ' + JSON.stringify(uninstallCalls));
+        }
+        const unErrors = await popupPage.eval(`window.__ghMockErrors`);
+        if (unErrors.length) throw new Error('offline_uninstall popup errors: ' + unErrors.join('; '));
+      } finally {
+        await new Promise((r) => srv.close(r));
       }
     });
   } finally {

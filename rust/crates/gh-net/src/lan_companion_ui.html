@@ -966,12 +966,60 @@
       return [manualFloorOverride];
     }
     if (!state.is_underground) return [];
-    const wantId = state.floor_id != null ? String(state.floor_id) : '';
-    const wantName = String(state.floor_name || '').trim().toLowerCase();
-    const matched = currentMeta.floors.find(f =>
-      (wantId && String(f.floor_id) === wantId) ||
-      (wantName && (String(f.floor_short || '').toLowerCase() === wantName || String(f.floor_name || '').toLowerCase() === wantName))
-    );
+    const wantId = state.floor_id != null && String(state.floor_id).trim() !== ''
+      ? String(state.floor_id).trim()
+      : '';
+    const wantGroup = state.group_id != null && String(state.group_id).trim() !== ''
+      ? String(state.group_id).trim()
+      : '';
+    let matched = null;
+    if (wantId) {
+      if (wantGroup) {
+        matched = currentMeta.floors.find(
+          f => String(f.floor_id) === wantId && String(f.group_id) === wantGroup
+        ) || null;
+      }
+      if (!matched) {
+        matched = currentMeta.floors.find(f => String(f.floor_id) === wantId) || null;
+      }
+    }
+    if (!matched) {
+      const wantName = String(state.floor_name || '').trim().toLowerCase();
+      if (wantName) {
+        const nameHits = currentMeta.floors.filter(
+          f => String(f.floor_short || '').toLowerCase() === wantName
+            || String(f.floor_name || '').toLowerCase() === wantName
+        );
+        if (nameHits.length === 1) {
+          matched = nameHits[0];
+        } else if (nameHits.length > 1) {
+          const pLng = Number(state.lng);
+          const pLat = Number(state.lat);
+          if (Number.isFinite(pLng) && Number.isFinite(pLat)) {
+            let best = null;
+            let bestDist = Infinity;
+            for (const fl of nameHits) {
+              const b = Array.isArray(fl.bounds) && fl.bounds.length >= 4 ? fl.bounds : null;
+              if (!b) continue;
+              const minLng = Math.min(Number(b[0]), Number(b[1]));
+              const maxLng = Math.max(Number(b[0]), Number(b[1]));
+              const minLat = Math.min(Number(b[2]), Number(b[3]));
+              const maxLat = Math.max(Number(b[2]), Number(b[3]));
+              const dx = pLng < minLng ? (minLng - pLng) : (pLng > maxLng ? (pLng - maxLng) : 0);
+              const dy = pLat < minLat ? (minLat - pLat) : (pLat > maxLat ? (pLat - maxLat) : 0);
+              const d = Math.hypot(dx, dy);
+              if (d < bestDist) {
+                bestDist = d;
+                best = fl;
+              }
+            }
+            matched = best || nameHits[0];
+          } else {
+            matched = nameHits[0];
+          }
+        }
+      }
+    }
     return matched ? [matched] : [];
   }
 

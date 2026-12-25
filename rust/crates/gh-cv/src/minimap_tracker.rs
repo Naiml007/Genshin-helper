@@ -9795,9 +9795,15 @@ impl HybridMinimapTracker {
         let pm_res = self.check_paimon_for_mode(hud_view, &lay, cur_gp, true);
         let mut p_score = pm_res.score;
         let mut paimon_phys_xy = pm_res.phys_xy;
+        let cur_lim_x = (45.0 * lay.scale_ui).round_ties_even() as i32;
+        let cur_lim_y = (25.0 * lay.scale_ui).round_ties_even() as i32;
+        let cur_pos_ok = paimon_phys_xy.is_none_or(|(px, py)| {
+            (px - lay.paimon_rect.x).abs() <= cur_lim_x
+                && (py - lay.paimon_rect.y).abs() <= cur_lim_y
+        });
 
         // Case A (post-bootstrap): auto-detect Desktop <-> Gamepad HUD switches from Paimon ROI.
-        if self.has_paimon_tpl && p_score < self.config.paimon_thresh {
+        if self.has_paimon_tpl && (p_score < self.config.paimon_thresh || !cur_pos_ok) {
             let should_probe_alt = self.paimon_missing_streak < PAIMON_MISSING_ALT_PROBE_INITIAL
                 || self
                     .paimon_missing_streak
@@ -9818,7 +9824,7 @@ impl HybridMinimapTracker {
                             && (ay - lay_alt.paimon_rect.y).abs() <= lim_y
                     });
                     if alt_res.score >= self.config.paimon_thresh.max(0.62)
-                        && alt_res.score >= p_score + 0.12
+                        && (!cur_pos_ok || alt_res.score >= p_score + 0.12)
                         && pos_ok
                     {
                         self.reset_layout_tracking_state(frame_w, frame_h, alt_gp);
@@ -9831,7 +9837,7 @@ impl HybridMinimapTracker {
                     }
                 }
             }
-            if p_score >= self.config.paimon_thresh {
+            if p_score >= self.config.paimon_thresh && cur_pos_ok {
                 self.paimon_missing_streak = 0;
                 self.paimon_hidden_live_streak = 0;
                 self.paimon_hidden_live_since_ts = None;
@@ -13766,6 +13772,162 @@ mod tests {
         assert!(!tracker.active_gamepad_hud(), "must auto-switch back to Desktop HUD");
         assert_ne!(pose_desk_back.match_method, "paimon_pause");
         assert_eq!(pose_desk_back.state, TrackerState::Tracking);
+    }
+
+    #[test]
+    fn gamepad_off_position_paimon_hit_still_switches_back_to_desktop() {
+        use gh_core::ui_layout::compute_tracker_hud_crop_union;
+
+        let tmp = TempDirGuard::new("gh_mt_gp_offpos_switch");
+        let paimon_path = tmp.0.join("paimon_tpl.npz");
+        let mut canvas = Array2::<u8>::zeros((1024, 1024));
+        let mut st = 0x5555_1234_9999_0001u64;
+        let mut next = || {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            st >> 32
+        };
+        for y in 0..1024 {
+            for x in 0..1024 {
+                let xf = x as f64;
+                let yf = y as f64;
+                let v = 115.0
+                    + 35.0 * (xf * 0.17).sin() * (yf * 0.13).cos()
+                    + 30.0 * (xf * 0.31 - yf * 0.27).cos()
+                    + 25.0 * ((xf * 0.07).sin() + (yf * 0.09).cos());
+                canvas[[y, x]] = v.clamp(20.0, 230.0) as u8;
+            }
+        }
+        for _ in 0..1800 {
+            let cx = (next() % 980 + 22) as i32;
+            let cy = (next() % 980 + 22) as i32;
+            let r = (next() % 4 + 1) as i32;
+            let col = if (next() & 1) == 0 {
+                (next() % 40 + 200) as u8
+            } else {
+                (next() % 40 + 15) as u8
+            };
+            draw_filled_circle_u8(&mut canvas, cx, cy, r, col);
+        }
+        let mut terrain = BTreeMap::new();
+        terrain.insert(2, Arc::new(TerrainRaster { gray: canvas, meta: [0.0, 0.0, -1.0, 0.0, 0.0] }));
+        let cache = LruTerrainTileCache::from_config(TileCacheConfig {
+            max_tiles: 16,
+            tile_size: 256,
+            npz_path: None,
+            use_default_npz: false,
+            disk_cache_dir: Some(tmp.0.join("tiles")),
+            terrain_data: terrain,
+            tile_provider: None,
+            async_fetch: false,
+        })
+        .unwrap();
+        let mut tracker = HybridMinimapTracker::new(
+            Arc::new(cache),
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap()
+        .with_paimon_cache_path(paimon_path);
+
+        // Smooth portrait-like badge whose upper 73% matches cross-scale at 0.835x above the
+        // production paimon_thresh (0.56), reproducing real-frame Desktop Paimon hits inside
+        // the wide Gamepad search area (e.g. sess_20261127_011306: GP 0.571..0.591 at (39, 19)).
+        let mut badge = Array3::<u8>::from_elem((77, 68, 3), 24u8);
+        for y in 0..77usize {
+            for x in 0..68usize {
+                let dx = (x as f64 - 34.0) / 26.0;
+                let dy = (y as f64 - 38.0) / 31.0;
+                let r2 = dx * dx + dy * dy;
+                if r2 <= 1.0 {
+                    // Bright circular portrait backing with darker hair crown and soft eye dots.
+                    let mut v = 225.0 - 25.0 * r2;
+                    if y < 28 && r2 > 0.18 {
+                        v = 115.0 + 25.0 * ((x as f64) * 0.18).cos();
+                    }
+                    let le = ((x as f64 - 24.0) / 6.0).powi(2) + ((y as f64 - 36.0) / 6.0).powi(2);
+                    let re = ((x as f64 - 44.0) / 6.0).powi(2) + ((y as f64 - 36.0) / 6.0).powi(2);
+                    if le < 1.0 || re < 1.0 {
+                        v = 90.0;
+                    }
+                    let u = v.clamp(20.0, 245.0) as u8;
+                    badge[[y, x, 0]] = u;
+                    badge[[y, x, 1]] = u;
+                    badge[[y, x, 2]] = u;
+                }
+            }
+        }
+        let (fw, fh) = (2560u32, 1440u32);
+        let lay_desk = compute_ui_layout(fw, fh, false).unwrap();
+        let lay_gp = compute_ui_layout(fw, fh, true).unwrap();
+        let (hud_w, hud_h) = compute_tracker_hud_crop_union(fw, fh).unwrap();
+        let (mut t, wx0, wy0) = (10.0, 1024.0, 1024.0);
+        tracker.set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t)).unwrap();
+
+        let paint = |tr: &HybridMinimapTracker, is_gp: bool, badge_size: (i32, i32), step: usize| {
+            let lay = if is_gp { lay_gp } else { lay_desk };
+            let mw = lay.minimap_rect.width as usize;
+            let (patch_opt, _) = tr.tile_cache.extract_local_patch(
+                2,
+                wx0 + step as f64 * 12.0,
+                wy0 + step as f64 * 8.0,
+                180.0,
+                mw as f64 / 360.0,
+            );
+            let mm_sq = resize_u8(patch_opt.unwrap().view(), mw, mw, Interpolation::Linear).unwrap();
+            let mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+            let mut hud = Array3::<u8>::from_elem((hud_h as usize, hud_w as usize, 3), 24);
+            let (mx, my) = (lay.minimap_rect.x as usize, lay.minimap_rect.y as usize);
+            hud.slice_mut(s![my..my + mw, mx..mx + mw, ..]).assign(&mm_bgr);
+            let (bw, bh) = (badge_size.0 as usize, badge_size.1 as usize);
+            let scaled = resize_u8_hwc(badge.view(), bw, bh, Interpolation::Area).unwrap();
+            let (px, py) = (lay.paimon_rect.x as usize, lay.paimon_rect.y as usize);
+            hud.slice_mut(s![py..py + bh, px..px + bw, ..]).assign(&scaled);
+            hud
+        };
+
+        for i in 1..=5 {
+            t += 0.2;
+            let hud = paint(&tracker, false, (lay_desk.paimon_rect.width, lay_desk.paimon_rect.height), i);
+            let _ = tracker.step_from_hud_array3(Some(hud.view()), fw, fh, Some(t), false, None).unwrap();
+        }
+        assert!(tracker.has_paimon_tpl());
+
+        // Enter Gamepad HUD mode.
+        t += 0.2;
+        let hud_gp = paint(&tracker, true, (lay_gp.paimon_rect.width, lay_gp.paimon_rect.height), 6);
+        let _ = tracker.step_from_hud_array3(Some(hud_gp.view()), fw, fh, Some(t), false, None).unwrap();
+        assert!(tracker.active_gamepad_hud());
+
+        // Production default paimon_thresh (0.56): no threshold lowering.
+        let prod_thresh = MinimapTrackerConfig::production_defaults().paimon_thresh;
+        assert!((tracker.config.paimon_thresh - prod_thresh).abs() < 1e-12);
+        let gp_check_hud = paint(&tracker, false, (lay_desk.paimon_rect.width, lay_desk.paimon_rect.height), 7);
+        let fv = FrameView {
+            width: hud_w as u32,
+            height: hud_h as u32,
+            stride: hud_w as usize * 3,
+            format: PixelFormat::Bgr8,
+            data: gp_check_hud.as_slice().unwrap(),
+        };
+        let gp_hit = tracker.check_paimon_for_mode(fv, &lay_gp, true, false);
+        assert!(
+            gp_hit.score >= prod_thresh
+                && gp_hit.phys_xy.is_some_and(|(x, _)| (x - lay_gp.paimon_rect.x).abs() > 60),
+            "precondition: off-position Desktop badge must hit >= {prod_thresh} outside Gamepad bounds, got {gp_hit:?}"
+        );
+        let desk_hit = tracker.check_paimon_for_mode(fv, &lay_desk, false, false);
+        assert!(
+            desk_hit.score >= 0.90,
+            "precondition: Desktop badge must match Desktop mode >= 0.90, got {desk_hit:?}"
+        );
+
+        t += 0.2;
+        let _ = tracker
+            .step_from_hud_array3(Some(gp_check_hud.view()), fw, fh, Some(t), false, None)
+            .unwrap();
+        assert!(
+            !tracker.active_gamepad_hud(),
+            "off-position Paimon hit at Desktop coordinates must still switch back to Desktop HUD"
+        );
     }
 
     #[test]

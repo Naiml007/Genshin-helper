@@ -428,6 +428,9 @@ impl AudioFeedback {
             };
             let wav_bytes = Self::get_or_synthesize_wav(&inner, kind, vol);
             if !wav_bytes.is_empty() {
+                if let Some(desk) = crate::virtual_desktop::active() {
+                    desk.on_sound(kind, vol);
+                }
                 (inner.sink)(&wav_bytes);
             }
         }

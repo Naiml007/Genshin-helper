@@ -22,6 +22,7 @@ pub mod runtime;
 pub mod switcher;
 pub mod sys_info;
 pub mod tray;
+pub mod virtual_desktop;
 pub mod wgc_hdr;
 pub mod win_ocr;
 pub mod wish_cache;
