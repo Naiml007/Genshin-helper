@@ -12,7 +12,12 @@ const PAGE_MAIN_JS = readFileSync(join(ROOT, 'extension', 'page_main.js'), 'utf8
 const PROVIDER_RUNTIME_JS = readFileSync(join(ROOT, 'extension', 'provider_runtime.js'), 'utf8');
 const CONTENT_BRIDGE_JS = readFileSync(join(ROOT, 'extension', 'content_bridge.js'), 'utf8');
 const IMPORTER_JS = readFileSync(join(ROOT, 'extension', 'importer.js'), 'utf8');
-const BACKGROUND_JS = readFileSync(join(ROOT, 'extension', 'background.js'), 'utf8');
+const BACKGROUND_JS = readFileSync(
+  process.env.GH_BACKGROUND_JS_PATH
+    ? resolve(process.env.GH_BACKGROUND_JS_PATH)
+    : join(ROOT, 'extension', 'background.js'),
+  'utf8'
+);
 const PROVIDERS_REGISTRY_JS = readFileSync(join(ROOT, 'extension', 'providers_registry.js'), 'utf8');
 const POPUP_HTML = readFileSync(join(ROOT, 'extension', 'popup.html'), 'utf8');
 const POPUP_JS = readFileSync(join(ROOT, 'extension', 'popup.js'), 'utf8');
@@ -1935,6 +1940,180 @@ await test('fault25_importer_permission_denied_for_appsample_and_kongying_shows_
   await flushMicrotasks(15);
   assert.ok(previewRequests.some((r) => r && r.source === 'kongying'),
     `Kongying Retry button must re-run Kongying preview, saw: ${JSON.stringify(previewRequests)}`);
+});
+
+// Fault 26 (extension/background.js):
+// Polling MINIMAP_TRACKING_UPDATED (both `minimap_tracking` and legacy `enabled` keys) and
+// APP_UPDATE_UPDATED must update cached GET_STATE status so the popup stays in sync with the app.
+await test('fault26_background_syncs_minimap_tracking_and_app_update_events', async () => {
+  const onConnectListeners = [];
+  const onMessageListeners = [];
+  const nextTestVersion = [Number(EXT_VERSION.split('.')[0]) + 1, 0, 0].join('.');
+  const pollQueue = [
+    { type: 'HEARTBEAT', _seq: 1 },
+    { type: 'MINIMAP_TRACKING_UPDATED', _seq: 2, minimap_tracking: false },
+    { type: 'MINIMAP_TRACKING_UPDATED', _seq: 3, enabled: true },
+    {
+      type: 'APP_UPDATE_UPDATED',
+      _seq: 4,
+      phase: 'available',
+      has_update: true,
+      latest_version: nextTestVersion,
+      can_one_click: true,
+      verified_ready: false,
+      progress_pct: 42,
+      app_update_mode: 'auto',
+      auto_check_app_updates: true,
+      will_install_on_exit: false,
+      map_data: { phase: 'up_to_date', restart_recommended: false },
+    },
+  ];
+  let pollIdx = 0;
+  let releaseNextPoll = null;
+  let pollCount = 0;
+
+  const sandbox = {
+    importScripts: () => {},
+    URL,
+    AbortController,
+    Headers: globalThis.Headers,
+    Response: globalThis.Response,
+    fetch: async (url) => {
+      const parsedUrl = new URL(url);
+      if (parsedUrl.pathname === '/poll') {
+        const idx = pollIdx++;
+        pollCount += 1;
+        if (idx >= pollQueue.length) {
+          return new Promise(() => {});
+        }
+        await new Promise((r) => { releaseNextPoll = r; });
+        const payload = pollQueue[idx];
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+          text: async () => JSON.stringify(payload),
+        };
+      }
+      const statusPayload = {
+        ok: true,
+        version: EXT_VERSION,
+        engine_active: true,
+        minimap_tracking: true,
+        app_update_mode: 'notify',
+        auto_check_app_updates: true,
+      };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => statusPayload,
+        text: async () => JSON.stringify(statusPayload),
+      };
+    },
+    setTimeout: (fn, ms) => {
+      if (typeof fn === 'function' && Number(ms) <= 50) {
+        setImmediate(fn);
+      }
+      return 1;
+    },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    Promise,
+    Error,
+    RegExp,
+    Number,
+    String,
+    Boolean,
+    crypto: globalThis.crypto,
+    chrome: {
+      runtime: {
+        id: 'test-ext-id',
+        lastError: null,
+        getManifest: () => ({ version: EXT_VERSION }),
+        getURL: (p) => `chrome-extension://test/${p}`,
+        onConnect: { addListener: (fn) => onConnectListeners.push(fn) },
+        onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+      },
+      storage: {
+        local: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() },
+        session: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() },
+      },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      tabs: {
+        query: (_q, cb) => cb([]),
+        onActivated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      windows: {
+        getLastFocused: (_o, cb) => cb({ id: 1, focused: true }),
+        onFocusChanged: { addListener: () => {} },
+      },
+      action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+      offscreen: null,
+    },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(PROVIDERS_REGISTRY_JS, sandbox, { filename: 'extension/providers_registry.js' });
+  vm.runInContext(BACKGROUND_JS, sandbox, { filename: 'extension/background.js' });
+
+  const port = {
+    name: 'gh-map-tab',
+    sender: { tab: { id: 11, url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html', active: true, windowId: 1 } },
+    onMessage: { addListener: () => {} },
+    onDisconnect: { addListener: () => {} },
+    postMessage: () => {},
+  };
+  onConnectListeners[0](port);
+
+  const trustedPopupSender = { id: 'test-ext-id', url: 'chrome-extension://test/popup.html' };
+  const getState = async () => new Promise((resolveState) => {
+    for (const fn of onMessageListeners) {
+      fn({ kind: 'GET_STATE' }, trustedPopupSender, (res) => resolveState(res));
+    }
+  });
+  const stepPoll = async (expectedCount) => {
+    for (let i = 0; i < 30 && (!releaseNextPoll || pollCount < expectedCount); i += 1) {
+      await flushMicrotasks(4);
+    }
+    assert.ok(releaseNextPoll, `poll #${expectedCount} did not start`);
+    const go = releaseNextPoll;
+    releaseNextPoll = null;
+    go();
+    await flushMicrotasks(12);
+    return getState();
+  };
+
+  await stepPoll(1); // HEARTBEAT establishes connected=true and initial /status baseline
+  const st1 = await stepPoll(2);
+  assert.equal(st1?.lastStatus?.minimap_tracking, false,
+    `MINIMAP_TRACKING_UPDATED(minimap_tracking=false) must set lastStatus.minimap_tracking=false, got ${JSON.stringify(st1?.lastStatus)}`);
+
+  const st2 = await stepPoll(3);
+  assert.equal(st2?.lastStatus?.minimap_tracking, true,
+    `MINIMAP_TRACKING_UPDATED(enabled=true) must set lastStatus.minimap_tracking=true, got ${JSON.stringify(st2?.lastStatus)}`);
+
+  const st3 = await stepPoll(4);
+  const upd = st3?.lastStatus?.app_update;
+  assert.equal(upd?.phase, 'available', `APP_UPDATE_UPDATED must set app_update.phase='available', got ${JSON.stringify(upd)}`);
+  assert.equal(upd?.has_update, true, 'APP_UPDATE_UPDATED must set has_update=true');
+  assert.equal(upd?.latest_version, nextTestVersion, 'APP_UPDATE_UPDATED must set latest_version');
+  assert.equal(upd?.progress_pct, 42, 'APP_UPDATE_UPDATED must set progress_pct=42');
+  assert.equal(upd?.app_update_mode, 'auto', 'APP_UPDATE_UPDATED must set app_update_mode=auto');
+  assert.equal(upd?.map_data_phase, 'up_to_date', 'APP_UPDATE_UPDATED must set map_data_phase=up_to_date');
+  assert.equal(st3?.lastStatus?.app_update_mode, 'auto', 'APP_UPDATE_UPDATED must update top-level app_update_mode');
+  assert.equal(st3?.lastUpdateState?.latest_version, nextTestVersion, 'APP_UPDATE_UPDATED must update lastUpdateState');
 });
 
 const failed = results.filter((r) => !r.ok);
