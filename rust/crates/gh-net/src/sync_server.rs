@@ -4424,7 +4424,7 @@ async fn handle_set_language(
     if !VALID_LANGUAGES.contains(&raw_lang.as_str()) {
         return json_response(
             StatusCode::BAD_REQUEST,
-            &json!({"ok": false, "error": format!("Invalid language {raw_lang:?}; expected 'vi', 'en', 'ja', 'ru', or 'auto'")}),
+            &json!({"ok": false, "error": format!("Invalid language {raw_lang:?}; expected 'vi', 'en', 'ja', 'ru', 'zh-hans', or 'auto'")}),
         );
     }
 

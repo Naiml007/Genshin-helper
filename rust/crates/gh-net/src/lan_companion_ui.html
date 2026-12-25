@@ -325,12 +325,23 @@
       guideLoading:'Загрузка гайда HoYoLAB...', guideEmpty:'Нет фото или заметок сообщества.',
       floorAuto:'Авто', floorPickerTitle:'Выбор этажа', floorNearby:'Рядом', floorAll:'Все этажи', ackOk:'Синхронизировано', ackFail:'Действие не выполнено',
       authExpired:'Сессия LAN истекла — введите PIN снова', retryBtn:'Повторить', reenterPin:'Ввести PIN'
+    },
+    'zh-hans': {
+      connecting:'正在连接...', live:'LAN Live', offline:'正在重新连接...',
+      modeHd:'高清地图', follow:'跟随',
+      floor:'楼层', surface:'地表', target:'目标', none:'无',
+      filter:'筛选', allCats:'全部', undo:'撤销', route:'路线',
+      routeEmpty:'没有已加载的路线', routeSelected:'已切换路段', routeReset:'↺ 重置', routeResetOk:'路线进度已重置到第 1 段',
+      markBtn:'✓ 标记', unmarkBtn:'✕ 取消标记', targetBtn:'◎ 导航', unlockBtn:'✕ 取消导航', unlockShort:'✕ 解锁', unlockedToast:'已取消导航锁定',
+      guideLoading:'正在加载 HoYoLAB 攻略...', guideEmpty:'该点位没有社区攻略图或说明。',
+      floorAuto:'自动', floorPickerTitle:'选择地图楼层', floorNearby:'附近', floorAll:'所有楼层', ackOk:'操作已同步', ackFail:'操作未完成',
+      authExpired:'局域网会话已过期 — 请重新输入 PIN', retryBtn:'重试', reenterPin:'输入 PIN'
     }
   };
 
-  const LANG_ORDER = ['vi', 'en', 'ja', 'ru'];
+  const LANG_ORDER = ['vi', 'en', 'ja', 'ru', 'zh-hans'];
   const navLang = (navigator.language || '').toLowerCase();
-  let lang = navLang.startsWith('vi') ? 'vi' : (navLang.startsWith('ja') ? 'ja' : (navLang.startsWith('ru') ? 'ru' : 'en'));
+  let lang = navLang.startsWith('vi') ? 'vi' : (navLang.startsWith('ja') ? 'ja' : (navLang.startsWith('ru') ? 'ru' : (/^(zh|chs|chinese|zh-(hans|chs|cn|sg|my)(-.*)?)$/.test(navLang) ? 'zh-hans' : 'en')));
   let follow = true;
   let wsStatus = 'connecting';
   let ws = null;
@@ -439,7 +450,7 @@
     btnFollow.textContent = t('follow');
     btnFollow.classList.toggle('active', follow);
     if (btnCenter) btnCenter.classList.toggle('accent', !follow);
-    btnLang.textContent = lang.toUpperCase();
+    btnLang.textContent = lang === 'zh-hans' ? '简' : lang.toUpperCase();
     document.documentElement.lang = lang;
     statusText.textContent = t(wsStatus);
     statusDot.className = 'dot ' + (wsStatus === 'live' ? 'ok' : (wsStatus === 'offline' ? 'err' : ''));

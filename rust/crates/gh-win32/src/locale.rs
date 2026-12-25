@@ -7,19 +7,25 @@ use windows::Win32::Globalization::{GetUserDefaultLocaleName, GetUserDefaultUILa
 const LOCALE_NAME_MAX_LENGTH: usize = 85;
 
 /// Primary language ID constants from `winnt.h`.
+const LANG_CHINESE: u16 = 0x04;
 const LANG_ENGLISH: u16 = 0x09;
 const LANG_JAPANESE: u16 = 0x11;
 const LANG_RUSSIAN: u16 = 0x19;
 const LANG_VIETNAMESE: u16 = 0x2A;
 
 /// Maps a Win32 `LANGID` (low 10-bit primary language ID) to a canonical BCP-47 tag
-/// supported by Genshin Helper (`"vi-VN"`, `"en-US"`, `"ja-JP"`, `"ru-RU"`), or `""` for other languages.
+/// supported by Genshin Helper (`"vi-VN"`, `"en-US"`, `"ja-JP"`, `"ru-RU"`, `"zh-CN"` / `"zh-TW"`), or `""` for other languages.
 pub fn lang_id_to_tag(lang_id: u16) -> &'static str {
     match lang_id & 0x03FF {
         LANG_VIETNAMESE => "vi-VN",
         LANG_ENGLISH => "en-US",
         LANG_JAPANESE => "ja-JP",
         LANG_RUSSIAN => "ru-RU",
+        // Sublanguages Taiwan (1), Hong Kong (3), Macau (5) and neutral Traditional (0x7C04).
+        LANG_CHINESE => match lang_id >> 10 {
+            1 | 3 | 5 | 0x1F => "zh-TW",
+            _ => "zh-CN",
+        },
         _ => "",
     }
 }
@@ -95,6 +101,11 @@ mod tests {
         assert_eq!(lang_id_to_tag(0x0419), "ru-RU");
         assert_eq!(lang_id_to_tag(0x0019), "ru-RU");
         assert_eq!(lang_id_to_tag(0x0407), "");
+        assert_eq!(lang_id_to_tag(0x0804), "zh-CN");
+        assert_eq!(lang_id_to_tag(0x1004), "zh-CN");
+        assert_eq!(lang_id_to_tag(0x0404), "zh-TW");
+        assert_eq!(lang_id_to_tag(0x0C04), "zh-TW");
+        assert_eq!(lang_id_to_tag(0x7C04), "zh-TW");
         assert_eq!(lang_id_to_tag(0x0000), "");
     }
 

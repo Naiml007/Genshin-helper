@@ -70,7 +70,7 @@ fn tr(key: &str, lang: &str, args: &[(&str, &str)]) -> String {
 
 fn has_route_prefix(title: &str) -> bool {
     let t = title.trim_start();
-    if t.starts_with("ルート") {
+    if t.starts_with("ルート") || t.starts_with("路线") {
         return true;
     }
     let low = t.to_lowercase();

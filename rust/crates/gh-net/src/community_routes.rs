@@ -411,10 +411,12 @@ struct OculiPackSpec {
     title_en: &'static str,
     title_ja: &'static str,
     title_ru: &'static str,
+    title_zh: &'static str,
     sub_vi: &'static str,
     sub_en: &'static str,
     sub_ja: &'static str,
     sub_ru: &'static str,
+    sub_zh: &'static str,
     search_aliases: &'static str,
 }
 
@@ -424,6 +426,7 @@ impl OculiPackSpec {
             "vi" => self.title_vi,
             "ja" => self.title_ja,
             "ru" => self.title_ru,
+            "zh-hans" => self.title_zh,
             _ => self.title_en,
         }
     }
@@ -433,6 +436,7 @@ impl OculiPackSpec {
             "vi" => self.sub_vi,
             "ja" => self.sub_ja,
             "ru" => self.sub_ru,
+            "zh-hans" => self.sub_zh,
             _ => self.sub_en,
         }
     }
@@ -449,10 +453,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Anemoculus (Mondstadt)",
         title_ja: "風神の瞳 (モンド)",
         title_ru: "Анемокул (Мондштадт)",
+        title_zh: "风神瞳（蒙德）",
         sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 66 điểm (hỗ trợ bỏ qua điểm đã đánh dấu)",
         sub_en: "Auto TP-clustered TSP route · 66 pins (supports skipping marked HoYoLAB pins)",
         sub_ja: "ワープ別TSPルート · 66ヶ所 (HoYoLABチェック済み除外対応)",
         sub_ru: "TSP-маршрут от телепортов · 66 точек (пропуск отмеченных HoYoLAB)",
+        sub_zh: "按传送点规划的 TSP 路线 · 66 个点位（可跳过 HoYoLAB 已标记）",
         search_aliases: "anemoculus phong than dong mondstadt 風神の瞳 ふうじんのひとみ анемокул",
     },
     OculiPackSpec {
@@ -465,10 +471,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Geoculus (Liyue)",
         title_ja: "岩神の瞳 (璃月)",
         title_ru: "Геокул (Ли Юэ)",
+        title_zh: "岩神瞳（璃月）",
         sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 131 điểm (hỗ trợ bỏ qua điểm đã đánh dấu)",
         sub_en: "Auto TP-clustered TSP route · 131 pins (supports skipping marked HoYoLAB pins)",
         sub_ja: "ワープ別TSPルート · 131ヶ所 (HoYoLABチェック済み除外対応)",
         sub_ru: "TSP-маршрут от телепортов · 131 точка (пропуск отмеченных HoYoLAB)",
+        sub_zh: "按传送点规划的 TSP 路线 · 131 个点位（可跳过 HoYoLAB 已标记）",
         search_aliases: "geoculus nham than dong liyue 岩神の瞳 いわしんのひとみ геокул",
     },
     OculiPackSpec {
@@ -481,10 +489,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Electroculus (Inazuma)",
         title_ja: "雷神の瞳 (稲妻)",
         title_ru: "Электрокул (Инадзума)",
+        title_zh: "雷神瞳（稻妻）",
         sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 181 điểm (tách riêng Mặt đất & Hang ngầm)",
         sub_en: "Auto TP-clustered TSP route · 181 pins (Surface & Underground split)",
         sub_ja: "ワープ別TSPルート · 181ヶ所 (地上・地下分離対応)",
         sub_ru: "TSP-маршрут от телепортов · 181 точка (поверхность и подземелье)",
+        sub_zh: "按传送点规划的 TSP 路线 · 181 个点位（地表与地下分开）",
         search_aliases: "electroculus loi than dong inazuma 雷神の瞳 らいじんのひとみ электрокул",
     },
     OculiPackSpec {
@@ -497,10 +507,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Dendroculus (Sumeru)",
         title_ja: "草神の瞳 (スメール)",
         title_ru: "Дендрокул (Сумеру)",
+        title_zh: "草神瞳（须弥）",
         sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 271 điểm (tách riêng Mặt đất & Hang ngầm)",
         sub_en: "Auto TP-clustered TSP route · 271 pins (Surface & Underground split)",
         sub_ja: "ワープ別TSPルート · 271ヶ所 (地上・地下分離対応)",
         sub_ru: "TSP-маршрут от телепортов · 271 точка (поверхность и подземелье)",
+        sub_zh: "按传送点规划的 TSP 路线 · 271 个点位（地表与地下分开）",
         search_aliases: "dendroculus thao than dong sumeru 草神の瞳 そうしんのひとみ дендрокул",
     },
     OculiPackSpec {
@@ -513,10 +525,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Hydroculus (Fontaine)",
         title_ja: "水神の瞳 (フォンテーヌ)",
         title_ru: "Гидрокул (Фонтейн)",
+        title_zh: "水神瞳（枫丹）",
         sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 225 điểm (tách riêng Mặt đất & Dưới nước/Hang)",
         sub_en: "Auto TP-clustered TSP route · 225 pins (Surface & Underground split)",
         sub_ja: "ワープ別TSPルート · 225ヶ所 (地上・地下分離対応)",
         sub_ru: "TSP-маршрут от телепортов · 225 точек (поверхность и подземелье)",
+        sub_zh: "按传送点规划的 TSP 路线 · 225 个点位（地表与地下分开）",
         search_aliases: "hydroculus thuy than dong fontaine 水神の瞳 すいしんのひとみ гидрокул",
     },
     OculiPackSpec {
@@ -529,10 +543,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Hydroculus (Sea of Bygone Eras)",
         title_ja: "水神の瞳 (往日の海)",
         title_ru: "Гидрокул (Море древности)",
+        title_zh: "水神瞳（旧日之海）",
         sub_vi: "Bản đồ 34 · 46 điểm Thủy Thần Đồng (tách riêng Mặt đất & Hang ngầm)",
         sub_en: "Map 34 · 46 Hydroculus pins (Surface & Underground split)",
         sub_ja: "マップ34 · 水神の瞳 46ヶ所 (地上・地下分離対応)",
         sub_ru: "Карта 34 · 46 гидрокулов (поверхность и подземелье)",
+        sub_zh: "地图 34 · 46 个水神瞳（地表与地下分开）",
         search_aliases: "hydroculus thuy than dong bygone sea of bygone eras bien ky nguyen cu 往日の海 旧日之海 море древности",
     },
     OculiPackSpec {
@@ -545,10 +561,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Pyroculus (Natlan)",
         title_ja: "炎神の瞳 (ナタ)",
         title_ru: "Пирокул (Натлан)",
+        title_zh: "火神瞳（纳塔）",
         sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 249 điểm (tách riêng Mặt đất & Hang ngầm)",
         sub_en: "Auto TP-clustered TSP route · 249 pins (Surface & Underground split)",
         sub_ja: "ワープ別TSPルート · 249ヶ所 (地上・地下分離対応)",
         sub_ru: "TSP-маршрут от телепортов · 249 точек (поверхность и подземелье)",
+        sub_zh: "按传送点规划的 TSP 路线 · 249 个点位（地表与地下分开）",
         search_aliases: "pyroculus hoa than dong natlan 炎神の瞳 えんしんのひとみ пирокул",
     },
     OculiPackSpec {
@@ -561,10 +579,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Pyroculus (Ancient Sacred Mountain)",
         title_ja: "炎神の瞳 (古の聖山)",
         title_ru: "Пирокул (Древняя Священная гора)",
+        title_zh: "火神瞳（远古圣山）",
         sub_vi: "Bản đồ 36 · 22 điểm Hỏa Thần Đồng (tách riêng Mặt đất & Hang ngầm)",
         sub_en: "Map 36 · 22 Pyroculus pins (Surface & Underground split)",
         sub_ja: "マップ36 · 炎神の瞳 22ヶ所 (地上・地下分離対応)",
         sub_ru: "Карта 36 · 22 пирокула (поверхность и подземелье)",
+        sub_zh: "地图 36 · 22 个火神瞳（地表与地下分开）",
         search_aliases: "pyroculus hoa than dong mountain ancient sacred nui thanh co 古の聖山 远古圣山 священная гора",
     },
     OculiPackSpec {
@@ -577,10 +597,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Lunoculus (Teyvat)",
         title_ja: "月神の瞳 (テイワット)",
         title_ru: "Лунокул (Тейват)",
+        title_zh: "月神瞳（提瓦特）",
         sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 197 điểm (tách riêng Mặt đất & Hang ngầm)",
         sub_en: "Auto TP-clustered TSP route · 197 pins (Surface & Underground split)",
         sub_ja: "ワープ別TSPルート · 197ヶ所 (地上・地下分離対応)",
         sub_ru: "TSP-маршрут от телепортов · 197 точек (поверхность и подземелье)",
+        sub_zh: "按传送点规划的 TSP 路线 · 197 个点位（地表与地下分开）",
         search_aliases: "lunoculus nguyet than dong nod krai 月神の瞳 げっしんのひとみ лунокул",
     },
     OculiPackSpec {
@@ -593,10 +615,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Lunoculus (Nod-Krai)",
         title_ja: "月神の瞳 (ナド・クライ)",
         title_ru: "Лунокул (Нод-Край)",
+        title_zh: "月神瞳（挪德卡莱）",
         sub_vi: "Bản đồ 40 · 74 điểm Nguyệt Thần Đồng (tách riêng Mặt đất & Hang ngầm)",
         sub_en: "Map 40 · 74 Lunoculus pins (Surface & Underground split)",
         sub_ja: "マップ40 · 月神の瞳 74ヶ所 (地上・地下分離対応)",
         sub_ru: "Карта 40 · 74 лунокула (поверхность и подземелье)",
+        sub_zh: "地图 40 · 74 个月神瞳（地表与地下分开）",
         search_aliases: "lunoculus nguyet than dong nod krai nod-krai ナド クライ нод край лунокул",
     },
     OculiPackSpec {
@@ -609,10 +633,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Cryoculus (Snezhnaya)",
         title_ja: "氷神の瞳 (スネージナヤ)",
         title_ru: "Криокул (Снежная)",
+        title_zh: "冰神瞳（至冬）",
         sub_vi: "Tuyến TSP tự gom theo Điểm Dịch Chuyển · 230 điểm (tách riêng Mặt đất & Hang ngầm)",
         sub_en: "Auto TP-clustered TSP route · 230 pins (Surface & Underground split)",
         sub_ja: "ワープ別TSPルート · 230ヶ所 (地上・地下分離対応)",
         sub_ru: "TSP-маршрут от телепортов · 230 точек (поверхность и подземелье)",
+        sub_zh: "按传送点规划的 TSP 路线 · 230 个点位（地表与地下分开）",
         search_aliases: "cryoculus bang than dong snezhnaya 氷神の瞳 ひょうしんのひとみ криокул снежная",
     },
     OculiPackSpec {
@@ -625,10 +651,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Crimson Agate (Dragonspine)",
         title_ja: "緋紅玉髄 (ドラゴンスパイン)",
         title_ru: "Багровый агат (Драконий хребет)",
+        title_zh: "绯红玉髓（龙脊雪山）",
         sub_vi: "Vật phẩm hiến tế Cây Chịu Lạnh · 80 điểm tại Long Tích Tuyết Sơn",
         sub_en: "Frostbearing Tree offering · 80 Dragonspine pins",
         sub_ja: "冬忍びの樹奉納アイテム · 80ヶ所 (ドラゴンスパイン)",
         sub_ru: "Дерево вечной мерзлоты · 80 точек (Драконий хребет)",
+        sub_zh: "忍冬之树供奉物 · 80 个点位（龙脊雪山）",
         search_aliases: "crimson agate ma nao do tham dragonspine tuyet son 緋紅玉髄 绯红玉髓 багровый агат",
     },
     OculiPackSpec {
@@ -641,10 +669,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Lumenspar (Chasm Underground)",
         title_ja: "流明晶石 (層岩巨淵・地下)",
         title_ru: "Светоносный кристалл (Разлом)",
+        title_zh: "流明晶石（层岩巨渊·地下）",
         sub_vi: "Bản đồ 9 · 83 điểm tại Khu Mỏ Ngầm Vực Đá Sâu",
         sub_en: "Map 9 · 83 pins in The Chasm: Underground Mines",
         sub_ja: "マップ9 · 層岩巨淵地下 83ヶ所",
         sub_ru: "Карта 9 · 83 точки в подземных шахтах Разлома",
+        sub_zh: "地图 9 · 层岩巨渊·地下矿区 83 个点位",
         search_aliases: "lumenspar luu minh tinh thach chasm vuc da sau 流明晶石 светоносный кристалл",
     },
     OculiPackSpec {
@@ -657,10 +687,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Spirit Carp (Chenyu Vale)",
         title_ja: "蒼霊の鯉 (沈玉の谷)",
         title_ru: "Духовный карп (Долина Чэньюй)",
+        title_zh: "苍灵鲤（沉玉谷）",
         sub_vi: "Vật phẩm hiến tế Cẩm Lạc Đình · 50 điểm tại Trầm Ngọc Cốc",
         sub_en: "Rainjade Oblation offering · 50 Chenyu Vale pins",
         sub_ja: "祀瓏奉納アイテム · 50ヶ所 (沈玉の谷)",
         sub_ru: "Подношение Заветному нефриту · 50 точек (Долина Чэньюй)",
+        sub_zh: "锦落庭供奉物 · 沉玉谷 50 个点位",
         search_aliases: "spirit carp ca chep thuong linh chenyu tram ngoc coc 蒼霊の鯉 苍灵鲤 духовный карп",
     },
     OculiPackSpec {
@@ -673,10 +705,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Plume of Purifying Light (Sumeru)",
         title_ja: "浄光の羽根 (スメール砂漠)",
         title_ru: "Перо очищающего света (Сумеру)",
+        title_zh: "净光翎（须弥沙漠）",
         sub_vi: "Vật phẩm hiến tế Ao Amrita · 36 điểm tại sa mạc Sumeru",
         sub_en: "Amrita Pool offering · 36 Sumeru desert pins",
         sub_ja: "甘露の池奉納アイテム · 36ヶ所 (スメール砂漠)",
         sub_ru: "Озеро Амриты · 36 точек (пустыня Сумеру)",
+        sub_zh: "甘露池供奉物 · 须弥沙漠 36 个点位",
         search_aliases: "plume of purifying light tinh quang vu amrita sumeru 浄光の羽根 净光翎 перо очищающего света",
     },
     OculiPackSpec {
@@ -689,10 +723,12 @@ const OCULI_PACKS: &[OculiPackSpec] = &[
         title_en: "Key Sigils I–V (Enkanomiya)",
         title_ja: "鍵紋 I–V (淵下宮)",
         title_ru: "Знаки-ключи I–V (Энканомия)",
+        title_zh: "键纹 I–V（渊下宫）",
         sub_vi: "Bản đồ 7 · 59 điểm Ấn Khóa (gộp cả 5 loại I–V)",
         sub_en: "Map 7 · 59 Key Sigil pins (types I–V combined)",
         sub_ja: "マップ7 · 鍵紋 I〜V 合計59ヶ所",
         sub_ru: "Карта 7 · 59 знаков-ключей (типы I–V)",
+        sub_zh: "地图 7 · 59 个键纹（I–V 合计）",
         search_aliases: "key sigil an khoa enkanomiya 鍵紋 键纹 знаки ключи энканомия",
     },
 ];
@@ -755,7 +791,7 @@ pub fn normalize_hoyolab_lang(lang: &str) -> &'static str {
         "ja-jp"
     } else if low.starts_with("ru") || low.starts_with("russian") {
         "ru-ru"
-    } else if low.starts_with("zh-tw") || low.starts_with("zh_tw") || low.starts_with("cht") {
+    } else if ["zh-tw", "zh_tw", "zh-hk", "zh_hk", "zh-hant", "zh_hant", "cht"].iter().any(|p| low.starts_with(p)) {
         "zh-tw"
     } else if low.starts_with("zh") {
         "zh-cn"
@@ -1130,6 +1166,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
             "Артефакты — Точки осмотра A (Yang-z)",
             "Ежедневный сбор артефактов 12ч/24ч · Маршрут A (Тейват)",
         ),
+        ("bgi_artifacts_a", "zh-hans") => (
+            "圣遗物调查路线 A (Yang-z)",
+            "每日圣遗物 12h/24h 收集 · 路线 A（提瓦特）",
+        ),
         ("bgi_artifacts_b", "vi") => (
             "Di Vật — Tuyến Điều Tra B (Yang-z)",
             "Tuyến farm Di Vật 12h/24h hằng ngày · Tuyến B (Teyvat)",
@@ -1141,6 +1181,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
         ("bgi_artifacts_b", "ru") => (
             "Артефакты — Точки осмотра B (Yang-z)",
             "Ежедневный сбор артефактов 12ч/24ч · Маршрут B (Тейват)",
+        ),
+        ("bgi_artifacts_b", "zh-hans") => (
+            "圣遗物调查路线 B (Yang-z)",
+            "每日圣遗物 12h/24h 收集 · 路线 B（提瓦特）",
         ),
         ("bgi_artifacts_extra", "vi") => (
             "Di Vật — Điểm Điều Tra Bổ Sung (Yang-z)",
@@ -1154,6 +1198,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
             "Артефакты — Доп. точки осмотра (Yang-z)",
             "Дополнительные точки вне маршрутов A/B (Тейват)",
         ),
+        ("bgi_artifacts_extra", "zh-hans") => (
+            "圣遗物额外调查点 (Yang-z)",
+            "A/B 路线之外的额外圣遗物点（提瓦特）",
+        ),
         ("bgi_mora_elite400", "vi") => (
             "Farm Mora — Tinh Anh 400",
             "Các chặng diệt Quái Tinh Anh 600/200 Mora mật độ cao",
@@ -1165,6 +1213,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
         ("bgi_mora_elite400", "ru") => (
             "Фарм моры — Элитные враги 400",
             "Плотные маршруты на элитных врагов (600/200 моры)",
+        ),
+        ("bgi_mora_elite400", "zh-hans") => (
+            "摩拉锄地 — 精英 400",
+            "高密度 600/200 摩拉精英怪路线",
         ),
         ("bgi_mora_mob2000", "vi") => (
             "Farm Mora — Quái Thường 2000",
@@ -1178,6 +1230,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
             "Фарм моры — Обычные враги 2000",
             "Маршрут зачистки до дневного лимита 2000 врагов",
         ),
+        ("bgi_mora_mob2000", "zh-hans") => (
+            "摩拉锄地 — 小怪 2000",
+            "清怪路线，直至每日 2000 只上限",
+        ),
         ("bgi_mora_nodkrai", "vi") => (
             "Farm Mora — Quái Nod-Krai",
             "Tuyến farm quái lấy Mora tại Nod-Krai (Bản đồ 40)",
@@ -1189,6 +1245,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
         ("bgi_mora_nodkrai", "ru") => (
             "Фарм моры — Враги Нод-Края",
             "Маршрут фарма моры в Нод-Крае (Карта 40)",
+        ),
+        ("bgi_mora_nodkrai", "zh-hans") => (
+            "摩拉锄地 — 挪德卡莱",
+            "挪德卡莱（地图 40）摩拉路线",
         ),
         ("bgi_artifacts_aaa", "vi") => (
             "Di Vật — Bộ 98 Điểm AAA (Đa Tuyến)",
@@ -1202,6 +1262,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
             "Артефакты — Набор AAA 98 точек",
             "Мульти-маршрут артефактов 12ч/24ч (Линии 1/2, Экспресс, Доп.)",
         ),
+        ("bgi_artifacts_aaa", "zh-hans") => (
+            "圣遗物 — AAA 98 点合集",
+            "圣遗物多线路 12h/24h（1/2 号线、高铁、额外）",
+        ),
         ("bgi_mora_onedragon", "vi") => (
             "Farm Mora — Tổng Hợp Một Mạch (One-Dragon)",
             "Tuyến Mora & Tinh Anh đầy đủ (Huyền thoại, nhánh 汐 & 莫)",
@@ -1213,6 +1277,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
         ("bgi_mora_onedragon", "ru") => (
             "Фарм моры — Единый пак (One-Dragon)",
             "Полный сбор моры и элиток (Легенды, ветки 汐 и 莫)",
+        ),
+        ("bgi_mora_onedragon", "zh-hans") => (
+            "摩拉锄地 — 一条龙",
+            "完整摩拉与精英路线（传奇、汐/莫分支）",
         ),
         ("bgi_minerals_abundant", "vi") => (
             "Đào Khoáng Tổng Hợp (Tất cả vùng)",
@@ -1226,6 +1294,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
             "Добыча руды — Сводный пак (Все регионы)",
             "Кристаллы, аметист, конденсация и радужная руда (все карты)",
         ),
+        ("bgi_minerals_abundant", "zh-hans") => (
+            "矿石采集合集（全地区）",
+            "水晶块、紫晶块、萃凝晶与虹滴晶（多地图）",
+        ),
         ("bgi_minerals_linnea", "vi") => (
             "Đào Khoáng Nhanh (Natlan & Nod-Krai)",
             "Tuyến đào khoáng tối ưu tại Natlan & Nod-Krai",
@@ -1237,6 +1309,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
         ("bgi_minerals_linnea", "ru") => (
             "Быстрая руда (Натлан и Нод-Край)",
             "Оптимизированные маршруты руды в Натлане и Нод-Крае",
+        ),
+        ("bgi_minerals_linnea", "zh-hans") => (
+            "高效挖矿（纳塔与挪德卡莱）",
+            "纳塔与挪德卡莱优化挖矿路线",
         ),
         ("bgi_wood_teyvat", "vi") => (
             "Chặt Gỗ Ấm Trần Ca (Tất cả vùng)",
@@ -1250,6 +1326,10 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
             "Рубка древесины (Чайник безмятежности)",
             "Маршруты сбора древесины по всему Тейвату",
         ),
+        ("bgi_wood_teyvat", "zh-hans") => (
+            "尘歌壶伐木路线（全地区）",
+            "提瓦特常见木材砍伐路线合集",
+        ),
         ("bgi_fishing_teyvat", "vi") => (
             "Tuyến Chạy Điểm Câu Cá (Teyvat)",
             "Đường đi tới các điểm câu cá khắp Teyvat",
@@ -1262,30 +1342,35 @@ fn curated_localized_meta(spec: &CuratedBgiPackSpec, short: &str) -> (&'static s
             "Точки рыбалки (Весь Тейват)",
             "Маршруты подходов к местам рыбалки по Тейвату",
         ),
+        ("bgi_fishing_teyvat", "zh-hans") => (
+            "钓鱼点路线（提瓦特）",
+            "前往提瓦特各地钓鱼点的路线",
+        ),
         _ => (spec.title, spec.subtitle),
     }
 }
 
 fn localize_region_zh(zh_region: &str, short: &str) -> &'static str {
     let trimmed = zh_region.trim();
-    let (vi, en, ja, ru) = match trimmed {
-        "蒙德" => ("Mondstadt", "Mondstadt", "モンド", "Мондштадт"),
-        "璃月" => ("Liyue", "Liyue", "璃月", "Ли Юэ"),
-        "稻妻" => ("Inazuma", "Inazuma", "稲妻", "Инадзума"),
-        "须弥" => ("Sumeru", "Sumeru", "スメール", "Сумеру"),
-        "枫丹" => ("Fontaine", "Fontaine", "フォンテーヌ", "Фонтейн"),
-        "纳塔" => ("Natlan", "Natlan", "ナタ", "Натлан"),
-        "挪德卡莱" => ("Nod-Krai", "Nod-Krai", "ナド・クライ", "Нод-Край"),
-        "至冬" => ("Snezhnaya", "Snezhnaya", "スネージナヤ", "Снежная"),
-        "雪山" | "龙脊雪山" => ("Long Tích Tuyết Sơn", "Dragonspine", "ドラゴンスパイン", "Драконий хребет"),
-        "层岩巨渊" => ("Vực Đá Sâu", "The Chasm", "層岩巨淵", "Разлом"),
-        "渊下宫" => ("Enkanomiya", "Enkanomiya", "淵下宮", "Энканомия"),
-        _ => return "Teyvat",
+    let (vi, en, ja, ru, zh) = match trimmed {
+        "蒙德" => ("Mondstadt", "Mondstadt", "モンド", "Мондштадт", "蒙德"),
+        "璃月" => ("Liyue", "Liyue", "璃月", "Ли Юэ", "璃月"),
+        "稻妻" => ("Inazuma", "Inazuma", "稲妻", "Инадзума", "稻妻"),
+        "须弥" => ("Sumeru", "Sumeru", "スメール", "Сумеру", "须弥"),
+        "枫丹" => ("Fontaine", "Fontaine", "フォンテーヌ", "Фонтейн", "枫丹"),
+        "纳塔" => ("Natlan", "Natlan", "ナタ", "Натлан", "纳塔"),
+        "挪德卡莱" => ("Nod-Krai", "Nod-Krai", "ナド・クライ", "Нод-Край", "挪德卡莱"),
+        "至冬" => ("Snezhnaya", "Snezhnaya", "スネージナヤ", "Снежная", "至冬"),
+        "雪山" | "龙脊雪山" => ("Long Tích Tuyết Sơn", "Dragonspine", "ドラゴンスパイン", "Драконий хребет", "龙脊雪山"),
+        "层岩巨渊" => ("Vực Đá Sâu", "The Chasm", "層岩巨淵", "Разлом", "层岩巨渊"),
+        "渊下宫" => ("Enkanomiya", "Enkanomiya", "淵下宮", "Энканомия", "渊下宫"),
+        _ => return if short == "zh-hans" { "提瓦特" } else { "Teyvat" },
     };
     match short {
         "vi" => vi,
         "ja" => ja,
         "ru" => ru,
+        "zh-hans" => zh,
         _ => en,
     }
 }
@@ -1612,10 +1697,13 @@ fn resolve_bgi_item_label(
             .and_then(|hint| find_label_entry_by_zh(entries, hint))
             .map(|e| e.icon_url.clone())
             .unwrap_or_default();
+        // BetterGI folder names are already Simplified Chinese.
+        let base_zh = raw_zh.split('@').next().unwrap_or(raw_zh).trim();
         let display = match short {
             "vi" => vi.to_owned(),
             "ja" => ja.to_owned(),
             "ru" => ru.to_owned(),
+            "zh-hans" => base_zh.to_owned(),
             _ => en.to_owned(),
         };
         return ResolvedBgiItemLabel {
@@ -1670,7 +1758,7 @@ fn resolve_bgi_target_label_ids(raw_zh: &str, entries: &[LabelIndexEntry]) -> Ha
 }
 
 fn read_cached_bgi_label_index_any_lang(cache_dir: &Path) -> Vec<LabelIndexEntry> {
-    for short in ["vi", "en", "ja", "ru"] {
+    for short in ["vi", "en", "ja", "ru", "zh-hans"] {
         let fname = label_index_cache_file(short);
         if let Some(val) = read_disk_cache(cache_dir, &fname, u64::MAX)
             && let Ok(entries) = serde_json::from_value::<Vec<LabelIndexEntry>>(val)
@@ -2202,6 +2290,14 @@ fn bgi_subtitle_text(category: &str, count: usize, region_opt: Option<&str>, sho
             ("other", _) => format!("Прочее (дерево / рыбалка / достижения) · {count} сегм."),
             _ => format!("Маршрут BetterGI · {count} сегм."),
         },
+        "zh-hans" => match (category, reg_str) {
+            ("specialties", Some(reg)) => format!("{reg}特产 · {count} 段"),
+            ("monsters", _) => format!("怪物材料路线 · {count} 段"),
+            ("minerals", _) => format!("挖矿路线 · {count} 段"),
+            ("ingredients", _) => format!("食材/炼金材料 · {count} 段"),
+            ("other", _) => format!("其他（木材/钓鱼/成就）· {count} 段"),
+            _ => format!("BetterGI 路线 · {count} 段"),
+        },
         _ => match (category, reg_str) {
             ("specialties", Some(reg)) => format!("{reg} Local Specialty · {count} segments"),
             ("monsters", _) => format!("Monster Material Route · {count} segments"),
@@ -2259,11 +2355,12 @@ fn collect_oculi_catalog_entries(
                 has_branches: true,
             };
             let search_extra = format!(
-                "{} {} {} {} {} {}",
+                "{} {} {} {} {} {} {}",
                 spec.title_en,
                 spec.title_vi,
                 spec.title_ja,
                 spec.title_ru,
+                spec.title_zh,
                 spec.search_aliases,
                 category_search_aliases("oculi")
             );
@@ -3142,6 +3239,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Huyền thoại (600 Mora)".to_owned(),
             "ja" => "伝説精鋭 (600モラ)".to_owned(),
             "ru" => "Легендарные элитки (600 моры)".to_owned(),
+            "zh-hans" => "传奇精英（600 摩拉）".to_owned(),
             _ => "Legend Elites (600 Mora)".to_owned(),
         };
     }
@@ -3150,6 +3248,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Tinh anh nhanh".to_owned(),
             "ja" => "高速精鋭".to_owned(),
             "ru" => "Быстрые элитки".to_owned(),
+            "zh-hans" => "高速精英".to_owned(),
             _ => "Fast Elites".to_owned(),
         };
     }
@@ -3158,6 +3257,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Dọn nốt".to_owned(),
             "ja" => "仕上げルート".to_owned(),
             "ru" => "Добор точек".to_owned(),
+            "zh-hans" => "收尾路线".to_owned(),
             _ => "Finisher Spots".to_owned(),
         };
     }
@@ -3166,6 +3266,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Nhánh 汐 (Xi · Mặc định)".to_owned(),
             "ja" => "汐ルート (既定)".to_owned(),
             "ru" => "Ветка 汐 (Xi · осн.)".to_owned(),
+            "zh-hans" => "汐线（默认）".to_owned(),
             _ => "Xi Line (Default)".to_owned(),
         };
     }
@@ -3174,6 +3275,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Nhánh 莫 (Mo · Thay thế)".to_owned(),
             "ja" => "莫ルート (代替)".to_owned(),
             "ru" => "Ветка 莫 (Mo · альт.)".to_owned(),
+            "zh-hans" => "莫线（备选）".to_owned(),
             _ => "Mo Line (Alternative)".to_owned(),
         };
     }
@@ -3182,6 +3284,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Tuyến 98 điểm #1 (Mặc định)".to_owned(),
             "ja" => "通常98ヶ所 1号線 (既定)".to_owned(),
             "ru" => "98 точек · Линия 1 (осн.)".to_owned(),
+            "zh-hans" => "普通 98 点 1 号线（默认）".to_owned(),
             _ => "98-Spot Line 1 (Default)".to_owned(),
         };
     }
@@ -3190,6 +3293,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Tuyến 98 điểm #2 (Thay thế)".to_owned(),
             "ja" => "通常98ヶ所 2号線 (代替)".to_owned(),
             "ru" => "98 точек · Линия 2 (альт.)".to_owned(),
+            "zh-hans" => "普通 98 点 2 号线（备选）".to_owned(),
             _ => "98-Spot Line 2 (Alternative)".to_owned(),
         };
     }
@@ -3198,6 +3302,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Tuyến Cao Tốc (Express)".to_owned(),
             "ja" => "高速ライン (Express)".to_owned(),
             "ru" => "Экспресс-линия".to_owned(),
+            "zh-hans" => "高铁线".to_owned(),
             _ => "Express Line".to_owned(),
         };
     }
@@ -3206,6 +3311,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Dọn nốt ưu tiên".to_owned(),
             "ja" => "優先仕上げルート".to_owned(),
             "ru" => "Приоритетный добор".to_owned(),
+            "zh-hans" => "优先收尾路线".to_owned(),
             _ => "Priority Finisher".to_owned(),
         };
     }
@@ -3214,6 +3320,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Bổ sung (Extra)".to_owned(),
             "ja" => "追加スポット (Extra)".to_owned(),
             "ru" => "Доп. точки (Extra)".to_owned(),
+            "zh-hans" => "额外点位".to_owned(),
             _ => "Extra Spots".to_owned(),
         };
     }
@@ -3222,6 +3329,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Mảnh Pha Lê".to_owned(),
             "ja" => "水晶の塊".to_owned(),
             "ru" => "Обломок кристалла".to_owned(),
+            "zh-hans" => "水晶块".to_owned(),
             _ => "Crystal Chunk".to_owned(),
         };
     }
@@ -3230,6 +3338,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Mảnh Tử Tinh".to_owned(),
             "ja" => "紫晶の塊".to_owned(),
             "ru" => "Кусок аметиста".to_owned(),
+            "zh-hans" => "紫晶块".to_owned(),
             _ => "Amethyst Lump".to_owned(),
         };
     }
@@ -3238,6 +3347,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Tinh Thể Ngưng Tụ".to_owned(),
             "ja" => "萃凝晶".to_owned(),
             "ru" => "Кристалл конденсации".to_owned(),
+            "zh-hans" => "萃凝晶".to_owned(),
             _ => "Condessence Crystal".to_owned(),
         };
     }
@@ -3246,6 +3356,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Tinh Thể Cầu Vồng".to_owned(),
             "ja" => "虹滴晶".to_owned(),
             "ru" => "Радужный кристалл".to_owned(),
+            "zh-hans" => "虹滴晶".to_owned(),
             _ => "Rainbowdrop Crystal".to_owned(),
         };
     }
@@ -3254,6 +3365,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Hiệu suất thấp (Tùy chọn)".to_owned(),
             "ja" => "低効率ルート (任意)".to_owned(),
             "ru" => "Низкая отдача (опц.)".to_owned(),
+            "zh-hans" => "低收益（可选）".to_owned(),
             _ => "Low Efficiency (Optional)".to_owned(),
         };
     }
@@ -3262,6 +3374,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Đom Đóm (Cicin)".to_owned(),
             "ja" => "飛蛍".to_owned(),
             "ru" => "Цицин".to_owned(),
+            "zh-hans" => "飞萤".to_owned(),
             _ => "Cicin".to_owned(),
         };
     }
@@ -3271,42 +3384,50 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
                 "vi" => "Trọng Kiếm",
                 "ja" => "両手剣",
                 "ru" => "Двуручное",
+                "zh-hans" => "大剑",
                 _ => "Claymore",
             },
             "单手剑" => match short {
                 "vi" => "Kiếm Đơn",
                 "ja" => "片手剣",
                 "ru" => "Одноручное",
+                "zh-hans" => "单手剑",
                 _ => "Sword",
             },
             "钟离" => match short {
                 "ja" => "鍾離",
                 "ru" => "Чжун Ли",
+                "zh-hans" => "钟离",
                 _ => "Zhongli",
             },
             "迪希雅" => match short {
                 "ja" => "ディシア",
                 "ru" => "Дэхья",
+                "zh-hans" => "迪希雅",
                 _ => "Dehya",
             },
             "纳西妲" => match short {
                 "ja" => "ナヒーダ",
                 "ru" => "Нахида",
+                "zh-hans" => "纳西妲",
                 _ => "Nahida",
             },
             "坎蒂丝" => match short {
                 "ja" => "キャンディス",
                 "ru" => "Кандакия",
+                "zh-hans" => "坎蒂丝",
                 _ => "Candace",
             },
             "雷泽" => match short {
                 "ja" => "レザー",
                 "ru" => "Рэйзор",
+                "zh-hans" => "雷泽",
                 _ => "Razor",
             },
             "凝光" => match short {
                 "ja" => "凝光",
                 "ru" => "Нин Гуан",
+                "zh-hans" => "凝光",
                 _ => "Ningguang",
             },
             _ => "",
@@ -3314,7 +3435,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
         if !prefix_loc.is_empty() {
             return format!("{prefix_loc} (@{author_part})");
         }
-        if contains_cjk(prefix_part) {
+        if short != "zh-hans" && contains_cjk(prefix_part) {
             return format!("@{author_part}");
         }
         return clean.to_owned();
@@ -3329,6 +3450,7 @@ fn localize_bgi_branch_name(subdir: &str, short: &str) -> String {
             "vi" => "Nhánh phụ".to_owned(),
             "ja" => "サブルート".to_owned(),
             "ru" => "Ветка маршрута".to_owned(),
+            "zh-hans" => clean.to_owned(),
             _ => "Route Variant".to_owned(),
         }
     }
@@ -3353,6 +3475,7 @@ fn localize_segment_label(
             "vi" => "Chặng".to_owned(),
             "ja" => "区間".to_owned(),
             "ru" => "Участок".to_owned(),
+            "zh-hans" => "路段".to_owned(),
             _ => "Segment".to_owned(),
         });
 
@@ -3362,6 +3485,7 @@ fn localize_segment_label(
             "vi" => "Hồi máu",
             "ja" => "回復",
             "ru" => "Лечение",
+            "zh-hans" => "回血",
             _ => "Heal",
         });
     }
@@ -3370,6 +3494,7 @@ fn localize_segment_label(
             "vi" => "Dọn nốt",
             "ja" => "仕上げ",
             "ru" => "Добор",
+            "zh-hans" => "收尾",
             _ => "Finisher",
         });
     }
@@ -3378,6 +3503,7 @@ fn localize_segment_label(
             "vi" => "Bổ sung",
             "ja" => "追加",
             "ru" => "Доп.",
+            "zh-hans" => "额外",
             _ => "Extra",
         });
     }
@@ -3387,6 +3513,7 @@ fn localize_segment_label(
             "vi" => format!(" · {count} điểm"),
             "ja" => format!(" · {count}ヶ所"),
             "ru" => format!(" · {count} т."),
+            "zh-hans" => format!(" · {count} 个点"),
             _ => format!(" · {count} spots"),
         }
     } else {
@@ -3520,6 +3647,7 @@ fn build_bgi_branches(
                 "vi" => "Chặng chính",
                 "ja" => "メイン区間",
                 "ru" => "Основные участки",
+                "zh-hans" => "主要路段",
                 _ => "Main Segments",
             }
             .to_owned();
@@ -3567,6 +3695,7 @@ fn build_bgi_branches(
                     "vi" => "Hồi máu (Thất Thiên Thần Tượng)".to_owned(),
                     "ja" => "七天神像回復 (任意)".to_owned(),
                     "ru" => "Исцеление у Статуи (опц.)".to_owned(),
+                    "zh-hans" => "七天神像回血（可选）".to_owned(),
                     _ => "Statue Healing (Optional)".to_owned(),
                 },
                 false,
@@ -3577,6 +3706,7 @@ fn build_bgi_branches(
                     "vi" => "Chặng chung".to_owned(),
                     "ja" => "一般ルート".to_owned(),
                     "ru" => "Общие участки".to_owned(),
+                    "zh-hans" => "通用路段".to_owned(),
                     _ => "General Segments".to_owned(),
                 },
                 true,
@@ -3668,6 +3798,7 @@ fn build_oculi_partition(
                 "vi" => format!("#{} · {map_name} · {cnt} điểm", idx + 1),
                 "ja" => format!("#{} · {map_name} · {cnt}ヶ所", idx + 1),
                 "ru" => format!("#{} · {map_name} · {cnt} т.", idx + 1),
+                "zh-hans" => format!("#{} · {map_name} · {cnt} 个点", idx + 1),
                 _ => format!("#{} · {map_name} · {cnt} pins", idx + 1),
             };
             segs.push(CommunityPackSegment {
@@ -3683,6 +3814,7 @@ fn build_oculi_partition(
             "vi" => "Mặt đất",
             "ja" => "地上",
             "ru" => "Поверхность",
+            "zh-hans" => "地表",
             _ => "Surface",
         }
         .to_owned();
@@ -3710,6 +3842,7 @@ fn build_oculi_partition(
                 "vi" => format!("{fl_name} · {cnt} điểm"),
                 "ja" => format!("{fl_name} · {cnt}ヶ所"),
                 "ru" => format!("{fl_name} · {cnt} т."),
+                "zh-hans" => format!("{fl_name} · {cnt} 个点"),
                 _ => format!("{fl_name} · {cnt} pins"),
             };
             segs.push(CommunityPackSegment {
@@ -3725,6 +3858,7 @@ fn build_oculi_partition(
             "vi" => "Hang ngầm",
             "ja" => "地下",
             "ru" => "Подземелье",
+            "zh-hans" => "地下",
             _ => "Underground",
         }
         .to_owned();
@@ -3888,54 +4022,63 @@ fn translate_bgi_action_token(tok: &str, short: &str) -> Option<&'static str> {
             "vi" => "Đi bộ",
             "ja" => "徒歩",
             "ru" => "Пешком",
+            "zh-hans" => "步行",
             _ => "Walk",
         }),
         "run" => Some(match short {
             "vi" => "Chạy",
             "ja" => "走る",
             "ru" => "Бег",
+            "zh-hans" => "奔跑",
             _ => "Run",
         }),
         "dash" => Some(match short {
             "vi" => "Lướt",
             "ja" => "ダッシュ",
             "ru" => "Рывок",
+            "zh-hans" => "冲刺",
             _ => "Dash",
         }),
         "fly" => Some(match short {
             "vi" => "Lượn",
             "ja" => "滑翔",
             "ru" => "Планёр",
+            "zh-hans" => "滑翔",
             _ => "Glide",
         }),
         "climb" => Some(match short {
             "vi" => "Leo trèo",
             "ja" => "登攀",
             "ru" => "Скалолазание",
+            "zh-hans" => "攀爬",
             _ => "Climb",
         }),
         "swim" => Some(match short {
             "vi" => "Bơi",
             "ja" => "泳ぐ",
             "ru" => "Плавание",
+            "zh-hans" => "游泳",
             _ => "Swim",
         }),
         "fight" | "combat_script" => Some(match short {
             "vi" => "Đánh quái",
             "ja" => "戦闘",
             "ru" => "Бой",
+            "zh-hans" => "战斗",
             _ => "Combat",
         }),
         "mining" => Some(match short {
             "vi" => "Đào quặng",
             "ja" => "採掘",
             "ru" => "Добыча руды",
+            "zh-hans" => "挖矿",
             _ => "Mine",
         }),
         "investigate" | "pick_around" => Some(match short {
             "vi" => "Điều tra / Nhặt",
             "ja" => "調査・回収",
             "ru" => "Осмотр / Сбор",
+            "zh-hans" => "调查/拾取",
             _ => "Investigate",
         }),
         "nahida_collect" | "hydro_collect" | "anemo_collect" | "electro_collect"
@@ -3943,12 +4086,14 @@ fn translate_bgi_action_token(tok: &str, short: &str) -> Option<&'static str> {
             "vi" => "Nhặt nguyên liệu",
             "ja" => "採取",
             "ru" => "Сбор",
+            "zh-hans" => "采集",
             _ => "Collect",
         }),
         "up_down_grab_leaf" => Some(match short {
             "vi" => "Dùng Ấn Tứ Diệp",
             "ja" => "クローバーマーク",
             "ru" => "Четырёхлистный символ",
+            "zh-hans" => "四叶印",
             _ => "Four-Leaf Sigil",
         }),
         "exit_and_relogin" | "stop_flying" => None,
@@ -3962,12 +4107,14 @@ fn localized_stop_item_noun(category: &str, pack_title: &str, short: &str) -> St
             "vi" => "Điểm Di Vật".to_owned(),
             "ja" => "聖遺物ポイント".to_owned(),
             "ru" => "Точка артефактов".to_owned(),
+            "zh-hans" => "圣遗物点".to_owned(),
             _ => "Artifact Spot".to_owned(),
         },
         "mora" => match short {
             "vi" => "Điểm Farm Mora".to_owned(),
             "ja" => "モラ討伐".to_owned(),
             "ru" => "Точка моры".to_owned(),
+            "zh-hans" => "摩拉点".to_owned(),
             _ => "Mora Spot".to_owned(),
         },
         _ if !pack_title.trim().is_empty() => pack_title.trim().to_owned(),
@@ -3975,6 +4122,7 @@ fn localized_stop_item_noun(category: &str, pack_title: &str, short: &str) -> St
             "vi" => "Mục tiêu".to_owned(),
             "ja" => "目標".to_owned(),
             "ru" => "Цель".to_owned(),
+            "zh-hans" => "目标".to_owned(),
             _ => "Target".to_owned(),
         },
     }
@@ -3992,12 +4140,14 @@ fn localize_bettergi_route_doc(
         "vi" => "Điểm Dịch Chuyển",
         "ja" => "ワープポイント",
         "ru" => "Точка телепортации",
+        "zh-hans" => "传送锚点",
         _ => "Teleport Waypoint",
     };
     let wp_label = match short {
         "vi" => "Điểm dẫn hướng",
         "ja" => "経路ポイント",
         "ru" => "Путевая точка",
+        "zh-hans" => "路径点",
         _ => "Path Waypoint",
     };
     let item_noun = localized_stop_item_noun(category, pack_title, short);
@@ -4039,6 +4189,7 @@ fn localize_bettergi_route_doc(
                     "vi" => format!("Chặng {} · {area} · {c_count} điểm", sec_idx + 1),
                     "ja" => format!("区間 {} · {area} · {c_count}ヶ所", sec_idx + 1),
                     "ru" => format!("Участок {} · {area} · {c_count} т.", sec_idx + 1),
+                    "zh-hans" => format!("第 {} 段 · {area} · {c_count} 个点", sec_idx + 1),
                     _ => format!("Section {} · {area} · {c_count} spots", sec_idx + 1),
                 }
             });
@@ -4057,7 +4208,7 @@ fn localize_bettergi_route_doc(
             clean_sec_name = format!("{clean_sec_name} ({area})");
         }
         if let Some(fl) = floor_label
-            && (short == "ja" || !contains_cjk(&fl))
+            && (matches!(short, "ja" | "zh-hans") || !contains_cjk(&fl))
             && !clean_sec_name.contains(&fl)
         {
             clean_sec_name = format!("{clean_sec_name} · {fl}");
@@ -4430,6 +4581,7 @@ fn download_community_route_with_endpoints(
                     "vi" => format!("Chặng {} · {area_or_map} · {c_count} điểm", sec_idx + 1),
                     "ja" => format!("区間 {} · {area_or_map} · {c_count}ヶ所", sec_idx + 1),
                     "ru" => format!("Участок {} · {area_or_map} · {c_count} т.", sec_idx + 1),
+                    "zh-hans" => format!("第 {} 段 · {area_or_map} · {c_count} 个点", sec_idx + 1),
                     _ => format!("Section {} · {area_or_map} · {c_count} pins", sec_idx + 1),
                 };
                 if let Some(fl) = sec

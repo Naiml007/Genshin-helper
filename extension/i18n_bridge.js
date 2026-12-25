@@ -34,9 +34,9 @@
   const STORAGE_KEY_LANG = 'gh_lang';
   const STORAGE_KEY_COMPACT = 'gh_compact_ui';
 
-  // Stored languages are written already normalised ('vi' / 'en' / 'ja' / 'ru'); anything else is
+  // Stored languages are written already normalised ('vi' / 'en' / 'ja' / 'ru' / 'zh-hans'); anything else is
   // "no preference" and is left to the MAIN-world i18n.js (browser language / desktop app).
-  const SUPPORTED_STORED_LANGS = new Set(['vi', 'en', 'ja', 'ru']);
+  const SUPPORTED_STORED_LANGS = new Set(['vi', 'en', 'ja', 'ru', 'zh-hans']);
   function storedLang(raw) {
     return SUPPORTED_STORED_LANGS.has(raw) ? raw : null;
   }
@@ -104,7 +104,7 @@
 
   function hasAnyBundle(bundles) {
     return Boolean(
-      bundles && ['vi', 'en', 'ja', 'ru'].some((l) => Object.keys(bundles[l] || {}).length > 0)
+      bundles && ['vi', 'en', 'ja', 'ru', 'zh-hans'].some((l) => Object.keys(bundles[l] || {}).length > 0)
     );
   }
 
@@ -118,13 +118,14 @@
       cachedBundles = bgBundles;
       return cachedBundles;
     }
-    const [vi, en, ja, ru] = await Promise.all([
+    const [vi, en, ja, ru, zhHans] = await Promise.all([
       fetchJsonSafe(chrome.runtime.getURL('locales/vi.json')),
       fetchJsonSafe(chrome.runtime.getURL('locales/en.json')),
       fetchJsonSafe(chrome.runtime.getURL('locales/ja.json')),
-      fetchJsonSafe(chrome.runtime.getURL('locales/ru.json'))
+      fetchJsonSafe(chrome.runtime.getURL('locales/ru.json')),
+      fetchJsonSafe(chrome.runtime.getURL('locales/zh-hans.json'))
     ]);
-    const fetched = { vi, en, ja, ru };
+    const fetched = { vi, en, ja, ru, 'zh-hans': zhHans };
     if (hasAnyBundle(fetched)) {
       cachedBundles = fetched;
     }

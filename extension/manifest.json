@@ -116,7 +116,8 @@
         "locales/vi.json",
         "locales/en.json",
         "locales/ja.json",
-        "locales/ru.json"
+        "locales/ru.json",
+        "locales/zh-hans.json"
       ],
       "matches": [
         "https://act.hoyolab.com/*",

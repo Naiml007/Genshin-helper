@@ -173,6 +173,7 @@
   "toast.session_rec.saved_title": "Сессия сохранена ({frames} кадр., {mb} МБ)",
   "tray.menu.language_ja": "日本語",
   "tray.menu.language_ru": "Русский",
+  "tray.menu.language_zh_hans": "简体中文",
   "tray.menu.status_active": "Genshin Helper v{version} · Активен",
   "tray.menu.status_standby": "Genshin Helper v{version} · Ожидание",
   "tray.menu.update_downloading": "Загрузка v{latest} ({pct}%)",

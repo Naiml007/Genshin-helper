@@ -32,7 +32,7 @@
     await Promise.all(lanes);
   }
 
-  const HOYOLAB_LANGS = { vi: 'vi-vn', ja: 'ja-jp', ru: 'ru-ru' };
+  const HOYOLAB_LANGS = { vi: 'vi-vn', ja: 'ja-jp', ru: 'ru-ru', 'zh-hans': 'zh-cn' };
 
   function createReader(env) {
     const provider = env.provider;

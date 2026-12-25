@@ -46,6 +46,7 @@ pub const ID_LANG_VI: u32 = 1020;
 pub const ID_LANG_EN: u32 = 1021;
 pub const ID_LANG_JA: u32 = 1022;
 pub const ID_LANG_RU: u32 = 1023;
+pub const ID_LANG_ZH_HANS: u32 = 1024;
 
 /// Enables Win32 dark context menus via undocumented `uxtheme.dll` ordinals 135/136 when present.
 /// Fails silently on older Windows builds.
@@ -312,6 +313,12 @@ pub fn build_menu_items_full(st: &TrayMenuState<'_>) -> Vec<TrayMenuItem> {
             cmd_id: ID_LANG_RU,
             label: t_lang("tray.menu.language_ru", st.lang, &[]),
             is_checked: cur_lang.starts_with("ru"),
+            ..Default::default()
+        },
+        TrayMenuItem {
+            cmd_id: ID_LANG_ZH_HANS,
+            label: t_lang("tray.menu.language_zh_hans", st.lang, &[]),
+            is_checked: gh_core::i18n::is_simplified_chinese_tag(&cur_lang),
             ..Default::default()
         },
     ];
@@ -851,11 +858,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 ID_TOGGLE_RADAR => {
                     TrayShared::dispatch_cb(shared.callbacks.on_toggle_radar.as_ref());
                 }
-                ID_LANG_VI | ID_LANG_EN | ID_LANG_JA | ID_LANG_RU => {
+                ID_LANG_VI | ID_LANG_EN | ID_LANG_JA | ID_LANG_RU | ID_LANG_ZH_HANS => {
                     let lang_code = match cmd_id {
                         ID_LANG_VI => "vi",
                         ID_LANG_JA => "ja",
                         ID_LANG_RU => "ru",
+                        ID_LANG_ZH_HANS => "zh-hans",
                         _ => "en",
                     };
                     if let Some(cb) = shared.callbacks.on_set_language.as_ref().cloned() {
@@ -1299,7 +1307,7 @@ mod tests {
 
     #[test]
     fn menu_items_match_contract_in_vi_and_en() {
-        for lang in [Some("vi"), Some("en"), Some("ja"), Some("ru")] {
+        for lang in [Some("vi"), Some("en"), Some("ja"), Some("ru"), Some("zh-hans")] {
             let active_items = build_menu_items(true, lang);
             let paused_items = build_menu_items(false, lang);
 
@@ -1329,7 +1337,7 @@ mod tests {
             assert!(!rad_it.is_checked);
 
             let lang_menu = active_items.iter().find(|i| !i.submenu.is_empty()).unwrap();
-            assert_eq!(lang_menu.submenu.len(), 4);
+            assert_eq!(lang_menu.submenu.len(), 5);
             assert_eq!(lang_menu.submenu.iter().filter(|s| s.is_checked).count(), 1);
 
             assert!(active_items.iter().any(|i| i.cmd_id == ID_CHECK_UPDATE));

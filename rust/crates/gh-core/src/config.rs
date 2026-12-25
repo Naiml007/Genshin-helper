@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const VALID_LANGUAGES: [&str; 5] = ["auto", "vi", "en", "ja", "ru"];
+pub const VALID_LANGUAGES: [&str; 6] = ["auto", "vi", "en", "ja", "ru", "zh-hans"];
 pub const VALID_GUIDE_ZOOM_MODES: [&str; 3] = ["cycle", "compact", "large"];
 pub const VALID_MMAP_OVERLAY_MODES: [&str; 3] = ["full", "minimal", "off"];
 pub const VALID_AUTO_UPDATE_MODES: [&str; 3] = ["auto_download", "notify_only", "off"];
