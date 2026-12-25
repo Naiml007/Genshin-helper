@@ -12,7 +12,12 @@ const PAGE_MAIN_JS = readFileSync(join(ROOT, 'extension', 'page_main.js'), 'utf8
 const PROVIDER_RUNTIME_JS = readFileSync(join(ROOT, 'extension', 'provider_runtime.js'), 'utf8');
 const CONTENT_BRIDGE_JS = readFileSync(join(ROOT, 'extension', 'content_bridge.js'), 'utf8');
 const IMPORTER_JS = readFileSync(join(ROOT, 'extension', 'importer.js'), 'utf8');
-const BACKGROUND_JS = readFileSync(join(ROOT, 'extension', 'background.js'), 'utf8');
+const BACKGROUND_JS = readFileSync(
+  process.env.GH_BACKGROUND_JS_PATH
+    ? resolve(process.env.GH_BACKGROUND_JS_PATH)
+    : join(ROOT, 'extension', 'background.js'),
+  'utf8'
+);
 const PROVIDERS_REGISTRY_JS = readFileSync(join(ROOT, 'extension', 'providers_registry.js'), 'utf8');
 const POPUP_HTML = readFileSync(join(ROOT, 'extension', 'popup.html'), 'utf8');
 const POPUP_JS = readFileSync(join(ROOT, 'extension', 'popup.js'), 'utf8');
@@ -110,7 +115,7 @@ async function flushMicrotasks(rounds = 10) {
   }
 }
 
-function createRoutesHarness({ lang = 'en', bgHandler }) {
+function createRoutesHarness({ lang = 'en', bgHandler, manualIntervals = false }) {
   const elements = new Map();
   const getEl = (id, tag = 'div') => {
     if (!elements.has(id)) {
@@ -172,6 +177,8 @@ function createRoutesHarness({ lang = 'en', bgHandler }) {
   };
 
   const timers = [];
+  const intervalMap = new Map();
+  let nextIntervalId = 1;
   const sandbox = {
     window: windowObj,
     document,
@@ -194,8 +201,12 @@ function createRoutesHarness({ lang = 'en', bgHandler }) {
     RegExp,
     setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.push(id); return id; },
     clearTimeout: (id) => clearTimeout(id),
-    setInterval: (fn, ms) => { const id = setInterval(fn, ms); timers.push(id); return id; },
-    clearInterval: (id) => clearInterval(id),
+    setInterval: manualIntervals
+      ? (fn) => { const id = nextIntervalId++; intervalMap.set(id, fn); return id; }
+      : (fn, ms) => { const id = setInterval(fn, ms); timers.push(id); return id; },
+    clearInterval: manualIntervals
+      ? (id) => { intervalMap.delete(id); }
+      : (id) => clearInterval(id),
     chrome: {
       runtime: {
         lastError: null,
@@ -212,11 +223,16 @@ function createRoutesHarness({ lang = 'en', bgHandler }) {
     getEl,
     tabBtns,
     setLang: (l) => { curLang = l; },
+    fireIntervals: () => {
+      for (const fn of [...intervalMap.values()]) fn();
+    },
+    activeIntervalCount: () => intervalMap.size,
     cleanup: () => {
       for (const id of timers) {
         clearTimeout(id);
         clearInterval(id);
       }
+      intervalMap.clear();
     },
   };
 }
@@ -1935,6 +1951,896 @@ await test('fault25_importer_permission_denied_for_appsample_and_kongying_shows_
   await flushMicrotasks(15);
   assert.ok(previewRequests.some((r) => r && r.source === 'kongying'),
     `Kongying Retry button must re-run Kongying preview, saw: ${JSON.stringify(previewRequests)}`);
+});
+
+function createBackgroundClockHarness({ isFirefox = false, fetchHandler, nativeHandler, tabsQueryHandler, executeScriptHandler } = {}) {
+  let nowMs = 10000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const portListeners = [];
+  const messageListeners = [];
+  const alarmListeners = [];
+  const badgeLog = [];
+  let badgeText = '';
+  const executeScriptCalls = [];
+
+  const origSetTimeout = (fn, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { at: nowMs + Math.max(0, Number(ms) || 0), fn, interval: null });
+    return id;
+  };
+  const origSetInterval = (fn, ms = 0) => {
+    const id = nextTimerId++;
+    const step = Math.max(1, Number(ms) || 1);
+    timers.set(id, { at: nowMs + step, fn, interval: step });
+    return id;
+  };
+  const clearAny = (id) => { timers.delete(id); };
+
+  class FakeDate extends Date {
+    constructor(...args) {
+      super(...(args.length === 0 ? [nowMs] : args));
+    }
+    static now() { return nowMs; }
+  }
+
+  const sandbox = {
+    console,
+    Date: FakeDate,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    Promise,
+    JSON,
+    RegExp,
+    URL,
+    URLSearchParams,
+    Uint8Array,
+    AbortController,
+    crypto: globalThis.crypto,
+    setTimeout: origSetTimeout,
+    clearTimeout: clearAny,
+    setInterval: origSetInterval,
+    clearInterval: clearAny,
+    importScripts: () => {},
+    self: {},
+    fetch: (url, opts) => fetchHandler(String(url), opts || {}, nowMs),
+    chrome: {
+      runtime: {
+        id: 'test-ext',
+        lastError: null,
+        getURL: (p) => `${isFirefox ? 'moz-extension' : 'chrome-extension'}://test-ext/${p}`,
+        getManifest: () => ({ version: EXT_VERSION }),
+        onConnect: { addListener: (fn) => portListeners.push(fn) },
+        onMessage: { addListener: (fn) => messageListeners.push(fn) },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        sendNativeMessage: (_host, msg, cb) => {
+          Promise.resolve(nativeHandler ? nativeHandler(msg, nowMs) : { ok: false, error: 'unavailable' })
+            .then((res) => cb && cb(res));
+        },
+      },
+      action: {
+        setBadgeText: ({ text }) => { badgeText = text; badgeLog.push({ t: nowMs, text }); },
+        setBadgeBackgroundColor: () => {},
+        setBadgeTextColor: () => {},
+      },
+      alarms: {
+        create: () => {},
+        onAlarm: { addListener: (fn) => alarmListeners.push(fn) },
+      },
+      tabs: {
+        query: (q, cb) => cb && cb(tabsQueryHandler ? tabsQueryHandler(q) : []),
+        onActivated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      windows: {
+        onFocusChanged: { addListener: () => {} },
+        getLastFocused: (_o, cb) => cb && cb(null),
+      },
+      scripting: {
+        executeScript: async (args) => {
+          executeScriptCalls.push(args);
+          return executeScriptHandler ? executeScriptHandler(args) : [{ result: true }];
+        },
+      },
+      storage: {
+        local: {
+          get: (_k, cb) => cb && cb({}),
+          set: (_v, cb) => cb && cb(),
+        },
+        session: {
+          get: (d, cb) => cb && cb(d || {}),
+          set: (_v, cb) => cb && cb(),
+        },
+        onChanged: { addListener: () => {} },
+      },
+    },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(PROVIDERS_REGISTRY_JS, sandbox, { filename: 'extension/providers_registry.js' });
+  vm.runInContext(BACKGROUND_JS, sandbox, { filename: 'extension/background.js' });
+
+  const makePort = (tabId, url = 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2') => {
+    const msgs = [];
+    const onMsg = [];
+    const onDisc = [];
+    return {
+      name: 'gh-map-tab',
+      sender: { tab: { id: tabId, active: true, url } },
+      postMessage: (m) => msgs.push({ t: nowMs, ...m }),
+      onMessage: { addListener: (fn) => onMsg.push(fn) },
+      onDisconnect: { addListener: (fn) => onDisc.push(fn) },
+      msgs,
+      sendToBg: (m) => onMsg.forEach((fn) => fn(m)),
+      disconnect: () => onDisc.forEach((fn) => fn()),
+    };
+  };
+
+  const sendMsg = (msg, sender = { id: 'test-ext', url: 'chrome-extension://test-ext/popup.html' }) =>
+    new Promise((resolve) => {
+      let replied = false;
+      const cb = (res) => { if (!replied) { replied = true; resolve(res); } };
+      let asyncKeep = false;
+      for (const fn of messageListeners) {
+        if (fn(msg, sender, cb) === true) asyncKeep = true;
+      }
+      if (!asyncKeep && !replied) resolve(undefined);
+    });
+
+  const advanceTo = async (targetMs) => {
+    while (true) {
+      let nextId = null;
+      let nextEntry = null;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.at <= targetMs && (!nextEntry || entry.at < nextEntry.at)) {
+          nextId = id;
+          nextEntry = entry;
+        }
+      }
+      if (!nextEntry) break;
+      nowMs = nextEntry.at;
+      if (nextEntry.interval !== null) {
+        nextEntry.at = nowMs + nextEntry.interval;
+      } else {
+        timers.delete(nextId);
+      }
+      nextEntry.fn();
+      await flushMicrotasks(12);
+    }
+    nowMs = targetMs;
+    await flushMicrotasks(12);
+  };
+
+  const jsonRes = (body, status = 200) => Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(body),
+    json: async () => body,
+  });
+
+  return {
+    now: () => nowMs,
+    setNow: (ms) => { nowMs = ms; },
+    badge: () => badgeText,
+    badgeLog,
+    executeScriptCalls,
+    connect: (p) => portListeners.forEach((fn) => fn(p)),
+    makePort,
+    sendMsg,
+    triggerAlarm: (name = 'gh-keepalive-poll') => alarmListeners.forEach((fn) => fn({ name })),
+    advanceBy: (ms) => advanceTo(nowMs + ms),
+    advanceTo,
+    jsonRes,
+  };
+}
+
+// Task A1: replies during the 750 ms shutdown drain (200 on /tab_visibility, 200 {engine_active:true} on /status, 503 on /route)
+// must never flip the extension badge back to ON or broadcast connected=true.
+await test('task_a1_shutdown_drain_replies_do_not_flip_badge_on', async () => {
+  const h = createBackgroundClockHarness({
+    fetchHandler: (url) => {
+      if (url.includes('/status')) return h.jsonRes({ engine_active: true, version: EXT_VERSION });
+      if (url.includes('/shutdown')) return h.jsonRes({ ok: true, shutting_down: true });
+      if (url.includes('/tab_visibility')) return h.jsonRes({ ok: true });
+      if (url.includes('/route')) return h.jsonRes({ error: 'shutting down' }, 503);
+      if (url.includes('/poll?')) return new Promise(() => {});
+      return h.jsonRes({ ok: true });
+    },
+  });
+  const port = h.makePort(1);
+  h.connect(port);
+  await flushMicrotasks(20);
+  assert.equal(h.badge(), 'ON', 'starts ON');
+
+  const shutRes = await h.sendMsg({ kind: 'HARD_SHUTDOWN' });
+  assert.equal(shutRes && shutRes.ok, true);
+  assert.equal(h.badge(), 'OFF', 'OFF right after HARD_SHUTDOWN');
+
+  const msgsBeforeDrain = port.msgs.length;
+  await h.advanceBy(100);
+  await h.sendMsg({ kind: 'API_REQUEST', path: '/tab_visibility', method: 'POST', body: { visible: true } });
+  await h.sendMsg({ kind: 'API_REQUEST', path: '/status', method: 'GET' });
+  await h.sendMsg({ kind: 'API_REQUEST', path: '/route', method: 'GET' });
+  await flushMicrotasks(15);
+
+  const st = await h.sendMsg({ kind: 'GET_STATE' });
+  assert.equal(h.badge(), 'OFF', `drain replies must keep badge OFF, saw: ${JSON.stringify(h.badgeLog)}`);
+  assert.equal(st.connected, false, 'drain replies must keep connected=false');
+  assert.equal(st.engineActive, false, 'drain replies must keep engineActive=false');
+  assert.ok(
+    !port.msgs.slice(msgsBeforeDrain).some((m) => m.kind === 'CONNECTION_STATUS' && m.connected === true),
+    `drain replies must not broadcast connected=true: ${JSON.stringify(port.msgs.slice(msgsBeforeDrain))}`
+  );
+  port.disconnect();
+});
+
+// Task A2: hard quit + fast restart resumes /poll immediately without waiting for the 20 s PING.
+await test('task_a2_hard_quit_fast_restart_resumes_polling_without_20s_stall', async () => {
+  // Subcase 2a: old app dies (network error on /tab_visibility), new app comes up before post-shutdown timer.
+  let appState = 'up';
+  const pollLog = [];
+  let deliveredInitial = false;
+  let deliveredRestart = false;
+  const h = createBackgroundClockHarness({
+    fetchHandler: (url, _opts, t) => {
+      if (appState === 'down') return Promise.reject(new TypeError('Failed to fetch'));
+      if (url.includes('/shutdown')) return h.jsonRes({ ok: true, shutting_down: true });
+      if (url.includes('/status')) return h.jsonRes({ engine_active: true, version: EXT_VERSION });
+      if (url.includes('/tab_visibility')) return h.jsonRes({ ok: true });
+      if (url.includes('/poll?')) {
+        pollLog.push({ t, url });
+        if (appState === 'restarted' && !deliveredRestart) {
+          deliveredRestart = true;
+          return h.jsonRes({ type: 'MINIMAP_POSITION', _seq: 1, map_id: 2, lat: 9, lng: 10 });
+        }
+        if (!deliveredInitial) {
+          deliveredInitial = true;
+          return h.jsonRes({ type: 'MINIMAP_POSITION', _seq: 5, map_id: 2, lat: 1, lng: 2 });
+        }
+        return new Promise(() => {});
+      }
+      return h.jsonRes({ ok: true });
+    },
+  });
+  const port = h.makePort(1);
+  h.connect(port);
+  await flushMicrotasks(20);
+  await h.sendMsg({ kind: 'HARD_SHUTDOWN' });
+  appState = 'down';
+  await h.advanceBy(200);
+  await h.sendMsg({ kind: 'API_REQUEST', path: '/tab_visibility', method: 'POST', body: { visible: true } });
+  const pollsBeforeRestart = pollLog.length;
+  appState = 'restarted';
+  await h.advanceBy(200); // well before the 1000/2000 ms timer
+  await h.sendMsg({ kind: 'API_REQUEST', path: '/tab_visibility', method: 'POST', body: { visible: true } });
+  await flushMicrotasks(20);
+  const pollsAfterRestart = pollLog.slice(pollsBeforeRestart);
+  assert.ok(
+    pollsAfterRestart.some((p) => p.url.includes('/poll?since=-1')),
+    `fast restart 2a must resume /poll?since=-1 right away, saw: ${JSON.stringify(pollsAfterRestart)}`
+  );
+  assert.equal(h.badge(), 'ON', 'badge returns ON after fast restart 2a');
+  assert.ok(port.msgs.some((m) => m.kind === 'SERVER_EVENT' && m.data && m.data.lat === 9),
+    `restarted position delivered (msgs=${JSON.stringify(port.msgs.slice(-4))})`);
+  port.disconnect();
+
+  // Subcase 2b: no /tab_visibility call at all; post-shutdown probe at ~1000 ms restores polling & ON badge.
+  let shutB = false;
+  let initialB = false;
+  let restartB = false;
+  const pollLogB = [];
+  const hb = createBackgroundClockHarness({
+    fetchHandler: (url, _opts, t) => {
+      if (url.includes('/shutdown')) { shutB = true; return hb.jsonRes({ ok: true, shutting_down: true }); }
+      if (url.includes('/status')) return hb.jsonRes({ engine_active: true, version: EXT_VERSION });
+      if (url.includes('/poll?')) {
+        pollLogB.push({ t, url });
+        if (shutB && !restartB) {
+          restartB = true;
+          return hb.jsonRes({ type: 'MINIMAP_POSITION', _seq: 1, map_id: 2, lat: 20, lng: 30 });
+        }
+        if (!initialB) {
+          initialB = true;
+          return hb.jsonRes({ type: 'MINIMAP_POSITION', _seq: 4, map_id: 2, lat: 1, lng: 2 });
+        }
+        return new Promise(() => {});
+      }
+      return hb.jsonRes({ ok: true });
+    },
+  });
+  const portB = hb.makePort(1);
+  hb.connect(portB);
+  await flushMicrotasks(20);
+  await hb.sendMsg({ kind: 'HARD_SHUTDOWN' });
+  const beforeB = pollLogB.length;
+  await hb.advanceBy(1100);
+  const afterB = pollLogB.slice(beforeB);
+  assert.ok(afterB.some((p) => p.url.includes('/poll?since=-1')), `subcase 2b must probe /poll by ~1 s, saw: ${JSON.stringify(afterB)}`);
+  assert.equal(hb.badge(), 'ON', 'badge returns ON in subcase 2b');
+  portB.disconnect();
+});
+
+// Task A3: closed app uses backoff (1000 x3, 2500 x5, 4000 steady) and never busy-loops on PING or failed fetchApi.
+await test('task_a3_closed_app_keeps_backoff_without_busy_retry_loop', async () => {
+  const closedTimes = [];
+  let appDown = false;
+  const h2 = createBackgroundClockHarness({
+    fetchHandler: (url, _opts, t) => {
+      if (url.includes('/shutdown')) { appDown = true; return h2.jsonRes({ ok: true, shutting_down: true }); }
+      if (url.includes('/poll?')) {
+        closedTimes.push(t);
+        if (appDown) return Promise.reject(new TypeError('Failed to fetch'));
+        return new Promise(() => {});
+      }
+      if (appDown) return Promise.reject(new TypeError('Failed to fetch'));
+      if (url.includes('/status')) return h2.jsonRes({ engine_active: true, version: EXT_VERSION });
+      return h2.jsonRes({ ok: true });
+    },
+  });
+  const p2 = h2.makePort(1);
+  h2.connect(p2);
+  await flushMicrotasks(20);
+  closedTimes.length = 0;
+  const tShut = h2.now();
+  await h2.sendMsg({ kind: 'HARD_SHUTDOWN' });
+  // Inject PINGs and failed /tab_visibility during 20 s of downtime.
+  for (let s = 1; s <= 19; s += 2) {
+    await h2.advanceTo(tShut + s * 1000 + 200);
+    p2.sendToBg({ type: 'PING' });
+    await h2.sendMsg({ kind: 'API_REQUEST', path: '/tab_visibility', method: 'POST', body: { visible: true } });
+  }
+  await h2.advanceTo(tShut + 20500);
+  const gaps = closedTimes.slice(1).map((t, i) => t - closedTimes[i]);
+  assert.ok(gaps.length >= 6, `expected multiple backoff polls in 20 s, got times=${JSON.stringify(closedTimes)}`);
+  assert.equal(gaps[0], 1000, `first retry gap must be 1000 ms, got ${JSON.stringify(gaps)}`);
+  assert.equal(gaps[1], 1000, `second retry gap must be 1000 ms, got ${JSON.stringify(gaps)}`);
+  assert.equal(gaps[2], 1000, `third retry gap must be 1000 ms, got ${JSON.stringify(gaps)}`);
+  assert.equal(gaps[3], 2500, `fourth retry gap must back off to 2500 ms, got ${JSON.stringify(gaps)}`);
+  assert.ok(gaps.every((g) => g >= 1000), `no gap may drop below 1000 ms, got ${JSON.stringify(gaps)}`);
+  assert.ok(closedTimes.length <= 12, `closed app must not busy-loop (got ${closedTimes.length} polls in 20.5 s)`);
+  p2.disconnect();
+});
+
+// Task A4: tray quit delivers {type:'SHUTDOWN'} on /poll; drain replies stay OFF, restart resumes immediately.
+await test('task_a4_poll_shutdown_event_guards_drain_and_resumes_after_restart', async () => {
+  let stage = 'initial';
+  let pollN = 0;
+  const polls = [];
+  const h = createBackgroundClockHarness({
+    fetchHandler: (url, _opts, t) => {
+      if (stage === 'down') return Promise.reject(new TypeError('Failed to fetch'));
+      if (url.includes('/status')) return h.jsonRes({ engine_active: true, version: EXT_VERSION });
+      if (url.includes('/tab_visibility')) return h.jsonRes({ ok: true });
+      if (url.includes('/poll?')) {
+        polls.push({ t, url });
+        pollN += 1;
+        if (pollN === 1) return h.jsonRes({ type: 'SHUTDOWN' });
+        return h.jsonRes({ type: 'MINIMAP_POSITION', _seq: 1, map_id: 2, lat: 33, lng: 44 });
+      }
+      return h.jsonRes({ ok: true });
+    },
+  });
+  const port = h.makePort(1);
+  h.connect(port);
+  await flushMicrotasks(20);
+  assert.equal(h.badge(), 'OFF', 'SHUTDOWN event sets badge OFF');
+
+  // Drain reply while SHUTDOWN guard is active must not flip ON.
+  await h.advanceBy(150);
+  await h.sendMsg({ kind: 'API_REQUEST', path: '/tab_visibility', method: 'POST', body: { visible: true } });
+  assert.equal(h.badge(), 'OFF', 'drain reply after poll SHUTDOWN must keep badge OFF');
+
+  // Old app dies, new app starts -> immediate /poll resume.
+  stage = 'down';
+  await h.advanceBy(200);
+  await h.sendMsg({ kind: 'API_REQUEST', path: '/tab_visibility', method: 'POST', body: { visible: true } });
+  const before = polls.length;
+  stage = 'restarted';
+  await h.advanceBy(100);
+  await h.sendMsg({ kind: 'API_REQUEST', path: '/tab_visibility', method: 'POST', body: { visible: true } });
+  await flushMicrotasks(20);
+  assert.ok(polls.slice(before).some((p) => p.url.includes('/poll?since=-1')), `must resume polling immediately, saw: ${JSON.stringify(polls.slice(before))}`);
+  assert.equal(h.badge(), 'ON');
+  port.disconnect();
+});
+
+// Task A5: wake from backoff, update restart (same version), SW wake alarm / orphan bridge, and Firefox token refresh failure.
+await test('task_a5_other_reconnect_paths_wake_update_sw_alarm_and_firefox', async () => {
+  // 5a: SET_ENGINE_POWER wake cancels 4 s error backoff and polls immediately.
+  let appUp = false;
+  const wakePolls = [];
+  const hWake = createBackgroundClockHarness({
+    fetchHandler: (url, _opts, t) => {
+      if (url.includes('/poll?')) {
+        wakePolls.push(t);
+        if (!appUp) return Promise.reject(new TypeError('Failed to fetch'));
+        return new Promise(() => {});
+      }
+      if (!appUp) return Promise.reject(new TypeError('Failed to fetch'));
+      if (url.includes('/status')) return hWake.jsonRes({ engine_active: true, version: EXT_VERSION });
+      return hWake.jsonRes({ ok: true, engine_active: true });
+    },
+    nativeHandler: (msg) => {
+      if (msg.cmd === 'start_server') { appUp = true; return { ok: true }; }
+      return { ok: false };
+    },
+  });
+  const pw = hWake.makePort(1);
+  hWake.connect(pw);
+  await hWake.advanceBy(16000); // now sleeping on 2500/4000 ms backoff
+  const beforeWake = wakePolls.length;
+  const wakeT = hWake.now();
+  const wakePromise = hWake.sendMsg({ kind: 'SET_ENGINE_POWER', active: true });
+  let wakeDone = false;
+  wakePromise.then(() => { wakeDone = true; });
+  for (let i = 0; i < 8 && !wakeDone; i += 1) {
+    await flushMicrotasks(15);
+    if (!wakeDone) await hWake.advanceBy(250);
+  }
+  assert.equal(wakeDone, true, 'native wake must resolve');
+  await wakePromise;
+  const afterWake = wakePolls.slice(beforeWake);
+  assert.ok(afterWake.length >= 1 && afterWake[0] - wakeT <= 1000, `native wake must cancel backoff and poll immediately, saw: ${JSON.stringify(afterWake)} from ${wakeT}`);
+  pw.disconnect();
+
+  // 5b: post-update reconnect watch resumes /poll immediately on same-version /status 200.
+  let updUp = false;
+  const updPolls = [];
+  const hUpd = createBackgroundClockHarness({
+    fetchHandler: (url, _opts, t) => {
+      if (url.includes('/poll?')) {
+        updPolls.push(t);
+        if (!updUp) return Promise.reject(new TypeError('Failed to fetch'));
+        return new Promise(() => {});
+      }
+      if (url.includes('/app_update')) return hUpd.jsonRes({ phase: 'installing' });
+      if (!updUp) return Promise.reject(new TypeError('Failed to fetch'));
+      if (url.includes('/status')) return hUpd.jsonRes({ engine_active: true, version: EXT_VERSION, app_update: { phase: 'idle' } });
+      return hUpd.jsonRes({ ok: true });
+    },
+  });
+  const pu = hUpd.makePort(1);
+  hUpd.connect(pu);
+  await hUpd.advanceBy(16000);
+  // Trigger update installing state via /app_update API response; post-update watch polls /status (same version).
+  const beforeUpd = updPolls.length;
+  await hUpd.sendMsg({ kind: 'API_REQUEST', path: '/app_update', method: 'GET' });
+  updUp = true;
+  await hUpd.advanceBy(1600);
+  await flushMicrotasks(15);
+  assert.ok(updPolls.slice(beforeUpd).length >= 1, 'update restart /status 200 must resume /poll immediately even during backoff');
+  pu.disconnect();
+
+  // 5c: SW woken by alarm with ports.size === 0 reinjects/reconnects open map tabs and passes force=true.
+  let sawForceReconnect = false;
+  const hSw = createBackgroundClockHarness({
+    fetchHandler: (url) => (url.includes('/status') ? hSw.jsonRes({ engine_active: true, version: EXT_VERSION }) : hSw.jsonRes({ ok: true })),
+    tabsQueryHandler: () => [{ id: 7, url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2' }],
+    executeScriptHandler: ({ func }) => {
+      if (typeof func === 'function' && String(func).includes('__gh_bridge_reconnect_now(true)')) {
+        sawForceReconnect = true;
+      }
+      return [{ result: true }];
+    },
+  });
+  hSw.triggerAlarm('gh-keepalive-poll');
+  await flushMicrotasks(20);
+  assert.ok(hSw.executeScriptCalls.length >= 1, 'alarm with ports.size === 0 must call reinjectOpenMapTabs');
+  assert.equal(sawForceReconnect, true, 'tabHasLiveBridge must call window.__gh_bridge_reconnect_now(true)');
+
+  // 5d: content_bridge reconnectNow(true) disconnects an orphaned port and reconnects; API_REQUEST reconnects when !port.
+  const createdPorts = [];
+  const cbWinListeners = [];
+  const cbSandbox = {
+    window: {
+      location: { hostname: 'act.hoyolab.com', pathname: '/ys/app/interactive-map/index.html', origin: 'https://act.hoyolab.com' },
+      addEventListener: (type, fn) => { if (type === 'message') cbWinListeners.push(fn); },
+      postMessage: () => {},
+    },
+    document: { createElement: () => ({ dispatchEvent: () => true }) },
+    URL,
+    Blob,
+    MouseEvent: class {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 2,
+    clearInterval: () => {},
+    chrome: {
+      runtime: {
+        id: 'test-ext',
+        lastError: null,
+        connect: () => {
+          const dListeners = [];
+          const p = {
+            disconnected: false,
+            postMessage: () => {},
+            onMessage: { addListener: () => {} },
+            onDisconnect: { addListener: (fn) => dListeners.push(fn) },
+            disconnect: () => { p.disconnected = true; dListeners.forEach((fn) => fn()); },
+          };
+          createdPorts.push(p);
+          return p;
+        },
+        sendMessage: (_m, cb) => cb && cb({ ok: true }),
+      },
+    },
+  };
+  cbSandbox.window.window = cbSandbox.window;
+  vm.createContext(cbSandbox);
+  vm.runInContext(CONTENT_BRIDGE_JS, cbSandbox, { filename: 'extension/content_bridge.js' });
+  assert.equal(createdPorts.length, 1, 'content_bridge opens initial port');
+  cbSandbox.window.__gh_bridge_reconnect_now(true);
+  assert.equal(createdPorts[0].disconnected, true, 'reconnectNow(true) must disconnect orphaned port');
+  assert.equal(createdPorts.length, 2, 'reconnectNow(true) must open a fresh port');
+  // Simulate disconnect leaving port=null; API_REQUEST from page must reconnect.
+  createdPorts[1].disconnect();
+  cbWinListeners.forEach((fn) => fn({
+    source: cbSandbox.window,
+    origin: 'https://act.hoyolab.com',
+    data: { __gh_ext: true, dir: 'to-bg', kind: 'API_REQUEST', reqId: 9, path: '/status', method: 'GET' },
+  }));
+  assert.equal(createdPorts.length, 3, 'API_REQUEST while port is disconnected must reconnect port');
+
+  // 5e: Firefox token refresh failure clears stale token and skips duplicate guaranteed-403 request.
+  let statusCalls = 0;
+  let pingCount = 0;
+  const hFf = createBackgroundClockHarness({
+    isFirefox: true,
+    fetchHandler: (url, opts) => {
+      if (url.includes('/status')) {
+        statusCalls += 1;
+        const tok = opts && opts.headers && opts.headers['X-GH-Firefox-Token'];
+        if (tok === 'stale-tok') return hFf.jsonRes({ error: 'bad token' }, 403);
+        return hFf.jsonRes({ engine_active: true, version: EXT_VERSION });
+      }
+      return hFf.jsonRes({ ok: true });
+    },
+    nativeHandler: (msg) => {
+      if (msg.cmd === 'ping') {
+        pingCount += 1;
+        return pingCount === 1 ? { ok: true, firefox_token: 'stale-tok' } : { ok: false, error: 'app closed' };
+      }
+      return { ok: false };
+    },
+  });
+  await flushMicrotasks(15);
+  const statusCallsBefore = statusCalls;
+  await hFf.sendMsg({ kind: 'API_REQUEST', path: '/status', method: 'GET' });
+  assert.equal(statusCalls - statusCallsBefore, 1, `Firefox must not retry /status with stale token after failed refresh (calls=${statusCalls - statusCallsBefore})`);
+});
+
+// Task B: routes.js must await library refresh before showing "cleared" banner so armed inline-confirm buttons are not wiped.
+await test('task_b_routes_clear_active_waits_for_library_refresh_before_banner', async () => {
+  let releaseList = null;
+  let listCalls = 0;
+  const h = createRoutesHarness({
+    lang: 'vi',
+    bgHandler: async (msg) => {
+      if (msg.path === '/status') return { ok: true, data: { engine_active: true } };
+      if (msg.path === '/route' && msg.method === 'GET') {
+        return { ok: true, data: { active: listCalls === 0, title: 'Lake Loop', section_count: 2 } };
+      }
+      if (msg.path === '/route' && msg.body && msg.body.action === 'clear') return { ok: true, data: { ok: true } };
+      if (msg.path === '/route' && msg.body && msg.body.action === 'list_saved') {
+        listCalls += 1;
+        if (listCalls >= 2) {
+          return new Promise((resolve) => {
+            releaseList = () => resolve({ ok: true, data: { routes: [{ filename: 'a.ghroute.json', title: 'Lake Loop', is_active: false, section_count: 2, collectible_count: 4, done_count: 0 }] } });
+          });
+        }
+        return { ok: true, data: { routes: [{ filename: 'a.ghroute.json', title: 'Lake Loop', is_active: true, section_count: 2, collectible_count: 4, done_count: 0 }] } };
+      }
+      return { ok: true, data: {} };
+    },
+  });
+  try {
+    await flushMicrotasks(15);
+    const bannerEl = h.getEl('global-banner');
+    bannerEl.hidden = true;
+    const clearClick = h.getEl('btn-clear-active-top', 'button').click();
+    await flushMicrotasks(12);
+    assert.ok(releaseList, 'clear must trigger list_saved refresh');
+    assert.equal(bannerEl.hidden, true, 'global-banner must stay hidden until list_saved finishes');
+    releaseList();
+    await clearClick;
+    await flushMicrotasks(12);
+    assert.equal(bannerEl.hidden, false, 'global-banner shows after list_saved completes');
+    const bannerText = bannerEl.children[0] ? bannerEl.children[0].textContent : bannerEl.textContent;
+    assert.match(bannerText, /Đã dừng/, 'cleared banner text shown');
+  } finally {
+    h.cleanup();
+  }
+});
+
+// Task B2: executeCommunityDownload must stop its progress poll before refresh and banner so a late tick cannot overwrite is-success.
+await test('task_b2_routes_community_download_stops_progress_poll_before_refresh_and_banner', async () => {
+  let releaseDownload = null;
+  let releaseProgress = null;
+  let releaseList = null;
+  let listCalls = 0;
+  let progressCalls = 0;
+  const h = createRoutesHarness({
+    lang: 'vi',
+    manualIntervals: true,
+    bgHandler: async (msg) => {
+      if (msg.path === '/status') return { ok: true, data: { engine_active: true } };
+      if (msg.path === '/route' && msg.method === 'GET') return { ok: true, data: { active: false } };
+      if (msg.kind === 'HOYOLAB_GET_MARKED') return { ok: true, loggedIn: false };
+      if (msg.kind === 'GH_CMD_ROUTE_IMPORT') return { ok: true };
+      if (msg.path === '/route' && msg.body && msg.body.action === 'list_saved') {
+        listCalls += 1;
+        if (listCalls >= 2) {
+          return new Promise((resolve) => {
+            releaseList = () => resolve({ ok: true, data: { routes: [] } });
+          });
+        }
+        return { ok: true, data: { routes: [] } };
+      }
+      if (msg.path === '/route' && msg.body && msg.body.action === 'community_catalog') {
+        return {
+          ok: true,
+          data: {
+            packs: [{
+              pack_id: 'oculi_cryoculus',
+              source: 'hoyolab_oculi',
+              map_id: 2,
+              category: 'oculi',
+              title: 'Băng Thần Đồng (Snezhnaya)',
+              section_hint: 1,
+            }],
+            total: 1,
+            has_more: false,
+          },
+        };
+      }
+      if (msg.path === '/route' && msg.body && msg.body.action === 'community_download') {
+        return new Promise((resolve) => {
+          releaseDownload = () => resolve({
+            ok: true,
+            data: {
+              document: {
+                title: 'Băng Thần Đồng (Snezhnaya)',
+                sections: [{ index: 0, stops: [] }],
+              },
+            },
+          });
+        });
+      }
+      if (msg.path === '/route' && msg.body && msg.body.action === 'community_progress') {
+        progressCalls += 1;
+        if (progressCalls === 1) {
+          return new Promise((resolve) => {
+            releaseProgress = () => resolve({ ok: true, data: { done: 1, total: 1 } });
+          });
+        }
+        return { ok: true, data: { done: 1, total: 1 } };
+      }
+      return { ok: true, data: {} };
+    },
+  });
+  try {
+    await flushMicrotasks(15);
+    const commTab = h.tabBtns.find((b) => b.getAttribute('data-tab') === 'community');
+    await commTab.click();
+    await flushMicrotasks(15);
+    const commList = h.getEl('comm-list');
+    const card = commList.children[0];
+    assert.ok(card, 'community card rendered');
+    const actions = card.children.find((c) => c.className === 'route-item-actions');
+    const dlBtn = actions && actions.children.find((c) => c.className.includes('btn-primary'));
+    assert.ok(dlBtn, 'download button rendered');
+
+    const bannerEl = h.getEl('global-banner');
+    await dlBtn.click();
+    await flushMicrotasks(10);
+    assert.ok(releaseDownload, 'community_download started');
+    assert.equal(h.activeIntervalCount(), 1, 'progress poll interval active during download');
+
+    // Fire one in-flight progress poll while download is running.
+    h.fireIntervals();
+    await flushMicrotasks(8);
+    assert.ok(releaseProgress, 'in-flight community_progress request started');
+
+    // Finish download; post-download list_saved is held pending.
+    releaseDownload();
+    await flushMicrotasks(15);
+    assert.ok(releaseList, 'post-download list_saved refresh started');
+    assert.equal(h.activeIntervalCount(), 0, 'progress poll must stop before refresh/banner');
+
+    // Neither a new interval tick nor the late in-flight progress reply may overwrite the banner.
+    h.fireIntervals();
+    releaseProgress();
+    await flushMicrotasks(15);
+    assert.equal(bannerEl.className.includes('is-success'), false, 'banner waits for refresh before showing success');
+
+    releaseList();
+    await flushMicrotasks(15);
+    assert.equal(bannerEl.hidden, false, 'global-banner visible after refresh');
+    assert.equal(bannerEl.className.includes('is-success'), true, `expected is-success banner, got "${bannerEl.className}"`);
+  } finally {
+    h.cleanup();
+  }
+});
+
+// Fault 26 (extension/background.js):
+// Polling MINIMAP_TRACKING_UPDATED (both `minimap_tracking` and legacy `enabled` keys) and
+// APP_UPDATE_UPDATED must update cached GET_STATE status so the popup stays in sync with the app.
+await test('fault26_background_syncs_minimap_tracking_and_app_update_events', async () => {
+  const onConnectListeners = [];
+  const onMessageListeners = [];
+  const nextTestVersion = [Number(EXT_VERSION.split('.')[0]) + 1, 0, 0].join('.');
+  const pollQueue = [
+    { type: 'HEARTBEAT', _seq: 1 },
+    { type: 'MINIMAP_TRACKING_UPDATED', _seq: 2, minimap_tracking: false },
+    { type: 'MINIMAP_TRACKING_UPDATED', _seq: 3, enabled: true },
+    {
+      type: 'APP_UPDATE_UPDATED',
+      _seq: 4,
+      phase: 'available',
+      has_update: true,
+      latest_version: nextTestVersion,
+      can_one_click: true,
+      verified_ready: false,
+      progress_pct: 42,
+      app_update_mode: 'auto',
+      auto_check_app_updates: true,
+      will_install_on_exit: false,
+      map_data: { phase: 'up_to_date', restart_recommended: false },
+    },
+  ];
+  let pollIdx = 0;
+  let releaseNextPoll = null;
+  let pollCount = 0;
+
+  const sandbox = {
+    importScripts: () => {},
+    URL,
+    AbortController,
+    Headers: globalThis.Headers,
+    Response: globalThis.Response,
+    fetch: async (url) => {
+      const parsedUrl = new URL(url);
+      if (parsedUrl.pathname === '/poll') {
+        const idx = pollIdx++;
+        pollCount += 1;
+        if (idx >= pollQueue.length) {
+          return new Promise(() => {});
+        }
+        await new Promise((r) => { releaseNextPoll = r; });
+        const payload = pollQueue[idx];
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+          text: async () => JSON.stringify(payload),
+        };
+      }
+      const statusPayload = {
+        ok: true,
+        version: EXT_VERSION,
+        engine_active: true,
+        minimap_tracking: true,
+        app_update_mode: 'notify',
+        auto_check_app_updates: true,
+      };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => statusPayload,
+        text: async () => JSON.stringify(statusPayload),
+      };
+    },
+    setTimeout: (fn, ms) => {
+      if (typeof fn === 'function' && Number(ms) <= 50) {
+        setImmediate(fn);
+      }
+      return 1;
+    },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    Promise,
+    Error,
+    RegExp,
+    Number,
+    String,
+    Boolean,
+    crypto: globalThis.crypto,
+    chrome: {
+      runtime: {
+        id: 'test-ext-id',
+        lastError: null,
+        getManifest: () => ({ version: EXT_VERSION }),
+        getURL: (p) => `chrome-extension://test/${p}`,
+        onConnect: { addListener: (fn) => onConnectListeners.push(fn) },
+        onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+      },
+      storage: {
+        local: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() },
+        session: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() },
+      },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      tabs: {
+        query: (_q, cb) => cb([]),
+        onActivated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      windows: {
+        getLastFocused: (_o, cb) => cb({ id: 1, focused: true }),
+        onFocusChanged: { addListener: () => {} },
+      },
+      action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+      offscreen: null,
+    },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(PROVIDERS_REGISTRY_JS, sandbox, { filename: 'extension/providers_registry.js' });
+  vm.runInContext(BACKGROUND_JS, sandbox, { filename: 'extension/background.js' });
+
+  const port = {
+    name: 'gh-map-tab',
+    sender: { tab: { id: 11, url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html', active: true, windowId: 1 } },
+    onMessage: { addListener: () => {} },
+    onDisconnect: { addListener: () => {} },
+    postMessage: () => {},
+  };
+  onConnectListeners[0](port);
+
+  const trustedPopupSender = { id: 'test-ext-id', url: 'chrome-extension://test/popup.html' };
+  const getState = async () => new Promise((resolveState) => {
+    for (const fn of onMessageListeners) {
+      fn({ kind: 'GET_STATE' }, trustedPopupSender, (res) => resolveState(res));
+    }
+  });
+  const stepPoll = async (expectedCount) => {
+    for (let i = 0; i < 30 && (!releaseNextPoll || pollCount < expectedCount); i += 1) {
+      await flushMicrotasks(4);
+    }
+    assert.ok(releaseNextPoll, `poll #${expectedCount} did not start`);
+    const go = releaseNextPoll;
+    releaseNextPoll = null;
+    go();
+    await flushMicrotasks(12);
+    return getState();
+  };
+
+  await stepPoll(1); // HEARTBEAT establishes connected=true and initial /status baseline
+  const st1 = await stepPoll(2);
+  assert.equal(st1?.lastStatus?.minimap_tracking, false,
+    `MINIMAP_TRACKING_UPDATED(minimap_tracking=false) must set lastStatus.minimap_tracking=false, got ${JSON.stringify(st1?.lastStatus)}`);
+
+  const st2 = await stepPoll(3);
+  assert.equal(st2?.lastStatus?.minimap_tracking, true,
+    `MINIMAP_TRACKING_UPDATED(enabled=true) must set lastStatus.minimap_tracking=true, got ${JSON.stringify(st2?.lastStatus)}`);
+
+  const st3 = await stepPoll(4);
+  const upd = st3?.lastStatus?.app_update;
+  assert.equal(upd?.phase, 'available', `APP_UPDATE_UPDATED must set app_update.phase='available', got ${JSON.stringify(upd)}`);
+  assert.equal(upd?.has_update, true, 'APP_UPDATE_UPDATED must set has_update=true');
+  assert.equal(upd?.latest_version, nextTestVersion, 'APP_UPDATE_UPDATED must set latest_version');
+  assert.equal(upd?.progress_pct, 42, 'APP_UPDATE_UPDATED must set progress_pct=42');
+  assert.equal(upd?.app_update_mode, 'auto', 'APP_UPDATE_UPDATED must set app_update_mode=auto');
+  assert.equal(upd?.map_data_phase, 'up_to_date', 'APP_UPDATE_UPDATED must set map_data_phase=up_to_date');
+  assert.equal(st3?.lastStatus?.app_update_mode, 'auto', 'APP_UPDATE_UPDATED must update top-level app_update_mode');
+  assert.equal(st3?.lastUpdateState?.latest_version, nextTestVersion, 'APP_UPDATE_UPDATED must update lastUpdateState');
 });
 
 const failed = results.filter((r) => !r.ok);

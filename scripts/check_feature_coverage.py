@@ -6,7 +6,9 @@ The surfaces are read from the code, so a new feature cannot be forgotten: `hotk
 and `overlay:` (the windows drawn over the game). Only `play:`, the things the app follows in the
 game, is a fixed list.
 
-Each surface is `{"tests": [...], "level": "e2e"|"part"|"none", "hand_checks": [...]}`:
+Each surface is `{"tests": [...], "level": "e2e"|"part"|"none", "hand_checks": [...]}` (with optional
+`"unreachable": {"kind": "no_sender"|"dev_flag_only", "reason": "...", ...}` for surfaces a player
+cannot reach at all, checked against the code so real buttons cannot be hidden behind it):
 
 * `e2e`  a test drives it through the running app or the real extension page as a user would and
   checks what the user would see.
@@ -45,6 +47,12 @@ LEVELS = ("e2e", "part", "none")
 TYPES = ("hotkey", "callback", "route", "lan", "tray", "popup", "routes", "importer", "web", "phone",
          "extcmd", "event", "overlay", "play")
 HTML_PAGES = ("popup", "routes", "importer")
+UNREACHABLE_TYPES = {
+    "no_sender": {"extcmd", "event"},
+    "dev_flag_only": {"tray"},
+}
+APP_MAIN = "rust/crates/gh-app/src/app_main.rs"
+_JS_TOKEN_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/""")
 CONTROL_ROLES = {"button", "switch", "tab", "slider"}
 TRANSPORT_EVENTS = {"HEARTBEAT", "BATCH"}  # poll envelopes, not something a user sees
 
@@ -324,6 +332,181 @@ class Entry:
     level: str  # effective level, journeys included
     tests: list[str]
     hand_checks: list[str]
+    unreachable: dict | None = None
+
+
+def _strip_js_comments(text: str) -> str:
+    return _JS_TOKEN_RE.sub(lambda m: " " if m.group(0).startswith("//") or m.group(0).startswith("/*") else m.group(0), text)
+
+
+def _strip_html_script_comments(text: str) -> str:
+    return re.sub(
+        r"(<script\b[^>]*>)([\s\S]*?)(</script>)",
+        lambda m: m.group(1) + _strip_js_comments(m.group(2)) + m.group(3),
+        text,
+        flags=re.I,
+    )
+
+
+def _skip_rust_literal_or_comment(text: str, i: int) -> int:
+    n = len(text)
+    ch = text[i]
+    if ch == "/" and i + 1 < n and text[i + 1] == "/":
+        end = text.find("\n", i + 2)
+        return n if end == -1 else end + 1
+    if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        end = text.find("*/", i + 2)
+        return n if end == -1 else end + 2
+    if ch == '"':
+        i += 1
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == '"':
+                return i + 1
+            i += 1
+        return n
+    if ch == "'" and i + 2 < n:
+        if text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'":
+            return i + 4
+        if text[i + 2] == "'":
+            return i + 3
+    return i
+
+
+def _strip_rust_tests(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    attr_re = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+    while True:
+        m = attr_re.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m.start()])
+        i = m.end()
+        depth = 0
+        seen_brace = False
+        while i < n:
+            nxt = _skip_rust_literal_or_comment(text, i)
+            if nxt != i:
+                i = nxt
+                continue
+            ch = text[i]
+            if not seen_brace and ch == ";":
+                i += 1
+                break
+            if ch == "{":
+                seen_brace = True
+                depth += 1
+            elif ch == "}" and seen_brace:
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        pos = i
+    return "".join(out)
+
+
+def _arg_attr_is_hidden(text: str, field: str) -> bool:
+    for m in re.finditer(rf"\bpub\s+{re.escape(field)}\s*:", text):
+        prefix = text[:m.start()].rstrip()
+        if not prefix.endswith(")]"):
+            continue
+        depth = 0
+        start = -1
+        for i in range(len(prefix) - 1, -1, -1):
+            ch = prefix[i]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    start = i
+                    break
+        if start == -1:
+            continue
+        head = prefix[:start].rstrip()
+        if re.search(r"#\[\s*arg\s*$", head):
+            body = prefix[start + 1:-1]
+            if re.search(r"\bhide\s*=\s*true\b", body):
+                return True
+    return False
+
+
+def verify_unreachable(root: Path, entries: list[Entry]) -> list[str]:
+    targets = [e for e in entries if e.unreachable]
+    if not targets:
+        return []
+    errors: list[str] = []
+    rust_files: list[tuple[str, str]] = []
+    crates_dir = root / "rust" / "crates"
+    if crates_dir.exists():
+        for path in sorted(crates_dir.glob("*/src/**/*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if rel.startswith("rust/crates/gh-sim/"):
+                continue
+            rust_files.append((rel, _strip_rust_tests(path.read_text(encoding="utf-8", errors="replace"))))
+    js_files: list[tuple[str, str]] = []
+    ext_dir = root / "extension"
+    if ext_dir.exists():
+        for path in sorted(ext_dir.glob("*.js")):
+            rel = path.relative_to(root).as_posix()
+            js_files.append((rel, _strip_js_comments(path.read_text(encoding="utf-8", errors="replace"))))
+    ui_files: list[tuple[str, str]] = list(js_files)
+    lan_ui_path = root / LAN_UI
+    if lan_ui_path.exists():
+        ui_files.append((LAN_UI, _strip_html_script_comments(lan_ui_path.read_text(encoding="utf-8", errors="replace"))))
+
+    for e in targets:
+        info = e.unreachable
+        assert info is not None
+        kind = info["kind"]
+        prefix, name = e.surface.split(":", 1)
+        if kind == "no_sender":
+            via = info.get("via")
+            direct_rx = re.compile(rf"""\b(?:kind|type)\s*:\s*['"]{re.escape(name)}['"]""")
+            send_rx = re.compile(rf"""\bsend(?:Bg|ToPage|Command|MapCmd)\w*\s*\([^;)]*['"]{re.escape(name)}['"]""") if prefix == "extcmd" else None
+            for rel, txt in ui_files:
+                if direct_rx.search(txt) or (send_rx and send_rx.search(txt)):
+                    errors.append(f"{e.surface}: marked unreachable (no_sender), but {rel} sends `{name}`")
+            quoted_name = f'"{name}"'
+            if via is None:
+                for rel, txt in rust_files:
+                    if quoted_name in txt:
+                        errors.append(f'{e.surface}: marked unreachable (no_sender), but production Rust references "{name}" in {rel}')
+            else:
+                quoted_via = f'"{via}"'
+                for rel, txt in rust_files:
+                    if quoted_name in txt and quoted_via not in txt:
+                        errors.append(f'{e.surface}: marked unreachable (no_sender via `{via}`), but production Rust references "{name}" outside `{via}` in {rel}')
+                via_lit_rx = re.compile(rf"""['"]{re.escape(via)}['"]""")
+                via_bg_call_rx = re.compile(
+                    rf"""\b(?:fetch|apiRequest|sendMessage|postMessage|send)\w*\s*\([^;)]*['"]{re.escape(via)}['"]|\b(?:kind|type)\s*:\s*['"]{re.escape(via)}['"]"""
+                )
+                for rel, txt in ui_files:
+                    if rel == BACKGROUND:
+                        if via_bg_call_rx.search(txt):
+                            errors.append(f"{e.surface}: marked unreachable (no_sender via `{via}`), but {rel} actively calls `{via}`")
+                    elif via_lit_rx.search(txt):
+                        errors.append(f"{e.surface}: marked unreachable (no_sender via `{via}`), but {rel} references `{via}`")
+        elif kind == "dev_flag_only":
+            flag = info["flag"]
+            field = flag.lstrip("-").replace("-", "_")
+            app_main_txt = next((txt for rel, txt in rust_files if rel == APP_MAIN), None)
+            if app_main_txt is None or not _arg_attr_is_hidden(app_main_txt, field):
+                errors.append(f"{e.surface}: marked dev_flag_only (`{flag}`), but `{field}` is not a hidden CLI arg in {APP_MAIN}")
+            flag_rx = re.compile(rf"""['"]{re.escape(flag)}['"]""")
+            for rel, txt in js_files:
+                if flag_rx.search(txt):
+                    errors.append(f"{e.surface}: marked dev_flag_only (`{flag}`), but {rel} references `{flag}`")
+            for rel, txt in rust_files:
+                if rel != APP_MAIN and flag_rx.search(txt):
+                    errors.append(f"{e.surface}: marked dev_flag_only (`{flag}`), but {rel} references `{flag}`")
+    return errors
 
 
 def evaluate(surfaces: list[str], data: dict, refs: set[str],
@@ -359,12 +542,44 @@ def evaluate(surfaces: list[str], data: dict, refs: set[str],
         if entry is None:
             continue
         where = f"{surface}: in {COVERAGE_FILE}"
-        if not isinstance(entry, dict) or set(entry) != {"tests", "level", "hand_checks"} \
+        base_keys = {"tests", "level", "hand_checks"}
+        if not isinstance(entry, dict) or not (base_keys <= set(entry) <= base_keys | {"unreachable"}) \
                 or entry["level"] not in LEVELS or not isinstance(entry["tests"], list) \
                 or not isinstance(entry["hand_checks"], list):
-            errors.append(f"{where}, needs exactly `tests` (list), `level` ({'|'.join(LEVELS)}) and `hand_checks` (list)")
+            errors.append(f"{where}, needs `tests` (list), `level` ({'|'.join(LEVELS)}), `hand_checks` (list), and optional `unreachable` (object)")
             continue
         level, tests, hand = entry["level"], entry["tests"], entry["hand_checks"]
+        unreachable = entry.get("unreachable")
+        if unreachable is not None:
+            if not isinstance(unreachable, dict) \
+                    or not ({"kind", "reason"} <= set(unreachable) <= {"kind", "reason", "via", "flag"}):
+                errors.append(f"{where}, `unreachable` needs `kind` and `reason` (optional `via` or `flag`)")
+                unreachable = None
+            else:
+                ukind = unreachable.get("kind")
+                reason = unreachable.get("reason")
+                prefix = surface.split(":", 1)[0]
+                if ukind not in UNREACHABLE_TYPES:
+                    errors.append(f"{where}, unknown unreachable kind `{ukind}`")
+                elif prefix not in UNREACHABLE_TYPES[ukind]:
+                    errors.append(f"{where}, `unreachable` kind `{ukind}` is not allowed on `{prefix}:` surfaces")
+                if not isinstance(reason, str) or len(reason.strip()) < 12:
+                    errors.append(f"{where}, `unreachable.reason` must be at least 12 characters")
+                if ukind == "no_sender":
+                    if "flag" in unreachable:
+                        errors.append(f"{where}, `no_sender` cannot use `flag`")
+                    if "via" in unreachable and (not isinstance(unreachable["via"], str) or not unreachable["via"].strip()):
+                        errors.append(f"{where}, `unreachable.via` must be a non-empty string")
+                elif ukind == "dev_flag_only":
+                    if "via" in unreachable:
+                        errors.append(f"{where}, `dev_flag_only` cannot use `via`")
+                    flag = unreachable.get("flag")
+                    if not isinstance(flag, str) or not re.match(r"^--[a-z0-9][a-z0-9-]*$", flag):
+                        errors.append(f"{where}, `dev_flag_only` requires `flag` matching `--<name>`")
+                if level == "e2e" or surface in covered:
+                    errors.append(f"{where}, cannot be both `unreachable` and `e2e`/covered by a journey")
+                if hand:
+                    errors.append(f"{where}, `unreachable` surfaces cannot list `hand_checks`")
         for ref in tests:
             if ref not in refs:
                 errors.append(f"{where}, test `{ref}` does not exist in the tree")
@@ -374,15 +589,15 @@ def evaluate(surfaces: list[str], data: dict, refs: set[str],
         if level == "none":
             if tests:
                 errors.append(f"{where}, `level: none` cannot list tests")
-            if not hand:
-                errors.append(f"{where}, `level: none` needs a hand check")
+            if not hand and unreachable is None:
+                errors.append(f"{where}, `level: none` needs a hand check or `unreachable`")
         elif not tests and surface not in covered:
             errors.append(f"{where}, `level: {level}` needs at least one test")
         if surface in covered:
             level = "e2e"
             tests = sorted(set(tests) | set(covered[surface]))
             hand = [n for n in hand if not checks.get(n, {}).get("until_tested")]
-        entries.append(Entry(surface, level, tests, hand))
+        entries.append(Entry(surface, level, tests, hand, unreachable))
     return errors, entries
 
 
@@ -401,6 +616,7 @@ def load(root: Path) -> tuple[list[str], list[Entry], dict]:
         raise ExtractError(f"{COVERAGE_FILE}: invalid JSON: {exc}") from None
     errors, entries = evaluate(extract_surfaces(root), data, test_index(root), journeys(root),
                                git_lines(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"))
+    errors.extend(verify_unreachable(root, entries))
     return errors, entries, data["hand_checks"]
 
 
@@ -409,8 +625,12 @@ def load(root: Path) -> tuple[list[str], list[Entry], dict]:
 def summary(entries: list[Entry]) -> str:
     counts = {lv: sum(e.level == lv for e in entries) for lv in LEVELS}
     hand = sum(bool(e.hand_checks) for e in entries)
-    return (f"{len(entries)} surfaces: e2e {counts['e2e']} | part {counts['part']} | none {counts['none']}"
-            f" | with a hand check {hand}")
+    unreach = sum(bool(e.unreachable) for e in entries)
+    parts = [f"{len(entries)} surfaces: e2e {counts['e2e']}", f"part {counts['part']}", f"none {counts['none']}"]
+    if unreach:
+        parts.append(f"unreachable {unreach}")
+    parts.append(f"with a hand check {hand}")
+    return " | ".join(parts)
 
 
 def report(entries: list[Entry]) -> str:
@@ -421,7 +641,9 @@ def report(entries: list[Entry]) -> str:
         lines.append(f"\n== {kind}: {len(below)} below e2e of {len(group)}")
         for e in sorted(below, key=lambda x: (x.level, x.surface)):
             tests = ", ".join(e.tests[:2]) + (f" (+{len(e.tests) - 2})" if len(e.tests) > 2 else "")
-            lines.append(f"  {e.level:4}  {e.surface:52}  {'hand  ' if e.hand_checks else '      '}{tests}")
+            note = f"[unreachable: {e.unreachable['kind']}] {e.unreachable['reason']}" if e.unreachable else ""
+            extra = f"{tests}  {note}" if (tests and note) else (tests or note)
+            lines.append(f"  {e.level:4}  {e.surface:52}  {'hand  ' if e.hand_checks else '      '}{extra}")
     lines.append("\n" + summary(entries))
     return "\n".join(lines)
 
@@ -429,13 +651,12 @@ def report(entries: list[Entry]) -> str:
 def hand_list(entries: list[Entry], checks: dict, changed: list[str]) -> str:
     lines = []
     for name, check in checks.items():
-        surfaces = [e.surface for e in entries if name in e.hand_checks]
+        surfaces = [e.surface for e in entries if name in e.hand_checks and not e.unreachable]
         rxs = [glob_regex(g) for g in check["when_changed"]]
         files = [f for f in changed if any(rx.match(f) for rx in rxs)]
         if not surfaces or not files:
             continue
-        lines.append(f"{len(lines) + 1}. {check['do']} (vì đã sửa {Path(files[0]).name}"
-                     + (f" và {len(files) - 1} file khác)" if len(files) > 1 else ")"))
+        lines.append(f"{len(lines) + 1}. {check['do']}")
         if check.get("until_tested"):
             lines[-1] += "\n     " + ", ".join(surfaces)
     return f"Cần thử tay trong game ({len(lines)} việc):\n" + "\n".join(f"  {x}" for x in lines) if lines \
@@ -492,8 +713,22 @@ def self_test() -> int:
            with_("surfaces", "popup:gone", **good["surfaces"]["popup:a"]))
     caught("missing referenced test", "`rust:x::nope` does not exist", with_("surfaces", "popup:a", tests=["rust:x::nope"]))
     caught("unknown journey reference", "`journey:nope` does not exist", with_("surfaces", "popup:a", tests=["journey:nope"]))
-    caught("none without a hand check", "needs a hand check", with_("surfaces", "popup:b", hand_checks=[]))
+    caught("none without a hand check", "needs a hand check or `unreachable`", with_("surfaces", "popup:b", hand_checks=[]))
     caught("part without a test", "needs at least one test", with_("surfaces", "popup:a", tests=[]))
+    caught("popup cannot be marked unreachable", "not allowed on `popup:`",
+           with_("surfaces", "popup:b", hand_checks=[], unreachable={"kind": "no_sender", "reason": "No sender anywhere in the code."}))
+    caught("unreachable needs non-trivial reason", "at least 12 characters",
+           {**good, "surfaces": {**good["surfaces"], "extcmd:GH_CMD_FAKE": {"tests": [], "level": "none", "hand_checks": [], "unreachable": {"kind": "no_sender", "reason": "dead"}}}},
+           extra=["extcmd:GH_CMD_FAKE"])
+    caught("unreachable cannot list hand_checks", "cannot list `hand_checks`",
+           {**good, "surfaces": {**good["surfaces"], "extcmd:GH_CMD_FAKE": {"tests": [], "level": "none", "hand_checks": ["gap"], "unreachable": {"kind": "no_sender", "reason": "Legacy command with no sender."}}}},
+           extra=["extcmd:GH_CMD_FAKE"])
+    caught("unreachable cannot be e2e", "cannot be both `unreachable` and `e2e`",
+           {**good, "surfaces": {**good["surfaces"], "event:FAKE_EVT": {"tests": ["node:tests/t.mjs"], "level": "e2e", "hand_checks": [], "unreachable": {"kind": "no_sender", "reason": "Legacy event with no sender."}}}},
+           extra=["event:FAKE_EVT"])
+    caught("unreachable cannot be covered by journey", "cannot be both `unreachable` and `e2e`",
+           {**good, "surfaces": {**good["surfaces"], "event:FAKE_EVT": {"tests": [], "level": "none", "hand_checks": [], "unreachable": {"kind": "no_sender", "reason": "Legacy event with no sender."}}}},
+           extra=["event:FAKE_EVT"], jm={"j": ("j.mjs", ["event:FAKE_EVT"])})
     caught("unknown hand check", "`zzz` is not described", with_("surfaces", "popup:a", hand_checks=["zzz"]))
     caught("hand check that says nothing", "`do` is empty", with_("hand_checks", "real", do="  "))
     caught("glob matching nothing", "matches no tracked file", with_("hand_checks", "real", when_changed=["gone/*.rs"]))
@@ -509,9 +744,16 @@ def self_test() -> int:
 
     _, entries = run(good)
     checks = good["hand_checks"]
-    expect("hand list: only what changed", "Cần game thật" in hand_list(entries, checks, ["src/a.rs"])
+    hl = hand_list(entries, checks, ["src/a.rs"])
+    expect("hand list: only what changed and no filename suffix",
+           "Cần game thật" in hl and ".rs" not in hl
            and "popup:b" in hand_list(entries, checks, ["src/deep/z.js"])
-           and "Cần game thật" not in hand_list(entries, checks, ["src/deep/z.rs"]))
+           and "Cần game thật" not in hand_list(entries, checks, ["src/deep/z.rs"]), hl)
+    expect("hand list: excludes unreachable entries",
+           "extcmd:GH_CMD_FAKE" not in hand_list(
+               entries + [Entry("extcmd:GH_CMD_FAKE", "none", [], ["gap"], {"kind": "no_sender", "reason": "No sender anywhere."})],
+               checks, ["src/deep/z.js"],
+           ))
     expect("hand list: nothing to do", hand_list(entries, checks, ["docs/x.md"]) == "Không có gì cần thử tay.")
 
     def raises(name: str, needle: str, fn) -> None:
@@ -591,6 +833,41 @@ def self_test() -> int:
         write("rust/crates/x/src/lib.rs", "#[tokio::test(flavor = \"current_thread\")]\nasync fn yes() {}\nfn no() {}\n")
         index = test_index(root)
         expect("test index finds only real tests", "rust:x::yes" in index and "rust:x::no" not in index, index)
+
+        # verify_unreachable guards
+        u_entries = [
+            Entry("extcmd:GH_CMD_FAKE", "none", [], [], {"kind": "no_sender", "reason": "Legacy command with no sender."}),
+            Entry("extcmd:GH_CMD_VIA", "none", [], [], {"kind": "no_sender", "via": "PLAN_TSP", "reason": "Only emitted on unused PLAN_TSP."}),
+            Entry("event:FAKE_MON", "none", [], [], {"kind": "no_sender", "via": "/set_single_monitor", "reason": "Only emitted by legacy route."}),
+            Entry("tray:on_stop_session_rec", "none", [], [], {"kind": "dev_flag_only", "flag": "--record-session", "reason": "Hidden dev CLI flag only."}),
+        ]
+        write(APP_MAIN, '#[arg(long, default_missing_value = "0", hide = true)]\npub record_session: Option<f64>,\n')
+        write("rust/crates/gh-app/src/state.rs", 'if k == "PLAN_TSP" { send("GH_CMD_VIA"); }\n#[cfg(test)]\nmod t { fn x() { let _ = "GH_CMD_FAKE"; } }\n')
+        write("rust/crates/gh-net/src/sync_server.rs", 'route("/set_single_monitor", || "FAKE_MON");\n')
+        write(BACKGROUND, "if (path.startsWith('/set_single_monitor')) { ok(); }\n// { kind: 'GH_CMD_FAKE' }\n")
+        write("extension/popup.js", "// no callers\n")
+        write(LAN_UI, "<script>// 'PLAN_TSP'</script>\n")
+        expect("verify_unreachable passes clean dead/dev surfaces", not verify_unreachable(root, u_entries), verify_unreachable(root, u_entries))
+
+        write("rust/crates/gh-app/src/state.rs", 'fn live() { emit("GH_CMD_FAKE"); }\n')
+        expect("verify_unreachable catches Rust sender for no_sender",
+               any("GH_CMD_FAKE" in err for err in verify_unreachable(root, u_entries)), verify_unreachable(root, u_entries))
+        write("rust/crates/gh-app/src/state.rs", 'if k == "PLAN_TSP" { send("GH_CMD_VIA"); }\n')
+        write("extension/popup.js", "send({ kind: 'GH_CMD_FAKE' });\n")
+        expect("verify_unreachable catches extension sender for no_sender",
+               any("extension/popup.js sends `GH_CMD_FAKE`" in err for err in verify_unreachable(root, u_entries)), verify_unreachable(root, u_entries))
+        write("extension/popup.js", "// no callers\n")
+        write(LAN_UI, "<script>ws.send(JSON.stringify({ type: 'PLAN_TSP' }));</script>\n")
+        expect("verify_unreachable catches LAN UI caller for via",
+               any("references `PLAN_TSP`" in err for err in verify_unreachable(root, u_entries)), verify_unreachable(root, u_entries))
+        write(LAN_UI, "<script>// clean</script>\n")
+        write("extension/popup.js", "apiRequest('/set_single_monitor', 'POST', {});\n")
+        expect("verify_unreachable catches popup caller for event via",
+               any("references `/set_single_monitor`" in err for err in verify_unreachable(root, u_entries)), verify_unreachable(root, u_entries))
+        write("extension/popup.js", "// clean\n")
+        write(APP_MAIN, "#[arg(long)]\npub record_session: Option<f64>,\n")
+        expect("verify_unreachable catches unhidden dev_flag_only arg",
+               any("not a hidden CLI arg" in err for err in verify_unreachable(root, u_entries)), verify_unreachable(root, u_entries))
 
     print("SELFTEST PASS" if not failed else f"SELFTEST FAIL ({len(failed)})")
     return 1 if failed else 0

@@ -126,7 +126,7 @@
     }
   }
 
-  function reconnectNow() {
+  function reconnectNow(force = false) {
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {
       window.__gh_bridge_alive = false;
       return false;
@@ -136,6 +136,16 @@
       reconnectTimer = null;
     }
     reconnectAttempt = 0;
+    if (force && port) {
+      const oldPort = port;
+      port = null;
+      clearPortTimers();
+      try {
+        oldPort.disconnect();
+      } catch (err) {
+        void err;
+      }
+    }
     if (!port) {
       connectPort();
     }
@@ -286,7 +296,9 @@
     }
     if (e.data.dir === 'to-isolated' && e.data.kind === 'PAGE_READY') {
       pageReady = true;
-      if (port) {
+      if (!port) {
+        reconnectNow(false);
+      } else {
         try {
           port.postMessage({ type: 'PAGE_READY' });
         } catch (err) {
@@ -301,6 +313,9 @@
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {
       window.__gh_bridge_alive = false;
       return;
+    }
+    if (!port) {
+      reconnectNow(false);
     }
 
     const { reqId, kind, path, method, body } = e.data;

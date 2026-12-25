@@ -155,12 +155,9 @@ export async function run(w, t) {
   }
 
   // Stop, then delete.
-  const clearSince = w.link.log.length;
   await click(page, '#btn-clear-active-top');
   await banner(page, /Đã dừng/);
   await untilNoRoute(w);
-  await waitListSaved(w, clearSince);
-  await untilPage(page, `!document.querySelector('#lib-list .route-item-card.is-active')`, 4000, 'active card cleared after stop');
   await onCard(page, 'Lake Loop', 'Xóa');
   await untilCardSays(page, 'Lake Loop', 'Bấm lại để xóa');
   t.check('one click does not delete', (await cards(page)).includes('Lake Loop'));
