@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { waitUntil } from '../lib/cdp.mjs';
 import { click, untilPage } from '../lib/pages.mjs';
 import { CHESTS, overlay, startAtChests, untilReads, untilTargeted } from '../lib/pins.mjs';
-import { closePopup, openConnected, untilSurface } from '../lib/popup.mjs';
+import { closePopup, openConnected, photographPopup, untilSurface } from '../lib/popup.mjs';
 import { backToGame, fixture, importRoute, openRoutePage, walk } from '../lib/routes.mjs';
 
 export const id = 'all-hotkeys';
@@ -19,9 +19,9 @@ export const covers = [
   'popup:rec-box-route_stop', 'popup:rec-box-nav_layout',
   'popup:btn-save-hotkeys', 'route:POST /set_hotkeys', 'callback:on_set_hotkeys', 'event:HOTKEY_UPDATED',
 ];
-export const world = { session: 'sess_20261127_011306', account: {} };
+export const world = { session: 'sess_20261127_011306', account: {}, frames: 'full' };
 
-// 16 conflict-free Alt+<letter> bindings completely disjoint from all 16 defaults.
+// 16 Alt+<letter> bindings completely disjoint from all 16 defaults.
 const ACTIONS = [
   { act: 'switch', oldKey: 'alt+q', newKey: 'alt+a', letter: 'a' },
   { act: 'debug', oldKey: 'alt+f12', newKey: 'alt+c', letter: 'c' },
@@ -75,7 +75,7 @@ export async function run(w, t) {
 
   const saveReq = w.link.log.length;
   await click(popup, '#btn-save-hotkeys');
-  await waitUntil(
+  const saved = await waitUntil(
     () => w.link.requests('/set_hotkeys', saveReq).some((r) => r.status === 200 && r.body && r.body.hotkey_nav_layout === 'alt+y'),
     8000,
     40,
@@ -89,8 +89,9 @@ export async function run(w, t) {
     40,
   );
   const cfg = app.config();
-  t.check('all 16 newly recorded hotkeys save to config.json in one popup visit', Boolean(allSaved),
+  t.check('all 16 newly recorded hotkeys save to config.json in one popup visit', Boolean(saved && allSaved),
     ACTIONS.filter(({ act, newKey }) => cfg[`hotkey_${act}`] !== newKey).map(({ act }) => [act, cfg[`hotkey_${act}`]]));
+  await photographPopup(popup, t.dir, 'all_bindings');
   await closePopup(w);
 
   // Helper: confirm old key reaches the game untouched, and new key is swallowed.
@@ -168,7 +169,16 @@ export async function run(w, t) {
   t.check('nav_floor (alt+o) triggers floor cycle and HUD floor feedback', Boolean(floorBeep && floorChanged),
     { lp: (await app.state()).last_pos, hud: await app.read('nav_hud') });
   // Unlock manual floor so subsequent checks stay on the real surface floor.
-  await app.http('POST', '/nav_command', { action: 'unlock_manual_floor' });
+  await w.page.send('Page.bringToFront');
+  // The floor picker moves the dock when the underground layer finishes loading.
+  const unlock = w.link.log.length;
+  const badgeBox = () => w.page.eval("document.querySelector('#gh-manual-lock-badge').getBoundingClientRect().y");
+  await untilPage(w.page, "document.querySelector('#gh-manual-lock-badge')?.checkVisibility()", 4000, 'floor lock');
+  const before = await badgeBox();
+  await click(w.page, '#gh-manual-lock-badge');
+  const sent = await waitUntil(() => w.link.requests('/nav_command', unlock).some(r => r.body.action === 'unlock_manual_floor'), 1000, 40);
+  if (!sent && before !== await badgeBox()) await click(w.page, '#gh-manual-lock-badge');
+  await untilPage(w.page, "!document.querySelector('#gh-manual-lock-badge')?.checkVisibility()", 4000, 'floor lock released');
 
   // 10. nav_layout (alt+f3 -> alt+y): toggles HUD layout edit mode on and off.
   await checkOldPasses('nav_layout', 'alt+f3');
@@ -215,7 +225,7 @@ export async function run(w, t) {
   const diagCreated = await waitUntil(() => diagFolders(app).length > diagBefore.length, 6000, 80);
   t.check('debug (alt+c) writes a new diagnostic snapshot folder', Boolean(diagCreated), diagFolders(app));
 
-  // 15-16-17. route_next (alt+f6 -> alt+u), route_prev (alt+f5 -> alt+s), route_stop (alt+f7 -> alt+w).
+  // Route keys. route_next (alt+f6 -> alt+u), route_prev (alt+f5 -> alt+s), route_stop (alt+f7 -> alt+w).
   const routePage = await openRoutePage(w, 'import');
   await importRoute(routePage, [fixture('mora_line.json')], 'Mora Line');
   await backToGame(w, routePage);
