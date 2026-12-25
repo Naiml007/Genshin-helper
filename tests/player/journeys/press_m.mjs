@@ -20,6 +20,10 @@ export async function run(w, t) {
   t.check('the sync beep', sound.kind === 'info', sound);
   await w.app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 5000, 'the toast', since);
   t.note('toast after', `${Date.now() - pressed} ms`);
+  // The app beeps on its own as soon as it reads the map. Waiting for the web page to answer first
+  // still beeps, only later, and that is the delay players complained about.
+  const answer = w.link.requests('/action_feedback').find((r) => r.t > pressed);
+  t.check('it beeps before the web page has answered', answer && sound.at <= answer.t, { beep: sound.at - pressed, web: answer && answer.t - pressed });
   t.check('the Mini-HUD leaves the big map alone', !(await w.app.state()).surfaces.find((s) => s.name === 'nav_hud').visible);
 
   const { toast } = await w.app.state();

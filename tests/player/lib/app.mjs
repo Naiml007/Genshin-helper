@@ -124,6 +124,7 @@ export class App {
       if (p) { clearTimeout(p.timer); if (m.ok) p.resolve(m.result); else p.reject(new Error(`${p.cmd}: ${m.error}`)); }
       return;
     }
+    m.at = Date.now();
     this.events.push(m);
     this.#wake();
   }
