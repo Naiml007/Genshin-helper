@@ -99,6 +99,26 @@
       "derived": "derived from a live capture by swapping button labels for HoYoLAB mi18n strings; keeps the unmarked button classes, a stricter case than the real marked state (which also switches --primary to --default); see file header",
       "expected_batch_selector": "button.map-popup__btn.map-popup__btn--batch",
       "expected_already_marked": true
+    },
+    {
+      "id": "zh_hans_unmarked",
+      "file": "zh_hans_unmarked.html",
+      "lang": "zh-cn",
+      "state": "unmarked",
+      "derived": "derived from a live capture by swapping button labels for HoYoLAB mi18n strings; keeps the unmarked button classes; see file header",
+      "expected_mark_selector": "button.map-popup__btn.gt-button-ys--primary:not(.map-popup__btn--batch)",
+      "expected_mark_text": "标记",
+      "expected_batch_selector": "button.map-popup__btn.map-popup__btn--batch",
+      "expected_already_marked": false
+    },
+    {
+      "id": "zh_hans_marked",
+      "file": "zh_hans_marked.html",
+      "lang": "zh-cn",
+      "state": "marked",
+      "derived": "derived from a live capture by swapping button labels for HoYoLAB mi18n strings; keeps the unmarked button classes, a stricter case than the real marked state (which also switches --primary to --default); see file header",
+      "expected_batch_selector": "button.map-popup__btn.map-popup__btn--batch",
+      "expected_already_marked": true
     }
   ]
 }

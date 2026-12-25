@@ -6257,6 +6257,7 @@
         if (lang === 'vi') return 'vi-vn';
         if (lang === 'ja') return 'ja-jp';
         if (lang === 'ru') return 'ru-ru';
+        if (lang === 'zh-hans') return 'zh-cn';
         return 'en-us';
     }
 

@@ -3,7 +3,7 @@
 
   const PINNED_EXT_ID = 'nfkijdoblmphmdljfogooajhbldkeojh';
   // Language source of truth: chrome.storage.local[gh_lang], written ONLY when the user picks
-  // VI | EN | JA | RU (popup toggle, or a language change pushed by the desktop app). Without it
+  // VI | EN | JA | RU | ZH-HANS (popup toggle, or a language change pushed by the desktop app). Without it
   // the desktop app's language applies, then the browser's. localStorage[gh_lang_cache] (popup
   // and HoYoLAB page) is only a start-up cache and never counts as a preference.
   const STORAGE_KEY_LANG = 'gh_lang';
@@ -12,7 +12,7 @@
   // (which pinned the HoYoLAB page to English over the app's Vietnamese); dropped on load.
   const LEGACY_LOCAL_KEY_LANG = 'gh_lang';
   const STORAGE_KEY_COMPACT = 'gh_compact_ui';
-  const SUPPORTED_LANGS = ['vi', 'en', 'ja', 'ru'];
+  const SUPPORTED_LANGS = ['vi', 'en', 'ja', 'ru', 'zh-hans'];
   const DEFAULT_LANG = 'en';
 
   function normalizeLang(raw) {
@@ -29,6 +29,10 @@
     }
     if (cleaned === 'ru' || cleaned.startsWith('ru-') || cleaned.startsWith('russian')) {
       return 'ru';
+    }
+    // Simplified Chinese only: zh-TW / zh-HK / zh-Hant are Traditional and must not match.
+    if (/^(zh|chs|chinese|zh-(hans|chs|cn|sg|my)(-.*)?)$/.test(cleaned)) {
+      return 'zh-hans';
     }
     if (cleaned === 'en' || cleaned.startsWith('en-') || cleaned.startsWith('english')) {
       return 'en';
@@ -759,6 +763,148 @@
       "page.focus.star_remove": "Убрать фокус HUD с этой категории",
       "page.focus.clear_title": "В фокусе категорий: {count} — нажмите для сброса",
       "page.unpin.toast": "✋ Автоследование на паузе — нажмите кнопку для центровки"
+    },
+    "zh-hans": {
+      "page.area.fallback": "区域 {id}",
+      "page.area.switched": "🗺️ 已自动切换区域：[{name}]！",
+      "page.autosync.off": "⏸️ 自动同步地图 (M)：关",
+      "page.autosync.on": "⚡ 自动同步地图 (M)：开",
+      "page.compact.disabled": "✨ HoYoLAB 精简界面：关",
+      "page.compact.enabled": "✨ HoYoLAB 精简界面：开",
+      "page.diag.captured_ok": "📸 诊断信息已截取：[{folder}]！请在对话框中填写问题说明。",
+      "page.diag.captured_warn": "📸 诊断信息已截取：[{folder}]！{reason}",
+      "page.diag.modal.badge_ok": "世界坐标已锁定",
+      "page.diag.modal.badge_warn": "地标过少/超出画面",
+      "page.diag.modal.bundle_prefix": "诊断包：{folder}",
+      "page.diag.modal.close": "关闭",
+      "page.diag.modal.copied_discord": "Discord 模板已复制 — 在 #report-a-bug 开一个私密工单，拖入 .zip 并粘贴。",
+      "page.diag.modal.copy_discord": "复制 Discord 表单",
+      "page.diag.modal.discord_footer": "附上 {zip}（已遮盖 UID 和个人数据）",
+      "page.diag.modal.discord_hint": "截图和日志已保存到文件夹（尚未生成 .zip）。点击「保存说明」可快速备注；准备好在 Discord 分享时，点击「保存并打开 .zip」。",
+      "page.diag.modal.folder_error": "无法打开文件夹（请检查桌面应用是否在运行）。",
+      "page.diag.modal.folder_opened": "已在资源管理器中打开诊断文件夹。",
+      "page.diag.modal.offline_error": "无法连接桌面服务（127.0.0.1:8765）！",
+      "page.diag.modal.open_discord": "打开 #report-a-bug",
+      "page.diag.modal.open_folder": "打开文件夹",
+      "page.diag.modal.placeholder": "在此描述问题（例如：把地图拖到枫丹后，浏览器又跳了回来）...",
+      "page.diag.modal.save": "保存并打开 .zip",
+      "page.diag.modal.save_error": "无法保存说明。",
+      "page.diag.modal.save_only": "保存说明",
+      "page.diag.modal.saved_inline": "已打包 {zip}，打开文件夹并复制 Discord 模板！",
+      "page.diag.modal.saved_only_inline": "说明已保存到 {folder}/05_user_note.txt（未生成 .zip）。",
+      "page.diag.modal.saved_toast": "📝 诊断说明已保存到 [{folder}]/05_user_note.txt",
+      "page.diag.modal.saving": "正在保存...",
+      "page.diag.modal.shortcut_hint": "Ctrl + Enter：仅保存说明 • Esc：关闭（截取内容已保存）",
+      "page.diag.modal.skip": "关闭（已保存）",
+      "page.diag.modal.title": "📸 诊断截取已保存",
+      "page.diag.tag.no_cave_img": "[缺少洞穴图层]",
+      "page.diag.tag.other": "[其他]",
+      "page.diag.tag.panning_no_arrow": "[拖动地图/无箭头]",
+      "page.diag.tag.wrong_floor": "[楼层错误]",
+      "page.diag.tag.wrong_pos": "[位置错误]",
+      "page.engine.resumed": "⚡ 引擎已恢复！",
+      "page.engine.standby": "💤 引擎已暂停（待机 — 0% CPU）",
+      "page.export.done": "✅ 已导出 [{format}]：匹配 {matched} • 未匹配 {unmatched} • 缺少元数据 {missing}",
+      "page.export.error": "❌ 导出失败：{error}",
+      "page.export.fetching": "📦 正在获取完整的 HoYoLAB 点位列表和标记（{format}）...",
+      "page.export.login_required": "⚠️ 请先在地图页面登录 HoYoLAB，再导出已标记点位。",
+      "page.hotkey.updated": "⚙️ 热键 [{action}] 已更新为：[{name}]",
+      "page.layer.activated_floor": "✅ 已启用分层楼层：[{label}]！",
+      "page.layer.activating": "🗺️ 正在启用 [分层探索]...",
+      "page.layer.default_underground": "地下",
+      "page.layer.enter_explore": "🗺️ 已进入分层探索：[{label}]！",
+      "page.layer.exit_surface": "🌤️ 已返回地表图层！",
+      "page.layer.floor_fallback": "第 {idx} 层",
+      "page.layer.layered_label": "分层",
+      "page.layer.selected_floor": "✅ 已选择分层楼层：[{label}]！",
+      "page.layer.surface_label": "地表",
+      "page.layer.switch_floor": "🗺️ 已切换地下楼层：[{label}]！",
+      "page.manual.banner_pick": "📍 先在地图上选择楼层，再点击角色所在位置（Esc 取消）",
+      "page.manual.btn_cancel": "取消",
+      "page.manual.btn_set": "设置位置",
+      "page.manual.btn_set_title": "点击后在地图上选点以设置位置和楼层（或 Shift + 右键点击）",
+      "page.manual.ctx_set_here": "📍 将位置设在这里（{layer}）",
+      "page.manual.ctx_set_lock": "🔒 设置位置并锁定楼层（{layer}）",
+      "page.manual.ctx_unlock": "🔓 解除楼层锁定",
+      "page.manual.lock_floor": "锁定楼层",
+      "page.manual.toast_failed": "❌ 无法手动设置位置 — 请检查桌面应用",
+      "page.manual.toast_set": "📍 已手动设置位置（{layer}）",
+      "page.manual.toast_set_locked": "🔒 已设置位置并锁定楼层（{layer}）",
+      "page.manual.toast_unlocked": "🔓 楼层已解锁 — 恢复自动识别",
+      "page.manual.unlock_floor_title": "解除手动楼层锁定（恢复自动识别楼层）",
+      "page.marker.title": "玩家 ({lat}, {lng}){floor}",
+      "page.nav.lock_pill_cancel": "取消",
+      "page.nav.marked": "已从游戏内标记：{name}",
+      "page.nav.marked_direct": "已直接在 HoYoLAB 上标记：{name}（无需筛选）",
+      "page.nav.navigate_btn": "导航",
+      "page.nav.navigate_err": "无法锁定目标 — 请检查桌面应用是否在运行。",
+      "page.nav.navigate_locked": "🧭 正在导航至：{name}",
+      "page.nav.navigate_title": "在游戏内迷你 HUD 上锁定此点位并切回游戏",
+      "page.nav.pin_not_found": "在网页地图上找不到点位「{name}」 — 请勾选该类点位的筛选。",
+      "page.nav.route_local_login": "已在应用内完成路线点「{name}」（HoYoLAB 未登录）。",
+      "page.nav.route_local_only": "已在应用内完成路线点「{name}」（自定义/本地路线点）。",
+      "page.nav.unlock_btn": "取消导航",
+      "page.nav.unlock_title": "清除已锁定的导航目标",
+      "page.nav.unlocked": "已取消导航目标锁定。",
+      "page.nav.unmarked": "已从游戏内取消标记：{name}",
+      "page.nav.unmarked_direct": "已直接在 HoYoLAB 上取消标记：{name}",
+      "page.route.age_day": "{n}天",
+      "page.route.age_hour": "{n}时",
+      "page.route.age_min": "{n}分",
+      "page.route.captured": "🧭 已同步网页路线：{title}（{sections} 段）",
+      "page.route.captured_hint": "🧭 已同步路线：{title}（{sections} 段）— 在游戏内按 M 查看指引",
+      "page.route.cleared": "🧹 网页路线已停止。",
+      "page.route.drawer_close": "关闭分段面板",
+      "page.route.drawer_count": "已启用 {enabled}/{total}",
+      "page.route.drawer_disabled_hint": "已停用 {count} 段（HUD 和雷达会跳过）",
+      "page.route.drawer_disabled_tag": "停用",
+      "page.route.drawer_empty": "没有符合筛选条件的路段。",
+      "page.route.drawer_export_enabled": "导出已选 {count} 段",
+      "page.route.drawer_fit_all": "显示全部",
+      "page.route.drawer_hide_done": "隐藏已完成",
+      "page.route.drawer_only_active": "仅当前段",
+      "page.route.drawer_open_hint": "打开/关闭路线分段面板",
+      "page.route.drawer_reset_sec_title": "重置 S{sec} 段",
+      "page.route.drawer_search": "筛选路段...",
+      "page.route.drawer_select_all": "全部启用",
+      "page.route.drawer_title": "路线分段",
+      "page.route.export_btn": "导出",
+      "page.route.focus_btn": "查看路线",
+      "page.route.last_completed_title": "上次完成：{time}",
+      "page.route.next_sec_title": "下一段",
+      "page.route.prev_sec_title": "上一段",
+      "page.route.reattach_btn": "回到玩家",
+      "page.route.reattached": "📍 视角已重新跟随玩家",
+      "page.route.reclick_hint": "🧭 路线面板已打开 — 请点击一次路线或刷新页面以同步",
+      "page.route.reset_all_opt": "重置整条路线（{count} 段）",
+      "page.route.reset_btn": "重置",
+      "page.route.reset_done": "↺ 路线进度已重置到第 1 段！",
+      "page.route.reset_section_done": "↺ 已重置 S{sec} 段进度！",
+      "page.route.reset_section_opt": "重置本段 (S{sec})",
+      "page.route.reset_title": "从第 1 段重新开始路线（不影响 HoYoLAB 标记）",
+      "page.route.section_picker_title": "跳转到路段",
+      "page.route.stop_btn": "停止",
+      "page.sync.default_pin_title": "地图点位",
+      "page.sync.error_toast": "❌ 错误：{error}",
+      "page.sync.low_landmarks": "⚠️ 可用地标不足！（请缩小或拖动地图，直到能看到传送锚点）",
+      "page.sync.map_not_found": "❌ 找不到 Leaflet 地图！请确认地图已加载完成。",
+      "page.sync.map_opened": "✅ 已打开地图 [{name}]！正在移动到所在位置...",
+      "page.sync.no_mark_btn": "⚠️ 在最近的点位上找不到标记按钮。",
+      "page.sync.switching_map": "🔄 正在自动切换到地图 [{name}]...",
+      "page.sync.synced_pos": "✅ 位置已同步{floor}！",
+      "page.tsp.cleared": "🧹 已从地图清除 TSP 路线。",
+      "page.tsp.error": "❌ TSP 路线错误：{error}",
+      "page.tsp.no_pins": "⚠️ 没有可见的未收集点位，无法规划 TSP 路线。",
+      "page.tsp.planned": "🧭 TSP 路线已规划：{count} 个点位（{teleports} 次传送）！",
+      "page.tsp.planning": "🧭 正在优化采集路线 (TSP)...",
+      "page.unpin.recenter_btn": "重新居中",
+      "page.unpin.recenter_title": "恢复自动跟随玩家位置",
+      "page.unpin.resumed_toast": "🎯 已恢复自动跟随玩家位置",
+      "page.focus.tooltip": "为分类加星，让 HUD 只引导这些分类；其他可见点位可用 Alt+V 快速标记",
+      "page.focus.star_add": "加星后 HUD 专注于此分类（其他分类用 Alt+V）",
+      "page.focus.star_remove": "取消 HUD 对此分类的专注",
+      "page.focus.clear_title": "正在专注 {count} 个分类 — 点击全部清除",
+      "page.unpin.toast": "✋ 自动跟随已暂停 — 点击按钮重新居中"
     }
   };
 

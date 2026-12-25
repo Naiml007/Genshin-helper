@@ -603,7 +603,7 @@ function focusMapTabForPort(preferredProvider = null) {
 async function loadI18nBundlesInSw() {
   if (
     cachedI18nBundles &&
-    ['vi', 'en', 'ja', 'ru'].some((l) => Object.keys(cachedI18nBundles[l] || {}).length > 0)
+    ['vi', 'en', 'ja', 'ru', 'zh-hans'].some((l) => Object.keys(cachedI18nBundles[l] || {}).length > 0)
   ) {
     return cachedI18nBundles;
   }
@@ -617,14 +617,15 @@ async function loadI18nBundlesInSw() {
       return {};
     }
   };
-  const [vi, en, ja, ru] = await Promise.all([
+  const [vi, en, ja, ru, zhHans] = await Promise.all([
     fetchOne('locales/vi.json'),
     fetchOne('locales/en.json'),
     fetchOne('locales/ja.json'),
-    fetchOne('locales/ru.json')
+    fetchOne('locales/ru.json'),
+    fetchOne('locales/zh-hans.json')
   ]);
-  const loaded = { vi, en, ja, ru };
-  if (['vi', 'en', 'ja', 'ru'].some((l) => Object.keys(loaded[l] || {}).length > 0)) {
+  const loaded = { vi, en, ja, ru, 'zh-hans': zhHans };
+  if (['vi', 'en', 'ja', 'ru', 'zh-hans'].some((l) => Object.keys(loaded[l] || {}).length > 0)) {
     cachedI18nBundles = loaded;
   }
   return loaded;

@@ -120,6 +120,7 @@ pub const GENERIC_PIN_NAMES: &[&str] = &[
     "метка на карте",
     "метка",
     "маркер",
+    "地图点位",
     "pin",
     "mini-hud chỉ đường",
 ];
@@ -181,6 +182,7 @@ pub const TIER5_KEYWORDS: &[&str] = &[
     "rương hoa lệ",
     "luxurious chest",
     "华丽宝箱",
+    "华丽的宝箱",
     "усыпальница глубин",
     "роскошный сундук",
 ];
@@ -190,10 +192,12 @@ pub const TIER4_KEYWORDS: &[&str] = &[
     "rương quý",
     "precious chest",
     "珍贵宝箱",
+    "珍贵的宝箱",
     "rương cao cấp",
     "rương tinh xảo",
     "exquisite chest",
     "精致宝箱",
+    "精致的宝箱",
     "rương kỳ dị",
     "remarkable chest",
     "奇馈宝箱",
@@ -204,7 +208,7 @@ pub const TIER4_KEYWORDS: &[&str] = &[
     "удивительный сундук",
 ];
 
-pub const TIER3_KEYWORDS: &[&str] = &["rương thường", "common chest", "普通宝箱", "обычный сундук"];
+pub const TIER3_KEYWORDS: &[&str] = &["rương thường", "common chest", "普通宝箱", "普通的宝箱", "обычный сундук"];
 
 pub const TIER2_KEYWORDS: &[&str] = &[
     "tiên linh",
@@ -715,6 +719,8 @@ pub fn resolve_localized_pin_name(
                 | "ワープポイント"
                 | "точка телепортации"
                 | "телепорт"
+                | "传送锚点"
+                | "传送点"
         );
     let is_generic_waypoint = pin.stop_kind.as_deref() == Some("waypoint")
         && matches!(
@@ -725,6 +731,7 @@ pub fn resolve_localized_pin_name(
                 | "経路ポイント"
                 | "путевая точка"
                 | "маршрутная точка"
+                | "路径点"
         );
     let should_localize = raw_name_l.is_empty()
         || is_generic_pin_name(raw_name)
@@ -751,6 +758,7 @@ pub fn resolve_localized_pin_name(
             "vi" => "Điểm Dịch Chuyển",
             "ja" => "ワープポイント",
             "ru" => "Точка телепортации",
+            "zh-hans" => "传送锚点",
             _ => "Teleport Waypoint",
         }
         .to_owned();
@@ -760,6 +768,7 @@ pub fn resolve_localized_pin_name(
             "vi" => "Điểm dẫn hướng",
             "ja" => "経路ポイント",
             "ru" => "Путевая точка",
+            "zh-hans" => "路径点",
             _ => "Path Waypoint",
         }
         .to_owned();

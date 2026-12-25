@@ -118,7 +118,7 @@ function formatRelativeTime(tsVal) {
   if (diffHr < 24) return t('popup.time.hours_ago', { n: diffHr });
   try {
     const cur = getActiveLang();
-    const localeTag = cur === 'vi' ? 'vi-VN' : (cur === 'ja' ? 'ja-JP' : (cur === 'ru' ? 'ru-RU' : 'en-US'));
+    const localeTag = cur === 'vi' ? 'vi-VN' : (cur === 'ja' ? 'ja-JP' : (cur === 'ru' ? 'ru-RU' : (cur === 'zh-hans' ? 'zh-CN' : 'en-US')));
     return new Date(tsMs).toLocaleTimeString(localeTag, { hour: '2-digit', minute: '2-digit' });
   } catch (e) {
     return '';
@@ -566,7 +566,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function renderLangToggleUI(lang) {
     if (!btnLangToggle) return;
-    const active = ['vi', 'en', 'ja', 'ru'].includes(lang) ? lang : 'en';
+    const active = ['vi', 'en', 'ja', 'ru', 'zh-hans'].includes(lang) ? lang : 'en';
     btnLangToggle.setAttribute('data-lang', active);
     const opts = btnLangToggle.querySelectorAll('.lang-opt');
     for (const opt of opts) {
@@ -1307,7 +1307,9 @@ document.addEventListener('DOMContentLoaded', () => {
           ? (b.desc_ja || b.desc_en)
           : (lang === 'ru'
               ? (b.desc_ru || b.desc_en)
-              : (lang === 'en' ? b.desc_en : b.desc_vi))
+              : (lang === 'zh-hans'
+                  ? (b.desc_zh || b.desc_en)
+                  : (lang === 'en' ? b.desc_en : b.desc_vi)))
       ) || b.shortcut_id || '';
       const origDisp = b.original_display || b.original_hotkey || '';
       const curDisp = b.current_display || b.current_hotkey || '';
@@ -2386,7 +2388,7 @@ document.addEventListener('DOMContentLoaded', () => {
         ? e.target.closest('.lang-opt')
         : null;
       const curLang = getActiveLang();
-      const order = ['vi', 'en', 'ja', 'ru'];
+      const order = ['vi', 'en', 'ja', 'ru', 'zh-hans'];
       const candidate = clickedOpt ? clickedOpt.getAttribute('data-lang-opt') : null;
       const targetLang = order.includes(candidate)
         ? candidate

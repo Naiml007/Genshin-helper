@@ -720,6 +720,7 @@
             <button id="lang-btn-en" class="lang-pill" type="button">English</button>
             <button id="lang-btn-ja" class="lang-pill" type="button">日本語</button>
             <button id="lang-btn-ru" class="lang-pill" type="button">Русский</button>
+            <button id="lang-btn-zh-hans" class="lang-pill" type="button" lang="zh-Hans">简体中文</button>
           </div>
         </div>
         <button id="server-chip" class="status-chip" type="button" title="Click to re-check Desktop Server">
@@ -1392,15 +1393,121 @@
             ['Alt + Q', 'Переключить Игра ↔ Веб-карта'],
             ['Alt + F12', 'Отчёт об ошибке .zip в 1 клик']
           ]
+        },
+        'zh-hans': {
+          title: 'Genshin Helper — 浏览器扩展安装 (v5.14.0)',
+          sub: '只需设置一次 • 支持 HoYoLAB、AppSample 与空荧酒馆',
+          disclaimer: 'Genshin-Helper 是玩家制作的非官方工具，与 HoYoverse 无关联，也未获其认可。Genshin Impact 和 HoYoLAB 是其各自所有者的商标。',
+          chipTitle: '点击重新检查桌面服务',
+          checking: '正在检查桌面应用...',
+          running: '桌面应用：运行中',
+          offline: '桌面应用：未运行（或首次运行正在下载地图数据）',
+          topSupport: '支持',
+          tabSetup: '1. 安装扩展',
+          tabGuide: '2. 快速指南与图鉴',
+          modeFresh: '首次安装',
+          modeUpdate: '更新扩展 (v5.14.0)',
+          browserChromium: 'Chrome / Edge / Brave',
+          browserFirefox: 'Firefox (140+)',
+          readyCallout: '桌面应用已安装完成，浏览器扩展也已放在下面的文件夹中 — 无需再下载任何东西！',
+          pathHead: '此电脑上的扩展文件夹路径',
+          pathHeadFf: '扩展文件夹路径（仅临时加载时需要）',
+          copyPath: '复制路径',
+          quickUrlHead: '浏览器快捷入口 — 打开浏览器的扩展管理页，重新加载 Genshin Helper：',
+          stepsHead: '在 Chrome / Edge / Brave 中安装扩展（约 20 秒）',
+          s1t: '1. 打开扩展管理页',
+          s1b: '点击上方的复制按钮（chrome://extensions、edge://extensions 或 brave://extensions），粘贴到浏览器地址栏并按 Enter。',
+          s2t: '2. 开启开发者模式',
+          s2b: '打开右上角（Chrome/Brave）或左侧栏（Edge）的「开发者模式」开关。',
+          s3t: '3. 加载已解压的扩展程序',
+          s3b: '点击「加载已解压的扩展程序」，将复制的路径粘贴到文件夹地址栏，按 Enter，再点击「选择文件夹」。',
+          s3warn: '重要：请选择 "extension" 文件夹本身 — 不要选择其中的文件（如 manifest.json），也不要选择上级的 "Genshin Helper" 文件夹。',
+          updateBadge: '更新完成',
+          updateHead: '已更新到 v5.14.0 — 5 秒重新加载扩展',
+          updateHeadFrom: '已更新 v{prev} → v5.14.0 — 5 秒重新加载扩展',
+          updateLead: '新的扩展文件已更新到原有的安装文件夹。无需移除或再次加载 — 所有热键和设置均已保留。（从 v5.6.0+ 升级会自动重新加载；更旧的版本或重装同一版本，请在下方点击一次重新加载。）',
+          u1t: '1. 打开扩展管理页',
+          u1b: '点击上方的任一复制按钮（chrome://extensions、edge://extensions 或 brave://extensions），粘贴到地址栏并按 Enter。',
+          u2t: '2. 点击重新加载 (↻) 或重启浏览器',
+          u2b: '找到 Genshin Helper 卡片并点击圆形的重新加载 (↻) 图标 — 或直接关闭并重新打开浏览器。扩展会立即切换到 v5.14.0。',
+          updateFootPrefix: '从未在此浏览器安装过扩展？ ',
+          updateFootBtn: '切换到首次安装步骤',
+          ffHead: '安装到 Firefox（已签名 .xpi 或临时加载）',
+          ffLead: '安装程序已为 Firefox 注册 Native Messaging 主机 (com.genshinhelper.host)，安装扩展后电源按钮即可使用。',
+          ffReleasesBtn: '下载已签名 .xpi (Releases)',
+          ff1t: '1. 永久安装/更新（.xpi — Firefox 140+）',
+          ff1b: '从 GitHub Releases 下载 GenshinHelper-Firefox-v5.14.0.xpi，然后拖到 Firefox 窗口（或打开 about:addons → 齿轮图标 → 从文件安装附加组件... 并选择该 .xpi）。',
+          ff2t: '2. 临时加载（开发备用，about:debugging）',
+          ff2b: '如果想不用 .xpi 直接从磁盘加载，请打开 about:debugging#/runtime/this-firefox → 此 Firefox → 临时载入附加组件... 并选择上面扩展文件夹中的 manifest.json。',
+          mapsHead: '打开任一支持的互动地图',
+          openMap: 'HoYoLAB 互动地图',
+          openAppsample: 'AppSample 地图',
+          openKongying: '空荧酒馆 v3',
+          mapsNote: '需要在地图之间迁移已标记点位？打开扩展弹窗 → 第 2 个标签（工具）→ 跨地图进度同步（支持 HoYoLAB ↔ AppSample ↔ 空荧酒馆 6 个方向，可一键撤销）。',
+          playHead: '开始使用 Genshin-Helper（30 秒）',
+          p1t: '1. 固定图标并确认绿色 ON',
+          p1b: '点击浏览器工具栏的拼图图标 (🧩)，固定 Genshin Helper。打开任一支持的地图标签页（已打开则按 F5），确认徽标变为绿色 (ON)。',
+          p2t: '2. 将原神设为无边框',
+          p2b: '在 原神 → 设置 → 图像 → 显示模式 中选择无边框（或点击弹窗中的「无边框启动」）。独占全屏会阻止 Windows 浮窗显示。',
+          p3t: '3. 按一次 M 进行同步',
+          p3b: '打开大地图 (M) 约 1 秒，直到听到轻柔提示音并看到网页地图上的箭头移动。关闭地图 (M)，开始探索！（提示：游戏内按 Alt + B 切换洞穴楼层，或在网页地图上 Shift + 右键点击以手动设置位置/锁定楼层。）',
+          notesHead: '小提示、热键与故障排除',
+          n1: '没有主窗口：GenshinHelper.exe 在 Windows 系统托盘中安静运行（时钟旁的 ^ 箭头）。可用扩展弹窗切换待机、实时雷达、迷你 HUD；也可随时从 开始菜单 → Genshin Helper → 浏览器扩展安装指南 重新打开本页。',
+          n2: '首次启动下载数据：桌面应用会自动下载一次 HoYoLAB 公开地图数据（约 15 MB）到 %LOCALAPPDATA%\\GenshinHelper\\data（约 10–20 秒）。',
+          n3: '请勿移动或删除 extension 文件夹 — 固定的 ID 用于保持 Native Messaging 连接，使电源按钮随时可用。',
+          n4: '看不到浮窗？请确认游戏为无边框窗口，检查 Alt + X（迷你 HUD 开关）和 Alt + `（实时雷达，默认关闭），并确认应用以管理员身份运行。',
+          n5: '手柄：Xbox (XInput) 与 PlayStation / Switch (HID) 会自动识别手柄 HUD 缩放。可在 扩展弹窗 → 第 4 个标签（热键）→ 手柄 中自定义组合键。',
+          hotkeyBox: '摘要：16 个左手 Alt 热键涵盖标记（Alt+F / Alt+T），目标、路线与楼层（Alt+E / Alt+F2 / Alt+F5 / Alt+F6 / Alt+V / Alt+B / Alt+F7），攻略（Alt+H / Alt+N），浮窗（Alt+X / Alt+` / Alt+F3），窗口切换 (Alt+Q) 和问题报告 .zip (Alt+F12)。按 M 打开地图时自动同步位置。',
+          discordBtn: '需要帮助？加入 Discord',
+          supportHead: '喜欢 Genshin-Helper？请作者喝杯咖啡！',
+          supportBody: '100% 免费、开源、无广告。任何自愿支持都有助于项目持续下去。',
+          kofiBtn: '在 Ko-fi 请我喝咖啡',
+          sponsorNote: 'GitHub Sponsors (@tuanminh26596)：等待审核',
+          momoDesc: '使用 MoMo 或任意越南银行应用扫码',
+          btnSwitchGuideInline: '快速指南与热键 →',
+          encyKicker: '完整图文网页手册',
+          encyHead: '打开完整图鉴 (GitHub Pages)',
+          encyBody: '浏览详细的图文章节和 13 个互动视频指南，涵盖控制面板、迷你 HUD、实时雷达、大地图 (M) 路线叠加与个人 .ghroute.json 导出、地下分层、6 向跨地图同步、手柄组合键和局域网副屏。',
+          btnEncy: '打开图鉴',
+          btnRepo: '查看 GitHub 仓库',
+          guideHotkeysHead: '默认左手 Alt 热键（16 个）',
+          crossmapHead: '基础追踪之外的主要功能',
+          cm1t: '6 向跨地图进度同步',
+          cm1b: '打开 弹窗 → 工具 → 跨地图进度同步，在 HoYoLAB ↔ AppSample ↔ 空荧酒馆 v3 之间转移已收集点位，支持实时预览、置信度分级和一键撤销。',
+          cm2t: '实时雷达、大地图路线与局域网副屏',
+          cm2b: '按 Alt + ` 打开实时雷达，按 M 查看实时路线/图标叠加，或扫描弹窗中的二维码，把手机/平板变成实时副屏地图。',
+          btnGuideSupport: '支持本项目',
+          modalTitle: '支持 Genshin-Helper',
+          modalBody: 'Genshin-Helper 100% 免费、开源、无广告。如果觉得好用，欢迎自愿请杯咖啡支持开发！',
+          copiedPath: '扩展路径已复制到剪贴板！',
+          copiedUrl: '网址已复制 — 粘贴到地址栏并按 Enter！',
+          hotkeys: [
+            ['Alt + F', '标记最近的点位（支持未勾选筛选的路线）'],
+            ['Alt + T', '撤销上次标记'],
+            ['Alt + H', '开关攻略卡片'],
+            ['Alt + N', '下一条攻略/图片'],
+            ['Alt + E', '锁定当前/下一个点位'],
+            ['Alt + F2', '取消目标锁定'],
+            ['Alt + F5', '上一路段'],
+            ['Alt + F6', '下一路段'],
+            ['Alt + V', '绕行/返回路线'],
+            ['Alt + B', '切换/锁定洞穴楼层'],
+            ['Alt + F7', '关闭当前路线'],
+            ['Alt + `', '开关实时雷达（默认关闭）'],
+            ['Alt + X', '开关迷你 HUD'],
+            ['Alt + F3', '调整 HUD / 雷达布局'],
+            ['Alt + Q', '切换游戏 ↔ 网页地图'],
+            ['Alt + F12', '一键生成问题报告 .zip']
+          ]
         }
       };
 
       var params = new URLSearchParams(window.location.search);
       var rawLang = String(params.get('lang') || window.__GH_INSTALL_LANG || '').toLowerCase();
       var navLang = (navigator.language || '').toLowerCase();
-      var lang = (rawLang === 'vi' || rawLang === 'en' || rawLang === 'ja' || rawLang === 'ru')
+      var lang = (rawLang === 'vi' || rawLang === 'en' || rawLang === 'ja' || rawLang === 'ru' || rawLang === 'zh-hans')
         ? rawLang
-        : (navLang.indexOf('vi') === 0 ? 'vi' : (navLang.indexOf('ja') === 0 ? 'ja' : (navLang.indexOf('ru') === 0 ? 'ru' : 'en')));
+        : (navLang.indexOf('vi') === 0 ? 'vi' : (navLang.indexOf('ja') === 0 ? 'ja' : (navLang.indexOf('ru') === 0 ? 'ru' : (/^(zh|chs|chinese|zh-(hans|chs|cn|sg|my)(-.*)?)$/.test(navLang) ? 'zh-hans' : 'en'))));
       var rawMode = (params.get('mode') || window.__GH_INSTALL_MODE || 'fresh').toLowerCase();
       var installMode = rawMode === 'update' ? 'update' : 'fresh';
       var rawBrowser = String(params.get('browser') || '').toLowerCase();
@@ -1603,10 +1710,12 @@
         var btnEn = document.getElementById('lang-btn-en');
         var btnJa = document.getElementById('lang-btn-ja');
         var btnRu = document.getElementById('lang-btn-ru');
+        var btnZhHans = document.getElementById('lang-btn-zh-hans');
         if (btnVi) btnVi.classList.toggle('is-active', lang === 'vi');
         if (btnEn) btnEn.classList.toggle('is-active', lang === 'en');
         if (btnJa) btnJa.classList.toggle('is-active', lang === 'ja');
         if (btnRu) btnRu.classList.toggle('is-active', lang === 'ru');
+        if (btnZhHans) btnZhHans.classList.toggle('is-active', lang === 'zh-hans');
         applyMode();
         applyTab();
       }
@@ -1667,6 +1776,12 @@
       document.getElementById('lang-btn-ru').addEventListener('click', function () {
         if (lang === 'ru') return;
         lang = 'ru';
+        applyLang();
+        checkServer();
+      });
+      document.getElementById('lang-btn-zh-hans').addEventListener('click', function () {
+        if (lang === 'zh-hans') return;
+        lang = 'zh-hans';
         applyLang();
         checkServer();
       });

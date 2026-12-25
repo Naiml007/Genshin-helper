@@ -5,7 +5,7 @@
   "popup.status.active": "Активен",
   "popup.status.standby": "Пауза",
   "popup.status.offline": "Выкл.",
-  "popup.lang.toggle_title": "Сменить язык интерфейса (Tiếng Việt / English / 日本語 / Русский)",
+  "popup.lang.toggle_title": "Сменить язык интерфейса (Tiếng Việt / English / 日本語 / Русский / 简体中文)",
   "popup.nav.aria_label": "Навигация центра управления",
   "popup.tab.control": "Обзор",
   "popup.tab.tools": "Утилиты",

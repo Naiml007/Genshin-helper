@@ -66,6 +66,9 @@ fn pick_sans_serif_family(loaded: &HashSet<String>) -> String {
 const CJK_PRIMARY_FONT_FILES: [&str; 3] = ["YuGothR.ttc", "YuGothM.ttc", "YuGothB.ttc"];
 const CJK_FALLBACK_FONT_FILES: [&str; 3] = ["meiryo.ttc", "meiryob.ttc", "msgothic.ttc"];
 const CJK_WIDE_FALLBACK_FONT_FILES: [&str; 3] = ["msyh.ttc", "msyhbd.ttc", "simsun.ttc"];
+/// Microsoft YaHei for the Simplified Chinese UI: Yu Gothic lacks many simplified glyphs.
+const SC_PRIMARY_FONT_FILES: [&str; 2] = ["msyh.ttc", "msyhbd.ttc"];
+const SC_FALLBACK_FONT_FILES: [&str; 3] = ["Deng.ttf", "Dengb.ttf", "simsun.ttc"];
 
 #[inline]
 fn is_cjk_or_kana_char(ch: char) -> bool {
@@ -88,6 +91,7 @@ fn is_kinsoku_line_start_prohibited(ch: char) -> bool {
         '。' | '、' | '」' | '』' | '）' | '】' | '・' | '！' | '？' | 'ー' | '々'
             | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ゃ' | 'ゅ' | 'ょ' | 'っ'
             | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ャ' | 'ュ' | 'ョ' | 'ッ'
+            | '，' | '：' | '；' | '”' | '’' | '》' | '…'
             | '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']'
     )
 }
@@ -205,6 +209,7 @@ pub struct HudFonts {
     loaded_files: usize,
     used_system_fallback: bool,
     cjk_loaded: bool,
+    sc_loaded: bool,
     sans_serif_family: String,
     loaded_families: HashSet<String>,
     /// `SEMIBOLD`, or `MEDIUM` when the UI family has no 600 face (e.g. Arch `noto-fonts`),
@@ -279,6 +284,7 @@ impl HudFonts {
             loaded_files,
             used_system_fallback,
             cjk_loaded,
+            sc_loaded: used_system_fallback,
             sans_serif_family,
             loaded_families,
             semibold_weight,
@@ -286,8 +292,37 @@ impl HudFonts {
     }
 
     fn ensure_cjk_fonts_for_text(&mut self, text: &str) {
-        if self.cjk_loaded || !contains_cjk_or_kana(text) {
+        if (self.cjk_loaded && self.sc_loaded) || !contains_cjk_or_kana(text) {
             return;
+        }
+        let prefer_sc = !self.sc_loaded && gh_core::i18n::get_language() == "zh-hans";
+        self.ensure_cjk_fonts(text, prefer_sc);
+    }
+
+    fn ensure_cjk_fonts(&mut self, text: &str, prefer_sc: bool) {
+        if (self.cjk_loaded && !prefer_sc) || !contains_cjk_or_kana(text) {
+            return;
+        }
+        if prefer_sc {
+            self.sc_loaded = true;
+            let db = self.font_system.db_mut();
+            let mut loaded = load_font_files_into_db(db, &self.fonts_dir, &SC_PRIMARY_FONT_FILES);
+            if loaded == 0 {
+                loaded = load_font_files_into_db(db, &self.fonts_dir, &SC_FALLBACK_FONT_FILES);
+            }
+            self.loaded_files += loaded;
+            for face in db.faces() {
+                for (family_name, _) in &face.families {
+                    self.loaded_families.insert(family_name.clone());
+                }
+            }
+            if loaded > 0 {
+                self.cjk_loaded = true;
+                return;
+            }
+            if self.cjk_loaded {
+                return;
+            }
         }
         self.cjk_loaded = true;
         let db = self.font_system.db_mut();
@@ -1337,6 +1372,29 @@ mod tests {
                 .width;
             assert!(lw <= 150.5, "wrapped line exceeded max_width 150: {lw} ({line})");
         }
+    }
+
+    #[test]
+    fn simplified_chinese_glyphs_use_a_simplified_font_and_never_tofu() {
+        let mut fonts = HudFonts::new();
+        if !fonts.fonts_dir.join("msyh.ttc").is_file() {
+            return;
+        }
+        let text = "传送锚点 — 附近没有未收集的点位，请打开地图（12m）！";
+        fonts.ensure_cjk_fonts(text, true);
+        let family = fonts.sans_serif_family.clone();
+        let attrs = Attrs::new().family(Family::Name(&family));
+        let mut buffer = Buffer::new(&mut fonts.font_system, Metrics::new(14.0, 18.0));
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut fonts.font_system, false);
+        let mut glyphs = 0;
+        for run in buffer.layout_runs() {
+            for g in run.glyphs {
+                assert_ne!(g.glyph_id, 0, "missing glyph for {:?}", &run.text[g.start..g.end]);
+                glyphs += 1;
+            }
+        }
+        assert!(glyphs > 20);
     }
 
     #[test]
