@@ -907,6 +907,8 @@ pub struct AppState {
     pub cached_hud_labels: Mutex<Option<CachedHudLabels>>,
     pub nav_controller: Mutex<NavigationController>,
     pub route_state: Mutex<RouteState>,
+    /// Held while the route is saved or announced, so the last one always shows the newest state.
+    pub route_publish: Mutex<()>,
     pub radar_legs_gen: AtomicU64,
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,
     pub floor_cycle: Mutex<Option<FloorCycleState>>,
@@ -1961,13 +1963,23 @@ impl AppState {
         }
     }
 
-    pub fn push_route_state_update(&self, status_json: &Value) {
+    /// Announces the route as it is now, not as the calling command left it: commands run on several
+    /// threads, and an older status sent last would bring a stopped route back on the web map.
+    pub fn push_route_state_update(&self) {
         self.sync_tracker_ug_route_hints();
-        self.lan_companion.update_route_snapshot(status_json.clone());
+        {
+            let _order = self.route_publish.lock().unwrap_or_else(|e| e.into_inner());
+            let status = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .route_status_json();
+            self.lan_companion.update_route_snapshot(status.clone());
+            let mut bcast = status.as_object().cloned().unwrap_or_default();
+            bcast.insert("type".to_owned(), Value::String("ROUTE_UPDATED".to_owned()));
+            self.server.broadcast(Value::Object(bcast), false, false);
+        }
         self.push_lan_snapshot(true);
-        let mut bcast = status_json.as_object().cloned().unwrap_or_default();
-        bcast.insert("type".to_owned(), Value::String("ROUTE_UPDATED".to_owned()));
-        self.server.broadcast(Value::Object(bcast), false, false);
         self.broadcast_active_target_state(false);
     }
 
@@ -2053,7 +2065,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .route_status_json();
-        self.push_route_state_update(&st);
+        self.push_route_state_update();
         if let Some(next_idx) = evt.next_section_index {
             let sec_num = format!("S{}", next_idx + 1);
             let done_num = format!("S{}", evt.finished_section_index + 1);
@@ -2071,16 +2083,11 @@ impl AppState {
     }
 
     pub fn sync_active_route_progress_update(&self) -> bool {
-        let st_opt = {
-            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
-            nav.active_route_doc().map(|_| nav.route_status_json())
-        };
-        if let Some(st) = st_opt {
-            self.push_route_state_update(&st);
-            true
-        } else {
-            false
+        let active = self.has_active_route_doc();
+        if active {
+            self.push_route_state_update();
         }
+        active
     }
 
     pub fn init_route_persistence(&self) {
@@ -2138,7 +2145,7 @@ impl AppState {
                     None,
                 );
             }
-            let st = {
+            {
                 let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
                 let sec = saved_entry.as_ref().map(|e| e.active_section_idx);
                 let marked = saved_entry
@@ -2154,15 +2161,15 @@ impl AppState {
                     );
                     nav.restore_section_completed_at(&entry.section_completed_at_ms);
                 }
-                nav.route_status_json()
-            };
-            self.push_route_state_update(&st);
+            }
+            self.push_route_state_update();
         } else {
             self.sync_tracker_ug_route_hints();
         }
     }
 
     pub fn persist_active_route_state(&self) {
+        let _order = self.route_publish.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = current_epoch_ms();
         let (doc_opt, prog_opt, section_completed_at_ms) = {
             let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
@@ -2218,7 +2225,7 @@ impl AppState {
             nav.route_status_json()
         };
         self.persist_active_route_state();
-        self.push_route_state_update(&st);
+        self.push_route_state_update();
         if !silent {
             self.notify_route_loaded_in_game(&st, 0);
         }
@@ -2457,7 +2464,7 @@ impl AppState {
                     nav.route_status_json()
                 };
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 self.record_diag_event(
                     "route_load",
                     &format!(
@@ -2498,7 +2505,7 @@ impl AppState {
                     .route_status_json();
                 if changed && !section_pushed {
                     self.persist_active_route_state();
-                    self.push_route_state_update(&st);
+                    self.push_route_state_update();
                 }
                 Ok(st)
             }
@@ -2520,7 +2527,7 @@ impl AppState {
                     self.broadcast_target_lock_state();
                 }
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 Ok(st)
             }
             "set_sections_enabled" => {
@@ -2563,7 +2570,7 @@ impl AppState {
                 }
                 if changed {
                     self.persist_active_route_state();
-                    self.push_route_state_update(&st);
+                    self.push_route_state_update();
                 }
                 Ok(st)
             }
@@ -2586,7 +2593,7 @@ impl AppState {
                     }
                 }
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 self.nav_flash("hud.flash.route_reset", HudPalette::Info, 2.8, &[]);
                 Ok(st)
             }
@@ -2610,7 +2617,7 @@ impl AppState {
                     (idx, nav.route_status_json())
                 };
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 let sec_label = format!("S{}", reset_idx + 1);
                 self.nav_flash(
                     "hud.flash.route_section_reset",
@@ -2637,7 +2644,7 @@ impl AppState {
                     nav.route_status_json()
                 };
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 self.record_diag_event("route_clear", "cleared");
                 Ok(st)
             }
@@ -2818,7 +2825,7 @@ impl AppState {
                     .unwrap_or_else(|e| e.into_inner())
                     .route_status_json();
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 if !silent {
                     self.notify_route_loaded_in_game(&st, respawned);
                 }
@@ -2854,12 +2861,12 @@ impl AppState {
                         || rs.active_route_key.as_deref() == Some(fname.as_str())
                 };
                 if is_cur_active {
-                    let st = {
-                        let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = nav.reset_route_progress();
-                        nav.route_status_json()
-                    };
-                    self.push_route_state_update(&st);
+                    let _ = self
+                        .nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset_route_progress();
+                    self.push_route_state_update();
                 } else {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
                     nav.clear_exclusions_for_ids(&doc_stop_ids);
@@ -2878,8 +2885,8 @@ impl AppState {
                     nav.set_auto_pass_farm_collectibles(enabled);
                     nav.active_route_doc().map(|_| nav.route_status_json())
                 };
-                if let Some(ref st) = st_opt {
-                    self.push_route_state_update(st);
+                if st_opt.is_some() {
+                    self.push_route_state_update();
                 }
                 Ok(json!({
                     "auto_pass_farm": enabled,
@@ -2897,8 +2904,8 @@ impl AppState {
                     nav.set_auto_detour_nearby(enabled);
                     nav.active_route_doc().map(|_| nav.route_status_json())
                 };
-                if let Some(ref st) = st_opt {
-                    self.push_route_state_update(st);
+                if st_opt.is_some() {
+                    self.push_route_state_update();
                 }
                 Ok(json!({
                     "auto_detour_nearby": enabled,
@@ -6832,15 +6839,14 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .rect;
 
-        let (was_active, lock_cleared, st) = {
+        let (was_active, lock_cleared) = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             if !nav.is_route_mode() {
-                (false, false, Value::Null)
+                (false, false)
             } else {
                 let lc = nav.clear_target_lock();
                 nav.clear_route_document();
-                let status = nav.route_status_json();
-                (true, lc, status)
+                (true, lc)
             }
         };
         if !was_active {
@@ -6871,7 +6877,7 @@ impl AppState {
             self.broadcast_target_lock_state();
         }
         self.persist_active_route_state();
-        self.push_route_state_update(&st);
+        self.push_route_state_update();
         self.audio.play_cue(AudioCue::Nav, "info", false);
 
         let msg = t("hud.flash.route_stopped", &[]);
@@ -6887,16 +6893,11 @@ impl AppState {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
         }
-        let (step, status_opt, next_target) = {
+        let (step, next_target) = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             let step = nav.step_route_section(delta);
-            if matches!(step, RouteSectionStepResult::Switched { .. }) {
-                let st = nav.route_status_json();
-                let tgt = nav.current_target_peek().cloned();
-                (step, Some(st), tgt)
-            } else {
-                (step, None, None)
-            }
+            let switched = matches!(step, RouteSectionStepResult::Switched { .. });
+            (step, switched.then(|| nav.current_target_peek().cloned()).flatten())
         };
         let nav_hud_enabled = self
             .config
@@ -6957,10 +6958,8 @@ impl AppState {
                 if lock_cleared {
                     self.broadcast_target_lock_state();
                 }
-                if let Some(ref st) = status_opt {
-                    self.persist_active_route_state();
-                    self.push_route_state_update(st);
-                }
+                self.persist_active_route_state();
+                self.push_route_state_update();
                 self.ensure_guide(next_target.as_ref());
                 self.audio.play_cue(AudioCue::Nav, "info", false);
 
@@ -8016,6 +8015,7 @@ fn make_test_state_full(
         cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
         route_state: Mutex::new(RouteState::default()),
+        route_publish: Mutex::new(()),
         radar_legs_gen: AtomicU64::new(0),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         floor_cycle: Mutex::new(None),
@@ -10210,6 +10210,65 @@ mod tests {
             }
         }
         assert!(saw_unmark && saw_route_done0, "expected NAV_MARK_PIN(unmark, is_route_stop=true) & ROUTE_UPDATED(section_done=0)");
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two quick clicks reach the app on two threads. Whatever their order, the last message to the
+    /// web map and the saved file must show the route as it is now, or a stopped route comes back.
+    #[tokio::test]
+    async fn stop_right_after_a_section_change_is_the_last_word_on_the_web_and_on_disk() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_route_order_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state(&root);
+        let port = state.server.start().await.unwrap();
+        let mut cur_seq = http_get_json(port, "/poll?since=-1").await["_seq"].as_u64().unwrap_or(0);
+        let section = |id: &str| json!({
+            "name": id, "edges": [],
+            "stops": [{ "id": id, "name": id, "kind": "collectible", "lat": 0.0, "lng": 0.0 }]
+        });
+        let route = json!({
+            "action": "import",
+            "raw": { "format": "genshin-helper-route", "version": 1, "title": "Order", "map_id": 2,
+                     "sections": [section("a1"), section("a2")] }
+        });
+
+        let (mut late_web, mut late_disk) = (0, 0);
+        for round in 0..40 {
+            state.handle_route_command(&route).unwrap();
+            std::thread::scope(|s| {
+                // What holds the first command back: a slow tracking tick before it announces, or
+                // another user of the route state before it saves.
+                let tick = (round % 2 == 0).then(|| state.tracker.lock().unwrap());
+                let save = (round % 2 == 1).then(|| state.route_state.lock().unwrap());
+                s.spawn(|| state.handle_route_command(&json!({"action": "section", "section_index": 1})));
+                std::thread::sleep(Duration::from_millis(15));
+                s.spawn(|| state.handle_route_command(&json!({"action": "clear"})));
+                std::thread::sleep(Duration::from_millis(15));
+                drop((tick, save));
+            });
+            assert!(!state.has_active_route_doc());
+
+            let batch = http_get_json(port, &format!("/poll?since={cur_seq}&batch=1")).await;
+            let events = batch["events"].as_array().cloned().unwrap_or_else(|| vec![batch.clone()]);
+            cur_seq = events.iter().filter_map(|e| e["_seq"].as_u64()).max().unwrap_or(cur_seq);
+            let last = events.iter().rfind(|e| e["type"] == "ROUTE_UPDATED").expect("route message");
+            late_web += i32::from(last["active"] != json!(false));
+            let saved = load_persisted_route_state(&state.paths.route_state_path());
+            late_disk += i32::from(saved.active_inline_doc.is_some() || saved.active_filename.is_some());
+        }
+        assert_eq!((late_web, late_disk), (0, 0), "stopped route still announced / still saved, of 40");
 
         state.server.stop().await;
         state.nav_hud.close();

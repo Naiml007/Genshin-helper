@@ -1868,12 +1868,7 @@ fn apply_tick_output_inner(
                             };
                             state.persist_active_route_state();
                             if emit_ui && !section_pushed {
-                                let st = state
-                                    .nav_controller
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .route_status_json();
-                                state.push_route_state_update(&st);
+                                state.push_route_state_update();
                             }
                         }
                     }

@@ -909,6 +909,7 @@ fn build_offline_replay_state_with_ocr_cache(
         cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(nav_ctrl),
         route_state: Mutex::new(RouteState::default()),
+        route_publish: Mutex::new(()),
         radar_legs_gen: AtomicU64::new(0),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         floor_cycle: Mutex::new(None),

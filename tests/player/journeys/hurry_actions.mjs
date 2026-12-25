@@ -138,9 +138,14 @@ export async function run(w, t) {
   if (stAfterAll.ui && stAfterAll.ui.nav_edit_mode) await app.press('alt+f3');
   if ((await app.config()).radar_enabled) await app.press('alt+`');
   if (!(await app.config()).nav_hud_enabled) await app.press('alt+x');
-  if (await w.page.eval(`Boolean(document.querySelector('#gh-manual-lock-badge')?.checkVisibility())`)) {
-    await click(w.page, '#gh-manual-lock-badge').catch((err) => { void err; });
-  }
+  // Alt+B pressed 3x leaves a floor locked by hand, and then the HUD shows no chest of the surface.
+  const lockShown = `Boolean(document.querySelector('#gh-manual-lock-badge')?.checkVisibility())`;
+  await untilPage(w.page, lockShown, 4000, 'the floor locked by Alt+B');
+  await waitUntil(async () => {
+    if (!await w.page.eval(lockShown)) return true;
+    await click(w.page, '#gh-manual-lock-badge');
+    return waitUntil(async () => !await w.page.eval(lockShown), 1500, 50);
+  }, 6000, 50);
   await untilNoRoute(w, 6000);
   await dismissDiagModal();
   const routeStopped = await getRoute(app);
