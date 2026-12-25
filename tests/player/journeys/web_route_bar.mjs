@@ -198,7 +198,26 @@ async function runRouteBar(w, t, downloads, hijacks) {
   await untilBar(w, 'S2/2 0/2');
   t.check('clicking a route overview leg (.gh-route-overview-hit) switches to that section',
     (await getRouteState(app)).active_section === 1, { hitPt, active: (await getRouteState(app)).active_section });
-  const badgePt = await waitUntil(() => findBadgePt(0), 3000, 60);
+  // Clicking the overview leg starts an animated fitBounds that redraws #gh-tsp-route-svg every
+  // frame; wait until the map stops moving and the badge stays still before clicking it.
+  let prevBadge = null;
+  const badgePt = await waitUntil(async () => {
+    const cur = await findBadgePt(0);
+    const settled = await w.page.eval(`(() => {
+      const m = window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext && window.__GH_BRIDGE__.getContext().map;
+      if (!m || (m._panAnim && m._panAnim._inProgress) || m._animatingZoom) return null;
+      const c = m.getCenter();
+      return { lat: c.lat, lng: c.lng, z: m.getZoom() };
+    })()`);
+    if (!cur || !settled) { prevBadge = null; return null; }
+    const still = prevBadge
+      && Math.hypot(cur.x - prevBadge.x, cur.y - prevBadge.y) < 1
+      && Math.abs(settled.lat - prevBadge.lat) < 0.05
+      && Math.abs(settled.lng - prevBadge.lng) < 0.05
+      && settled.z === prevBadge.z;
+    prevBadge = { ...cur, ...settled };
+    return still ? cur : null;
+  }, 4000, 80);
   if (!badgePt) throw new Error('no uncovered point found on .gh-route-sec-badge[data-sec-idx="0"]');
   await clickAt(w.page, badgePt.x, badgePt.y);
   await untilBar(w, 'S1/2 2/3');
