@@ -4,7 +4,7 @@ import { closePopup, pick } from './popup_opens.mjs';
 
 export const id = 'route-m-map';
 export const title = 'Đang chạy tuyến, bấm M: bản đồ trong game khoanh đúng chỗ của tuyến, kéo đi xa thì có mũi tên chỉ về, đóng M thì hết';
-export const covers = ['popup:select-mmap-overlay-mode'];
+export const covers = ['popup:select-mmap-overlay-mode', 'overlay:GHMMapGuide'];
 // Natlan: M opens at frame 417 on the route, the map is dragged north until 444, then closed at 455.
 export const world = { session: 'sess_20261127_012040' };
 
