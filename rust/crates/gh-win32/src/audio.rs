@@ -428,6 +428,8 @@ impl AudioFeedback {
             };
             let wav_bytes = Self::get_or_synthesize_wav(&inner, kind, vol);
             if !wav_bytes.is_empty() {
+                // gh-linux compiles this file too and has no virtual desktop.
+                #[cfg(windows)]
                 if let Some(desk) = crate::virtual_desktop::active() {
                     desk.on_sound(kind, vol);
                 }
