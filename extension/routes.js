@@ -1823,7 +1823,7 @@
       const clicked = evt && evt.target && evt.target.closest ? evt.target.closest('.lang-opt') : null;
       const cur = window.GHI18n.getLang();
       const cand = clicked ? clicked.getAttribute('data-lang-opt') : null;
-      const order = ['vi', 'en', 'ja', 'ru'];
+      const order = ['vi', 'en', 'ja', 'ru', 'zh-hans'];
       const next = (cand && cand !== cur) ? cand : order[(order.indexOf(cur) + 1) % order.length];
       await window.GHI18n.setLang(next);
       window.GHI18n.applyDom(document);

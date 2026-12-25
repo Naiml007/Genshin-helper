@@ -47,6 +47,8 @@ pub fn short_lang(lang: Option<&str>) -> &'static str {
         || normalized.starts_with("russian")
     {
         "ru"
+    } else if gh_core::i18n::is_simplified_chinese_tag(&normalized) {
+        "zh-hans"
     } else {
         "en"
     }
@@ -57,6 +59,7 @@ pub fn hoyolab_lang_tag(lang: Option<&str>) -> &'static str {
         "vi" => "vi-vn",
         "ja" => "ja-jp",
         "ru" => "ru-ru",
+        "zh-hans" => "zh-cn",
         _ => "en-us",
     }
 }
@@ -1766,37 +1769,40 @@ impl HoYoLABLabelCatalog {
 
     pub fn known_area_name(area_id: i32, lang: Option<&str>) -> Option<&'static str> {
         let short = short_lang(lang);
-        let (en, vi, ja, ru) = match area_id {
-            1 => ("Mondstadt", "Mondstadt", "モンド", "Мондштадт"),
-            2 => ("Liyue", "Liyue", "璃月", "Ли Юэ"),
-            3 => ("Inazuma", "Inazuma", "稲妻", "Инадзума"),
-            4 => ("Sumeru", "Sumeru", "スメール", "Сумеру"),
-            5 => ("Enkanomiya", "Enkanomiya", "淵下宮", "Энканомия"),
+        let (en, vi, ja, ru, zh) = match area_id {
+            1 => ("Mondstadt", "Mondstadt", "モンド", "Мондштадт", "蒙德"),
+            2 => ("Liyue", "Liyue", "璃月", "Ли Юэ", "璃月"),
+            3 => ("Inazuma", "Inazuma", "稲妻", "Инадзума", "稻妻"),
+            4 => ("Sumeru", "Sumeru", "スメール", "Сумеру", "须弥"),
+            5 => ("Enkanomiya", "Enkanomiya", "淵下宮", "Энканомия", "渊下宫"),
             6 => (
                 "The Chasm: Underground Mines",
                 "Vực Đá Sâu - Khu Mỏ Ngầm",
                 "層岩巨淵・地下鉱区",
                 "Разлом: Подземные шахты",
+                "层岩巨渊·地下矿区",
             ),
-            8 => ("Fontaine", "Fontaine", "フォンテーヌ", "Фонтейн"),
-            9 => ("Sea of Bygone Eras", "Biển Kỷ Nguyên Cũ", "往日の海", "Море древности"),
-            11 => ("Natlan", "Natlan", "ナタ", "Натлан"),
+            8 => ("Fontaine", "Fontaine", "フォンテーヌ", "Фонтейн", "枫丹"),
+            9 => ("Sea of Bygone Eras", "Biển Kỷ Nguyên Cũ", "往日の海", "Море древности", "旧日之海"),
+            11 => ("Natlan", "Natlan", "ナタ", "Натлан", "纳塔"),
             12 => (
                 "Ancient Sacred Mountain",
                 "Núi Thánh Viễn Cổ",
                 "古の聖山",
                 "Древняя Священная гора",
+                "远古圣山",
             ),
-            13 => ("Nod-Krai", "Nod-Krai", "ナド・クライ", "Нод-Край"),
-            14 => ("Temple of Space", "Thần Điện Không Gian", "空の神殿", "Храм пространства"),
-            15 => ("Frost Moon", "Sương Nguyệt", "霜月", "Морозная Луна"),
-            16 => ("Snezhnaya", "Snezhnaya", "スネージナヤ", "Снежная"),
+            13 => ("Nod-Krai", "Nod-Krai", "ナド・クライ", "Нод-Край", "挪德卡莱"),
+            14 => ("Temple of Space", "Thần Điện Không Gian", "空の神殿", "Храм пространства", "空之神殿"),
+            15 => ("Frost Moon", "Sương Nguyệt", "霜月", "Морозная Луна", "霜月"),
+            16 => ("Snezhnaya", "Snezhnaya", "スネージナヤ", "Снежная", "至冬"),
             _ => return None,
         };
         Some(match short {
             "vi" => vi,
             "ja" => ja,
             "ru" => ru,
+            "zh-hans" => zh,
             _ => en,
         })
     }
@@ -1815,47 +1821,53 @@ impl HoYoLABLabelCatalog {
 
     pub fn get_map_name(map_id: i32, lang: Option<&str>, fallback: &str) -> String {
         let short = short_lang(lang);
-        let quad: Option<(&str, &str, &str, &str)> = match map_id {
+        let quad: Option<(&str, &str, &str, &str, &str)> = match map_id {
             2 => Some((
                 "Teyvat Interactive Map",
                 "Bản Đồ Tương Tác Teyvat",
                 "テイワットマップ",
                 "Интерактивная карта Тейвата",
+                "提瓦特大地图",
             )),
-            7 => Some(("Enkanomiya", "Enkanomiya", "淵下宮", "Энканомия")),
+            7 => Some(("Enkanomiya", "Enkanomiya", "淵下宮", "Энканомия", "渊下宫")),
             9 => Some((
                 "The Chasm: Underground Mines",
                 "Vực Đá Sâu - Khu Mỏ Ngầm",
                 "層岩巨淵・地下鉱区",
                 "Разлом: Подземные шахты",
+                "层岩巨渊·地下矿区",
             )),
             34 => Some((
                 "Sea of Bygone Eras",
                 "Biển Kỷ Nguyên Cũ",
                 "往日の海",
                 "Море древности",
+                "旧日之海",
             )),
             36 => Some((
                 "Ancient Sacred Mountain",
                 "Núi Thánh Cổ Đại",
                 "古の聖山",
                 "Древняя Священная гора",
+                "远古圣山",
             )),
             37 => Some((
                 "Temple of Space",
                 "Thần Điện Không Gian",
                 "空の神殿",
                 "Храм пространства",
+                "空之神殿",
             )),
-            40 => Some(("Nod-Krai", "Nod-Krai", "霜月", "Нод-Край")),
+            40 => Some(("Nod-Krai", "Nod-Krai", "霜月", "Нод-Край", "挪德卡莱")),
             _ => None,
         };
 
-        if let Some((en, vi, ja, ru)) = quad {
+        if let Some((en, vi, ja, ru, zh)) = quad {
             let localized = match short {
                 "vi" => vi,
                 "ja" => ja,
                 "ru" => ru,
+                "zh-hans" => zh,
                 _ => en,
             };
             if !localized.is_empty() {

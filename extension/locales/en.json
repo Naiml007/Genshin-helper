@@ -5,7 +5,7 @@
   "popup.status.active": "Active",
   "popup.status.standby": "Standby",
   "popup.status.offline": "Offline",
-  "popup.lang.toggle_title": "Switch interface language (Vietnamese / English / 日本語 / Русский)",
+  "popup.lang.toggle_title": "Switch interface language (Vietnamese / English / 日本語 / Русский / 简体中文)",
   "popup.nav.aria_label": "Control Center Navigation",
   "popup.tab.control": "Control",
   "popup.tab.tools": "Tools",

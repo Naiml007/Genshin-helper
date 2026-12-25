@@ -1,4 +1,4 @@
-//! Multilingual VI/EN/JA/RU localization translator with embedded `locales/{vi,en,ja,ru}.json`.
+//! Multilingual VI/EN/JA/RU/ZH-HANS localization translator with embedded `locales/{vi,en,ja,ru,zh-hans}.json`.
 //! Ported from `src/i18n.py`.
 
 use crate::traits::LocaleProvider;
@@ -9,13 +9,25 @@ const VI_JSON: &str = include_str!("../../../../assets/locales/vi.json");
 const EN_JSON: &str = include_str!("../../../../assets/locales/en.json");
 const JA_JSON: &str = include_str!("../../../../assets/locales/ja.json");
 const RU_JSON: &str = include_str!("../../../../assets/locales/ru.json");
+const ZH_HANS_JSON: &str = include_str!("../../../../assets/locales/zh-hans.json");
 
-pub const SUPPORTED_LANGUAGES: [&str; 4] = ["vi", "en", "ja", "ru"];
+pub const SUPPORTED_LANGUAGES: [&str; 5] = ["vi", "en", "ja", "ru", "zh-hans"];
 pub const DEFAULT_LANGUAGE: &str = "en";
 
 static GLOBAL_TRANSLATOR: OnceLock<Translator> = OnceLock::new();
 
-/// Normalizes explicit tags (`"vi"`, `"VI-VN"`, `"vietnamese"`, `"en_US"`, `"english"`, `"ja"`, `"ja-JP"`, `"japanese"`, `"ru"`, `"ru-RU"`, `"russian"`) -> `Some("vi"|"en"|"ja"|"ru")`.
+/// True for Simplified Chinese tags (`zh`, `zh-CN`, `zh-SG`, `zh-Hans`, `zh-Hans-CN`, `chs`, ...).
+/// Traditional Chinese (`zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant`, ...) is a different language and
+/// never matches.
+pub fn is_simplified_chinese_tag(raw: &str) -> bool {
+    let tag = raw.trim().to_ascii_lowercase().replace('_', "-");
+    matches!(tag.as_str(), "zh" | "chs" | "chinese" | "chinesesimplified")
+        || ["zh-hans", "zh-chs", "zh-cn", "zh-sg", "zh-my"]
+            .iter()
+            .any(|p| tag.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
+}
+
+/// Normalizes explicit tags (`"vi"`, `"VI-VN"`, `"vietnamese"`, `"en_US"`, `"english"`, `"ja"`, `"ja-JP"`, `"japanese"`, `"ru"`, `"ru-RU"`, `"russian"`, `"zh-Hans"`, `"zh-CN"`) -> `Some("vi"|"en"|"ja"|"ru"|"zh-hans")`.
 /// Returns `None` for `None`, `""`, `"auto"`, `"system"`, `"default"`, or unknown tags.
 pub fn normalize_lang_code(raw: Option<&str>) -> Option<&'static str> {
     let raw = raw?.trim();
@@ -47,6 +59,9 @@ pub fn normalize_lang_code(raw: Option<&str>) -> Option<&'static str> {
     }
     if base == "ru" || base.starts_with("ru-") || base.starts_with("russian") {
         return Some("ru");
+    }
+    if is_simplified_chinese_tag(&base) {
+        return Some("zh-hans");
     }
     None
 }
@@ -93,7 +108,7 @@ pub struct Translator {
 impl Translator {
     pub fn embedded(setting: Option<&str>, provider: Option<&dyn LocaleProvider>) -> Self {
         let mut bundles = HashMap::new();
-        for (lang, raw_json) in [("vi", VI_JSON), ("en", EN_JSON), ("ja", JA_JSON), ("ru", RU_JSON)] {
+        for (lang, raw_json) in [("vi", VI_JSON), ("en", EN_JSON), ("ja", JA_JSON), ("ru", RU_JSON), ("zh-hans", ZH_HANS_JSON)] {
             let parsed: HashMap<String, String> = serde_json::from_str(raw_json)
                 .unwrap_or_else(|e| panic!("embedded {lang}.json must be valid JSON: {e}"));
             bundles.insert(lang.to_owned(), parsed);
@@ -359,6 +374,14 @@ mod tests {
         assert_eq!(resolve_language(None, Some(&ja_prov)), "ja");
         assert_eq!(resolve_language(None, Some(&ru_prov)), "ru");
         assert_eq!(resolve_language(Some("auto"), Some(&fr_prov)), "en");
+        for tag in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-SG", "zh-Hans", "zh-Hans-CN", "ZH-HANS"] {
+            assert_eq!(normalize_lang_code(Some(tag)), Some("zh-hans"), "{tag}");
+        }
+        // Traditional Chinese is not Simplified Chinese.
+        for tag in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant", "zh-Hant-TW", "zh_TW.UTF-8"] {
+            assert_eq!(normalize_lang_code(Some(tag)), None, "{tag}");
+        }
+        assert_eq!(resolve_language(Some("auto"), Some(&MockLocale("zh-CN"))), "zh-hans");
     }
 
     #[test]
@@ -429,5 +452,7 @@ mod tests {
         assert_eq!(tr.get_locale_dict("VI-VN"), tr.get_locale_dict("vi"));
         assert_eq!(tr.get_locale_dict("ja-JP"), tr.get_locale_dict("ja"));
         assert_eq!(tr.get_locale_dict("ru-RU"), tr.get_locale_dict("ru"));
+        assert_eq!(tr.get_locale_dict("zh-CN"), tr.get_locale_dict("zh-hans"));
+        assert_ne!(tr.get_locale_dict("zh-hans"), en);
     }
 }

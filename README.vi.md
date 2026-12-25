@@ -3,7 +3,7 @@
   <h1>Genshin-Helper</h1>
   <p><strong>Trợ lý Định vị Thị giác Máy tính Thụ động 100%, Bản đồ Radar 60 fps &amp; Mini-HUD Điều hướng 360° cho HoYoLAB, AppSample &amp; Kongying Tavern</strong></p>
   <p>
-    <a href="README.md">English</a> | <strong>Tiếng Việt</strong> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a>
+    <a href="README.md">English</a> | <strong>Tiếng Việt</strong> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a> | <a href="README.zh-Hans.md">简体中文</a>
   </p>
   <p>
     <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.14.0-38bdf8?style=flat-square" alt="Phiên bản v5.14.0"></a>
@@ -40,7 +40,7 @@
 </div>
 
 > [!TIP]
-> **Không cần đọc hết README dài dòng — hãy mở ngay [Bách Khoa Toàn Thư (13 Video Hướng Dẫn · VI / EN / JA / RU)](https://tuanminh26596.github.io/Genshin-helper/?lang=vi)!**
+> **Không cần đọc hết README dài dòng — hãy mở ngay [Bách Khoa Toàn Thư (13 Video Hướng Dẫn · VI / EN / JA / RU / 简)](https://tuanminh26596.github.io/Genshin-helper/?lang=vi)!**
 > Mỗi tính năng đều có clip 10–20 giây kèm dải bước bấm để tua, tìm kiếm nhanh và nút copy sẵn link cài đặt.
 
 | Bạn đang cần xem gì? | Mở thẳng Video Hướng Dẫn (10–20 giây) |
@@ -74,10 +74,10 @@
 
 **Genshin-Helper** là công cụ đồng bộ bản đồ chạy cục bộ hoàn toàn bằng **Thị giác Máy tính (Computer Vision) thụ động 100%** cho **Genshin Impact (Windows 10/11 64-bit)** — viết thuần Rust (`0` DLL ngoài, `~2%` CPU, `0%` khi Standby), không đọc RAM, không inject DLL và không gửi phím giả vào game.
 
-- **Đa bản đồ 60 Hz (`VI / EN / JA / RU`), Thần Điện Không Gian & Khóa tầng:** Đồng bộ HoYoLAB, AppSample & Kongying (gồm cả Thần Điện Không Gian / Map 37) kèm tên ghim đủ 4 ngôn ngữ, bám 60 fps mượt + HDR, tự khôi phục dữ liệu bản đồ, nhận nơi dịch chuyển ngay khi chọn trên `M` (web chuyển map trong lúc tải) và **`Alt + B`** / **`Shift + Chuột phải`** để khóa tầng hang ngầm.
+- **Đa bản đồ 60 Hz (`VI / EN / JA / RU / 简`), Thần Điện Không Gian & Khóa tầng:** Đồng bộ HoYoLAB, AppSample & Kongying (gồm cả Thần Điện Không Gian / Map 37) kèm tên ghim đủ 4 ngôn ngữ, bám 60 fps mượt + HDR, tự khôi phục dữ liệu bản đồ, nhận nơi dịch chuyển ngay khi chọn trên `M` (web chuyển map trong lúc tải) và **`Alt + B`** / **`Shift + Chuột phải`** để khóa tầng hang ngầm.
 - **Chế độ Tập trung động (`★` gắn sao) & Live Radar 4K (``Alt + ` ``):** Gắn sao `★` cạnh loại ghim ngay trong bảng lọc web để Mini-HUD & Radar chỉ dẫn tới mục tiêu đã chọn (ghim khác vẫn rẽ nhanh bằng `Alt + V`); Radar 60 fps mặc định TẮT (`0%` tải), scale sắc nét 4K/HiDPI, viền tương phản tuyết, icon chính chủ và phủ tuyến lên bản đồ `M`.
 - **Trung tâm Route (16 gói Thần Đồng & Tìm theo nhân vật), Đồng bộ 6 chiều & Paimon.moe:** 16 gói Thần Đồng & vật phẩm hiến tế tự sắp đường ngắn nhất (tự bỏ qua ghim đã nhặt, xem trước Mặt đất/Hang ngầm), kho BetterGI mở rộng (Nấu ăn, Gỗ, Câu cá + 6 gói tuyển chọn), tìm theo tên nhân vật (`Furina`, `Mavuika`, `Neuvillette`…), phân trang, mốc hồi sinh thông minh (`12h`/`24h`/`48h`/`72h`), đồng bộ 6 chiều (+ Overwolf Travel Guide `.ldb`/`.log`/`.json`), xuất toàn bộ ghim tự tạo trên HoYoLAB / AppSample (`.ghpins.json`) và nhập Wish không cần PowerShell.
-- **Control Center, Khay hệ thống tối (Dark Tray), Toast bảo mật OBS & Tay cầm:** Popup không cuộn mới (4 nút `VI/EN/JA/RU`, tự động lưu cả phím bàn phím & tay cầm), menu chuột trái Khay hệ thống tối (bật/tắt HUD/Radar, đổi ngôn ngữ, tiến độ tải update), Toast tuân theo công tắc OBS + `Esc` thoát chỉnh bố cục `Alt + F3`, lăn chuột đổi cỡ Mini-HUD (80–200%), xem trước vùng cắt Minimap trong Báo lỗi và hỗ trợ `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
+- **Control Center, Khay hệ thống tối (Dark Tray), Toast bảo mật OBS & Tay cầm:** Popup không cuộn mới (5 nút `VI/EN/JA/RU/简`, tự động lưu cả phím bàn phím & tay cầm), menu chuột trái Khay hệ thống tối (bật/tắt HUD/Radar, đổi ngôn ngữ, tiến độ tải update), Toast tuân theo công tắc OBS + `Esc` thoát chỉnh bố cục `Alt + F3`, lăn chuột đổi cỡ Mini-HUD (80–200%), xem trước vùng cắt Minimap trong Báo lỗi và hỗ trợ `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
 - **LAN Companion (`:8766`), Firefox `.xpi` đã ký & Tự cập nhật SHA-256:** Bản đồ điện thoại qua QR với tự gửi PIN 6 số, chọn tầng bottom-sheet & thanh thao tác ngón cái, gói `.xpi` ký bởi Mozilla, xác thực `SHA256SUMS.txt` + GitHub provenance và chạy nền không hiện UAC.
 
 > Chi tiết & hình minh họa từng tính năng: xem **[Bách khoa Toàn thư](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-popup)**.

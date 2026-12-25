@@ -232,47 +232,47 @@ pub fn is_japanese_keyboard_layout_active() -> bool {
 /// 23 Genshin Impact keys triggered even with Alt/Ctrl/Shift held (`src/hotkey_conflicts.py:335-358`,
 /// plus F6 for Miliastra Wonderland). Default hotkeys may use them: trigger-key suppression keeps
 /// the game from seeing the key while it is in front.
-pub const GENSHIN_ALWAYS_TRIGGERED_KEYS: [(&str, &str, &str, &str, &str); 23] = [
-    ("g", "Giáo trình / Hướng dẫn", "Tutorials / Archive", "チュートリアル / 図鑑", "Обучение / Архив"),
-    ("m", "Bản đồ (Map)", "World Map", "マップ", "Карта мира"),
-    ("j", "Nhật ký Nhiệm vụ", "Quest Menu", "任務", "Меню заданий"),
-    ("b", "Túi đồ", "Inventory", "バッグ", "Инвентарь"),
-    ("c", "Nhân vật", "Character Menu", "キャラクター", "Персонажи"),
-    ("l", "Thiết lập Đội hình", "Party Setup", "チーム編成", "Настройка отряда"),
-    ("o", "Bạn bè / Co-op", "Friends / Co-op", "フレンド / マルチプレイ", "Друзья / Кооп"),
-    ("p", "Thoát Khiêu chiến / Bí cảnh", "Leave Challenge / Domain", "挑戦・秘境から退出", "Выйти из испытания / подземелья"),
-    ("u", "Sổ Thám Hiểm / Bí Cảnh", "Adventurer Handbook / Domain", "冒険の証 / 秘境", "Лицензия искателя / Подземелье"),
-    ("y", "Thông báo / Thư", "Notices / Mail", "お知らせ / メール", "Уведомления / Почта"),
-    ("v", "Điều hướng Nhiệm vụ", "Navigate Objective", "目標追跡", "Навигация к цели"),
-    ("z", "Đạo cụ nhỏ (Gadget)", "Quick Gadget", "便利アイテム", "Быстрый инструмент"),
-    ("f1", "Bằng Chứng Mạo Hiểm", "Adventurer Handbook", "冒険の証", "Справочник искателя приключений"),
-    ("f2", "Chế độ Nhiều Người Chơi", "Co-Op Mode", "マルチプレイ", "Совместный режим"),
-    ("f3", "Cầu Nguyện (Wish)", "Wish Menu", "祈願", "Молитвы"),
-    ("f4", "Nhật Ký Hành Trình", "Battle Pass", "紀行", "Боевой пропуск"),
-    ("f5", "Sự Kiện", "Events Overview", "イベント", "События"),
-    ("f6", "Thiên Tinh Kỳ Vực", "Miliastra Wonderland", "幻境 (Miliastra Wonderland)", "Астральный предел (Miliastra Wonderland)"),
-    ("1", "Đổi nhân vật #1 (Alt+1 = Kỹ năng Nộ)", "Party Slot 1 (Alt+1 = Burst)", "キャラ切替 #1 (Alt+1 = 元素爆発)", "Персонаж 1 (Alt+1 = Взрыв стихии)"),
-    ("2", "Đổi nhân vật #2 (Alt+2 = Kỹ năng Nộ)", "Party Slot 2 (Alt+2 = Burst)", "キャラ切替 #2 (Alt+2 = 元素爆発)", "Персонаж 2 (Alt+2 = Взрыв стихии)"),
-    ("3", "Đổi nhân vật #3 (Alt+3 = Kỹ năng Nộ)", "Party Slot 3 (Alt+3 = Burst)", "キャラ切替 #3 (Alt+3 = 元素爆発)", "Персонаж 3 (Alt+3 = Взрыв стихии)"),
-    ("4", "Đổi nhân vật #4 (Alt+4 = Kỹ năng Nộ)", "Party Slot 4 (Alt+4 = Burst)", "キャラ切替 #4 (Alt+4 = 元素爆発)", "Персонаж 4 (Alt+4 = Взрыв стихии)"),
-    ("5", "Đổi nhân vật #5 (Alt+5 = Kỹ năng Nộ)", "Party Slot 5 (Alt+5 = Burst)", "キャラ切替 #5 (Alt+5 = 元素爆発)", "Персонаж 5 (Alt+5 = Взрыв стихии)"),
+pub const GENSHIN_ALWAYS_TRIGGERED_KEYS: [(&str, &str, &str, &str, &str, &str); 23] = [
+    ("g", "Giáo trình / Hướng dẫn", "Tutorials / Archive", "チュートリアル / 図鑑", "Обучение / Архив", "教程/图鉴"),
+    ("m", "Bản đồ (Map)", "World Map", "マップ", "Карта мира", "地图"),
+    ("j", "Nhật ký Nhiệm vụ", "Quest Menu", "任務", "Меню заданий", "任务"),
+    ("b", "Túi đồ", "Inventory", "バッグ", "Инвентарь", "背包"),
+    ("c", "Nhân vật", "Character Menu", "キャラクター", "Персонажи", "角色"),
+    ("l", "Thiết lập Đội hình", "Party Setup", "チーム編成", "Настройка отряда", "队伍配置"),
+    ("o", "Bạn bè / Co-op", "Friends / Co-op", "フレンド / マルチプレイ", "Друзья / Кооп", "好友/多人游戏"),
+    ("p", "Thoát Khiêu chiến / Bí cảnh", "Leave Challenge / Domain", "挑戦・秘境から退出", "Выйти из испытания / подземелья", "退出挑战/秘境"),
+    ("u", "Sổ Thám Hiểm / Bí Cảnh", "Adventurer Handbook / Domain", "冒険の証 / 秘境", "Лицензия искателя / Подземелье", "冒险之证/秘境"),
+    ("y", "Thông báo / Thư", "Notices / Mail", "お知らせ / メール", "Уведомления / Почта", "通知/邮件"),
+    ("v", "Điều hướng Nhiệm vụ", "Navigate Objective", "目標追跡", "Навигация к цели", "任务追踪"),
+    ("z", "Đạo cụ nhỏ (Gadget)", "Quick Gadget", "便利アイテム", "Быстрый инструмент", "小道具"),
+    ("f1", "Bằng Chứng Mạo Hiểm", "Adventurer Handbook", "冒険の証", "Справочник искателя приключений", "冒险之证"),
+    ("f2", "Chế độ Nhiều Người Chơi", "Co-Op Mode", "マルチプレイ", "Совместный режим", "多人游戏"),
+    ("f3", "Cầu Nguyện (Wish)", "Wish Menu", "祈願", "Молитвы", "祈愿"),
+    ("f4", "Nhật Ký Hành Trình", "Battle Pass", "紀行", "Боевой пропуск", "纪行"),
+    ("f5", "Sự Kiện", "Events Overview", "イベント", "События", "活动"),
+    ("f6", "Thiên Tinh Kỳ Vực", "Miliastra Wonderland", "幻境 (Miliastra Wonderland)", "Астральный предел (Miliastra Wonderland)", "千星奇域"),
+    ("1", "Đổi nhân vật #1 (Alt+1 = Kỹ năng Nộ)", "Party Slot 1 (Alt+1 = Burst)", "キャラ切替 #1 (Alt+1 = 元素爆発)", "Персонаж 1 (Alt+1 = Взрыв стихии)", "切换角色 1（Alt+1 = 元素爆发）"),
+    ("2", "Đổi nhân vật #2 (Alt+2 = Kỹ năng Nộ)", "Party Slot 2 (Alt+2 = Burst)", "キャラ切替 #2 (Alt+2 = 元素爆発)", "Персонаж 2 (Alt+2 = Взрыв стихии)", "切换角色 2（Alt+2 = 元素爆发）"),
+    ("3", "Đổi nhân vật #3 (Alt+3 = Kỹ năng Nộ)", "Party Slot 3 (Alt+3 = Burst)", "キャラ切替 #3 (Alt+3 = 元素爆発)", "Персонаж 3 (Alt+3 = Взрыв стихии)", "切换角色 3（Alt+3 = 元素爆发）"),
+    ("4", "Đổi nhân vật #4 (Alt+4 = Kỹ năng Nộ)", "Party Slot 4 (Alt+4 = Burst)", "キャラ切替 #4 (Alt+4 = 元素爆発)", "Персонаж 4 (Alt+4 = Взрыв стихии)", "切换角色 4（Alt+4 = 元素爆发）"),
+    ("5", "Đổi nhân vật #5 (Alt+5 = Kỹ năng Nộ)", "Party Slot 5 (Alt+5 = Burst)", "キャラ切替 #5 (Alt+5 = 元素爆発)", "Персонаж 5 (Alt+5 = Взрыв стихии)", "切换角色 5（Alt+5 = 元素爆发）"),
 ];
 
 /// Verbatim 13 Genshin Impact combat/movement keys (`src/hotkey_conflicts.py:361-375`).
-pub const GENSHIN_COMBAT_KEYS: [(&str, &str, &str, &str, &str); 13] = [
-    ("w", "Di chuyển Tiến", "Move Forward", "前進", "Движение вперёд"),
-    ("a", "Di chuyển Trái", "Move Left", "左移動", "Движение влево"),
-    ("s", "Di chuyển Lùi", "Move Backward", "後退", "Движение назад"),
-    ("d", "Di chuyển Phải", "Move Right", "右移動", "Движение вправо"),
-    ("e", "Kỹ năng Nguyên Tố", "Elemental Skill", "元素スキル", "Элементальный навык"),
-    ("q", "Kỹ năng Nộ", "Elemental Burst", "元素爆発", "Взрыв стихии"),
-    ("r", "Ngắm bắn", "Aim Mode", "照準モード", "Прицеливание"),
-    ("f", "Tương tác / Nhặt đồ", "Interact / Pick Up", "会話 / 拾う", "Взаимодействие / Подбор"),
-    ("t", "Tương tác Đặc biệt", "Special Interaction", "特殊インタラクト", "Особое взаимодействие"),
-    ("x", "Thả cánh bay", "Drop / Cancel Glide", "滑翔解除", "Отмена полёта"),
-    ("space", "Nhảy / Bung cánh", "Jump / Glide", "ジャンプ / 滑翔", "Прыжок / Планёр"),
-    ("tab", "Bánh xe Phím tắt", "Shortcut Wheel", "ショートカットホイール", "Колесо быстрого доступа"),
-    ("esc", "Menu Paimon", "Paimon Menu", "パイモンメニュー", "Меню Паймон"),
+pub const GENSHIN_COMBAT_KEYS: [(&str, &str, &str, &str, &str, &str); 13] = [
+    ("w", "Di chuyển Tiến", "Move Forward", "前進", "Движение вперёд", "向前移动"),
+    ("a", "Di chuyển Trái", "Move Left", "左移動", "Движение влево", "向左移动"),
+    ("s", "Di chuyển Lùi", "Move Backward", "後退", "Движение назад", "向后移动"),
+    ("d", "Di chuyển Phải", "Move Right", "右移動", "Движение вправо", "向右移动"),
+    ("e", "Kỹ năng Nguyên Tố", "Elemental Skill", "元素スキル", "Элементальный навык", "元素战技"),
+    ("q", "Kỹ năng Nộ", "Elemental Burst", "元素爆発", "Взрыв стихии", "元素爆发"),
+    ("r", "Ngắm bắn", "Aim Mode", "照準モード", "Прицеливание", "瞄准模式"),
+    ("f", "Tương tác / Nhặt đồ", "Interact / Pick Up", "会話 / 拾う", "Взаимодействие / Подбор", "交互/拾取"),
+    ("t", "Tương tác Đặc biệt", "Special Interaction", "特殊インタラクト", "Особое взаимодействие", "特殊交互"),
+    ("x", "Thả cánh bay", "Drop / Cancel Glide", "滑翔解除", "Отмена полёта", "取消滑翔"),
+    ("space", "Nhảy / Bung cánh", "Jump / Glide", "ジャンプ / 滑翔", "Прыжок / Планёр", "跳跃/滑翔"),
+    ("tab", "Bánh xe Phím tắt", "Shortcut Wheel", "ショートカットホイール", "Колесо быстрого доступа", "快捷轮盘"),
+    ("esc", "Menu Paimon", "Paimon Menu", "パイモンメニュー", "Меню Паймон", "派蒙菜单"),
 ];
 
 /// Safe suggestion candidates prioritized for left-hand `Alt`-only ergonomics (zero `Shift` Sprint / `Ctrl` Walk).
@@ -302,20 +302,20 @@ pub const SAFE_SUGGESTION_POOL: [&str; 22] = [
 ];
 
 /// Verbatim 13 NVIDIA Overlay shortcut metadata rows (`src/hotkey_conflicts.py:459-473`).
-pub const NVIDIA_SHORTCUT_META: [(&str, &str, &str, &str, &str, &str); 13] = [
-    ("OpenIGO", "GFEOverlayHKeyV2", "Mở NVIDIA Overlay", "Open NVIDIA Overlay", "NVIDIA オーバーレイを開く", "Открыть оверлей NVIDIA"),
-    ("Screenshot", "ScreenshotHKey", "Chụp ảnh (NVIDIA)", "NVIDIA Screenshot", "スクリーンショット (NVIDIA)", "Снимок экрана (NVIDIA)"),
-    ("PMOCOverlay", "PMOCOverlayHKey", "Bảng thông số FPS (NVIDIA)", "NVIDIA Statistics Overlay", "FPS統計オーバーレイ (NVIDIA)", "Статистика FPS (NVIDIA)"),
-    ("OpenFreestyle", "FSUIHKeyV1", "Bộ lọc game Freestyle", "NVIDIA Game Filter", "ゲームフィルター (Freestyle)", "Игровой фильтр Freestyle"),
-    ("RecordToggle", "ManualHKey", "Bật/Tắt quay màn hình (NVIDIA)", "Toggle Video Recording", "録画の開始/停止 (NVIDIA)", "Запись видео (NVIDIA)"),
-    ("OpenAnsel", "AnselUIHKey", "Chế độ ảnh Ansel", "NVIDIA Photo Mode", "フォトモード (Ansel)", "Фоторежим Ansel (NVIDIA)"),
-    ("DVRSave", "DVRHKey", "Lưu Instant Replay", "Save Instant Replay", "インスタントリプレイを保存", "Сохранить мгновенный повтор"),
-    ("DVRToggle", "IRToggleHKey", "Bật/Tắt Instant Replay", "Toggle Instant Replay", "インスタントリプレイ切替", "Вкл/выкл мгновенный повтор"),
-    ("MicToggle", "MicToggleHKey", "Bật/Tắt Micro (NVIDIA)", "Toggle Microphone (NVIDIA)", "マイクのオン/オフ (NVIDIA)", "Вкл/выкл микрофон (NVIDIA)"),
-    ("PMOCOverlayCycle", "PMOCOverlayCycleHKey", "Đổi chế độ thông số", "Cycle Statistics View", "統計表示切替", "Сменить режим статистики"),
-    ("ChatUIToggle", "ChatUIToggleHKey", "Khung Chat Broadcast", "Broadcast Chat UI", "配信チャットUI切替", "Чат трансляции (NVIDIA)"),
-    ("ChatPTT", "ChatPTTHKey", "Nhấn để nói (NVIDIA)", "Push-To-Talk (NVIDIA)", "プッシュ・トゥ・トーク (NVIDIA)", "Рация (NVIDIA)"),
-    ("FreestylePresentCycle", "FSPresetHKey", "Đổi Preset Freestyle", "Cycle Filter Preset", "フィルタープリセット切替", "Сменить пресет Freestyle"),
+pub const NVIDIA_SHORTCUT_META: [(&str, &str, &str, &str, &str, &str, &str); 13] = [
+    ("OpenIGO", "GFEOverlayHKeyV2", "Mở NVIDIA Overlay", "Open NVIDIA Overlay", "NVIDIA オーバーレイを開く", "Открыть оверлей NVIDIA", "打开 NVIDIA 浮窗"),
+    ("Screenshot", "ScreenshotHKey", "Chụp ảnh (NVIDIA)", "NVIDIA Screenshot", "スクリーンショット (NVIDIA)", "Снимок экрана (NVIDIA)", "截图 (NVIDIA)"),
+    ("PMOCOverlay", "PMOCOverlayHKey", "Bảng thông số FPS (NVIDIA)", "NVIDIA Statistics Overlay", "FPS統計オーバーレイ (NVIDIA)", "Статистика FPS (NVIDIA)", "性能统计浮窗 (NVIDIA)"),
+    ("OpenFreestyle", "FSUIHKeyV1", "Bộ lọc game Freestyle", "NVIDIA Game Filter", "ゲームフィルター (Freestyle)", "Игровой фильтр Freestyle", "游戏滤镜 (Freestyle)"),
+    ("RecordToggle", "ManualHKey", "Bật/Tắt quay màn hình (NVIDIA)", "Toggle Video Recording", "録画の開始/停止 (NVIDIA)", "Запись видео (NVIDIA)", "开始/停止录像 (NVIDIA)"),
+    ("OpenAnsel", "AnselUIHKey", "Chế độ ảnh Ansel", "NVIDIA Photo Mode", "フォトモード (Ansel)", "Фоторежим Ansel (NVIDIA)", "照片模式 (Ansel)"),
+    ("DVRSave", "DVRHKey", "Lưu Instant Replay", "Save Instant Replay", "インスタントリプレイを保存", "Сохранить мгновенный повтор", "保存即时重放"),
+    ("DVRToggle", "IRToggleHKey", "Bật/Tắt Instant Replay", "Toggle Instant Replay", "インスタントリプレイ切替", "Вкл/выкл мгновенный повтор", "开启/关闭即时重放"),
+    ("MicToggle", "MicToggleHKey", "Bật/Tắt Micro (NVIDIA)", "Toggle Microphone (NVIDIA)", "マイクのオン/オフ (NVIDIA)", "Вкл/выкл микрофон (NVIDIA)", "开启/关闭麦克风 (NVIDIA)"),
+    ("PMOCOverlayCycle", "PMOCOverlayCycleHKey", "Đổi chế độ thông số", "Cycle Statistics View", "統計表示切替", "Сменить режим статистики", "切换统计信息视图"),
+    ("ChatUIToggle", "ChatUIToggleHKey", "Khung Chat Broadcast", "Broadcast Chat UI", "配信チャットUI切替", "Чат трансляции (NVIDIA)", "直播聊天界面 (NVIDIA)"),
+    ("ChatPTT", "ChatPTTHKey", "Nhấn để nói (NVIDIA)", "Push-To-Talk (NVIDIA)", "プッシュ・トゥ・トーク (NVIDIA)", "Рация (NVIDIA)", "按键通话 (NVIDIA)"),
+    ("FreestylePresentCycle", "FSPresetHKey", "Đổi Preset Freestyle", "Cycle Filter Preset", "フィルタープリセット切替", "Сменить пресет Freestyle", "切换滤镜预设"),
 ];
 
 /// Known third-party overlay default shortcut entry (`src/hotkey_conflicts.py:475-481`).
@@ -329,6 +329,7 @@ pub struct KnownOverlayDefault {
     pub desc_en: &'static str,
     pub desc_ja: &'static str,
     pub desc_ru: &'static str,
+    pub desc_zh: &'static str,
 }
 
 /// Verbatim 5 known overlay default hotkeys (`src/hotkey_conflicts.py:475-481`).
@@ -342,6 +343,7 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         desc_en: "Toggle AMD Overlay",
         desc_ja: "AMD オーバーレイ切替",
         desc_ru: "Вкл/выкл оверлей AMD",
+        desc_zh: "开关 AMD 浮窗",
     },
     KnownOverlayDefault {
         app_id: "amd_adrenalin",
@@ -352,6 +354,7 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         desc_en: "Open AMD Sidebar",
         desc_ja: "AMD サイドバーを開く",
         desc_ru: "Открыть панель AMD",
+        desc_zh: "打开 AMD 侧边栏",
     },
     KnownOverlayDefault {
         app_id: "amd_adrenalin",
@@ -362,6 +365,7 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         desc_en: "AMD Metrics Overlay",
         desc_ja: "AMD パフォーマンス指標",
         desc_ru: "Показатели производительности AMD",
+        desc_zh: "AMD 性能指标",
     },
     KnownOverlayDefault {
         app_id: "discord",
@@ -372,6 +376,7 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         desc_en: "Toggle Discord Overlay",
         desc_ja: "Discord オーバーレイ切替",
         desc_ru: "Вкл/выкл оверлей Discord",
+        desc_zh: "开关 Discord 浮窗",
     },
     KnownOverlayDefault {
         app_id: "steam",
@@ -382,6 +387,7 @@ pub const KNOWN_OVERLAY_DEFAULTS: [KnownOverlayDefault; 5] = [
         desc_en: "Open Steam Overlay",
         desc_ja: "Steam オーバーレイを開く",
         desc_ru: "Открыть оверлей Steam",
+        desc_zh: "打开 Steam 浮窗",
     },
 ];
 
@@ -681,6 +687,7 @@ pub struct NvidiaShortcut {
     pub desc_en: String,
     pub desc_ja: String,
     pub desc_ru: String,
+    pub desc_zh: String,
 }
 
 /// Reads, safely remaps (with automatic atomic backup), and restores NVIDIA Overlay shortcuts
@@ -922,7 +929,7 @@ impl NvidiaOverlayAdapter {
         }
 
         if self.write_registry {
-            for &(sid, reg_prefix, _, _, _, _) in &NVIDIA_SHORTCUT_META {
+            for &(sid, reg_prefix, _, _, _, _, _) in &NVIDIA_SHORTCUT_META {
                 if !by_id.contains_key(sid)
                     && let Some(reg_vks) = self.read_registry_vk(reg_prefix)
                     && !reg_vks.is_empty()
@@ -938,11 +945,11 @@ impl NvidiaOverlayAdapter {
             if hk.is_empty() {
                 continue;
             }
-            let (reg_prefix, desc_vi, desc_en, desc_ja, desc_ru) = NVIDIA_SHORTCUT_META
+            let (reg_prefix, desc_vi, desc_en, desc_ja, desc_ru, desc_zh) = NVIDIA_SHORTCUT_META
                 .iter()
-                .find(|&&(id, _, _, _, _, _)| id == sid)
-                .map(|&(_, rp, vi, en, ja, ru)| (rp, vi, en, ja, ru))
-                .unwrap_or(("", sid.as_str(), sid.as_str(), sid.as_str(), sid.as_str()));
+                .find(|&&(id, _, _, _, _, _, _)| id == sid)
+                .map(|&(_, rp, vi, en, ja, ru, zh)| (rp, vi, en, ja, ru, zh))
+                .unwrap_or(("", sid.as_str(), sid.as_str(), sid.as_str(), sid.as_str(), sid.as_str()));
             items.push(NvidiaShortcut {
                 app_id: "nvidia_overlay".to_owned(),
                 app_name: "NVIDIA Overlay".to_owned(),
@@ -955,6 +962,7 @@ impl NvidiaOverlayAdapter {
                 desc_en: desc_en.to_owned(),
                 desc_ja: desc_ja.to_owned(),
                 desc_ru: desc_ru.to_owned(),
+                desc_zh: desc_zh.to_owned(),
             });
         }
         items
@@ -1014,6 +1022,7 @@ impl NvidiaOverlayAdapter {
                 "desc_en": entry.get("desc_en").and_then(|v| v.as_str()).unwrap_or(shortcut_id),
                 "desc_ja": entry.get("desc_ja").and_then(|v| v.as_str()).unwrap_or(shortcut_id),
                 "desc_ru": entry.get("desc_ru").and_then(|v| v.as_str()).unwrap_or(shortcut_id),
+                "desc_zh": entry.get("desc_zh").and_then(|v| v.as_str()).unwrap_or(shortcut_id),
                 "original_hotkey": orig_hk,
                 "original_display": format_display_name(orig_hk),
                 "current_hotkey": new_hk,
@@ -1040,11 +1049,11 @@ impl NvidiaOverlayAdapter {
             });
         }
 
-        let (reg_prefix, desc_vi, desc_en, desc_ja, desc_ru) = NVIDIA_SHORTCUT_META
+        let (reg_prefix, desc_vi, desc_en, desc_ja, desc_ru, desc_zh) = NVIDIA_SHORTCUT_META
             .iter()
-            .find(|&&(id, _, _, _, _, _)| id == shortcut_id)
-            .map(|&(_, rp, vi, en, ja, ru)| (rp, vi, en, ja, ru))
-            .unwrap_or(("", shortcut_id, shortcut_id, shortcut_id, shortcut_id));
+            .find(|&&(id, _, _, _, _, _, _)| id == shortcut_id)
+            .map(|&(_, rp, vi, en, ja, ru, zh)| (rp, vi, en, ja, ru, zh))
+            .unwrap_or(("", shortcut_id, shortcut_id, shortcut_id, shortcut_id, shortcut_id));
 
         let mut old_vks: Option<Vec<u32>> = data.as_ref().and_then(|root| {
             root.get("settings")
@@ -1099,6 +1108,7 @@ impl NvidiaOverlayAdapter {
                     "desc_en": desc_en,
                     "desc_ja": desc_ja,
                     "desc_ru": desc_ru,
+                    "desc_zh": desc_zh,
                     "original_vks": old_vks,
                     "original_hotkey": old_hk,
                     "current_vks": vks,
@@ -1204,8 +1214,8 @@ impl NvidiaOverlayAdapter {
 
         let reg_prefix = NVIDIA_SHORTCUT_META
             .iter()
-            .find(|&&(id, _, _, _, _, _)| id == shortcut_id)
-            .map(|&(_, rp, _, _, _, _)| rp)
+            .find(|&&(id, _, _, _, _, _, _)| id == shortcut_id)
+            .map(|&(_, rp, _, _, _, _, _)| rp)
             .unwrap_or("");
 
         let mut json_written = false;
@@ -1329,6 +1339,8 @@ impl HotkeyConflictAdvisor {
             "ja"
         } else if low == "ru" || low.starts_with("ru-") || low.starts_with("russian") {
             "ru"
+        } else if gh_core::i18n::is_simplified_chinese_tag(&low) {
+            "zh-hans"
         } else {
             "vi"
         }
@@ -1362,6 +1374,7 @@ impl HotkeyConflictAdvisor {
                 "ja" => "JIS（日本語）配列では、1の左の「半角/全角」キーが Windows IME 切替と競合します。VK 0xC0（Alt + @）として割り当てるか、Alt + R / Alt + F7 等への変更をおすすめします。",
                 "en" => "On Japanese (JIS 106/109) keyboards, the key left of 1 is 半角/全角 (toggles Windows IME), while ` (VK 0xC0) sits on '@'. Consider using Alt + @ or rebinding to Alt + R / Alt + F7.",
                 "ru" => "На японских клавиатурах (JIS 106/109) клавиша слева от 1 — это 半角/全角 (переключение IME), а ` (VK 0xC0) находится на '@'. Используйте Alt + @ или Alt + R / Alt + F7.",
+                "zh-hans" => "在日语 (JIS 106/109) 键盘上，1 左侧的键是 半角/全角（切换 Windows 输入法），而 `（VK 0xC0）位于 '@' 键。建议使用 Alt + @，或改为 Alt + R / Alt + F7。",
                 _ => "Trên bàn phím Nhật (JIS 106/109), phím bên trái số 1 là 半角/全角 (bật/tắt IME Windows), còn mã ` (0xC0) nằm ở phím '@'. Nên dùng Alt + @ hoặc đổi sang Alt + R / Alt + F7.",
             };
             return Some(json!({
@@ -1375,14 +1388,15 @@ impl HotkeyConflictAdvisor {
             }));
         }
 
-        if let Some(&(_, vi_name, en_name, ja_name, ru_name)) = GENSHIN_ALWAYS_TRIGGERED_KEYS
+        if let Some(&(_, vi_name, en_name, ja_name, ru_name, zh_name)) = GENSHIN_ALWAYS_TRIGGERED_KEYS
             .iter()
-            .find(|&&(k, _, _, _, _)| k == main_key)
+            .find(|&&(k, _, _, _, _, _)| k == main_key)
         {
             let feat = match norm_l {
                 "en" => en_name,
                 "ja" => ja_name,
                 "ru" => ru_name,
+                "zh-hans" => zh_name,
                 _ => vi_name,
             };
             if !mods.is_empty() && suppress_enabled {
@@ -1402,6 +1416,7 @@ impl HotkeyConflictAdvisor {
                     "ru" => format!(
                         "Перехват клавиши блокирует {key_upper} ({feat}), пока игра активна ({mod_txt}+{key_upper}), поэтому игровое меню не откроется."
                     ),
+                    "zh-hans" => format!("游戏处于前台时会拦截触发键 {key_upper}（{feat}），因此不会打开游戏内菜单（{mod_txt}+{key_upper}）。"),
                     _ => format!(
                         "Đã tự chặn phím {key_upper} ({feat}) khi chơi game (tổ hợp {mod_txt}+{key_upper}) nên sẽ không làm bật menu game."
                     ),
@@ -1441,7 +1456,9 @@ impl HotkeyConflictAdvisor {
                 ("ru", true) => format!(
                     "Genshin Impact всё равно считывает {key_upper} ({feat}), даже если зажата {mods_plus}!"
                 ),
+                ("zh-hans", true) => format!("即使按住 {mods_plus}，原神仍会响应 {key_upper}（{feat}）！"),
                 ("ru", false) => format!("Совпадает с клавишей Genshin Impact: {key_upper} ({feat})."),
+                ("zh-hans", false) => format!("与原神默认按键冲突：{key_upper}（{feat}）。"),
                 (_, true) => format!(
                     "Genshin vẫn nhận phím {key_upper} ({feat}) kể cả khi giữ {mods_plus}!"
                 ),
@@ -1460,15 +1477,16 @@ impl HotkeyConflictAdvisor {
             }));
         }
 
-        if let Some(&(_, vi_name, en_name, ja_name, ru_name)) = GENSHIN_COMBAT_KEYS
+        if let Some(&(_, vi_name, en_name, ja_name, ru_name, zh_name)) = GENSHIN_COMBAT_KEYS
             .iter()
-            .find(|&&(k, _, _, _, _)| k == main_key)
+            .find(|&&(k, _, _, _, _, _)| k == main_key)
             && !mods.contains("alt")
         {
             let feat = match norm_l {
                 "en" => en_name,
                 "ja" => ja_name,
                 "ru" => ru_name,
+                "zh-hans" => zh_name,
                 _ => vi_name,
             };
             let key_upper = main_key.to_ascii_uppercase();
@@ -1478,6 +1496,7 @@ impl HotkeyConflictAdvisor {
                 ),
                 "ja" => format!("原神の移動・戦闘キー {key_upper}（{feat}）と競合しています。"),
                 "ru" => format!("Конфликтует с клавишей управления/боя в Genshin: {key_upper} ({feat})."),
+                "zh-hans" => format!("与原神的移动/战斗按键 {key_upper}（{feat}）冲突。"),
                 _ => format!("Trùng phím điều khiển trong Genshin: {key_upper} ({feat})."),
             };
             return Some(json!({
@@ -1527,6 +1546,13 @@ impl HotkeyConflictAdvisor {
                         &item.desc_ru
                     }
                 }
+                "zh-hans" => {
+                    if item.desc_zh.is_empty() {
+                        &item.desc_en
+                    } else {
+                        &item.desc_zh
+                    }
+                }
                 _ => &item.desc_vi,
             };
             let msg = match norm_l {
@@ -1539,6 +1565,7 @@ impl HotkeyConflictAdvisor {
                 "ru" => format!(
                     "Занято в NVIDIA Overlay ({label}). Можно выбрать другую клавишу или переназначить клавишу NVIDIA."
                 ),
+                "zh-hans" => format!("已被 NVIDIA 浮窗（{label}）占用。你可以换一个按键，或改绑 NVIDIA 的快捷键。"),
                 _ => format!(
                     "Đang trùng NVIDIA Overlay ({label}). Bạn có thể đổi phím khác hoặc chiếm & đổi phím NVIDIA."
                 ),
@@ -1573,6 +1600,7 @@ impl HotkeyConflictAdvisor {
                         "en" => entry.desc_en,
                         "ja" => entry.desc_ja,
                         "ru" => entry.desc_ru,
+                        "zh-hans" => entry.desc_zh,
                         _ => entry.desc_vi,
                     };
                     let msg = match norm_l {
@@ -1585,6 +1613,7 @@ impl HotkeyConflictAdvisor {
                             "Клавиша глобально занята программой {} ({desc}).",
                             entry.app_name
                         ),
+                        "zh-hans" => format!("该热键已被 {}（{desc}）全局占用。", entry.app_name),
                         _ => format!(
                             "Phím này đang bị {} ({desc}) đăng ký toàn cục.",
                             entry.app_name
@@ -1610,6 +1639,7 @@ impl HotkeyConflictAdvisor {
                         "en" => "another app / Windows",
                         "ja" => "他のアプリ / Windows",
                         "ru" => "другим приложением / Windows",
+                        "zh-hans" => "其他应用 / Windows",
                         _ => "ứng dụng khác / Windows",
                     }
                 };
@@ -1623,6 +1653,7 @@ impl HotkeyConflictAdvisor {
                     "ru" => format!(
                         "Уже глобально зарегистрирована {owner} (может конфликтовать в системе)."
                     ),
+                    "zh-hans" => format!("已被 {owner} 注册为系统全局热键（可能产生冲突）。"),
                     _ => format!("Phím này đang bị {owner} đăng ký toàn cục trên Windows."),
                 };
                 out.push(json!({
@@ -1783,6 +1814,7 @@ impl HotkeyConflictAdvisor {
                         "en" => format!("Already assigned to [{other_act}] in Genshin Helper."),
                         "ja" => format!("Genshin Helper の [{other_act}] にすでに割り当てられています。"),
                         "ru" => format!("Уже назначено для [{other_act}] в Genshin Helper."),
+                        "zh-hans" => format!("已分配给 Genshin Helper 的 [{other_act}]。"),
                         _ => format!("Trùng với chức năng [{other_act}] trong Genshin Helper."),
                     };
                     conflicts.push(json!({
@@ -1803,6 +1835,7 @@ impl HotkeyConflictAdvisor {
                 "en" => "Alt + F4 is the Windows shortcut to close the active window! If focus shifts or suppression is off, it will close the game or browser.",
                 "ja" => "Alt + F4 は Windows のウィンドウを閉じるショートカットです！フォーカスが外れたり抑制が無効な場合、ゲームやブラウザが閉じられます。",
                 "ru" => "Alt + F4 — системное сочетание Windows для закрытия окна! При потере фокуса или выключенном перехвате оно закроет игру или браузер.",
+                "zh-hans" => "Alt + F4 是 Windows 关闭当前窗口的快捷键！一旦焦点切换或未启用拦截，就会关闭游戏或浏览器。",
                 _ => "Alt + F4 là phím tắt đóng cửa sổ của Windows! Khi mất focus hoặc tắt chặn phím, tổ hợp này sẽ đóng thẳng game hoặc trình duyệt.",
             };
             conflicts.push(json!({
@@ -1906,6 +1939,7 @@ impl HotkeyConflictAdvisor {
                 "en" => format!("Automatic remapping is not supported for {app_id:?}."),
                 "ja" => format!("{app_id:?} の自動キー変更はまだサポートされていません。"),
                 "ru" => format!("Автоматическое переназначение пока не поддерживается для {app_id:?}."),
+                "zh-hans" => format!("暂不支持为 {app_id:?} 自动改绑。"),
                 _ => format!("Chưa hỗ trợ tự đổi phím trực tiếp cho {app_id:?}."),
             };
             return json!({ "ok": false, "error": msg });
@@ -1917,6 +1951,7 @@ impl HotkeyConflictAdvisor {
                 "en" => "Please enter a valid keyboard combination (not mouse).",
                 "ja" => "有効なキーボード組み合わせ（マウス以外）を入力してください。",
                 "ru" => "Укажите допустимую комбинацию клавиатуры (не мыши).",
+                "zh-hans" => "请输入有效的键盘组合键（不能是鼠标）。",
                 _ => "Vui lòng chọn tổ hợp phím bàn phím hợp lệ cho app kia.",
             };
             return json!({ "ok": false, "error": msg });
@@ -1930,6 +1965,7 @@ impl HotkeyConflictAdvisor {
                         "en" => format!("Replacement hotkey [{disp}] is already used by [{act}]."),
                         "ja" => format!("新しいキー [{disp}] はすでに [{act}] で使用中です。"),
                         "ru" => format!("Новая клавиша [{disp}] уже занята действием [{act}]."),
+                        "zh-hans" => format!("新热键 [{disp}] 已被 [{act}] 使用。"),
                         _ => format!("Phím mới [{disp}] đang trùng với [{act}] của app!"),
                     };
                     return json!({ "ok": false, "error": msg });
@@ -1963,6 +1999,14 @@ impl HotkeyConflictAdvisor {
                             &existing.desc_ru
                         }
                     ),
+                    "zh-hans" => format!(
+                        "NVIDIA 浮窗已将 [{disp}] 用于：{}。",
+                        if existing.desc_zh.is_empty() {
+                            &existing.desc_en
+                        } else {
+                            &existing.desc_zh
+                        }
+                    ),
                     _ => format!(
                         "NVIDIA Overlay đang dùng [{disp}] cho {}!",
                         existing.desc_vi
@@ -1978,6 +2022,7 @@ impl HotkeyConflictAdvisor {
                 "en" => format!("[{disp}] is currently held by another Windows hotkey."),
                 "ja" => format!("[{disp}] は別の Windows ホットキーによって占有されています。"),
                 "ru" => format!("Сочетание [{disp}] уже занято другим глобальным хоткеем Windows."),
+                "zh-hans" => format!("[{disp}] 已被另一个 Windows 全局热键占用。"),
                 _ => format!("Phím [{disp}] đang bị một phần mềm khác trên Windows giữ."),
             };
             return json!({ "ok": false, "error": msg });
@@ -2137,23 +2182,23 @@ impl ConflictAdvisor for HotkeyConflictAdvisor {
 }
 
 /// Genshin Impact default PC controller bindings (read-only conflict advisor).
-pub const GENSHIN_CONTROLLER_BUTTONS: &[(&str, &str, &str, &str, &str)] = &[
-    ("a", "Jump / Confirm", "Nhảy / Xác nhận", "ジャンプ / 決定", "Прыжок / Подтвердить"),
-    ("b", "Attack / Cancel", "Tấn công / Hủy", "通常攻撃 / キャンセル", "Атака / Отмена"),
-    ("x", "Interact / Gather", "Tương tác / Nhặt đồ", "会話 / 拾う", "Взаимодействие / Подбор"),
-    ("y", "Elemental Burst", "Kỹ năng Nộ (Q)", "元素爆発", "Взрыв стихии"),
-    ("dpad_up", "Party Slot 1", "Đổi nhân vật 1", "キャラ切替 1", "Персонаж 1"),
-    ("dpad_right", "Party Slot 2", "Đổi nhân vật 2", "キャラ切替 2", "Персонаж 2"),
-    ("dpad_down", "Party Slot 3", "Đổi nhân vật 3", "キャラ切替 3", "Персонаж 3"),
-    ("dpad_left", "Party Slot 4", "Đổi nhân vật 4", "キャラ切替 4", "Персонаж 4"),
-    ("lb", "Shortcut Wheel", "Vòng phím tắt (Tab)", "ショートカットホイール", "Колесо быстрого доступа"),
-    ("rb", "Sprint / Dash", "Chạy nhanh / Lướt", "ダッシュ", "Спринт / Рывок"),
-    ("lt", "Elemental Sight / Aim", "Góc nhìn Nguyên Tố / Ngắm", "元素視覚 / 照準", "Чувство стихий / Прицел"),
-    ("rt", "Elemental Skill", "Kỹ năng Nguyên Tố (E)", "元素スキル", "Элементальный навык"),
-    ("view", "Open Map", "Mở Bản đồ (M)", "マップを開く", "Открыть карту"),
-    ("menu", "Paimon Menu", "Menu Paimon (Esc)", "パイモンメニュー", "Меню Паймон"),
-    ("l3", "Navigate Quest", "Dẫn đường nhiệm vụ", "目標追跡", "Отследить задание"),
-    ("r3", "Reset Camera", "Đặt lại góc quay", "カメラリセット", "Сброс камеры"),
+pub const GENSHIN_CONTROLLER_BUTTONS: &[(&str, &str, &str, &str, &str, &str)] = &[
+    ("a", "Jump / Confirm", "Nhảy / Xác nhận", "ジャンプ / 決定", "Прыжок / Подтвердить", "跳跃/确认"),
+    ("b", "Attack / Cancel", "Tấn công / Hủy", "通常攻撃 / キャンセル", "Атака / Отмена", "攻击/取消"),
+    ("x", "Interact / Gather", "Tương tác / Nhặt đồ", "会話 / 拾う", "Взаимодействие / Подбор", "交互/采集"),
+    ("y", "Elemental Burst", "Kỹ năng Nộ (Q)", "元素爆発", "Взрыв стихии", "元素爆发"),
+    ("dpad_up", "Party Slot 1", "Đổi nhân vật 1", "キャラ切替 1", "Персонаж 1", "切换角色 1"),
+    ("dpad_right", "Party Slot 2", "Đổi nhân vật 2", "キャラ切替 2", "Персонаж 2", "切换角色 2"),
+    ("dpad_down", "Party Slot 3", "Đổi nhân vật 3", "キャラ切替 3", "Персонаж 3", "切换角色 3"),
+    ("dpad_left", "Party Slot 4", "Đổi nhân vật 4", "キャラ切替 4", "Персонаж 4", "切换角色 4"),
+    ("lb", "Shortcut Wheel", "Vòng phím tắt (Tab)", "ショートカットホイール", "Колесо быстрого доступа", "快捷轮盘"),
+    ("rb", "Sprint / Dash", "Chạy nhanh / Lướt", "ダッシュ", "Спринт / Рывок", "冲刺"),
+    ("lt", "Elemental Sight / Aim", "Góc nhìn Nguyên Tố / Ngắm", "元素視覚 / 照準", "Чувство стихий / Прицел", "元素视野/瞄准"),
+    ("rt", "Elemental Skill", "Kỹ năng Nguyên Tố (E)", "元素スキル", "Элементальный навык", "元素战技"),
+    ("view", "Open Map", "Mở Bản đồ (M)", "マップを開く", "Открыть карту", "打开地图"),
+    ("menu", "Paimon Menu", "Menu Paimon (Esc)", "パイモンメニュー", "Меню Паймон", "派蒙菜单"),
+    ("l3", "Navigate Quest", "Dẫn đường nhiệm vụ", "目標追跡", "Отследить задание", "任务追踪"),
+    ("r3", "Reset Camera", "Đặt lại góc quay", "カメラリセット", "Сброс камеры", "重置镜头"),
 ];
 
 pub const SAFE_GAMEPAD_SUGGESTION_POOL: &[&str] = &[
@@ -2177,11 +2222,11 @@ pub const SAFE_GAMEPAD_SUGGESTION_POOL: &[&str] = &[
 
 fn gamepad_btn_in_game_info(
     canonical: &str,
-) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+) -> Option<(&'static str, &'static str, &'static str, &'static str, &'static str)> {
     GENSHIN_CONTROLLER_BUTTONS
         .iter()
-        .find(|(k, _, _, _, _)| *k == canonical)
-        .map(|(_, en, vi, ja, ru)| (*en, *vi, *ja, *ru))
+        .find(|(k, _, _, _, _, _)| *k == canonical)
+        .map(|(_, en, vi, ja, ru, zh)| (*en, *vi, *ja, *ru, *zh))
 }
 
 impl HotkeyConflictAdvisor {
@@ -2239,6 +2284,7 @@ impl HotkeyConflictAdvisor {
                     "vi" => format!("Tổ hợp tay cầm không hợp lệ: {raw}"),
                     "ja" => format!("無効なコントローラー入力です: {raw}"),
                     "ru" => format!("Недопустимая комбинация геймпада: {raw}"),
+                    "zh-hans" => format!("无效的手柄组合键：{raw}"),
                     _ => format!("Invalid gamepad combo: {raw}"),
                 };
                 actions_out.insert(
@@ -2274,6 +2320,7 @@ impl HotkeyConflictAdvisor {
                         "vi" => format!("Trùng tổ hợp với hành động: {joined}"),
                         "ja" => format!("他の操作と重複しています: {joined}"),
                         "ru" => format!("Комбинация совпадает с: {joined}"),
+                        "zh-hans" => format!("与其他操作的组合键重复：{joined}"),
                         _ => format!("Duplicate combo shared with: {joined}"),
                     };
                     conflicts.push(json!({
@@ -2294,7 +2341,7 @@ impl HotkeyConflictAdvisor {
 
             if btn_count == 1 {
                 let single = parsed.trigger.canonical_token();
-                if let Some((en_use, vi_use, ja_use, ru_use)) = gamepad_btn_in_game_info(single) {
+                if let Some((en_use, vi_use, ja_use, ru_use, zh_use)) = gamepad_btn_in_game_info(single) {
                     let (in_game_action, detail) = match norm_l {
                         "vi" => (
                             vi_use,
@@ -2312,6 +2359,12 @@ impl HotkeyConflictAdvisor {
                             ru_use,
                             format!(
                                 "Опрос геймпада работает только на чтение, поэтому '{display}' срабатывает и в игре ({ru_use}). Рекомендуется комбинация с R3+ или L3+."
+                            ),
+                        ),
+                        "zh-hans" => (
+                            zh_use,
+                            format!(
+                                "手柄仅以只读方式监听，因此按下“{display}”时游戏内的操作（{zh_use}）也会触发。建议使用 R3+ 或 L3+ 组合键。"
                             ),
                         ),
                         _ => (
@@ -2339,6 +2392,7 @@ impl HotkeyConflictAdvisor {
                     "ru" => format!(
                         "Комбинация '{display}' конфликтует с колесом быстрого доступа в Genshin (удержание LB + R3/RS). Лучше использовать L3 + RB."
                     ),
+                    "zh-hans" => format!("组合键“{display}”与原神的快捷轮盘（按住 LB + 按 R3/RS 返回）冲突。建议改用 L3 + RB。"),
                     _ => format!(
                         "Chord '{display}' conflicts with Genshin's Shortcut Wheel (hold LB + press R3/RS Return). Prefer L3 + RB."
                     ),
@@ -2353,6 +2407,7 @@ impl HotkeyConflictAdvisor {
                     "vi" => "Tổ hợp không có R3/L3 làm modifier có thể vừa kích hoạt hành động trong game.",
                     "ja" => "R3/L3 を修飾ボタンにしない同時押しは、押下時にゲーム内の動作も反応する場合があります。",
                     "ru" => "Комбинация без R3/L3 в качестве модификатора может одновременно срабатывать в игре.",
+                    "zh-hans" => "不含 R3/L3 修饰键的组合键，按下时可能同时触发游戏内操作。",
                     _ => "Chord without an R3/L3 modifier may also trigger in-game actions while pressed.",
                 };
                 conflicts.push(json!({
@@ -2821,6 +2876,7 @@ mod tests {
             desc_en: "NVIDIA Photo Mode".to_owned(),
             desc_ja: "フォトモード (Ansel)".to_owned(),
             desc_ru: "Фоторежим Ansel (NVIDIA)".to_owned(),
+            desc_zh: "照片模式 (Ansel)".to_owned(),
         }];
         let procs = HashSet::new();
         let res = advisor.analyze_hotkey_with(
