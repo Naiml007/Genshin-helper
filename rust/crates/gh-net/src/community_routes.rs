@@ -1582,7 +1582,7 @@ fn fetch_multilang_label_index(
 
     let target_tag = hoyolab_lang_tag(Some(short));
     let mut tags: Vec<&'static str> = vec!["zh-cn", "en-us"];
-    if target_tag != "en-us" {
+    if !tags.contains(&target_tag) {
         tags.push(target_tag);
     }
 
@@ -6331,7 +6331,7 @@ mod tests {
     #[test]
     fn multilingual_catalog_label_tree_search_preview_and_parallel_localized_download() {
         let tmp = TempTestDir::new("multilang");
-        let (base, _hits, handle) = spawn_mock_http(|target, _| {
+        let (base, hits, handle) = spawn_mock_http(|target, _| {
             if target.contains("/git/trees/main") {
                 return (
                     200,
@@ -6441,6 +6441,11 @@ mod tests {
             github_web_base: format!("{base}/web"),
             allow_loopback: true,
         };
+
+        let client = build_blocking_client(true).unwrap();
+        let zh = fetch_multilang_label_index(&client, &endpoints, tmp.path(), "zh-hans", true);
+        assert_eq!(hits.load(Ordering::Relaxed), 2, "fetch zh-cn and en-us once each");
+        assert!(zh.iter().any(|item| item.localized == "蒲公英籽" && item.en == "Dandelion Seed"));
 
         // 1. Depth-4 specialties & map_id 40 for Nod-Krai + icon + localization
         let vi_specs = fetch_community_catalog_with_endpoints(
