@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer, createConnection } from 'node:net';
+import { join } from 'node:path';
 import { waitUntil } from '../lib/cdp.mjs';
 import { choose, click, type, untilPage } from '../lib/pages.mjs';
 import { CHESTS, startAtChests, untilTargeted } from '../lib/pins.mjs';
@@ -10,9 +13,15 @@ export const title = 'Các nút còn lại trên trang điện thoại LAN: Theo
 export const covers = [
   'phone:btnFollow', 'phone:btnLang', 'phone:btnZoomOut', 'phone:filterToggleBtn',
   'phone:btnRouteHd', 'phone:btnUndoHd', 'phone:floorSheetClose',
-  'phone:btnUnlockTarget', 'phone:connBannerRetry',
+  'phone:btnUnlockTarget', 'phone:connBannerRetry', 'lan:GET /api/icon_url',
 ];
 export const world = { session: 'sess_20261127_011306', account: {} };
+
+const TEST_ICON_URL = 'https://fastcdn.hoyoverse.com/static-resource-v2/gh-lan-icon-url-test.png';
+const TEST_ICON_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+  'base64',
+);
 
 /** Minimal loopback TCP relay to simulate a real phone Wi-Fi drop without restarting the LAN server. */
 function startWifiRelay(targetPort) {
@@ -63,11 +72,21 @@ export async function run(w, t) {
   const phone = await w.chrome.newPage();
   try {
     const tileZooms = new Set();
+    const iconUrlResponses = [];
     await phone.send('Network.enable');
     phone.on((event, p) => {
       if (event === 'Network.requestWillBeSent') {
         const tile = new URL(p.request.url).pathname.match(/^\/api\/tile\/2\/(-?\d+)\//);
         if (tile) tileZooms.add(Number(tile[1]));
+      } else if (event === 'Network.responseReceived') {
+        const parsed = new URL(p.response.url);
+        if (parsed.pathname === '/api/icon_url') {
+          iconUrlResponses.push({
+            url: parsed.searchParams.get('u') || '',
+            status: p.response.status,
+            mimeType: p.response.mimeType,
+          });
+        }
       }
     });
     await phone.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
@@ -197,6 +216,64 @@ export async function run(w, t) {
     await click(phone, '#connBannerRetry');
     const reconnected = await untilPage(phone, `document.querySelector('#connBanner').hidden && document.querySelector('#statusDot.ok')`, 8000, 'phone reconnected after Retry');
     t.check('#connBannerRetry reconnects the phone WebSocket and clears the offline banner', Boolean(reconnected) && Date.now() - retryAt < 900, Date.now() - retryAt);
+
+    // 10. Cached provider icon URL endpoint (GET /api/icon_url): seed local cache (zero live fetch),
+    // push a label_id=0 category carrying an allowlisted URL, open the filter bar on the phone, and
+    // verify both the rendered 1x1 PNG and auth/SSRF rejections.
+    const iconDir = join(app.local, 'cache', 'lan_icons');
+    const iconKey = createHash('sha256').update(TEST_ICON_URL).digest('hex').slice(0, 32);
+    await mkdir(iconDir, { recursive: true });
+    await writeFile(join(iconDir, `url_${iconKey}.img`), TEST_ICON_PNG);
+
+    const stRes = await app.http('GET', '/status');
+    const lat = Number(stRes.body?.last_sync?.lat ?? 0);
+    const lng = Number(stRes.body?.last_sync?.lng ?? 0);
+    const snapPayload = {
+      map_id: 2,
+      tab_id: 'lan-icon-url-e2e',
+      tab_visible: true,
+      tab_focused: true,
+      user_initiated: true,
+      provider_id: 'hoyolab',
+      names: ['Icon URL Test'],
+      icon_urls: [TEST_ICON_URL],
+      categories: [{ id: 0, name: 'Icon URL Test', count: 1, icon_url: TEST_ICON_URL }],
+      pins: [['999001', lat, lng, 0, null, false, 0, false, 0, 0, 0]],
+    };
+    const extPopup = await openTools(w);
+    const snapRes = await extPopup.eval(`new Promise((resolve) => chrome.runtime.sendMessage(${JSON.stringify({
+      kind: 'API_REQUEST',
+      path: '/lan_pins',
+      method: 'POST',
+      body: snapPayload,
+    })}, resolve))`);
+    await closePopup(w);
+    await phone.send('Page.bringToFront');
+    t.check('precondition: /lan_pins accepted icon_url category snapshot',
+      snapRes?.ok === true && snapRes?.data?.ok === true && snapRes?.data?.ignored_secondary_client !== true && Number(snapRes?.data?.rev) > 0,
+      snapRes);
+
+    await untilPage(phone, `document.querySelector('#filterToggleBtn') && !document.querySelector('#filterToggleBtn').disabled`, 3000, 'filter toggle ready');
+    await click(phone, '#filterToggleBtn');
+    const iconLoaded = await untilPage(phone, `(() => {
+      const imgs = [...document.querySelectorAll('#chipsBar img')];
+      const match = imgs.find((im) => (im.getAttribute('src') || '').includes('/api/icon_url'));
+      return match && match.complete && match.naturalWidth === 1 && match.naturalHeight === 1
+        ? { src: match.getAttribute('src'), w: match.naturalWidth, h: match.naturalHeight }
+        : null;
+    })()`, 5000, '/api/icon_url image loaded in phone chip bar');
+    const okResp = iconUrlResponses.find((r) => r.url === TEST_ICON_URL && r.status === 200 && r.mimeType === 'image/png');
+    t.check('GET /api/icon_url serves cached PNG to phone category chip', Boolean(iconLoaded && okResp), { iconLoaded, iconUrlResponses });
+    await click(phone, '#filterToggleBtn');
+
+    const token = await phone.eval(`new URL(location.href).searchParams.get('token') || ''`);
+    const baseIconUrl = `http://127.0.0.1:${lanPort}/api/icon_url`;
+    const noTok = await fetch(`${baseIconUrl}?u=${encodeURIComponent(TEST_ICON_URL)}`);
+    const noUrl = await fetch(`${baseIconUrl}?token=${encodeURIComponent(token)}`);
+    const badHost = await fetch(`${baseIconUrl}?u=${encodeURIComponent('https://evil.example/a.png')}&token=${encodeURIComponent(token)}`);
+    t.check('GET /api/icon_url rejects missing token (401), missing u (400), and disallowed host (404)',
+      noTok.status === 401 && noUrl.status === 400 && badHost.status === 404,
+      { noTok: noTok.status, noUrl: noUrl.status, badHost: badHost.status });
   } finally {
     await phone.send('Page.close').catch((err) => void err);
     relay.close();

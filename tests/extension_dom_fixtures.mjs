@@ -24,6 +24,9 @@ const MANIFEST_PATH = join(FIXTURES_DIR, 'manifest.json');
 const PAGE_MAIN_PATH = process.env.GH_PAGE_MAIN_PATH
   ? resolve(process.env.GH_PAGE_MAIN_PATH)
   : join(ROOT, 'extension', 'page_main.js');
+const EXT_DIR = process.env.GH_EXTENSION_DIR
+  ? resolve(process.env.GH_EXTENSION_DIR)
+  : join(ROOT, 'extension');
 
 const REQUIRED_FUNCTIONS = [
   'getText',
@@ -2323,6 +2326,257 @@ async function main() {
         eq(res.c5FreshSent, [[2]]);
       if (!ok) {
         throw new Error('HoYoLAB rapid section toggles failed: ' + JSON.stringify(res));
+      }
+    });
+
+    await runExtraCheck('popup_edge_banners_sync_and_uninstall_buttons', async () => {
+      const mimeByExt = {
+        '.html': 'text/html; charset=utf-8',
+        '.js': 'text/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.json': 'application/json; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.webp': 'image/webp',
+      };
+      const extRoot = resolve(EXT_DIR);
+      const srv = createServer((req, res) => {
+        const reqPath = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname);
+        const target = resolve(extRoot, '.' + (reqPath === '/' ? '/popup.html' : reqPath));
+        if (!target.startsWith(extRoot) || !existsSync(target)) {
+          res.writeHead(404);
+          res.end('Not found');
+          return;
+        }
+        const dot = target.lastIndexOf('.');
+        const ext = dot >= 0 ? target.slice(dot).toLowerCase() : '';
+        res.writeHead(200, { 'Content-Type': mimeByExt[ext] || 'application/octet-stream' });
+        res.end(readFileSync(target));
+      });
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      const srvPort = srv.address().port;
+      const viBundle = JSON.parse(readFileSync(join(extRoot, 'locales', 'vi.json'), 'utf8'));
+
+      const popupTarget = await http('/json/new?about:blank', 'PUT');
+      const popupPage = new Cdp(popupTarget.webSocketDebuggerUrl);
+      sessions.push(popupPage);
+      await popupPage.ready;
+      await popupPage.send('Runtime.enable');
+      await popupPage.send('Page.enable');
+      await popupPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
+      await popupPage.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          const mode = new URL(location.href).searchParams.get('mode') || 'offline_native';
+          const isConnected = mode === 'connected_uipi';
+          window.__ghMockErrors = [];
+          window.__ghOpenedTabs = [];
+          window.__ghUninstallCalls = [];
+          window.__ghApiCalls = [];
+          window.__ghResolveSyncMap = null;
+          window.addEventListener('error', (e) => window.__ghMockErrors.push(e.message || 'error'));
+          window.addEventListener('unhandledrejection', (e) => window.__ghMockErrors.push(String(e.reason || 'rejection')));
+          const store = { gh_lang: 'vi' };
+          const statusData = {
+            ok: true,
+            version: ${JSON.stringify(extVersion)},
+            language: 'vi',
+            language_setting: 'vi',
+            engine_active: isConnected,
+            uipi_mismatch: mode === 'connected_uipi',
+            auto_sync_m: true,
+            minimap_tracking: true,
+            nav_hud_enabled: false,
+            radar_enabled: false,
+            app_update_mode: 'notify',
+            auto_check_app_updates: true,
+            app_update: {
+              phase: 'idle',
+              has_update: false,
+              latest_version: null,
+              can_one_click: false,
+              verified_ready: false,
+              progress_pct: 0,
+              app_update_mode: 'notify',
+              auto_check_app_updates: true,
+              map_data_phase: 'idle'
+            }
+          };
+          window.chrome = {
+            runtime: {
+              lastError: null,
+              id: 'test-ext-id',
+              getURL: (p) => new URL(p, location.href).href,
+              sendMessage: (msg, cb) => {
+                const reply = (val) => setTimeout(() => cb && cb(val), 0);
+                if (!msg || typeof msg !== 'object') return reply({ ok: true });
+                if (msg.kind === 'GET_STATE') {
+                  return reply({
+                    connected: isConnected,
+                    engineActive: isConnected,
+                    lastStatus: isConnected ? statusData : null,
+                    lastSync: null,
+                    lastUpdateState: null,
+                    tabCount: isConnected ? 1 : 0,
+                    activeProvider: 'hoyolab',
+                    providerCounts: {}
+                  });
+                }
+                if (msg.kind === 'SET_ENGINE_POWER') {
+                  if (mode === 'offline_native' && msg.active === true) {
+                    return reply({ ok: false, needNativeHost: true });
+                  }
+                  return reply({ ok: false });
+                }
+                if (msg.kind === 'API_REQUEST') {
+                  window.__ghApiCalls.push({ path: msg.path, method: msg.method || 'GET', body: msg.body || null });
+                  if (msg.path === '/status') return reply({ ok: isConnected, status: isConnected ? 200 : 0, data: isConnected ? statusData : null });
+                  if (msg.path === '/app_update' && (msg.method || 'GET') === 'POST' && msg.body && msg.body.action === 'sync_map_data') {
+                    window.__ghResolveSyncMap = () => {
+                      window.__ghResolveSyncMap = null;
+                      reply({
+                        ok: true,
+                        status: 200,
+                        data: {
+                          phase: 'idle',
+                          current_version: ${JSON.stringify(extVersion)},
+                          app_update_mode: 'notify',
+                          auto_check_app_updates: true,
+                          map_data: { phase: 'up_to_date', updated_maps: [], new_map_ids: [] }
+                        }
+                      });
+                    };
+                    return;
+                  }
+                  if (msg.path === '/app_update') {
+                    return reply({
+                      ok: isConnected,
+                      status: isConnected ? 200 : 0,
+                      data: isConnected ? {
+                        phase: 'idle',
+                        current_version: ${JSON.stringify(extVersion)},
+                        app_update_mode: 'notify',
+                        auto_check_app_updates: true,
+                        map_data: { phase: 'idle', updated_maps: [], new_map_ids: [] }
+                      } : null
+                    });
+                  }
+                  return reply({ ok: isConnected, status: isConnected ? 200 : 0, data: { ok: isConnected } });
+                }
+                return reply({ ok: true });
+              }
+            },
+            tabs: {
+              create: (opts) => { window.__ghOpenedTabs.push(opts); },
+              query: (_q, cb) => cb && cb([])
+            },
+            management: {
+              uninstallSelf: (opts, cb) => {
+                window.__ghUninstallCalls.push(opts || null);
+                if (cb) setTimeout(cb, 0);
+              }
+            },
+            storage: {
+              local: {
+                get: (k, cb) => cb && cb(typeof k === 'object' ? { ...k, ...store } : { ...store }),
+                set: (obj, cb) => { Object.assign(store, obj); if (cb) cb(); }
+              }
+            }
+          };
+        })();`,
+      });
+
+      const waitPopup = async (expr, label, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const val = await popupPage.eval(expr);
+          if (val) return val;
+          await sleep(40);
+        }
+        throw new Error(`Timed out waiting for ${label}`);
+      };
+
+      const loadMode = async (mode) => {
+        const lp = popupPage.waitForEvent('Page.loadEventFired', 15000);
+        await popupPage.send('Page.navigate', { url: `http://127.0.0.1:${srvPort}/popup.html?mode=${mode}` });
+        await lp;
+        await waitPopup(`window.GHI18n && window.GHI18n.isReady()`, `i18n ready (${mode})`);
+      };
+
+      try {
+        // 1. popup:btn-native-host-download
+        await loadMode('offline_native');
+        const nhInitiallyHidden = await popupPage.eval(`document.getElementById('native-host-banner').hidden`);
+        if (!nhInitiallyHidden) throw new Error('native-host-banner must start hidden');
+        await popupPage.eval(`document.getElementById('btn-power-toggle').click()`);
+        await waitPopup(`!document.getElementById('native-host-banner').hidden`, 'native-host-banner visible');
+        await popupPage.eval(`document.getElementById('btn-native-host-download').click()`);
+        const nhTabs = await popupPage.eval(`window.__ghOpenedTabs`);
+        if (!nhTabs.some((tab) => tab.url === 'https://github.com/tuanminh26596/Genshin-helper/releases/latest' && tab.active === true)) {
+          throw new Error('btn-native-host-download did not open releases URL: ' + JSON.stringify(nhTabs));
+        }
+        const nhErrors = await popupPage.eval(`window.__ghMockErrors`);
+        if (nhErrors.length) throw new Error('offline_native popup errors: ' + nhErrors.join('; '));
+
+        // 2. popup:btn-uipi-help & 3. popup:btn-uipi-dismiss & 4. popup:btn-sync-map-data
+        await loadMode('connected_uipi');
+        await waitPopup(`!document.getElementById('uipi-warning-banner').hidden`, 'uipi-warning-banner visible');
+        await popupPage.eval(`document.getElementById('btn-uipi-help').click()`);
+        const uipiTabs = await popupPage.eval(`window.__ghOpenedTabs`);
+        if (!uipiTabs.some((tab) => tab.url === 'https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hotkeys' && tab.active === true)) {
+          throw new Error('btn-uipi-help did not open Vietnamese hotkey help URL: ' + JSON.stringify(uipiTabs));
+        }
+        await popupPage.eval(`document.getElementById('btn-uipi-dismiss').click()`);
+        const uipiHidden = await popupPage.eval(`document.getElementById('uipi-warning-banner').hidden`);
+        if (!uipiHidden) throw new Error('btn-uipi-dismiss did not hide uipi-warning-banner');
+        await popupPage.eval(`window.dispatchEvent(new Event('focus'))`);
+        await sleep(100);
+        const uipiStaysHidden = await popupPage.eval(`document.getElementById('uipi-warning-banner').hidden`);
+        if (!uipiStaysHidden) throw new Error('uipi-warning-banner reappeared after dismiss while uipi_mismatch stayed true');
+
+        await popupPage.eval(`document.getElementById('version-badge').click()`);
+        await waitPopup(`!document.getElementById('update-drawer').hidden`, 'update-drawer visible (connected)');
+        const uninstallHiddenConnected = await popupPage.eval(`document.getElementById('update-uninstall-row').hidden`);
+        if (!uninstallHiddenConnected) throw new Error('update-uninstall-row must stay hidden while app is connected');
+        await popupPage.eval(`document.getElementById('btn-sync-map-data').click()`);
+        await waitPopup(`typeof window.__ghResolveSyncMap === 'function'`, 'POST /app_update sync_map_data sent');
+        const syncPending = await popupPage.eval(`({
+          disabled: document.getElementById('btn-sync-map-data').disabled,
+          btnLabel: (document.querySelector('#btn-sync-map-data .btn-label') || document.getElementById('btn-sync-map-data')).textContent.trim(),
+          statusText: document.getElementById('update-map-status').textContent.trim(),
+          apiCalls: window.__ghApiCalls.filter((c) => c.path === '/app_update' && c.method === 'POST')
+        })`);
+        if (
+          !syncPending.disabled ||
+          syncPending.btnLabel !== viBundle['popup.update.map_syncing_btn'] ||
+          syncPending.statusText !== viBundle['popup.update.map_checking'] ||
+          !syncPending.apiCalls.some((c) => c.body && c.body.action === 'sync_map_data')
+        ) {
+          throw new Error('btn-sync-map-data pending UI/request mismatch: ' + JSON.stringify(syncPending));
+        }
+        await popupPage.eval(`window.__ghResolveSyncMap()`);
+        await waitPopup(`!document.getElementById('btn-sync-map-data').disabled && document.getElementById('update-map-status').classList.contains('is-success')`, 'sync_map_data completed UI');
+        const syncDoneText = await popupPage.eval(`document.getElementById('update-map-status').textContent.trim()`);
+        if (syncDoneText !== viBundle['popup.update.map_up_to_date']) {
+          throw new Error(`btn-sync-map-data done text mismatch: got "${syncDoneText}", expected "${viBundle['popup.update.map_up_to_date']}"`);
+        }
+        const uipiErrors = await popupPage.eval(`window.__ghMockErrors`);
+        if (uipiErrors.length) throw new Error('connected_uipi popup errors: ' + uipiErrors.join('; '));
+
+        // 5. popup:btn-uninstall-extension
+        await loadMode('offline_uninstall');
+        await popupPage.eval(`document.getElementById('version-badge').click()`);
+        await waitPopup(`!document.getElementById('update-drawer').hidden`, 'update-drawer visible (offline)');
+        const uninstallVisibleOffline = await popupPage.eval(`!document.getElementById('update-uninstall-row').hidden`);
+        if (!uninstallVisibleOffline) throw new Error('update-uninstall-row must be visible when offline and uninstallSelf exists');
+        await popupPage.eval(`document.getElementById('btn-uninstall-extension').click()`);
+        const uninstallCalls = await popupPage.eval(`window.__ghUninstallCalls`);
+        if (uninstallCalls.length !== 1 || !uninstallCalls[0] || uninstallCalls[0].showConfirmDialog !== true) {
+          throw new Error('btn-uninstall-extension did not call uninstallSelf({ showConfirmDialog: true }): ' + JSON.stringify(uninstallCalls));
+        }
+        const unErrors = await popupPage.eval(`window.__ghMockErrors`);
+        if (unErrors.length) throw new Error('offline_uninstall popup errors: ' + unErrors.join('; '));
+      } finally {
+        await new Promise((r) => srv.close(r));
       }
     });
   } finally {
