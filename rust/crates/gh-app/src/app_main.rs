@@ -200,6 +200,8 @@ fn run_sync_data_mode(paths: &AppPaths, cfg: &AppConfig) -> CoreResult<()> {
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+pub type OnReady = Box<dyn FnOnce(Arc<AppState>, TrayCallbacks) + Send>;
+
 /// What `gh-sim play-host` replaces around the app. The shipped exe always uses the default.
 #[derive(Default)]
 pub struct RunOverrides {
@@ -208,7 +210,7 @@ pub struct RunOverrides {
     /// Game settings instead of the ones in this PC's registry.
     pub game_display_prefs: Option<GenshinDisplayPrefs>,
     /// Called once everything is running.
-    pub on_ready: Option<Box<dyn FnOnce(Arc<AppState>, TrayCallbacks) + Send>>,
+    pub on_ready: Option<OnReady>,
 }
 
 pub fn run_from_cli() {
