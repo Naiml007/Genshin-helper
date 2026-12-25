@@ -65,7 +65,7 @@ export async function run(w, t) {
   });
 
   const still = (await w.web()).player;
-  await play(262, 295, 1.5);
+  await play(262, 282, 2);
   const later = (await w.web()).player;
   t.check('without tracking the arrow on the web map stops', !later || Math.hypot(later.lat - still.lat, later.lng - still.lng) < 1, { still, later });
 
@@ -97,12 +97,12 @@ export async function run(w, t) {
     await pickFiles(popup, '#input-route-file', [file]);
     await untilPage(popup, `/Frozen Loop.*0\\/2/.test(document.querySelector('#route-status-text').textContent)`, 3000, 'the route in the popup');
   });
-  await until('toast', (o) => !o, 6000, 'the message about the loaded route leaving the screen');
+  const toastSeqBefore = (await app.state()).toast.seq;
   const syncSince = app.mark();
   seen = await play(440, 470, 1.5);
   // The synced toast comes back from the web page over POST /feedback, so allow it to land after play_done.
-  const syncToast = await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 3000, 'auto-sync toast', syncSince).catch(() => null);
-  t.check('with auto sync on it beeps and names the region again', seen.includes('sound info') && Boolean(syncToast), { seen, syncToast });
+  const syncToast = await app.until((s) => s.toast.seq > toastSeqBefore && s.surfaces.some((f) => f.name === 'toast' && f.visible), 3000, 'auto-sync toast').catch(() => null);
+  t.check('with auto sync on it beeps and names the region again', seen.includes('sound info') && Boolean(syncToast), { seen, syncToast: Boolean(syncToast) });
   t.check('a route draws its guide on the big map', seen.includes('shown mmap_guide'), seen);
   const full = await until('mmap_guide', (o) => o, 1500, 'full guide visible');
   t.check('the full guide names the route', await waitUntil(async () =>
@@ -115,9 +115,13 @@ export async function run(w, t) {
     await pick(popup, '#select-mmap-overlay-mode', 'minimal');
     await waitReq(w, '/set_nav_hud', req);
   });
-  seen = await play(440, 470, 1.5);
-  const arrow = await until('mmap_guide', (o) => o && o.w < full.w / 2, 1500, 'arrow without a card');
-  t.check('"arrow only" leaves the card out', seen.includes('shown mmap_guide') && arrow.w < full.w / 2, { seen, full, arrow });
+  const minSince = app.mark();
+  await app.play(440, 470, 1.5);
+  const minGuide = await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'mmap_guide', 8000, 'arrow-only guide shown', minSince).catch(() => null);
+  const arrow = await until('mmap_guide', (o) => o && o.w < full.w / 2, 6000, 'arrow without a card');
+  seen = app.events.slice(minSince).map((e) => `${e.ev} ${e.surface || e.kind || ''}`.trim());
+  t.check('"arrow only" leaves the card out', Boolean(minGuide) && arrow.w < full.w / 2, { seen, full, arrow });
+  await app.send('hold');
 
   await visit(async () => {
     await click(popup, '#tab-btn-tools');

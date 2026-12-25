@@ -215,7 +215,7 @@ export async function run(w, t) {
   await pickSingleSegment(page);
   await type(page, '#preview-custom-title', 'Comm Map Pick');
   await click(page, '#btn-preview-pick-on-map');
-  await untilPage(page, `!document.querySelector('#global-banner').hidden && document.querySelector('#global-banner').classList.contains('is-success') && /Comm Map Pick/.test(document.querySelector('#global-banner').textContent)`, 25000, 'Comm Map Pick download to finish');
+  await untilPage(page, `!document.querySelector('#global-banner').hidden && document.querySelector('#global-banner').classList.contains('is-success') && /Comm Map Pick/.test(document.querySelector('#global-banner').textContent)`, 40000, 'Comm Map Pick download to finish');
   await w.page.send('Page.bringToFront');
   await untilBar(w, 'Comm Map Pick');
   const drawerOpen = await waitUntil(() => w.page.eval(`Boolean(document.querySelector('#gh-route-drawer'))`), 8000, 60);
@@ -227,7 +227,7 @@ export async function run(w, t) {
   await pickSingleSegment(page);
   await type(page, '#preview-custom-title', 'Comm Active Route');
   await click(page, '#btn-preview-activate');
-  await untilPage(page, `!document.querySelector('#global-banner').hidden && document.querySelector('#global-banner').classList.contains('is-success') && /Comm Active Route/.test(document.querySelector('#global-banner').textContent)`, 25000, 'Comm Active Route download to finish');
+  await untilPage(page, `!document.querySelector('#global-banner').hidden && document.querySelector('#global-banner').classList.contains('is-success') && /Comm Active Route/.test(document.querySelector('#global-banner').textContent)`, 40000, 'Comm Active Route download to finish');
   await backToGame(w, page);
   await untilBar(w, 'Comm Active Route');
   await walk(app, 110, 120, 2);

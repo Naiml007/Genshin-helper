@@ -69,9 +69,9 @@ export async function playArrivals(w, t, session, frames = null) {
   if (frames && list.length !== frames.length) throw new Error(`${session}: expected arrivals at ${frames}, found ${list.map((a) => a.frame)}`);
   for (const a of list) {
     const name = `${a.from === a.to ? `map ${a.to}` : `map ${a.from} -> ${a.to}`} (frame ${a.frame})`;
-    const end = Math.min(rec.frames, a.frame + 40);
+    const end = Math.min(rec.frames, a.frame + 25);
     // A few seconds of walking first, so the app knows the old place, as in play.
-    await w.app.play(Math.max(1, a.mapOpen - 20), end);
+    await w.app.play(Math.max(1, a.mapOpen - 15), end);
     await w.app.until((s) => s.frame >= a.frame - 1, 60000, `${name}: the arrival`);
     const started = Date.now();
     const right = (s) => {

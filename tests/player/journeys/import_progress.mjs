@@ -142,16 +142,14 @@ export async function run(w, t) {
     JSON.stringify(sorted(w.account.markedIds(2))) === JSON.stringify(PRE_MARKED),
     sorted(w.account.markedIds(2)));
 
-  // Exercise Reload Target Map button (verify the existing HoYoLAB document is replaced by a fresh load).
+  // Exercise Reload Target Map button (overlap HoYoLAB reload with Travel Guide checks and Appsample tab load).
   await w.page.eval(`window.__ghBeforeReload = true`);
   let reloaded = false;
   const offLoad = w.page.on((method) => { if (method === 'Page.frameStartedLoading' || method === 'Page.frameNavigated') reloaded = true; });
   await click(page, '#btn-reload-map');
   const cleared = await waitUntil(async () => reloaded || !(await w.page.eval(`Boolean(window.__ghBeforeReload)`)), 10000, 50);
   offLoad();
-  await w.mapReady(20000);
-  t.check('reload target map button reloads the HoYoLAB map cleanly', Boolean(cleared));
-  await page.send('Page.bringToFront');
+  const reloadReadyP = w.mapReady(20000).then(() => null, (e) => e);
 
   // 4. Travel Guide source file: jump + copy path + warns without Appsample tab + resolves with guest Appsample tab.
   await click(page, '#btn-jump-travel-guide');
@@ -167,16 +165,21 @@ export async function run(w, t) {
   const asTab = await w.chrome.newPage();
   try {
     await asTab.send('Page.navigate', { url: 'https://genshin-impact-map.appsample.com/' });
-    const asReady = await waitUntil(async () => {
-      const bridgeOk = await asTab.eval(`(() => {
-        const b = window.__GH_BRIDGE__;
-        const ctx = b && b.getContext && b.getContext();
-        const st = ctx && ctx.store && ctx.store.getState && ctx.store.getState();
-        return Boolean(st && st.markersComplete);
-      })()`);
-      if (!bridgeOk) return false;
-      return w.link.log.slice(asBefore).some((r) => r.body && (typeof r.body === 'object' ? r.body.provider_id === 'appsample' : String(r.body).includes('"provider_id":"appsample"')));
-    }, 30000, 200);
+    const [reloadErr, asReady] = await Promise.all([
+      reloadReadyP,
+      waitUntil(async () => {
+        const bridgeOk = await asTab.eval(`(() => {
+          const b = window.__GH_BRIDGE__;
+          const ctx = b && b.getContext && b.getContext();
+          const st = ctx && ctx.store && ctx.store.getState && ctx.store.getState();
+          return Boolean(st && st.markersComplete);
+        })()`);
+        if (!bridgeOk) return false;
+        return w.link.log.slice(asBefore).some((r) => r.body && (typeof r.body === 'object' ? r.body.provider_id === 'appsample' : String(r.body).includes('"provider_id":"appsample"')));
+      }, 30000, 80),
+    ]);
+    if (reloadErr) throw reloadErr;
+    t.check('reload target map button reloads the HoYoLAB map cleanly', Boolean(cleared));
     await page.send('Page.bringToFront');
     if (asReady) {
       await pickFiles(page, '#input-travel-guide-files', [fixture('travel_guide_sample.json')]);
@@ -198,7 +201,7 @@ export async function run(w, t) {
   t.check('switching source tab to Kongying opens the Kongying file dropzone', await page.eval(`!document.querySelector('#panel-kongying').hidden`));
   const kyBefore = w.link.log.length;
   await pickFiles(page, '#input-kongying-file', [fixture('kongying_sample.json')]);
-  const kyReq = await waitUntil(() => w.link.requests('/cross_map_import_preview', kyBefore).find((r) => r.status > 0), 30000, 100);
+  const kyReq = await waitUntil(() => w.link.requests('/cross_map_import_preview', kyBefore).find((r) => r.status > 0), 30000, 60);
   await untilPage(page, `document.querySelector('#preview-loading').hidden`, 10000, 'Kongying preview to finish');
   const kyState = await page.eval(`({
     ready: !document.querySelector('#preview-body').hidden,

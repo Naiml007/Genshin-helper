@@ -69,8 +69,8 @@ export async function run(w, t) {
     const a = rec.arrivals.find((x) => x.frame === targetFrame);
     if (!a) throw new Error(`missing arrival ${targetFrame}`);
     const tag = a.to === 2 ? `cave map 2 (frame ${a.frame})` : `sub-map ${a.from} -> ${a.to} (frame ${a.frame})`;
-    const end = Math.min(rec.frames, a.frame + 40);
-    await app.play(Math.max(1, a.mapOpen - 20), end);
+    const end = Math.min(rec.frames, a.frame + 25);
+    await app.play(Math.max(1, a.mapOpen - 15), end);
     await app.until((s) => s.frame >= a.frame - 1, 60000, `${tag}: arrival frame`);
     const started = Date.now();
     const right = (s) => {

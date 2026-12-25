@@ -113,6 +113,8 @@ export async function openTools(w) {
     popup = await openConnected(w);
   }
   await click(popup, '#tab-btn-tools');
+  await untilPage(popup, 'document.querySelector("#tab-btn-tools").classList.contains("is-active") && document.querySelector("#tab-panel-tools").checkVisibility()', 3000, 'Tools tab visible');
+  await popup.eval('new Promise((r) => requestAnimationFrame(r))');
   return popup;
 }
 

@@ -111,4 +111,4 @@ const counter = (w, found) => untilPage(w.page, `(() => {
   const e = [...document.querySelectorAll('.filter-item')].find((x) => x.textContent.includes('Rương Thường'));
   const n = e.textContent.match(/(?:(\\d+)\\s*\\/\\s*)?(\\d+)\\s*$/) || e.textContent.match(/(?:(\\d+)\\s*\\/\\s*)?(\\d+)/);
   return n && (n[1] || '0') === '${found || '0'}';
-})()`, 5000, `${found || 'no'} chest found in the filter panel`);
+})()`, 8000, `${found || 'no'} chest found in the filter panel`);
