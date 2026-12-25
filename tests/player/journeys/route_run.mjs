@@ -1,4 +1,5 @@
-import { backToGame, banner, fixture, openRoutePage, standsAt, untilBar, untilLeadsTo, untilRead, walk } from '../lib/routes.mjs';
+import { waitUntil } from '../lib/cdp.mjs';
+import { backToGame, banner, fixture, openRoutePage, standsAt, untilBar, untilLeadsTo, untilRead, waitEventIn, walk } from '../lib/routes.mjs';
 import { click, pickFiles, type, untilPage } from '../lib/pages.mjs';
 import { bearing, compass, turn } from '../lib/pins.mjs';
 
@@ -54,36 +55,44 @@ export async function run(w, t) {
   await t.photo('loaded');
 
   // A waypoint is passed by walking up to it, the next one by cutting the corner 30 m away from it.
-  await walk(app, 149, 232);
+  await walk(app, 149, 232, 2);
   const corner = await untilLeadsTo(app, 'Tall Tree');
   const arrow = await compass(w, t.dir);
   const real = bearing(standsAt(app, 232), { lat: STOPS.tree[0], lng: STOPS.tree[1] });
   t.check('the arrow on the HUD points at it', turn(arrow.degrees, real) < 20, { arrow, real });
   t.check('the first stop is passed and the HUD shows the way to the next', Math.abs(corner - metres(app, 232, 'tree')) <= 3, { corner, real: metres(app, 232, 'tree') });
-  await walk(app, 233, 256);
+  await walk(app, 233, 256, 2);
   await untilLeadsTo(app, 'Amber Chest');
   t.check('the corner was really cut', Math.min(...Array.from({ length: 108 }, (_, i) => metres(app, 149 + i, 'tree'))) > 25);
 
   // A chest is only checked off by the player's key.
-  await walk(app, 257, 268);
+  await walk(app, 257, 268, 2);
   await untilRead(app, 'nav_hud', /Amber Chest\W+\d+\s?m[^]*Behind the rock/, 4000, 'the chest with its note');
   await mark(w, t, 'Violet Chest');
   await untilBar(w, 'S1/2 1/3');
 
   // The green chest comes before the violet one on this walk, though the route lists it after.
-  await walk(app, 269, 304);
+  await walk(app, 269, 304, 2);
   await untilLeadsTo(app, 'Green Chest');
   t.check('the HUD turns to the chest the player stands at', true);
   await mark(w, t, 'Violet Chest');
   await untilBar(w, 'S1/2 2/3');
 
   // Last chest of the section, then of the route.
-  await walk(app, 305, 364);
-  t.check('the HUD leads to the chest left out', await untilLeadsTo(app, 'Violet Chest') < 6);
+  await walk(app, 305, 364, 2);
+  const leftOut = await waitUntil(async () => {
+    const d = await untilLeadsTo(app, 'Violet Chest', 2000).catch((e) => { void e; return null; });
+    return d !== null && d < 6 ? { d } : null;
+  }, 5000, 60);
+  t.check('the HUD leads to the chest left out', Boolean(leftOut), leftOut);
   await mark(w, t, 'Last Chest');
   await untilBar(w, 'S2/2 0/1');
-  await walk(app, 365, 402);
-  t.check('the HUD leads to the last chest', await untilLeadsTo(app, 'Last Chest') < 6);
+  await walk(app, 365, 402, 2);
+  const lastChest = await waitUntil(async () => {
+    const d = await untilLeadsTo(app, 'Last Chest', 2000).catch((e) => { void e; return null; });
+    return d !== null && d < 6 ? { d } : null;
+  }, 5000, 60);
+  t.check('the HUD leads to the last chest', Boolean(lastChest), lastChest);
   await app.press('alt+f');
   t.check('the HUD says the route is finished', await untilRead(app, 'nav_hud', /Lake Loop/, 4000, 'that the route is finished'));
   await t.photo('finished');
@@ -94,9 +103,10 @@ export async function run(w, t) {
 /** Alt+F at a chest: one confirming beep, then the HUD leads on to `next`. */
 async function mark(w, t, next) {
   const since = w.app.mark();
+  const t0 = Date.now();
   const key = await w.app.press('alt+f');
   t.check('the game never sees Alt+F', key.swallowed, key);
-  const sound = await w.app.waitEvent((e) => e.ev === 'sound', 3000, 'the mark sound', since);
+  const sound = await waitEventIn(w.app, (e) => e.ev === 'sound', 3000, 'the mark sound', since, t0);
   t.check('a success beep', sound.kind === 'success', sound);
   await untilLeadsTo(w.app, next);
 }

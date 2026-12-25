@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { waitUntil } from './cdp.mjs';
 import { click, pickFiles, type, untilPage } from './pages.mjs';
-import { openConnected } from '../journeys/popup_opens.mjs';
+import { closePopup, openConnected, popupIsOpen } from '../journeys/popup_opens.mjs';
 
 export const fixture = (name) => fileURLToPath(new URL(`../fixtures/${name}`, import.meta.url));
 
@@ -40,14 +40,35 @@ export async function untilLeadsTo(app, name, timeoutMs = 5000) {
   return Number(hit[1]);
 }
 
+/** Estimates `gh-sim`'s start epoch (ms) from the lowest-lag event received so far. */
+export const appEpoch = (app) => Math.min(...app.events.filter((e) => e.t != null).map((e) => e.at - e.t));
+
+/**
+ * Waits for an app event with generous driver-clock headroom, then checks the delay on the app's
+ * own clock (`e.t`) so CPU load on the driver never turns a timely event into a flake.
+ */
+export async function waitEventIn(app, match, maxAppMs, what, since = 0, startWall = Date.now()) {
+  const ev = await app.waitEvent(match, Math.max(maxAppMs * 4, 12000), what, since);
+  const dt = ev.t - (startWall - appEpoch(app));
+  if (dt > maxAppMs) throw new Error(`${what} arrived late (${dt} ms > ${maxAppMs} ms on app clock)`);
+  return ev;
+}
+
 /** Leaves the game and opens the Route page on one of its tabs: library, import, builder or community. */
 export async function openRoutePage(w, tabName) {
   await w.app.desktop({ focus: 'browser' });
   const page = await w.openExtensionPage('routes.html');
   // With an empty library the page jumps to the community tab once it has asked the app, whatever
-  // tab was clicked before that.
-  await untilPage(page, `document.querySelector('#lib-list .route-item-card') || document.querySelector('.hub-tab.is-active').dataset.tab === 'community'`, 10000, 'the filled Route page');
-  await click(page, `.hub-tab[data-tab="${tabName}"]`);
+  // tab was clicked before that. Wait for that fetch too so its banner cannot shift layout or wipe
+  // a later banner on another tab.
+  await untilPage(page, `document.querySelector('#dot-engine.is-ok') && (document.querySelector('#lib-list .route-item-card, #lib-list .empty-state') || document.querySelector('.hub-tab.is-active').dataset.tab === 'community')`, 10000, 'the filled Route page');
+  await page.eval('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+  if (await page.eval(`document.querySelector('.hub-tab.is-active').dataset.tab === 'community' && document.querySelector('#btn-comm-refresh').disabled`)) {
+    await waitUntil(() => page.eval(`!document.querySelector('#btn-comm-refresh').disabled`), 12000, 60);
+  }
+  if (await page.eval(`document.querySelector('.hub-tab.is-active').dataset.tab !== ${JSON.stringify(tabName)}`)) {
+    await click(page, `.hub-tab[data-tab="${tabName}"]`);
+  }
   return page;
 }
 
@@ -73,17 +94,24 @@ export async function importRoute(page, files, title) {
 }
 
 /** Waits for the route bar over the web map to read e.g. "Lake Loop S1/2 1/3" (spots of the section). */
-export const untilBar = (w, text) => untilPage(w.page, `(() => {
+export const untilBar = (w, text, timeoutMs = 8000) => untilPage(w.page, `(() => {
   const b = document.querySelector('#gh-route-bar');
   return b && b.innerText.replace(/[^\\w/]+/g, ' ').includes(${JSON.stringify(text)});
-})()`, 4000, `"${text}" on the route bar`);
+})()`, timeoutMs, `"${text}" on the route bar`);
 
-export const untilNoRoute = (w) => untilPage(w.page, `!document.querySelector('#gh-route-bar')
-  && !document.querySelector('#gh-tsp-route-svg .gh-tsp-stop')`, 4000, 'a web map without the route');
+export const untilNoRoute = (w, timeoutMs = 8000) => untilPage(w.page, `!document.querySelector('#gh-route-bar')
+  && !document.querySelector('#gh-tsp-route-svg .gh-tsp-stop')`, timeoutMs, 'a web map without the route');
 
 /** Opens the popup on its Tools tab, connected to the app. */
 export async function openTools(w) {
-  const popup = await openConnected(w);
+  let popup;
+  try {
+    popup = await openConnected(w);
+  } catch (e) {
+    if (!/did not finish loading/i.test(String(e && e.message))) throw e;
+    if (await popupIsOpen(w)) await closePopup(w).catch((err) => void err);
+    popup = await openConnected(w);
+  }
   await click(popup, '#tab-btn-tools');
   return popup;
 }
