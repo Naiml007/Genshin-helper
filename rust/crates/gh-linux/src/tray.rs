@@ -70,11 +70,12 @@ pub type TrayCallback = Arc<dyn Fn() + Send + Sync>;
 pub type TrayLangCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Language submenu entries, in the Windows tray's order.
-const LANGUAGES: [(&str, &str); 4] = [
+const LANGUAGES: [(&str, &str); 5] = [
     ("vi", "tray.menu.language_vi"),
     ("en", "tray.menu.language_en"),
     ("ja", "tray.menu.language_ja"),
     ("ru", "tray.menu.language_ru"),
+    ("zh-hans", "tray.menu.language_zh_hans"),
 ];
 
 #[derive(Default, Clone)]

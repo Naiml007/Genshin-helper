@@ -444,7 +444,8 @@ async function main() {
       vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
       en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
       ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
-      ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8'))
+      ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+      'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
     };
     const routeHubTabTarget = await http('/json/new?about:blank', 'PUT');
     const hubPage = new Cdp(routeHubTabTarget.webSocketDebuggerUrl);
@@ -804,7 +805,8 @@ async function main() {
         vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
         en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
         ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
-        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8'))
+        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+        'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
       };
       await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
       const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
@@ -819,7 +821,7 @@ async function main() {
         document.getElementById('tab-btn-settings').click();
         await new Promise((r) => setTimeout(r, 80));
         const perLang = {};
-        for (const lang of ['vi', 'en', 'ja', 'ru']) {
+        for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
           if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
             await window.GHI18n.setLang(lang, { persist: false });
           }
@@ -885,7 +887,7 @@ async function main() {
         return { perLang, errors: window.__ghMockErrors };
       })()`);
       if (res.errors.length > 0) throw new Error('Uncaught popup hotkeys errors: ' + res.errors.join('; '));
-      for (const lang of ['vi', 'en', 'ja', 'ru']) {
+      for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
         const cur = res.perLang[lang];
         if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop || !cur.hasKbNavFloor || !cur.hasGpNavFloor) {
           throw new Error(`Missing nav_detour, route_stop, or nav_floor control in popup [${lang}]: ` + JSON.stringify(cur));
@@ -1168,7 +1170,8 @@ async function main() {
         vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
         en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
         ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
-        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8'))
+        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+        'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
       };
       await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
       const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
@@ -1184,7 +1187,7 @@ async function main() {
         toolsBtn.click();
         await new Promise((r) => setTimeout(r, 80));
         const perLang = {};
-        for (const lang of ['vi', 'en', 'ja', 'ru']) {
+        for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
           if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
             await window.GHI18n.setLang(lang, { persist: false });
           }
@@ -1213,7 +1216,7 @@ async function main() {
         };
       })()`);
       if (res.errors.length > 0) throw new Error('Uncaught popup errors: ' + res.errors.join('; '));
-      for (const lang of ['vi', 'en', 'ja', 'ru']) {
+      for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
         const cur = res.perLang[lang];
         if (!cur || !cur.hasHubBtn || !cur.hasSavedSelect || !cur.hasResetBtn) {
           throw new Error(`Missing/hidden route controls on popup Tools tab [${lang}]: ` + JSON.stringify(cur));
@@ -1248,7 +1251,8 @@ async function main() {
         vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
         en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
         ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
-        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8'))
+        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+        'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
       };
       await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
       const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
@@ -1264,7 +1268,7 @@ async function main() {
         wishBtn.click();
         await new Promise((r) => setTimeout(r, 120));
         const perLang = {};
-        for (const lang of ['vi', 'en', 'ja', 'ru']) {
+        for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
           if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
             await window.GHI18n.setLang(lang, { persist: false });
           }
@@ -1309,7 +1313,7 @@ async function main() {
         };
       })()`);
       if (res.errors.length > 0) throw new Error('Uncaught popup wish errors: ' + res.errors.join('; '));
-      for (const lang of ['vi', 'en', 'ja', 'ru']) {
+      for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
         const cur = res.perLang[lang];
         if (!cur || cur.tabCount !== 4 || cur.tabOverflow) {
           throw new Error(`4-tab bar check failed [${lang}]: ` + JSON.stringify(cur));
@@ -1328,7 +1332,8 @@ async function main() {
         vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
         en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
         ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
-        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8'))
+        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+        'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
       };
       await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
       const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
@@ -1353,7 +1358,7 @@ async function main() {
         const viewport = document.querySelector('.tab-viewport');
         for (const coordsVisible of [false, true]) {
           if (coordsRow) coordsRow.hidden = !coordsVisible;
-          for (const lang of ['vi', 'en', 'ja', 'ru']) {
+          for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
             if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
               await window.GHI18n.setLang(lang, { persist: false });
             }

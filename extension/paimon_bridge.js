@@ -20,9 +20,9 @@
   const HOST_ID = 'gh-paimon-1tap-host';
   const STORAGE_KEY_LANG = 'gh_lang';
   const STORAGE_KEY_PREFS = 'gh_paimon_prefs';
-  const SUPPORTED_LANGS = new Set(['vi', 'en', 'ja', 'ru']);
+  const SUPPORTED_LANGS = new Set(['vi', 'en', 'ja', 'ru', 'zh-hans']);
 
-  let bundles = { vi: {}, en: {}, ja: {}, ru: {} };
+  let bundles = { vi: {}, en: {}, ja: {}, ru: {}, 'zh-hans': {} };
   let activeLang = detectBrowserLang();
   let prefs = { server: 'auto', autoSave: false, inPageBtn: true };
   let dismissedForSession = false;
@@ -42,6 +42,7 @@
       if (lower.startsWith('vi')) return 'vi';
       if (lower.startsWith('ja')) return 'ja';
       if (lower.startsWith('ru')) return 'ru';
+      if (/^(zh|chs|chinese|zh-(hans|chs|cn|sg|my)(-.*)?)$/.test(lower)) return 'zh-hans';
     } catch (_) {}
     return 'en';
   }

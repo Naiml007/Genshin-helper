@@ -453,7 +453,7 @@ class BackendSandbox:
         if alias_src is not None:
             shutil.copy2(alias_src, bundle_data / "category_aliases.json")
 
-        for lang in ("en", "vi", "ja", "ru"):
+        for lang in ("en", "vi", "ja", "ru", "zh-hans"):
             loc_src = next(
                 (
                     p

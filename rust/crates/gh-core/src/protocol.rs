@@ -469,6 +469,7 @@ mod tests {
                 "Mouse 4 (боковая)",
                 "ru alias={alias}"
             );
+            assert_eq!(format_hotkey_display_name_lang(alias, Some("zh-hans")), "鼠标 4（侧键）");
         }
 
         for alias in [
@@ -494,6 +495,7 @@ mod tests {
                 "Mouse 5 (боковая)",
                 "ru alias={alias}"
             );
+            assert_eq!(format_hotkey_display_name_lang(alias, Some("zh-hans")), "鼠标 5（侧键）");
         }
 
         for alias in [
@@ -524,6 +526,7 @@ mod tests {
                 "Средняя кнопка (колёсико)",
                 "ru alias={alias}"
             );
+            assert_eq!(format_hotkey_display_name_lang(alias, Some("zh-hans")), "鼠标中键（滚轮）");
         }
 
         for alias in ["right", "mouse_right", "rbutton"] {
@@ -547,6 +550,7 @@ mod tests {
                 "Правая кнопка",
                 "ru alias={alias}"
             );
+            assert_eq!(format_hotkey_display_name_lang(alias, Some("zh-hans")), "鼠标右键");
         }
 
         // x1 / x2 are not in Python MOUSE_BUTTON_MAP, so they format as keys

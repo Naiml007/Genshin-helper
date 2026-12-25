@@ -737,6 +737,7 @@ fn build_inno_update_arg_list(lang: &str, trigger: InstallTrigger) -> [&'static 
         Some("vi") => "/LANG=vietnamese",
         Some("ja") => "/LANG=japanese",
         Some("ru") => "/LANG=russian",
+        Some("zh-hans") => "/LANG=chinesesimplified",
         _ => "/LANG=english",
     };
     let mode = match trigger {
@@ -2305,6 +2306,9 @@ mod tests {
         assert!(ru_exit.contains("/VERYSILENT"));
         assert!(ru_exit.contains("/AUTOUPDATE=exit"));
         assert!(ru_exit.contains("/LANG=russian"));
+
+        let zh_exit = build_inno_update_args("zh-hans", InstallTrigger::OnExit);
+        assert!(zh_exit.contains("/LANG=chinesesimplified"));
     }
 
     #[test]

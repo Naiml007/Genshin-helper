@@ -5,7 +5,7 @@
   "popup.status.active": "Active",
   "popup.status.standby": "Standby",
   "popup.status.offline": "Offline",
-  "popup.lang.toggle_title": "Đổi ngôn ngữ giao diện (Tiếng Việt / English / 日本語 / Русский)",
+  "popup.lang.toggle_title": "Đổi ngôn ngữ giao diện (Tiếng Việt / English / 日本語 / Русский / 简体中文)",
   "popup.nav.aria_label": "Điều hướng Control Center",
   "popup.tab.control": "Điều khiển",
   "popup.tab.tools": "Công cụ",

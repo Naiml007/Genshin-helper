@@ -408,6 +408,10 @@ class TestTier1SyncRoutes(unittest.TestCase):
         self.assertEqual(r_ru.status, 200)
         self.assertEqual(r_ru.json(), {"ok": True, "language": "ru", "resolved": "ru"})
 
+        r_zh = self.client.post_json("/set_language", {"language": "zh-Hans"})
+        self.assertEqual(r_zh.status, 200)
+        self.assertEqual(r_zh.json(), {"ok": True, "language": "zh-hans", "resolved": "zh-hans"})
+
     def test_17_set_minimap_tracking(self) -> None:
         r1 = self.client.post_json("/set_minimap_tracking", {"enabled": False})
         self.assertEqual(r1.status, 200)
