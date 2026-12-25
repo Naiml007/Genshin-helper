@@ -46,6 +46,32 @@ async function triplePress(app, keys) {
   await Promise.all([app.press(keys, 25), app.press(keys, 25), app.press(keys, 25)]);
 }
 
+async function doublePress(app, keys) {
+  await Promise.all([app.press(keys, 25), app.press(keys, 25)]);
+}
+
+async function setControlValue(tab, sel, value) {
+  await tab.eval(`(() => {
+    const el = document.querySelector(${JSON.stringify(sel)});
+    if (!el) throw new Error('missing ' + ${JSON.stringify(sel)});
+    el.value = ${JSON.stringify(String(value))};
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+}
+
+async function clickRouteStepBtn(page, idx) {
+  const at = await page.eval(`(() => {
+    const grp = document.querySelectorAll('#gh-route-bar .gh-route-group')[1];
+    const btns = grp ? grp.querySelectorAll('.gh-route-btn.is-icon') : [];
+    const e = btns[${idx}];
+    if (!e || e.disabled) return null;
+    const r = e.getBoundingClientRect();
+    return r.width && r.height ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+  })()`);
+  if (!at) throw new Error(`cannot click route step button [${idx}]`);
+  await clickAt(page, at.x, at.y);
+}
+
 // Clicks the live element's center `times` times without waiting for re-enable if click 1 disables it.
 async function multiClick(tab, sel, times = 2) {
   const at = await tab.eval(`(() => {
@@ -139,8 +165,8 @@ export async function run(w, t) {
   t.check('pressing Alt+F 3x rapidly never marks the same chest twice',
     !dupMark && addCalls.length === 1,
     { addCalls, marked: w.account.markedIds(2) });
-  // Known fault: state.rs handle_nav_mark_hotkey sets nav_mark_confirm with no arming delay, so press 2 arms and press 3 immediately confirms a far (44 m) chest.
-  t.known('pressing Alt+F 3x rapidly does not accidentally confirm a second far chest',
+  // Far chest (44 m): pressing Alt+F 3x rapidly must arm on press 2 and ignore too-early press 3.
+  t.check('pressing Alt+F 3x rapidly does not accidentally confirm a second far chest',
     otherAdds.length === 0,
     { otherAdds, marked: w.account.markedIds(2) });
   await triplePress(app, 'alt+t');
@@ -177,10 +203,48 @@ export async function run(w, t) {
     !resDone && !(await getRoute(app)).active,
     { resurrected: resDone, route: await getRoute(app) });
 
-  // Re-load route for route-bar & drawer double clicks.
+  // Re-load route for rapid section stepping + route-bar & drawer double clicks.
   await loadRoute();
+  await dismissDiagModal();
+
+  // Rapid route bar Next x2 (reply 1 delayed): player expects S1/3 -> S3/3 (two sections).
+  const nextSince = w.link.log.length;
+  w.link.delay('/route', 240, { count: 1, match: (b) => b && b.action === 'section', phase: 'response' });
+  await clickRouteStepBtn(w.page, 1);
+  await clickRouteStepBtn(w.page, 1);
+  await waitUntil(() => w.link.requests('/route', nextSince).some((r) => r.body && r.body.action === 'section' && r.status > 0), 4000, 40);
+  const afterNext2 = await waitUntil(async () => {
+    const rt = await getRoute(app);
+    return rt.active_section === 2 && await w.page.eval(`/S3\\/3/.test(document.querySelector('#gh-route-bar')?.textContent || '')`) ? rt : null;
+  }, 2500, 50);
+  t.check('clicking route bar Next twice quickly moves two sections (S1/3 -> S3/3)',
+    Boolean(afterNext2), { route: await getRoute(app), bar: await w.page.eval(`document.querySelector('#gh-route-bar')?.textContent || ''`) });
+
+  // Rapid route bar Prev x2 (reply 1 delayed): player expects S3/3 -> S1/3.
+  const prevSince = w.link.log.length;
+  w.link.delay('/route', 240, { count: 1, match: (b) => b && b.action === 'section', phase: 'response' });
+  await clickRouteStepBtn(w.page, 0);
+  await clickRouteStepBtn(w.page, 0);
+  await waitUntil(() => w.link.requests('/route', prevSince).some((r) => r.body && r.body.action === 'section' && r.status > 0), 4000, 40);
+  const afterPrev2 = await waitUntil(async () => {
+    const rt = await getRoute(app);
+    return rt.active_section === 0 && await w.page.eval(`/S1\\/3/.test(document.querySelector('#gh-route-bar')?.textContent || '')`) ? rt : null;
+  }, 2500, 50);
+  t.check('clicking route bar Prev twice quickly moves two sections (S3/3 -> S1/3)',
+    Boolean(afterPrev2), { route: await getRoute(app), bar: await w.page.eval(`document.querySelector('#gh-route-bar')?.textContent || ''`) });
+
+  // Rapid hotkeys Alt+F6 x2 and Alt+F5 x2: must also move two sections each.
+  await doublePress(app, 'alt+f6');
+  const hkNext2 = await waitUntil(async () => ((await getRoute(app)).active_section === 2 ? true : null), 2000, 40);
+  t.check('pressing Alt+F6 twice quickly moves two sections (S1/3 -> S3/3)',
+    Boolean(hkNext2), { route: await getRoute(app) });
+  await doublePress(app, 'alt+f5');
+  const hkPrev2 = await waitUntil(async () => ((await getRoute(app)).active_section === 0 ? true : null), 2000, 40);
+  t.check('pressing Alt+F5 twice quickly moves two sections (S3/3 -> S1/3)',
+    Boolean(hkPrev2), { route: await getRoute(app) });
+
   const dlBeforeBar = downloads.count();
-  w.link.delay('/route', 300, { count: 1, match: (b) => b && b.action === 'export' });
+  w.link.delay('/route', 220, { count: 1, match: (b) => b && b.action === 'export' });
   await click(w.page, '#gh-route-bar .gh-route-group:last-of-type > .gh-route-btn:nth-child(3)');
   await click(w.page, '#gh-route-bar .gh-route-group:last-of-type > .gh-route-btn:nth-child(3)');
   await downloads.next(6000);
@@ -193,7 +257,7 @@ export async function run(w, t) {
   await click(w.page, '#gh-route-bar .gh-route-sec-btn');
   await untilPage(w.page, `document.querySelectorAll('#gh-route-drawer .gh-drawer-row').length === 3`, 4000, 'drawer open');
   const dlBeforeDrawer = downloads.count();
-  w.link.delay('/route', 300, { count: 1, match: (b) => b && b.action === 'export' });
+  w.link.delay('/route', 220, { count: 1, match: (b) => b && b.action === 'export' });
   await click(w.page, '#gh-route-drawer .gh-drawer-export');
   await click(w.page, '#gh-route-drawer .gh-drawer-export');
   await downloads.next(6000);
@@ -203,7 +267,7 @@ export async function run(w, t) {
     { count: downloads.count() - dlBeforeDrawer });
 
   const toggleSince = w.link.log.length;
-  w.link.delay('/route', 350, { count: 1, match: (b) => b && b.action === 'set_sections_enabled' });
+  w.link.delay('/route', 240, { count: 1, match: (b) => b && b.action === 'set_sections_enabled' });
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(3)'); // Active only
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(2)'); // All immediately
   await waitUntil(() => w.link.requests('/route', toggleSince).filter((r) => r.body && r.body.action === 'set_sections_enabled' && r.status > 0).length >= 2, 4000, 50);
@@ -220,7 +284,7 @@ export async function run(w, t) {
   // 4. Double clicks on Popup toggles with slow first response (last choice must win).
   const popup = await openConnected(w);
   const radarSince = w.link.log.length;
-  w.link.delay('/set_radar', 450, { count: 1 });
+  w.link.delay('/set_radar', 260, { count: 1 });
   await click(popup, 'label[for=toggle-radar-enabled]'); // ON (delayed)
   await click(popup, 'label[for=toggle-radar-enabled]'); // OFF (fast)
   await waitUntil(() => w.link.requests('/set_radar', radarSince).filter((r) => r.status > 0).length >= 2, 5000, 50);
@@ -233,7 +297,7 @@ export async function run(w, t) {
 
   // Double click HUD edit button with slow first reply: must toggle ONCE (not double-toggle).
   const hudEditSince = w.link.log.length;
-  w.link.delay('/set_nav_hud', 350, { count: 1 });
+  w.link.delay('/set_nav_hud', 240, { count: 1 });
   await multiClick(popup, '#btn-hud-edit', 2);
   await waitUntil(() => w.link.requests('/set_nav_hud', hudEditSince).some((r) => r.status > 0), 4000, 50);
   const editCalls = w.link.requests('/set_nav_hud', hudEditSince).length;
@@ -244,7 +308,84 @@ export async function run(w, t) {
     await click(popup, '#btn-hud-edit');
     await app.until((s) => !s.ui.nav_edit_mode, 3000, 'HUD edit mode exited');
   }
+
+  // Rapid volume slider 80 -> 35 with slow first /set_audio: 35 wins.
+  const volSince = w.link.log.length;
+  w.link.delay('/set_audio', 240, { count: 1, match: (b) => b && typeof b.audio_volume === 'number' });
+  await setControlValue(popup, '#range-audio-volume', 80);
+  await setControlValue(popup, '#range-audio-volume', 35);
+  await waitUntil(() => w.link.requests('/set_audio', volSince).filter((r) => r.status > 0).length >= 2, 5000, 50);
+  const volFinal = await waitUntil(async () => {
+    const uiVal = Number(await popup.eval(`document.querySelector('#range-audio-volume').value`));
+    return uiVal === 35 && app.config().audio_volume === 35;
+  }, 2000, 50);
+  t.check('rapid volume slider 80 -> 35 with slow first reply ends at 35 (last choice wins)',
+    Boolean(volFinal), { ui: await popup.eval(`document.querySelector('#range-audio-volume').value`), cfg: app.config().audio_volume });
+
+  // Rapid update mode off -> notify with slow first /app_update: notify wins.
+  await click(popup, '#version-badge');
+  await untilPage(popup, `!document.querySelector('#update-drawer').hidden`, 2000, 'update drawer open');
+  const updSince = w.link.log.length;
+  w.link.delay('/app_update', 240, { count: 1, match: (b) => b && b.action === 'set_mode' });
+  await setControlValue(popup, '#select-update-mode', 'off');
+  await setControlValue(popup, '#select-update-mode', 'notify');
+  await waitUntil(() => w.link.requests('/app_update', updSince).filter((r) => r.body && r.body.action === 'set_mode' && r.status > 0).length >= 2, 5000, 50);
+  const updFinal = await waitUntil(async () => {
+    const uiMode = await popup.eval(`document.querySelector('#select-update-mode').value`);
+    return uiMode === 'notify' && app.config().app_update_mode === 'notify';
+  }, 2000, 50);
+  t.check('rapid update mode off -> notify with slow first reply ends at notify (last choice wins)',
+    Boolean(updFinal), { ui: await popup.eval(`document.querySelector('#select-update-mode').value`), cfg: app.config().app_update_mode });
+  await click(popup, '#btn-update-close');
+  await untilPage(popup, `document.querySelector('#update-drawer').hidden`, 2000, 'update drawer closed');
+
+  // Rapid controller safe-area ON -> OFF -> ON (POST 1 & 2 delayed; click 3 lands while POST 2 is in flight):
+  // must save true, show true, and persist true when popup reopens.
+  await click(popup, '#tab-btn-settings');
+  await click(popup, '#hk-mode-gp');
+  await untilPage(popup, `document.querySelector('#hk-gp-view').checkVisibility()`, 2000, 'controller view visible');
+  const gpSafeSince = w.link.log.length;
+  w.link.delay('/set_gamepad', 220, { count: 1, match: (b) => b && b.hud_safe_area === true });
+  w.link.delay('/set_gamepad', 220, { count: 1, match: (b) => b && b.hud_safe_area === false });
+  await click(popup, 'label[for=gp-safe-area-toggle]'); // ON (POST 1 delayed)
+  await click(popup, 'label[for=gp-safe-area-toggle]'); // OFF (queued behind POST 1)
+  await waitUntil(() => w.link.requests('/set_gamepad', gpSafeSince).some((r) => r.body && r.body.hud_safe_area === true && r.status > 0), 3000, 20);
+  await click(popup, 'label[for=gp-safe-area-toggle]'); // ON while POST 2 (OFF) is in flight (last choice)
+  await waitUntil(() => w.link.requests('/set_gamepad', gpSafeSince).filter((r) => r.body && typeof r.body.hud_safe_area === 'boolean' && r.status > 0).length >= 2, 5000, 40);
+  const gpSafeOk = await waitUntil(async () => {
+    const uiOn = await popup.eval(`document.querySelector('#gp-safe-area-toggle').checked`);
+    return uiOn && app.config().gamepad.hud_safe_area === true;
+  }, 2500, 50);
+  t.check('rapid controller safe-area ON -> OFF -> ON with slow first reply ends ON (last choice wins)',
+    Boolean(gpSafeOk), { ui: await popup.eval(`document.querySelector('#gp-safe-area-toggle').checked`), cfg: app.config().gamepad.hud_safe_area });
+
+  // Rapid controller glyph playstation -> xbox with slow first /set_gamepad: xbox wins.
+  const gpGlyphSince = w.link.log.length;
+  w.link.delay('/set_gamepad', 240, { count: 1, match: (b) => b && typeof b.glyph_style === 'string' });
+  await setControlValue(popup, '#gp-glyph-select', 'playstation');
+  await setControlValue(popup, '#gp-glyph-select', 'xbox');
+  await waitUntil(() => w.link.requests('/set_gamepad', gpGlyphSince).filter((r) => r.body && r.body.glyph_style && r.status > 0).length >= 2, 5000, 50);
+  const gpGlyphOk = await waitUntil(async () => {
+    const uiGlyph = await popup.eval(`document.querySelector('#gp-glyph-select').value`);
+    return uiGlyph === 'xbox' && app.config().gamepad.glyph_style === 'xbox';
+  }, 2000, 50);
+  t.check('rapid controller glyph playstation -> xbox with slow first reply ends at xbox (last choice wins)',
+    Boolean(gpGlyphOk), { ui: await popup.eval(`document.querySelector('#gp-glyph-select').value`), cfg: app.config().gamepad.glyph_style });
+
   t.check('no script error in popup', popup.errors.length === 0, popup.errors);
+  await closePopup(w);
+
+  // Reopen popup to verify controller safe-area & glyph persisted without stale background cache overwrite.
+  const popupReopen = await openConnected(w);
+  await click(popupReopen, '#tab-btn-settings');
+  await click(popupReopen, '#hk-mode-gp');
+  await untilPage(popupReopen, `document.querySelector('#hk-gp-view').checkVisibility()`, 2000, 'controller view reopened');
+  const gpReopened = await popupReopen.eval(`({
+    safeArea: document.querySelector('#gp-safe-area-toggle').checked,
+    glyph: document.querySelector('#gp-glyph-select').value,
+  })`);
+  t.check('reopening popup shows controller safe-area ON and glyph xbox',
+    gpReopened.safeArea === true && gpReopened.glyph === 'xbox', gpReopened);
   await closePopup(w);
 
   // 5. Importer: switch source tab while preview is in flight + triple-click Start & Undo.

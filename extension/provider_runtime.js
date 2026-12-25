@@ -4501,6 +4501,9 @@
   let routeSecToggleGen = 0;
   let routeActionSeq = 0;
   let routeExportInFlight = false;
+  let pendingRouteSectionIdx = null;
+  let routeSectionInFlight = false;
+  let routeSectionQueued = null;
   let routeDrawerKeyHandler = null;
   let routeResetMenuKeyHandler = null;
   let routeResetMenuClickHandler = null;
@@ -4545,6 +4548,9 @@
     routeResetMenuOpen = false;
     syncRouteResetMenuListeners(false);
     const seq = ++routeActionSeq;
+    pendingRouteSectionIdx = null;
+    routeSectionInFlight = false;
+    routeSectionQueued = null;
     const body = scope === 'section'
       ? (Number.isInteger(sectionIndex) ? { action: 'reset_section', section_index: sectionIndex } : { action: 'reset_section' })
       : { action: 'reset' };
@@ -4620,20 +4626,57 @@
     }
   }
 
+  function stepRouteSection(delta, opts = {}) {
+    if (!activeWebRoute || !activeWebRoute.active) return;
+    const count = Math.max(1, Number(activeWebRoute.section_count || 1));
+    const base = pendingRouteSectionIdx !== null
+      ? pendingRouteSectionIdx
+      : Number(activeWebRoute.active_section || 0);
+    const targetIdx = (((base + delta) % count) + count) % count;
+    sendRouteSectionSelect(targetIdx, opts);
+  }
+
   function sendRouteSectionSelect(nextIdx, opts = {}) {
     if (!activeWebRoute || !activeWebRoute.active) return;
-    const seq = ++routeActionSeq;
     const count = Math.max(1, Number(activeWebRoute.section_count || 1));
     const targetIdx = ((Number(nextIdx) % count) + count) % count;
     const shouldFocus = Boolean((opts && opts.focus) || routeInspecting);
-    extRequest('/route', {
-      method: 'POST',
-      body: { action: 'section', section_index: targetIdx }
-    }).then((resp) => {
-      if (seq !== routeActionSeq) return;
-      const res = resp && resp.ok ? resp.data : null;
-      if (res && res.active) handleRouteUpdatedEvent(res, { fit: shouldFocus });
-    }).catch(() => {});
+    pendingRouteSectionIdx = targetIdx;
+    if (routeSectionInFlight) {
+      routeSectionQueued = { idx: targetIdx, focus: shouldFocus };
+      return;
+    }
+    const seq = ++routeActionSeq;
+    routeSectionInFlight = true;
+    const drain = (curIdx, curFocus) => {
+      extRequest('/route', {
+        method: 'POST',
+        body: { action: 'section', section_index: curIdx }
+      }).then((resp) => {
+        if (seq !== routeActionSeq) return;
+        if (routeSectionQueued) {
+          const next = routeSectionQueued;
+          routeSectionQueued = null;
+          drain(next.idx, next.focus);
+          return;
+        }
+        routeSectionInFlight = false;
+        pendingRouteSectionIdx = null;
+        const res = resp && resp.ok ? resp.data : null;
+        if (res && res.active) handleRouteUpdatedEvent(res, { fit: curFocus });
+      }).catch(() => {
+        if (seq !== routeActionSeq) return;
+        if (routeSectionQueued) {
+          const next = routeSectionQueued;
+          routeSectionQueued = null;
+          drain(next.idx, next.focus);
+          return;
+        }
+        routeSectionInFlight = false;
+        pendingRouteSectionIdx = null;
+      });
+    };
+    drain(targetIdx, shouldFocus);
   }
 
   function normalizeDisabledSections(list) {
@@ -5322,7 +5365,7 @@
     const prevBtn = iconBtn('chevron-left', tr('page.route.prev_sec_title', null, 'Previous section'));
     prevBtn.disabled = secCount <= 1;
     prevBtn.addEventListener('click', () => {
-      sendRouteSectionSelect(secIdx - 1, { focus: true });
+      stepRouteSection(-1, { focus: true });
     });
 
     const secWrap = document.createElement('span');
@@ -5356,7 +5399,7 @@
     const nextBtn = iconBtn('chevron-right', tr('page.route.next_sec_title', null, 'Next section'));
     nextBtn.disabled = secCount <= 1;
     nextBtn.addEventListener('click', () => {
-      sendRouteSectionSelect(secIdx + 1, { focus: true });
+      stepRouteSection(1, { focus: true });
     });
 
     const viewRouteBtn = document.createElement('button');
@@ -5456,6 +5499,9 @@
     stopBtn.textContent = tr('page.route.stop_btn', null, 'Stop');
     stopBtn.addEventListener('click', () => {
       const seq = ++routeActionSeq;
+      pendingRouteSectionIdx = null;
+      routeSectionInFlight = false;
+      routeSectionQueued = null;
       if (lastObservedNativeRouteId) {
         userClearedNativeRouteId = lastObservedNativeRouteId;
       }
@@ -5512,6 +5558,9 @@
     const nextRouteKey = routeIdentityKey(activeWebRoute);
     if (!activeWebRoute || prevRouteKey !== nextRouteKey) {
       routeActionSeq += 1;
+      pendingRouteSectionIdx = null;
+      routeSectionInFlight = false;
+      routeSectionQueued = null;
     }
     if (prevRouteKey !== nextRouteKey) {
       routeSecToggleGen += 1;

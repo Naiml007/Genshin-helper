@@ -1353,6 +1353,10 @@ async function main() {
       const res = await hubPage.eval(`(() => {
         let lastBody = null;
         let activeWebRoute = { active: true, section_count: 3, active_section: 0 };
+        let routeActionSeq = 0;
+        let pendingRouteSectionIdx = null;
+        let routeSectionInFlight = false;
+        let routeSectionQueued = null;
         const routeInspecting = false;
         const setAutoPanPinned = () => {};
         const extRequest = (_p, opts) => { lastBody = opts.body; return Promise.resolve({ ok: true, data: {} }); };
@@ -2137,6 +2141,10 @@ async function main() {
         let routeSecWantedDisabled = null;
         let routeSecToggleQueued = false;
         let routeSecToggleGen = 0;
+        let routeActionSeq = 0;
+        let pendingRouteSectionIdx = null;
+        let routeSectionInFlight = false;
+        let routeSectionQueued = null;
         let routeResetMenuOpen = false;
         let routeInspecting = false;
         const injectThemeStyles = () => {};

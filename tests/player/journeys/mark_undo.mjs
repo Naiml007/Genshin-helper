@@ -68,14 +68,16 @@ export async function run(w, t) {
   await press('alt+t');
   t.check('with nothing left to undo the HUD says so', await untilReads(app, 'nav_hud', 'Không có thao tác nào để hoàn tác'), await app.read('nav_hud'));
 
-  // A chest 44 m away needs a second press.
+  // A chest 44 m away needs a second press after the player has time to read the question.
   await press('alt+e');
   await press('alt+e');
   await untilNear(44, 3000);
   since = app.mark();
+  const askedAt = Date.now();
   await press('alt+f');
   t.check('a far chest asks for a second press', await untilReads(app, 'nav_hud', 'Còn 44m — nhấn Alt + F lần nữa để vẫn ghim'), await app.read('nav_hud'));
   t.check('the first press marks nothing', marked() === '' && beeps(since) === '', { marked: marked(), beeps: beeps(since) });
+  await waitUntil(() => Date.now() - askedAt >= 550, 1000, 30);
   await press('alt+f');
   t.check('the second press marks it', await untilMarked(containers.id), w.account.calls);
 
