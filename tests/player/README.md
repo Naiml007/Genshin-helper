@@ -56,7 +56,7 @@ one only to raise the coverage count: every journey costs time in each run.
    the journey go red.
 6. A product fault is a finding, not a reason to soften the check.
 
-At most 6 worlds play at once on a 24-thread PC (`cores / 4`), over all runs and worktrees
+At most 4 worlds play at once on a 24-thread PC (`cores / 6`), over all runs and worktrees
 (`GH_PLAYER_SLOTS`). Each world runs its app, browser and driver at `AboveNormal` priority so
 parallel builds do not starve real time, reads decoded frames from `gh-sim qa`'s `.ghfc` cache
 paired with a real-pixel `.play_chat_v1` chat-strip sidecar when available (falling back to

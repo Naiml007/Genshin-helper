@@ -3,7 +3,7 @@
 //   node tests/player/run.mjs                 every journey
 //   node tests/player/run.mjs --only press-m,popup-settings
 //   node tests/player/run.mjs --list
-//   --jobs N (default: cores/4, 6 on 24 threads)   --out DIR (pictures and logs of failed journeys)   --photos (keep all)
+//   --jobs N (default: cores/6, 4 on 24 threads)   --out DIR (pictures and logs of failed journeys)   --photos (keep all)
 //   --check-tools   only says whether the set can run here (exit 0 or 2), before anything is built
 //
 // Each file in journeys/ exports:
@@ -85,8 +85,10 @@ async function saveTimes(results) {
   await rename(tmp, TIMES_FILE).catch(() => rm(tmp, { force: true }));
 }
 
+// cores/4 saved half a minute on an idle PC, but with other work running 13 of 55 journeys needed a
+// second try and the set took 680 s; with cores/6 all 55 passed at once in 277 s.
 function defaultSlots() {
-  return Number(process.env.GH_PLAYER_SLOTS) || Math.max(2, Math.floor(availableParallelism() / 4));
+  return Number(process.env.GH_PLAYER_SLOTS) || Math.max(2, Math.floor(availableParallelism() / 6));
 }
 
 /**
