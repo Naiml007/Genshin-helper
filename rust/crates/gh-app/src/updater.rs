@@ -274,7 +274,11 @@ impl Default for AppUpdater {
 impl AppUpdater {
     pub fn new_from_env() -> Self {
         let mut cfg = UpdateCheckConfig::default();
-        if cfg!(any(debug_assertions, test)) {
+        #[cfg(windows)]
+        let on_virtual_desktop = gh_win32::virtual_desktop::active().is_some();
+        #[cfg(not(windows))]
+        let on_virtual_desktop = false;
+        if cfg!(any(debug_assertions, test)) || on_virtual_desktop {
             if let Ok(base) = std::env::var("GH_UPDATE_API_BASE")
                 && !base.trim().is_empty()
             {
