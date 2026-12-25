@@ -9,7 +9,7 @@ export const covers = ['popup:toggle-audio-enabled', 'popup:range-audio-volume',
   'popup:audio-cue-map_sync', 'popup:audio-cue-pin_mark', 'popup:audio-cue-nav', 'popup:audio-cue-alerts',
   'route:POST /set_audio', 'route:POST /set_language',
   'callback:on_set_audio', 'callback:on_set_language', 'event:AUDIO_UPDATED', 'event:LANGUAGE_UPDATED'];
-export const world = { session: 'sess_20261127_011306', mapId: '2?shown_types=838,17,833' };
+export const world = { session: 'sess_20261127_011306', mapId: '2?shown_types=838,17,833', frames: 'full' };
 
 export async function run(w, t) {
   const { app } = w;

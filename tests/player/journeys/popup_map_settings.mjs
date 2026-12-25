@@ -12,7 +12,7 @@ export const covers = ['popup:toggle-auto-sync', 'popup:toggle-minimap-tracking'
   'popup:select-mmap-overlay-mode', 'popup:btn-route-import', 'popup:input-route-file', 'popup:btn-route-clear',
   'route:POST /set_auto_sync', 'route:POST /set_minimap_tracking', 'callback:on_auto_sync_change', 'callback:on_set_minimap_tracking'];
 // Snezhnaya: walk, the player opens the big map at frame 451.
-export const world = { session: 'sess_20261127_011306', mapId: '2?shown_types=838,17,833' };
+export const world = { session: 'sess_20261127_011306', mapId: '2?shown_types=838,17,833', frames: 'full' };
 
 const ROUTE = { format: 'genshin-helper-route', version: 1, title: 'Frozen Loop', description: '', map_id: 2, source: { provider: 'manual' },
   sections: [{ title: 'One', stops: [{ id: 'a', type: 'collect', name: 'Red Chest', map_id: 2, lat: -7150, lng: -5050 }, { id: 'b', type: 'collect', name: 'Blue Chest', map_id: 2, lat: -7000, lng: -4900 }] }] };
