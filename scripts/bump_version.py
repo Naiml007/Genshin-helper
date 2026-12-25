@@ -296,6 +296,7 @@ STRAY_LINE_ALLOWLIST: dict[str, tuple[str, ...]] = {
     "rust/crates/gh-app/src/updater.rs": ("5.8.0", "5.9.0"),
     "rust/crates/gh-net/src/update_check.rs": ("v5.8.0", "v6.0.0"),
     "rust/crates/gh-win32/src/tray.rs": ("v5.8.0",),
+    "tests/player/journeys/popup_update.mjs": ("v9.9.9", "5.14.0"),
 }
 
 

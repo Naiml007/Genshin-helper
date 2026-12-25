@@ -12165,7 +12165,9 @@ mod tests {
                 .unwrap();
         assert!(started, "hydration must start without a Tokio context");
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while !fetching(&state).is_empty() {
+        // Only map 9 has a list on disk: with the guide open, finishing it asks the network for the
+        // guide's own map, and this test must not wait for that.
+        while fetching(&state).contains(&9) {
             assert!(Instant::now() < deadline, "hydration must finish");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

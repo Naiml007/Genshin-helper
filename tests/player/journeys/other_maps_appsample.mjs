@@ -143,22 +143,13 @@ export async function run(w, t) {
   }, 10000, 100);
   t.check('switching back restores live player tracking on HoYoLAB', Boolean(backArrow), backArrow);
 
-  // Product fault: background.js port.onDisconnect never sends /tab_visibility { closing: true },
-  // so when the browser window loses focus after closing the popup, sync_server keeps the closed
-  // AppSample tab as pin_owner for PIN_OWNER_TTL_SECS (22 s) and ignores HoYoLAB /nearby_pins.
+  // A closed map tab must give up the pins at once, not after PIN_OWNER_TTL_SECS (22 s).
   const immediateHud = await untilReads(app, 'nav_hud', 'Rương Thường', 5000);
-  t.known(
+  t.check(
     'Mini-HUD switches back to HoYoLAB pins immediately after leaving AppSample',
     Boolean(immediateHud),
     immediateHud ? 'switched immediately' : await app.read('nav_hud'),
   );
-  if (!immediateHud) {
-    const settled = await waitUntil(async () => {
-      await walk(app, 97, 110, 2);
-      return await untilReads(app, 'nav_hud', 'Rương Thường', 2500);
-    }, 26000, 200);
-    if (!settled) throw new Error(`HUD never switched back to Rương Thường on HoYoLAB even after 22 s owner TTL (last=${JSON.stringify(await app.read('nav_hud'))})`);
-  }
   const hlDist = await untilLeadsTo(app, '', 4000);
   await app.press('alt+f');
   if (hlDist > 30) await app.press('alt+f');

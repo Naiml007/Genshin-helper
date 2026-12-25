@@ -242,8 +242,7 @@
       const ev = new MouseEvent('click', {
         bubbles: false,
         cancelable: true,
-        composed: false,
-        view: window
+        composed: false
       });
       const notCanceled = link.dispatchEvent(ev);
       setTimeout(() => {

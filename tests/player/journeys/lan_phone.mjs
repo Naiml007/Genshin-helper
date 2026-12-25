@@ -185,14 +185,13 @@ export async function run(w, t) {
   await app.desktop({ focus: 'game' });
   await app.play(695, 795, 1.5);
   const cavePos = await app.until((s) => s.last_pos && s.last_pos.is_underground && Number(s.last_pos.floor_id) > 0 && s.last_pos, 15000, 'cave arrival');
-  // Product fault: lan_companion_ui.html resolveActiveFloors() checks `floor_id || floor_name` in one .find(),
-  // so an earlier cave sharing short name "L2"/"B2" shadows the player's actual floor_id.
+  // Several caves share the short name "L2"/"B2": the page must go by the player's floor_id.
   const autoUgOk = await waitUntil(
     () => net.some((r) => r.path === `/api/ug_overlay/2/${cavePos.group_id}/${cavePos.floor_id}` && r.status === 200),
     3500,
     80,
   );
-  t.known(
+  t.check(
     'phone auto-loads the underground overlay matching the player own floor_id',
     Boolean(autoUgOk),
     { want: `/api/ug_overlay/2/${cavePos.group_id}/${cavePos.floor_id}`, got: net.filter((r) => r.path.startsWith('/api/ug_overlay/')) },
