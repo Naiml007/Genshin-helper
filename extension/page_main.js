@@ -4984,8 +4984,11 @@
         });
     }
 
+    let mapSwitchSeq = 0;
+
     function performAutoSyncAndMark(data, eventSeq = 0) {
         try {
+            const swSeq = ++mapSwitchSeq;
             const targetMapId = data.map_id ? parseInt(data.map_id) : 2;
             const currentMapId = getCurrentWebMapId();
 
@@ -5011,6 +5014,7 @@
 
                 // Fallback: If SPA router fails to load target map within 700ms, reload to force HoYoLAB to mount target map
                 setTimeout(() => {
+                    if (swSeq !== mapSwitchSeq) return;
                     if (getCurrentWebMapId() !== targetMapId) {
                         const url = new URL(window.location.href);
                         url.hash = `#/map/${targetMapId}`;
@@ -5020,6 +5024,7 @@
                 }, 700);
 
                 waitForSwitchedMapReady(oldMap, 4000).then((newCtx) => {
+                    if (swSeq !== mapSwitchSeq) return;
                     setLog(tr('page.sync.map_opened', { name: mapName }), '#22c55e');
                     executeSyncAndMarkOnContext(newCtx, data, eventSeq);
                 });
@@ -9434,6 +9439,11 @@
     let routeSecWantedDisabled = null;
     let routeSecToggleQueued = false;
     let routeSecToggleGen = 0;
+    let routeActionSeq = 0;
+    let routeExportInFlight = false;
+    let pendingRouteSectionIdx = null;
+    let routeSectionInFlight = false;
+    let routeSectionQueued = null;
     let routeDrawerKeyHandler = null;
     let routeResetMenuKeyHandler = null;
     let routeResetMenuClickHandler = null;
@@ -9477,11 +9487,16 @@
         if (!activeWebRoute || !activeWebRoute.active) return;
         routeResetMenuOpen = false;
         _syncRouteResetMenuListeners(false);
+        const seq = ++routeActionSeq;
+        pendingRouteSectionIdx = null;
+        routeSectionInFlight = false;
+        routeSectionQueued = null;
         const body = scope === 'section'
             ? (Number.isInteger(sectionIndex) ? { action: 'reset_section', section_index: sectionIndex } : { action: 'reset_section' })
             : { action: 'reset' };
         extRequest('/route', { method: 'POST', body })
             .then((res) => {
+                if (seq !== routeActionSeq) return;
                 if (res && res.active) {
                     handleRouteUpdatedEvent(res);
                     if (scope === 'section') {
@@ -9548,21 +9563,60 @@
         }
     }
 
+    function stepRouteSection(delta, opts = {}) {
+        if (!activeWebRoute || !activeWebRoute.active) return;
+        const count = Math.max(1, Number(activeWebRoute.section_count || 1));
+        const base = pendingRouteSectionIdx !== null
+            ? pendingRouteSectionIdx
+            : Number(activeWebRoute.active_section || 0);
+        const targetIdx = (((base + delta) % count) + count) % count;
+        sendRouteSectionSelect(targetIdx, opts);
+    }
+
     function sendRouteSectionSelect(nextIdx, opts = {}) {
         if (!activeWebRoute || !activeWebRoute.active) return;
         const count = Math.max(1, Number(activeWebRoute.section_count || 1));
-        const targetIdx = ((nextIdx % count) + count) % count;
+        const targetIdx = ((Number(nextIdx) % count) + count) % count;
         const shouldFocus = Boolean((opts && opts.focus) || routeInspecting);
-        extRequest('/route', {
-            method: 'POST',
-            body: { action: 'section', section_index: targetIdx }
-        })
-            .then((res) => {
-                if (res && res.active) {
-                    handleRouteUpdatedEvent(res, { fit: shouldFocus });
-                }
+        pendingRouteSectionIdx = targetIdx;
+        if (routeSectionInFlight) {
+            routeSectionQueued = { idx: targetIdx, focus: shouldFocus };
+            return;
+        }
+        const seq = ++routeActionSeq;
+        routeSectionInFlight = true;
+        const drain = (curIdx, curFocus) => {
+            extRequest('/route', {
+                method: 'POST',
+                body: { action: 'section', section_index: curIdx }
             })
-            .catch(() => {});
+                .then((res) => {
+                    if (seq !== routeActionSeq) return;
+                    if (routeSectionQueued) {
+                        const next = routeSectionQueued;
+                        routeSectionQueued = null;
+                        drain(next.idx, next.focus);
+                        return;
+                    }
+                    routeSectionInFlight = false;
+                    pendingRouteSectionIdx = null;
+                    if (res && res.active) {
+                        handleRouteUpdatedEvent(res, { fit: curFocus });
+                    }
+                })
+                .catch(() => {
+                    if (seq !== routeActionSeq) return;
+                    if (routeSectionQueued) {
+                        const next = routeSectionQueued;
+                        routeSectionQueued = null;
+                        drain(next.idx, next.focus);
+                        return;
+                    }
+                    routeSectionInFlight = false;
+                    pendingRouteSectionIdx = null;
+                });
+        };
+        drain(targetIdx, shouldFocus);
     }
 
     function _normalizeDisabledSections(list) {
@@ -9707,6 +9761,8 @@
     }
 
     async function handleRouteExportCommand(opts = {}) {
+        if (routeExportInFlight) return { ok: false, busy: true };
+        routeExportInFlight = true;
         try {
             const body = { action: 'export' };
             if (opts && opts.onlyEnabled) {
@@ -9727,6 +9783,8 @@
             return { ok: false, error: (res && res.error) || 'No active route' };
         } catch (err) {
             return { ok: false, error: (err && err.message) ? err.message : 'Export failed' };
+        } finally {
+            routeExportInFlight = false;
         }
     }
 
@@ -10127,7 +10185,7 @@
         const prevBtn = iconBtn('chevron-left', tr('page.route.prev_sec_title'));
         prevBtn.disabled = secCount <= 1;
         prevBtn.addEventListener('click', () => {
-            sendRouteSectionSelect(secIdx - 1, { focus: true });
+            stepRouteSection(-1, { focus: true });
         });
 
         // "S1/7" (section) + "0/7" (collected in this section) — toggles persistent section drawer
@@ -10162,7 +10220,7 @@
         const nextBtn = iconBtn('chevron-right', tr('page.route.next_sec_title'));
         nextBtn.disabled = secCount <= 1;
         nextBtn.addEventListener('click', () => {
-            sendRouteSectionSelect(secIdx + 1, { focus: true });
+            stepRouteSection(1, { focus: true });
         });
 
         const viewRouteBtn = document.createElement('button');
@@ -10254,11 +10312,16 @@
         stopBtn.className = 'gh-route-btn is-stop';
         stopBtn.textContent = tr('page.route.stop_btn');
         stopBtn.addEventListener('click', () => {
+            const seq = ++routeActionSeq;
+            pendingRouteSectionIdx = null;
+            routeSectionInFlight = false;
+            routeSectionQueued = null;
             userClearedRouteSig = lastSyncedRouteSig || '__manual_stop__';
             _clearPendingRouteLoad();
             closeNativeRouteUi();
             extRequest('/route', { method: 'POST', body: { action: 'clear' } })
                 .then((res) => {
+                    if (seq !== routeActionSeq) return;
                     handleRouteUpdatedEvent(res || { active: false }, { closeNative: true });
                     setLog(tr('page.route.cleared'), '#94a3b8');
                 })
@@ -10617,6 +10680,12 @@
         );
         activeWebRoute = (statusData && statusData.active) ? statusData : null;
         const nextRouteKey = _routeIdentityKey(activeWebRoute);
+        if (!activeWebRoute || prevRouteKey !== nextRouteKey) {
+            routeActionSeq += 1;
+            pendingRouteSectionIdx = null;
+            routeSectionInFlight = false;
+            routeSectionQueued = null;
+        }
         if (prevRouteKey !== nextRouteKey) {
             routeSecToggleGen += 1;
             routeSecToggleBusy = false;

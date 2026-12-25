@@ -17,38 +17,98 @@ export const MAP_URL = (mapId = 2, lang = 'vi-vn') =>
 function startLink(app) {
   const log = [];
   const answers = new Map();
+  const delays = [];
+  const delayTimers = new Set();
   let target = app.port;
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
-      const entry = { t: Date.now(), method: req.method, path: req.url, body: body.toString('utf8').slice(0, 20000), status: 0 };
+      const rawBody = body.toString('utf8');
+      const entry = { t: Date.now(), method: req.method, path: req.url, body: rawBody.slice(0, 20000), status: 0 };
       log.push(entry);
-      const own = answers.get(req.url.split('?')[0]);
+      const urlPath = req.url.split('?')[0];
+      const own = answers.get(urlPath);
       if (own !== undefined && req.method !== 'OPTIONS') {
         entry.status = 200;
         res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
         res.end(JSON.stringify(own));
         return;
       }
-      const out = http.request({
-        host: '127.0.0.1', port: target, method: req.method, path: req.url,
-        headers: { ...req.headers, host: `127.0.0.1:${target}` },
-      }, (r) => {
-        entry.status = r.statusCode;
-        res.writeHead(r.statusCode, r.headers);
-        // What the app told the page and when, to tell a slow app from a slow page.
-        if (req.url.startsWith('/poll')) {
-          entry.reply = '';
-          r.on('data', (c) => { if (entry.reply.length < 20000) entry.reply += c.toString('utf8'); });
-          r.on('end', () => { entry.done = Date.now(); });
+      let parsedBody = null;
+      if (rawBody) {
+        try { parsedBody = JSON.parse(rawBody); } catch (err) { void err; }
+      }
+      let waitMs = 0;
+      let delayPhase = 'request';
+      if (req.method !== 'OPTIONS' && delays.length > 0) {
+        const idx = delays.findIndex((d) =>
+          d.remaining > 0
+          && req.url.startsWith(d.prefix)
+          && (!d.method || d.method === req.method)
+          && (!d.match || Boolean(d.match(parsedBody, req))));
+        if (idx >= 0) {
+          waitMs = delays[idx].delayMs;
+          delayPhase = delays[idx].phase || 'request';
+          delays[idx].remaining -= 1;
+          if (delays[idx].remaining <= 0) delays.splice(idx, 1);
         }
-        r.pipe(res);
+      }
+      let out = null;
+      let closed = false;
+      let timer = null;
+      const forward = () => {
+        if (closed) return;
+        out = http.request({
+          host: '127.0.0.1', port: target, method: req.method, path: req.url,
+          headers: { ...req.headers, host: `127.0.0.1:${target}` },
+        }, (r) => {
+          entry.status = r.statusCode;
+          if (waitMs > 0 && delayPhase === 'response') {
+            const respChunks = [];
+            r.on('data', (c) => respChunks.push(c));
+            r.on('end', () => {
+              if (closed) return;
+              const respBuf = Buffer.concat(respChunks);
+              if (req.url.startsWith('/poll')) {
+                entry.reply = respBuf.toString('utf8').slice(0, 20000);
+                entry.done = Date.now();
+              }
+              timer = setTimeout(() => {
+                delayTimers.delete(timer);
+                timer = null;
+                if (closed) return;
+                res.writeHead(r.statusCode, r.headers);
+                res.end(respBuf);
+              }, waitMs);
+              delayTimers.add(timer);
+            });
+            return;
+          }
+          res.writeHead(r.statusCode, r.headers);
+          // What the app told the page and when, to tell a slow app from a slow page.
+          if (req.url.startsWith('/poll')) {
+            entry.reply = '';
+            r.on('data', (c) => { if (entry.reply.length < 20000) entry.reply += c.toString('utf8'); });
+            r.on('end', () => { entry.done = Date.now(); });
+          }
+          r.pipe(res);
+        });
+        out.on('error', () => { entry.status = -1; res.destroy(); }); // app closed: same as a refused connection
+        out.end(body);
+      };
+      res.on('close', () => {
+        closed = true;
+        if (timer) { clearTimeout(timer); delayTimers.delete(timer); timer = null; }
+        if (out) out.destroy();
       });
-      out.on('error', () => { entry.status = -1; res.destroy(); }); // app closed: same as a refused connection
-      res.on('close', () => out.destroy());
-      out.end(body);
+      if (waitMs > 0 && delayPhase !== 'response') {
+        timer = setTimeout(() => { delayTimers.delete(timer); timer = null; forward(); }, waitMs);
+        delayTimers.add(timer);
+      } else {
+        forward();
+      }
     });
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
@@ -57,10 +117,20 @@ function startLink(app) {
     pointTo: (newApp) => { target = newApp.port; },
     /** Answers `path` here instead of passing it on, for requests that would act on the real desktop. */
     answer: (path, body) => { answers.set(path, body); },
+    /** Holds the next `count` non-OPTIONS requests matching `pathPrefix` for `delayMs` before forwarding (or before replying when `phase === 'response'`). */
+    delay: (pathPrefix, delayMs, { count = 1, method = null, match = null, phase = 'request' } = {}) => {
+      delays.push({ prefix: pathPrefix, delayMs, remaining: count, method, match, phase });
+    },
+    clearDelays: () => { delays.length = 0; },
     /** Requests from the extension to `path`, parsed, from index `since` on. */
     requests: (path, since = 0) => log.slice(since).filter((e) => e.path.split('?')[0] === path)
       .map((e) => { try { return { ...e, body: JSON.parse(e.body) }; } catch { return e; } }),
-    close: () => { server.closeAllConnections(); server.close(); },
+    close: () => {
+      for (const t of delayTimers) clearTimeout(t);
+      delayTimers.clear();
+      server.closeAllConnections();
+      server.close();
+    },
   })));
 }
 
@@ -77,14 +147,14 @@ export class World {
    * @param {boolean} [o.reducedMotion] false lets the page play normal CSS animations (default true)
    * @param {boolean} [o.fresh]      true runs with no cached indices/tiles/overlays and default config
    */
-  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false }) {
+  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false, extDir = join(ROOT, 'extension') }) {
     const w = new World();
     w.offline = Boolean(offline);
     try {
       w.app = await App.start({ session, config, env, frames, fresh });
       w.link = await startLink(w.app);
       w.chrome = await launchChromium({
-        extDir: join(ROOT, 'extension'), lang, reducedMotion,
+        extDir, lang, reducedMotion,
         extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${w.link.port}${offline ? ',MAP * ~NOTFOUND' : ''}`],
       });
       w.page = w.chrome.page;

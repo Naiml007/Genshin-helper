@@ -1473,6 +1473,7 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       setTimeout: (fn) => { void fn; return 1; },
       clearTimeout: () => {},
       exportInProgress: false,
+      routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'en-us',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
@@ -1509,6 +1510,7 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       setTimeout: (fn) => { void fn; return 1; },
       clearTimeout: () => {},
       exportInProgress: false,
+      routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'en-us',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
@@ -1542,6 +1544,7 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
       setTimeout: (fn) => { void fn; return 1; },
       clearTimeout: () => {},
+      routeExportInFlight: false,
       extRequest: async () => ({ ok: true, data: { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } } }),
     };
     vm.createContext(ctxOk);
@@ -1564,6 +1567,7 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
       setTimeout: (fn) => { void fn; return 1; },
       clearTimeout: () => {},
+      routeExportInFlight: false,
       extRequest: async () => ({ ok: true, data: { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } } }),
     };
     vm.createContext(ctxBlocked);
@@ -1614,6 +1618,7 @@ await test('fault22_popup_omits_broken_genshinmap_and_localizes_export_errors', 
       setTimeout: () => 1,
       clearTimeout: () => {},
       exportInProgress: false,
+      routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'vi-vn',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
@@ -2841,6 +2846,232 @@ await test('fault26_background_syncs_minimap_tracking_and_app_update_events', as
   assert.equal(upd?.map_data_phase, 'up_to_date', 'APP_UPDATE_UPDATED must set map_data_phase=up_to_date');
   assert.equal(st3?.lastStatus?.app_update_mode, 'auto', 'APP_UPDATE_UPDATED must update top-level app_update_mode');
   assert.equal(st3?.lastUpdateState?.latest_version, nextTestVersion, 'APP_UPDATE_UPDATED must update lastUpdateState');
+});
+
+// Round 2 Item 2 (extension/background.js):
+// /set_gamepad must update cached lastStatus.gamepad, and a slow /status reply started before
+// that mutation must NOT revert lastStatus.gamepad when it resolves late.
+await test('background_set_gamepad_updates_cache_and_ignores_stale_status_reply', async () => {
+  const onMessageListeners = [];
+  let releaseSlowStatus = null;
+  let statusStarted = false;
+
+  const sandbox = {
+    importScripts: () => {},
+    URL,
+    AbortController,
+    Headers: globalThis.Headers,
+    Response: globalThis.Response,
+    fetch: async (url) => {
+      const parsedUrl = new URL(url);
+      if (parsedUrl.pathname === '/status') {
+        statusStarted = true;
+        await new Promise((r) => { releaseSlowStatus = r; });
+        const payload = {
+          ok: true,
+          version: EXT_VERSION,
+          engine_active: true,
+          gamepad: { enabled: true, hud_safe_area: false, glyph_style: 'xbox' },
+        };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(payload),
+          json: async () => payload,
+        };
+      }
+      if (parsedUrl.pathname === '/set_gamepad') {
+        const payload = {
+          ok: true,
+          gamepad: { enabled: true, hud_safe_area: true, glyph_style: 'playstation' },
+        };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(payload),
+          json: async () => payload,
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => '{}',
+        json: async () => ({}),
+      };
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    Promise,
+    Error,
+    RegExp,
+    Number,
+    String,
+    Boolean,
+    crypto: globalThis.crypto,
+    chrome: {
+      runtime: {
+        id: 'test-ext-id',
+        lastError: null,
+        getManifest: () => ({ version: EXT_VERSION }),
+        getURL: (p) => `chrome-extension://test/${p}`,
+        onConnect: { addListener: () => {} },
+        onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+      },
+      storage: {
+        local: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() },
+        session: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() },
+      },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      tabs: {
+        query: (_q, cb) => cb([]),
+        onActivated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      windows: {
+        getLastFocused: (_o, cb) => cb({ id: 1, focused: true }),
+        onFocusChanged: { addListener: () => {} },
+      },
+      action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+      offscreen: null,
+    },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(PROVIDERS_REGISTRY_JS, sandbox, { filename: 'extension/providers_registry.js' });
+  vm.runInContext(BACKGROUND_JS, sandbox, { filename: 'extension/background.js' });
+
+  const trustedSender = { id: 'test-ext-id', url: 'chrome-extension://test/popup.html' };
+  const sendMsg = (msg) => new Promise((resolveMsg) => {
+    for (const fn of onMessageListeners) {
+      fn(msg, trustedSender, (res) => resolveMsg(res));
+    }
+  });
+
+  // Start slow /status before mutation.
+  const slowStatusPromise = sendMsg({ kind: 'API_REQUEST', path: '/status', method: 'GET' });
+  for (let i = 0; i < 20 && !statusStarted; i += 1) {
+    await flushMicrotasks(2);
+  }
+  assert.ok(releaseSlowStatus, 'slow /status request started');
+
+  // Mutation finishes while /status is still in flight.
+  const setRes = await sendMsg({
+    kind: 'API_REQUEST',
+    path: '/set_gamepad',
+    method: 'POST',
+    body: { hud_safe_area: true, glyph_style: 'playstation' },
+  });
+  assert.equal(setRes?.ok, true, '/set_gamepad succeeded');
+  const mid = await sendMsg({ kind: 'GET_STATE' });
+  assert.equal(mid?.lastStatus?.gamepad?.hud_safe_area, true, '/set_gamepad must update lastStatus.gamepad.hud_safe_area');
+  assert.equal(mid?.lastStatus?.gamepad?.glyph_style, 'playstation', '/set_gamepad must update lastStatus.gamepad.glyph_style');
+
+  // Late /status resolves with older gamepad state and must NOT overwrite lastStatus.gamepad.
+  releaseSlowStatus();
+  await slowStatusPromise;
+  await flushMicrotasks(8);
+  const after = await sendMsg({ kind: 'GET_STATE' });
+  assert.equal(after?.lastStatus?.gamepad?.hud_safe_area, true, 'stale /status must not revert hud_safe_area');
+  assert.equal(after?.lastStatus?.gamepad?.glyph_style, 'playstation', 'stale /status must not revert glyph_style');
+});
+
+// Round 2 Item 3 (extension/page_main.js & extension/provider_runtime.js):
+// Two quick Next/Prev clicks while the first /route POST is still in flight must step two sections.
+await test('route_bar_rapid_next_prev_steps_two_sections_in_page_main_and_provider_runtime', async () => {
+  const extractFn = (src, fnName) => {
+    const startIdx = src.indexOf(`function ${fnName}(`);
+    assert.ok(startIdx > 0, `Could not locate ${fnName}`);
+    const bodyOpen = src.indexOf(') {', startIdx);
+    assert.ok(bodyOpen > startIdx, `Could not locate body of ${fnName}`);
+    const braceStart = bodyOpen + 2;
+    let depth = 0;
+    let i = braceStart;
+    for (; i < src.length; i += 1) {
+      if (src[i] === '{') depth += 1;
+      else if (src[i] === '}') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    return src.slice(startIdx, i + 1);
+  };
+
+  for (const [label, src, wrapResp] of [
+    ['page_main.js', PAGE_MAIN_JS, (d) => d],
+    ['provider_runtime.js', PROVIDER_RUNTIME_JS, (d) => ({ ok: true, data: d })],
+  ]) {
+    const stepSrc = extractFn(src, 'stepRouteSection');
+    const sendSrc = extractFn(src, 'sendRouteSectionSelect');
+    const calls = [];
+    const pending = [];
+    const updated = [];
+
+    const sandbox = {
+      activeWebRoute: { active: true, section_count: 3, active_section: 0 },
+      routeInspecting: false,
+      routeActionSeq: 0,
+      pendingRouteSectionIdx: null,
+      routeSectionInFlight: false,
+      routeSectionQueued: null,
+      Math,
+      Number,
+      Boolean,
+      Promise,
+      extRequest: (path, opts) => new Promise((res) => {
+        calls.push({ path, body: opts.body });
+        pending.push({ body: opts.body, resolve: res });
+      }),
+      handleRouteUpdatedEvent: (res) => {
+        sandbox.activeWebRoute = res;
+        updated.push(res.active_section);
+      },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(`${stepSrc}\n${sendSrc}\nthis.__step = stepRouteSection;`, sandbox);
+
+    // Two quick Next clicks (0 -> 1 -> 2) while POST 1 is in flight.
+    sandbox.__step(1, { focus: true });
+    sandbox.__step(1, { focus: true });
+    assert.equal(calls.length, 1, `${label}: second click must wait in queue`);
+    assert.equal(calls[0].body.section_index, 1, `${label}: first POST targets section 1`);
+
+    pending.shift().resolve(wrapResp({ active: true, section_count: 3, active_section: 1 }));
+    await flushMicrotasks(8);
+    assert.equal(calls.length, 2, `${label}: queued click fires after POST 1`);
+    assert.equal(calls[1].body.section_index, 2, `${label}: second POST targets section 2 (not stale 1)`);
+
+    pending.shift().resolve(wrapResp({ active: true, section_count: 3, active_section: 2 }));
+    await flushMicrotasks(8);
+    assert.equal(sandbox.activeWebRoute.active_section, 2, `${label}: ends on section 2`);
+    assert.deepEqual(updated, [2], `${label}: only final response redraws`);
+
+    // Two quick Prev clicks (2 -> 1 -> 0) while POST 3 is in flight.
+    sandbox.__step(-1, { focus: true });
+    sandbox.__step(-1, { focus: true });
+    assert.equal(calls.length, 3, `${label}: prev #2 waits in queue`);
+    assert.equal(calls[2].body.section_index, 1, `${label}: prev #1 targets section 1`);
+
+    pending.shift().resolve(wrapResp({ active: true, section_count: 3, active_section: 1 }));
+    await flushMicrotasks(8);
+    assert.equal(calls.length, 4, `${label}: prev #2 fires after prev #1`);
+    assert.equal(calls[3].body.section_index, 0, `${label}: prev #2 targets section 0`);
+
+    pending.shift().resolve(wrapResp({ active: true, section_count: 3, active_section: 0 }));
+    await flushMicrotasks(8);
+    assert.equal(sandbox.activeWebRoute.active_section, 0, `${label}: ends back on section 0`);
+  }
 });
 
 const failed = results.filter((r) => !r.ok);

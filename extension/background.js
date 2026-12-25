@@ -829,21 +829,27 @@ function syncStatusCacheFromEvent(data) {
   }
 
   if (data.type === 'AUTO_SYNC_UPDATED' && typeof data.auto_sync_m === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, auto_sync_m: data.auto_sync_m };
   } else if (data.type === 'SINGLE_MONITOR_UPDATED' && typeof data.single_monitor_mode === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, single_monitor_mode: data.single_monitor_mode };
   } else if (data.type === 'ENGINE_STATE_UPDATED' && typeof data.engine_active === 'boolean') {
+    apiMutationSeq += 1;
     setEngineActiveState(data.engine_active);
   } else if (data.type === 'LANGUAGE_UPDATED' && typeof data.language === 'string' && data.language) {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, language: data.language };
   } else if (data.type === 'MINIMAP_TRACKING_UPDATED') {
     const val = typeof data.minimap_tracking === 'boolean'
       ? data.minimap_tracking
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
     if (val !== null) {
+      apiMutationSeq += 1;
       lastStatus = { ...lastStatus, minimap_tracking: val };
     }
   } else if (data.type === 'NAV_HUD_UPDATED') {
+    apiMutationSeq += 1;
     const val = typeof data.nav_hud_enabled === 'boolean'
       ? data.nav_hud_enabled
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
@@ -856,6 +862,7 @@ function syncStatusCacheFromEvent(data) {
       closeGuideVideoPlayerNow();
     }
   } else if (data.type === 'RADAR_UPDATED') {
+    apiMutationSeq += 1;
     const next = { ...lastStatus };
     const enabled = typeof data.radar_enabled === 'boolean'
       ? data.radar_enabled
@@ -866,6 +873,7 @@ function syncStatusCacheFromEvent(data) {
     if (Array.isArray(data.radar_rect)) next.radar_rect = data.radar_rect;
     lastStatus = next;
   } else if (data.type === 'LAN_COMPANION_UPDATED') {
+    apiMutationSeq += 1;
     const running = typeof data.lan_companion_running === 'boolean'
       ? data.lan_companion_running
       : (typeof data.is_running === 'boolean'
@@ -881,6 +889,7 @@ function syncStatusCacheFromEvent(data) {
     }
     lastStatus = next;
   } else if (data.type === 'AUDIO_UPDATED') {
+    apiMutationSeq += 1;
     const next = { ...lastStatus };
     if (typeof data.audio_enabled === 'boolean') next.audio_enabled = data.audio_enabled;
     else if (typeof data.enabled === 'boolean') next.audio_enabled = data.enabled;
@@ -896,10 +905,12 @@ function syncStatusCacheFromEvent(data) {
       : Boolean(data.uipi_blocked || data.needs_elevation);
     lastStatus = { ...lastStatus, uipi_mismatch: mismatch };
   } else if (data.type === 'APP_UPDATE_UPDATED') {
+    apiMutationSeq += 1;
     applyAppUpdateSnapshot(data);
   } else if (data.type === 'HOTKEY_UPDATED') {
     const act = String(data.action || '').trim().toLowerCase();
     if (act) {
+      apiMutationSeq += 1;
       const next = { ...lastStatus };
       if (data.hotkey) next[`hotkey_${act}`] = data.hotkey;
       if (data.display_name) next[`display_name_${act}`] = data.display_name;
@@ -907,6 +918,7 @@ function syncStatusCacheFromEvent(data) {
     }
   } else if (data.type === 'GAMEPAD_UPDATED') {
     if (data.gamepad && typeof data.gamepad === 'object') {
+      apiMutationSeq += 1;
       lastStatus = { ...lastStatus, gamepad: data.gamepad };
     }
   } else if (data.type === 'SYNC_POSITION_ONLY' && data.has_world_coords === true) {
@@ -1104,9 +1116,18 @@ function maybeAutoReloadForAppUpgrade(serverVersion) {
   triggerOnce();
 }
 
-function syncStatusCacheFromApi(path, ok, data) {
+let apiMutationSeq = 0;
+
+function syncStatusCacheFromApi(path, ok, data, statusStartMutSeq = apiMutationSeq) {
   if (!ok || !data || typeof data !== 'object') return;
   if (path.startsWith('/status')) {
+    if (statusStartMutSeq !== apiMutationSeq) {
+      // A newer mutation finished after this /status request began; do not revert lastStatus.
+      if (typeof data.version === 'string' && data.version) {
+        maybeAutoReloadForAppUpgrade(data.version);
+      }
+      return;
+    }
     const normalized = { ...data };
     if (typeof normalized.uipi_mismatch !== 'boolean' && typeof normalized.uipi_blocked === 'boolean') {
       normalized.uipi_mismatch = normalized.uipi_blocked;
@@ -1136,22 +1157,28 @@ function syncStatusCacheFromApi(path, ok, data) {
       }
     }
   } else if (path.startsWith('/set_engine_state') && typeof data.engine_active === 'boolean') {
+    apiMutationSeq += 1;
     engineActive = data.engine_active;
     lastStatus = { ...(lastStatus || {}), engine_active: engineActive };
   } else if (path.startsWith('/set_auto_sync') && typeof data.auto_sync_m === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), auto_sync_m: data.auto_sync_m };
   } else if (path.startsWith('/set_single_monitor') && typeof data.single_monitor_mode === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), single_monitor_mode: data.single_monitor_mode };
   } else if (path.startsWith('/set_language') && typeof data.language === 'string' && data.language) {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), language: data.language };
   } else if (path.startsWith('/set_minimap_tracking')) {
     const val = typeof data.minimap_tracking === 'boolean'
       ? data.minimap_tracking
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
     if (val !== null) {
+      apiMutationSeq += 1;
       lastStatus = { ...(lastStatus || {}), minimap_tracking: val };
     }
   } else if (path.startsWith('/set_nav_hud')) {
+    apiMutationSeq += 1;
     const val = typeof data.nav_hud_enabled === 'boolean'
       ? data.nav_hud_enabled
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
@@ -1160,6 +1187,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     }
     lastStatus = { ...(lastStatus || {}), ...pickNavHudExtras(data) };
   } else if (path.startsWith('/set_radar')) {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     const enabled = typeof data.radar_enabled === 'boolean'
       ? data.radar_enabled
@@ -1170,6 +1198,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     if (Array.isArray(data.radar_rect)) next.radar_rect = data.radar_rect;
     lastStatus = next;
   } else if (path.startsWith('/set_audio')) {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     if (typeof data.audio_enabled === 'boolean') next.audio_enabled = data.audio_enabled;
     if (typeof data.audio_volume === 'number') next.audio_volume = data.audio_volume;
@@ -1177,7 +1206,11 @@ function syncStatusCacheFromApi(path, ok, data) {
       next.audio_cues = { ...(next.audio_cues || {}), ...data.audio_cues };
     }
     lastStatus = next;
+  } else if (path.startsWith('/set_gamepad') && data.gamepad && typeof data.gamepad === 'object') {
+    apiMutationSeq += 1;
+    lastStatus = { ...(lastStatus || {}), gamepad: data.gamepad };
   } else if (path.startsWith('/lan_companion')) {
+    apiMutationSeq += 1;
     const info = (data.info && typeof data.info === 'object') ? data.info : data;
     const running = typeof data.lan_companion_running === 'boolean'
       ? data.lan_companion_running
@@ -1191,6 +1224,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     next.lan_companion = running === false ? { is_running: false } : info;
     lastStatus = next;
   } else if (path.startsWith('/set_hotkey') && data.results && typeof data.results === 'object') {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'nav_floor', 'radar_toggle', 'route_prev', 'route_next', 'route_stop']) {
       const r = data.results[act];
@@ -1203,12 +1237,14 @@ function syncStatusCacheFromApi(path, ok, data) {
   } else if (path.startsWith('/remap_external_hotkey') && data.ok && data.claim_updated && typeof data.claim_updated === 'object') {
     const cu = data.claim_updated;
     if (cu.action) {
+      apiMutationSeq += 1;
       const next = { ...(lastStatus || {}) };
       if (cu.hotkey) next[`hotkey_${cu.action}`] = cu.hotkey;
       if (cu.display_name) next[`display_name_${cu.action}`] = cu.display_name;
       lastStatus = next;
     }
   } else if (path.startsWith('/app_update')) {
+    apiMutationSeq += 1;
     applyAppUpdateSnapshot(data);
   }
 }
@@ -1266,6 +1302,7 @@ async function fetchApi(
       return opts;
     };
 
+    const startMutSeq = apiMutationSeq;
     let res = await fetch(`${API_BASE}${path}`, buildOpts());
     if (IS_FIREFOX_EXT && res.status === 403) {
       const refreshed = await ensureFirefoxAuthToken(true);
@@ -1286,7 +1323,7 @@ async function fetchApi(
     if (isShutdownPayload(path, parsed) || isShutdownGuardActive()) {
       // Ignore drain/shutdown replies so a quitting app never flips the badge back to ON.
     } else {
-      syncStatusCacheFromApi(path, res.ok, parsed);
+      syncStatusCacheFromApi(path, res.ok, parsed, startMutSeq);
       if (path.startsWith('/status')) {
         setConnectionState(res.ok, { fromStatus: true });
       } else if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 403)) {

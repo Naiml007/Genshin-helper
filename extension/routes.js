@@ -448,17 +448,23 @@
 
   if (btnExportActiveTop) {
     btnExportActiveTop.addEventListener('click', async () => {
-      const res = await apiRequest('/route', 'POST', { action: 'export' });
-      if (res && res.ok && res.data && res.data.doc) {
-        const fname = res.data.filename || 'route.ghroute.json';
-        downloadJsonFile(fname, res.data.doc);
-        const msg = t('routes.msg.exported', { file: fname });
-        showBanner(msg, 'ok');
-        showToast(msg, 'ok');
-      } else {
-        const err = formatApiError(res && res.error);
-        showBanner(err, 'err');
-        showToast(err, 'err');
+      if (btnExportActiveTop.disabled) return;
+      btnExportActiveTop.disabled = true;
+      try {
+        const res = await apiRequest('/route', 'POST', { action: 'export' });
+        if (res && res.ok && res.data && res.data.doc) {
+          const fname = res.data.filename || 'route.ghroute.json';
+          downloadJsonFile(fname, res.data.doc);
+          const msg = t('routes.msg.exported', { file: fname });
+          showBanner(msg, 'ok');
+          showToast(msg, 'ok');
+        } else {
+          const err = formatApiError(res && res.error);
+          showBanner(err, 'err');
+          showToast(err, 'err');
+        }
+      } finally {
+        btnExportActiveTop.disabled = !activeRouteStatus;
       }
     });
   }
@@ -709,7 +715,17 @@
   }
 
   if (libSearch) libSearch.addEventListener('input', renderSavedLibrary);
-  if (btnLibRefresh) btnLibRefresh.addEventListener('click', loadSavedLibrary);
+  if (btnLibRefresh) {
+    btnLibRefresh.addEventListener('click', async () => {
+      if (btnLibRefresh.disabled) return;
+      btnLibRefresh.disabled = true;
+      try {
+        await loadSavedLibrary();
+      } finally {
+        btnLibRefresh.disabled = false;
+      }
+    });
+  }
   if (btnLibOpenFolder) {
     btnLibOpenFolder.addEventListener('click', async () => {
       const res = await apiRequest('/route', 'POST', { action: 'open_routes_dir' });

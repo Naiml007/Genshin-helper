@@ -256,6 +256,14 @@ export class App {
   }
 
   play(from, to, speed = 1) { return this.send('play', { from, to, speed }, 60000); }
+  async switchSession(sessionName) {
+    const nextPath = join(need('sessions'), sessionName);
+    const res = await this.send('session', { session: nextPath }, 30000);
+    this.session = nextPath;
+    this.blessed = null;
+    return res;
+  }
+  metrics() { return this.send('metrics', {}, 10000); }
   press(keys, holdMs = 60) { return this.send('press', { keys, hold_ms: holdMs }); }
   gamepad(action, opts = {}) { return this.send('gamepad', { action, ...opts }); }
   plugGamepad(kind = 'xbox', slot = 0) { return this.gamepad('plug', { kind, slot }); }

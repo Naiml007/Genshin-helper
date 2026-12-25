@@ -788,7 +788,8 @@ impl FrameCapturer for PlayCapturer {
 }
 
 struct Player {
-    recording: Recording,
+    recording: Mutex<Arc<Recording>>,
+    ffmpeg: PathBuf,
     capturer: Arc<ReplayCapturer>,
     play_capturer: Arc<PlayCapturer>,
     desk: &'static VirtualDesktop,
@@ -1036,12 +1037,44 @@ impl Player {
         })
     }
 
-    fn show_full(&self, idx: usize, frame: FrameBuf) -> Option<FrameBuf> {
+    fn current_recording(&self) -> Arc<Recording> {
+        Arc::clone(&self.recording.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn switch_session(&self, session: &Path) -> Result<Value, String> {
+        let _turn = self.bump_generation();
+        if let Some(prev) = self.feed_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = prev.join();
+        }
+        *self.ghfc.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let new_rec = Arc::new(Recording::open(session, &self.ffmpeg)?);
+        let old_rec = self.current_recording();
+        if new_rec.size() != old_rec.size() {
+            new_rec.stop_chat_builder();
+            return Err(format!(
+                "session size mismatch: got {:?}, expected {:?}",
+                new_rec.size(),
+                old_rec.size()
+            ));
+        }
+        let frames = new_rec.records.len();
+        let fps = new_rec.fps;
+        let prev = {
+            let mut slot = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *slot, new_rec)
+        };
+        prev.stop_chat_builder();
+        self.shown.store(0, Ordering::Release);
+        self.shown_is_full.store(false, Ordering::Release);
+        Ok(json!({ "frames": frames, "fps": fps }))
+    }
+
+    fn show_full(&self, rec: &Recording, idx: usize, frame: FrameBuf) -> Option<FrameBuf> {
         let (w, h) = (frame.width as i32, frame.height as i32);
         let prev = self.capturer.swap_frame(Some(frame), 0, 0, w, h, false);
         self.shown_is_full.store(true, Ordering::Release);
         self.desk.set_cursor(
-            self.recording.records[idx - 1]
+            rec.records[idx - 1]
                 .cursor_client
                 .map(|(x, y)| (x as i32, y as i32)),
         );
@@ -1049,12 +1082,12 @@ impl Player {
         prev
     }
 
-    fn show_multi_roi(&self, idx: usize, rois: Vec<(gh_core::frame::RectI32, FrameBuf)>) {
-        let (w, h) = self.recording.size();
+    fn show_multi_roi(&self, rec: &Recording, idx: usize, rois: Vec<(gh_core::frame::RectI32, FrameBuf)>) {
+        let (w, h) = rec.size();
         self.capturer.set_multi_roi_frame(rois, w, h, false);
         self.shown_is_full.store(false, Ordering::Release);
         self.desk.set_cursor(
-            self.recording.records[idx - 1]
+            rec.records[idx - 1]
                 .cursor_client
                 .map(|(x, y)| (x as i32, y as i32)),
         );
@@ -1112,7 +1145,8 @@ impl Player {
     /// Plays frames `from..=to` at recorded speed times `speed`, then keeps the last one on screen.
     /// Returns once the first frame is showing.
     fn play(self: &Arc<Self>, from: usize, to: usize, speed: f64, started: Instant) -> Result<(), String> {
-        let last = self.recording.records.len();
+        let rec = self.current_recording();
+        let last = rec.records.len();
         if from == 0 || from > to || to > last {
             return Err(format!("frames {from}..{to} are outside 1..{last}"));
         }
@@ -1124,7 +1158,7 @@ impl Player {
             let mut slot = self.ghfc.lock().unwrap_or_else(|e| e.into_inner());
             match slot.take() {
                 Some(cr) if cr.next_idx <= from => Some(cr),
-                _ => self.recording.open_ghfc(),
+                _ => rec.open_ghfc(),
             }
         };
         let (first_tx, first_rx) = mpsc::channel();
@@ -1210,24 +1244,24 @@ impl Player {
                             && matches!(cf, CachedFrame::MultiRoi(_))
                             && me.app_needs_full_frame()
                         {
-                            me.recording.decode_one(idx).ok()
+                            rec.decode_one(idx).ok()
                         } else {
                             None
                         };
-                        let ts = me.recording.records[idx - 1].ts;
+                        let ts = rec.records[idx - 1].ts;
                         let (t0, ts0) = *clock.get_or_insert((Instant::now(), ts));
                         let due = t0 + Duration::from_secs_f64(((ts - ts0) / speed).max(0.0));
                         if !me.sleep_until_or_cancelled(turn, due) {
                             break;
                         }
                         if let Some(frame) = full_override {
-                            let _ = me.show_full(idx, frame);
+                            let _ = me.show_full(&rec, idx, frame);
                         } else {
                             match cf {
                                 CachedFrame::Full(frame) => {
-                                    let _ = me.show_full(idx, frame);
+                                    let _ = me.show_full(&rec, idx, frame);
                                 }
-                                CachedFrame::MultiRoi(rois) => me.show_multi_roi(idx, rois),
+                                CachedFrame::MultiRoi(rois) => me.show_multi_roi(&rec, idx, rois),
                             }
                         }
                         let late_ms = Instant::now().saturating_duration_since(due).as_millis() as u64;
@@ -1263,9 +1297,9 @@ impl Player {
             self.used_ffmpeg.store(true, Ordering::Relaxed);
             let clip_len = to - from + 1;
             let (prefill_target, pool_cap) = ffmpeg_buffer_plan(clip_len, speed);
-            let mut child = self.recording.decode(from, clip_len)?;
+            let mut child = rec.decode(from, clip_len)?;
             let mut pipe = child.stdout.take().ok_or("ffmpeg has no output")?;
-            let (w, h) = self.recording.size();
+            let (w, h) = rec.size();
             std::thread::Builder::new()
                 .name("play-feed".to_owned())
                 .spawn(move || {
@@ -1324,13 +1358,13 @@ impl Player {
                             } else {
                                 break;
                             };
-                            let ts = me.recording.records[idx - 1].ts;
+                            let ts = rec.records[idx - 1].ts;
                             let (t0, ts0) = *clock.get_or_insert((Instant::now(), ts));
                             let due = t0 + Duration::from_secs_f64(((ts - ts0) / speed).max(0.0));
                             if !me.sleep_until_or_cancelled(turn, due) {
                                 break;
                             }
-                            if let Some(prev) = me.show_full(idx, frame)
+                            if let Some(prev) = me.show_full(&rec, idx, frame)
                                 && prev.width == w as u32
                                 && prev.height == h as u32
                                 && prev.format == PixelFormat::Bgr8
@@ -1439,7 +1473,8 @@ impl Host {
             on_top(&mut out, &s, 0, 0);
             return Ok(out);
         }
-        let (w, h) = self.player.recording.size();
+        let rec = self.player.current_recording();
+        let (w, h) = rec.size();
         // Never query a MultiRoi ReplayCapturer for a full frame from test screenshot code,
         // because that would falsely latch `had_roi_cache_miss()`.
         let mut out = if self.player.shown_is_full.load(Ordering::Acquire) {
@@ -1450,7 +1485,7 @@ impl Host {
                     if idx == 0 {
                         return Err("the game shows nothing yet".to_owned());
                     }
-                    self.player.recording.decode_one(idx)?
+                    rec.decode_one(idx)?
                 }
             }
         } else {
@@ -1458,7 +1493,7 @@ impl Host {
             if idx == 0 {
                 return Err("the game shows nothing yet".to_owned());
             }
-            self.player.recording.decode_one(idx)?
+            rec.decode_one(idx)?
         };
         if self.player.play_capturer.gamepad_hud.load(Ordering::Acquire) {
             transform_top_left_to_gamepad_hud(&mut out, w.max(1) as u32, h.max(1) as u32);
@@ -1813,11 +1848,26 @@ impl Host {
         let desk = self.player.desk;
         match text("cmd").unwrap_or_default() {
             "play" => {
+                let rec = self.player.current_recording();
                 let from = int("from").unwrap_or(1) as usize;
-                let to = int("to").map_or(self.player.recording.records.len(), |v| v as usize);
+                let to = int("to").map_or(rec.records.len(), |v| v as usize);
                 let speed = cmd["speed"].as_f64().unwrap_or(1.0).max(0.05);
                 self.player.play(from, to, speed, self.started)?;
                 Ok(json!({"from": from, "to": to}))
+            }
+            "session" => {
+                let path = text("session").ok_or("session needs path")?;
+                self.player.switch_session(Path::new(path))
+            }
+            "metrics" => {
+                let mut m = process_metrics();
+                m["uptime_ms"] = json!(self.started.elapsed().as_millis() as u64);
+                m["tracking_perf"] = self
+                    .state
+                    .diag_perf
+                    .snapshot(self.state.start_instant.elapsed().as_millis() as u64);
+                m["playback"] = self.player.playback_json();
+                Ok(m)
             }
             "hold" => {
                 self.player.bump_generation();
@@ -1974,7 +2024,8 @@ pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
         started,
     ));
     let player = Arc::new(Player {
-        recording,
+        recording: Mutex::new(Arc::new(recording)),
+        ffmpeg: opts.ffmpeg.clone(),
         capturer,
         play_capturer,
         desk,
@@ -2037,13 +2088,120 @@ pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
             })),
         },
     );
-    player.recording.stop_chat_builder();
+    player.current_recording().stop_chat_builder();
     Ok(())
+}
+
+#[cfg(windows)]
+fn process_metrics() -> Value {
+    use std::ffi::c_void;
+
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const GR_GDIOBJECTS: u32 = 0;
+    const GR_USEROBJECTS: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            ppsmemcounters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+        fn GetProcessHandleCount(h_process: *mut c_void, pdw_handle_count: *mut u32) -> i32;
+        fn GetCurrentProcessId() -> u32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Thread32First(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetGuiResources(h_process: *mut c_void, ui_flags: u32) -> u32;
+    }
+
+    // SAFETY: Standard read-only Win32 process telemetry calls on the current process handle.
+    unsafe {
+        let hproc = GetCurrentProcess().0;
+        let pid = GetCurrentProcessId();
+
+        let mut pmc = ProcessMemoryCountersEx {
+            cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+            ..Default::default()
+        };
+        let mem_ok = K32GetProcessMemoryInfo(hproc, &mut pmc, pmc.cb) != 0;
+
+        let mut handles: u32 = 0;
+        let handles_ok = GetProcessHandleCount(hproc, &mut handles) != 0;
+
+        let gdi_objects = GetGuiResources(hproc, GR_GDIOBJECTS);
+        let user_objects = GetGuiResources(hproc, GR_USEROBJECTS);
+
+        let mut threads: u32 = 0;
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if !snap.is_null() && snap != (-1isize as *mut c_void) {
+            let mut te = ThreadEntry32 {
+                dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+                ..Default::default()
+            };
+            if Thread32First(snap, &mut te) != 0 {
+                loop {
+                    if te.th32_owner_process_id == pid {
+                        threads += 1;
+                    }
+                    te.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+                    if Thread32Next(snap, &mut te) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+
+        json!({
+            "pid": pid,
+            "working_set_bytes": if mem_ok { pmc.working_set_size as u64 } else { 0 },
+            "peak_working_set_bytes": if mem_ok { pmc.peak_working_set_size as u64 } else { 0 },
+            "private_bytes": if mem_ok { pmc.private_usage as u64 } else { 0 },
+            "handles": if handles_ok { handles } else { 0 },
+            "threads": threads,
+            "gdi_objects": gdi_objects,
+            "user_objects": user_objects,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ffmpeg_buffer_plan, transform_top_left_to_gamepad_hud};
+    use super::{ffmpeg_buffer_plan, process_metrics, transform_top_left_to_gamepad_hud};
     use gh_core::frame::{FrameBuf, PixelFormat};
     use gh_core::ui_layout::compute_ui_layout;
 
@@ -2055,6 +2213,15 @@ mod tests {
         assert_eq!(ffmpeg_buffer_plan(120, 1.0), (32, 40));
         assert_eq!(ffmpeg_buffer_plan(120, 2.0), (48, 56));
         assert_eq!(ffmpeg_buffer_plan(50, 1.5), (48, 50));
+    }
+
+    #[test]
+    fn process_metrics_reports_nonzero_counters() {
+        let m = process_metrics();
+        assert!(m["working_set_bytes"].as_u64().unwrap_or(0) > 0, "metrics={m}");
+        assert!(m["private_bytes"].as_u64().unwrap_or(0) > 0, "metrics={m}");
+        assert!(m["handles"].as_u64().unwrap_or(0) > 0, "metrics={m}");
+        assert!(m["threads"].as_u64().unwrap_or(0) >= 1, "metrics={m}");
     }
 
     #[test]

@@ -166,9 +166,52 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnHudEdit = document.getElementById('btn-hud-edit');
   const toggleHudCapture = document.getElementById('toggle-hud-capture');
   const toggleHudGuideVideo = document.getElementById('toggle-hud-guide-video');
-  let guideVideoToggleBusy = false;
+  let hudEditBusy = false;
   let guideVideoPermitted = true; // until the browser answers
   let guideVideoPermissionHinted = false;
+  let localControlEditGen = 0;
+  let audioVolumeDragging = false;
+  let gpRecordOpSeq = 0;
+  let gpRecordPollBusy = false;
+  let mapDataSyncBusy = false;
+  let routeActionBusy = false;
+  let diagMmPreviewSeq = 0;
+  const controlQueues = new Map();
+
+  function isControlBusy(key) {
+    const q = controlQueues.get(key);
+    return Boolean(q && q.busy);
+  }
+
+  function runControlSerialized(key, payload, runner) {
+    localControlEditGen += 1;
+    let q = controlQueues.get(key);
+    if (!q) {
+      q = { busy: false, hasNext: false, nextPayload: null };
+      controlQueues.set(key, q);
+    }
+    if (q.busy) {
+      q.hasNext = true;
+      q.nextPayload = payload;
+      return;
+    }
+    q.busy = true;
+    const drain = async (curPayload) => {
+      try {
+        await runner(curPayload, () => q.hasNext);
+      } finally {
+        if (q.hasNext) {
+          const next = q.nextPayload;
+          q.hasNext = false;
+          q.nextPayload = null;
+          await drain(next);
+        } else {
+          q.busy = false;
+        }
+      }
+    };
+    void drain(payload);
+  }
   const toggleAudioEnabled = document.getElementById('toggle-audio-enabled');
   const audioVolRow = document.getElementById('audio-vol-row');
   const rangeAudioVolume = document.getElementById('range-audio-volume');
@@ -563,7 +606,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (selectHudPosition) selectHudPosition.disabled = !enabled;
     if (selectHudGuideZoom) selectHudGuideZoom.disabled = !enabled;
-    if (btnHudEdit) btnHudEdit.disabled = !enabled;
+    if (btnHudEdit) btnHudEdit.disabled = !enabled || hudEditBusy;
     if (toggleHudCapture) toggleHudCapture.disabled = !enabled;
     if (toggleHudGuideVideo) toggleHudGuideVideo.disabled = !enabled;
   }
@@ -860,7 +903,7 @@ document.addEventListener('DOMContentLoaded', () => {
     ];
     for (const m of mappings) {
       const rec = recorders[m.key];
-      if (!rec) continue;
+      if (!rec || isControlBusy(`kb_slot:${m.key}`)) continue;
       if (m.raw) rec.val = String(m.raw).trim().toLowerCase();
       if (m.disp) {
         rec.displayText = String(m.disp).trim();
@@ -1049,45 +1092,45 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (currentLastStatus && typeof currentLastStatus === 'object') {
-      if (typeof currentLastStatus.auto_sync_m === 'boolean') {
+      if (typeof currentLastStatus.auto_sync_m === 'boolean' && !isControlBusy('auto_sync')) {
         toggleAutoSync.checked = currentLastStatus.auto_sync_m;
       }
-      if (toggleMinimapTracking && typeof currentLastStatus.minimap_tracking === 'boolean') {
+      if (toggleMinimapTracking && typeof currentLastStatus.minimap_tracking === 'boolean' && !isControlBusy('minimap_tracking')) {
         toggleMinimapTracking.checked = currentLastStatus.minimap_tracking;
       }
-      if (toggleNavHud && typeof currentLastStatus.nav_hud_enabled === 'boolean') {
+      if (toggleNavHud && typeof currentLastStatus.nav_hud_enabled === 'boolean' && !isControlBusy('nav_hud')) {
         toggleNavHud.checked = currentLastStatus.nav_hud_enabled;
       }
       syncHudSubGroupState();
-      if (selectHudPosition && typeof currentLastStatus.nav_hud_position === 'string' && document.activeElement !== selectHudPosition) {
+      if (selectHudPosition && typeof currentLastStatus.nav_hud_position === 'string' && document.activeElement !== selectHudPosition && !isControlBusy('hud_position')) {
         const pos = currentLastStatus.nav_hud_position;
         if (Array.from(selectHudPosition.options).some((o) => o.value === pos)) {
           selectHudPosition.value = pos;
         }
       }
-      if (btnHudEdit) {
+      if (btnHudEdit && !hudEditBusy) {
         btnHudEdit.classList.toggle('is-active', currentLastStatus.nav_hud_edit_mode === true);
       }
-      if (toggleHudCapture && typeof currentLastStatus.nav_hud_capture_visible === 'boolean') {
+      if (toggleHudCapture && typeof currentLastStatus.nav_hud_capture_visible === 'boolean' && !isControlBusy('hud_capture')) {
         toggleHudCapture.checked = currentLastStatus.nav_hud_capture_visible;
       }
       syncGuideVideoToggle();
-      if (selectHudGuideZoom && typeof currentLastStatus.nav_hud_guide_zoom_mode === 'string' && document.activeElement !== selectHudGuideZoom) {
+      if (selectHudGuideZoom && typeof currentLastStatus.nav_hud_guide_zoom_mode === 'string' && document.activeElement !== selectHudGuideZoom && !isControlBusy('hud_guide_zoom')) {
         const zmode = currentLastStatus.nav_hud_guide_zoom_mode;
         if (Array.from(selectHudGuideZoom.options).some((o) => o.value === zmode)) {
           selectHudGuideZoom.value = zmode;
         }
       }
-      if (selectMmapOverlayMode && typeof currentLastStatus.mmap_overlay_mode === 'string' && document.activeElement !== selectMmapOverlayMode) {
+      if (selectMmapOverlayMode && typeof currentLastStatus.mmap_overlay_mode === 'string' && document.activeElement !== selectMmapOverlayMode && !isControlBusy('mmap_overlay_mode')) {
         const ovMode = currentLastStatus.mmap_overlay_mode;
         if (Array.from(selectMmapOverlayMode.options).some((o) => o.value === ovMode)) {
           selectMmapOverlayMode.value = ovMode;
         }
       }
-      if (toggleAudioEnabled && typeof currentLastStatus.audio_enabled === 'boolean') {
+      if (toggleAudioEnabled && typeof currentLastStatus.audio_enabled === 'boolean' && !isControlBusy('audio_enabled')) {
         toggleAudioEnabled.checked = currentLastStatus.audio_enabled;
       }
-      if (rangeAudioVolume && typeof currentLastStatus.audio_volume === 'number' && document.activeElement !== rangeAudioVolume) {
+      if (rangeAudioVolume && typeof currentLastStatus.audio_volume === 'number' && document.activeElement !== rangeAudioVolume && !audioVolumeDragging && !isControlBusy('audio_volume')) {
         const clampedVol = Math.max(0, Math.min(100, Math.round(currentLastStatus.audio_volume)));
         rangeAudioVolume.value = String(clampedVol);
         rangeAudioVolume.style.setProperty('--vol-pct', `${clampedVol}%`);
@@ -1106,7 +1149,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (audioCuesRow && toggleAudioEnabled) {
         audioCuesRow.classList.toggle('is-muted', !toggleAudioEnabled.checked);
       }
-      if (toggleRadarEnabled && typeof currentLastStatus.radar_enabled === 'boolean') {
+      if (toggleRadarEnabled && typeof currentLastStatus.radar_enabled === 'boolean' && !isControlBusy('radar')) {
         toggleRadarEnabled.checked = currentLastStatus.radar_enabled;
       }
       renderHotkeysFromStatus(currentLastStatus);
@@ -1148,7 +1191,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!isI18nReady()) {
       return null;
     }
+    const reqGen = localControlEditGen;
     const bgState = await sendBg({ kind: 'GET_STATE' });
+    if (reqGen !== localControlEditGen) {
+      return bgState;
+    }
     if (bgState && typeof bgState === 'object') {
       if (bgState.lastUpdateState && typeof bgState.lastUpdateState === 'object') {
         currentUpdateState = bgState.lastUpdateState;
@@ -1473,6 +1520,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             claimBtn.disabled = true;
             claimBtn.textContent = t('popup.hotkeys.ext_remapping');
+            localControlEditGen += 1;
             const res = await apiRequest('/remap_external_hotkey', 'POST', {
               app_id: c.app_id,
               shortcut_id: c.shortcut_id,
@@ -1601,34 +1649,37 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     rec.box.classList.remove('is-conflict-err');
-    const res = await apiRequest('/set_hotkeys', 'POST', { action: target, hotkey: norm });
-    const slotRes = res && res.ok && res.data && res.data.results ? res.data.results[target] : null;
-    if (slotRes && slotRes.ok) {
-      rec.val = slotRes.hotkey || norm;
-      rec.displayText = slotRes.display_name || newDisplay || norm;
-      rec.display.textContent = rec.displayText;
-      rec.box.classList.remove('is-dirty');
-      rec.badge.textContent = t('popup.hotkeys.badge_change');
-      hotkeysDirty = Object.values(recorders).some((r) => r.box.classList.contains('is-dirty'));
-      syncSaveHotkeysBtnState();
-      showFeedback(
-        t('popup.hotkeys.saved_slot', { action: getGamepadActionLabel(target), display: rec.displayText }),
-        'success',
-        2200
-      );
-      checkHotkeyConflicts();
-    } else {
-      rec.box.classList.add('is-dirty');
-      rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
-      hotkeysDirty = true;
-      syncSaveHotkeysBtnState();
-      showFeedback(
-        t('popup.hotkeys.register_failed', { actions: getGamepadActionLabel(target) }),
-        'error',
-        3200
-      );
-      checkHotkeyConflicts();
-    }
+    runControlSerialized(`kb_slot:${target}`, { norm, display: newDisplay || norm }, async (cur, hasMore) => {
+      const res = await apiRequest('/set_hotkeys', 'POST', { action: target, hotkey: cur.norm });
+      if (hasMore()) return;
+      const slotRes = res && res.ok && res.data && res.data.results ? res.data.results[target] : null;
+      if (slotRes && slotRes.ok) {
+        rec.val = slotRes.hotkey || cur.norm;
+        rec.displayText = slotRes.display_name || cur.display;
+        rec.display.textContent = rec.displayText;
+        rec.box.classList.remove('is-dirty');
+        rec.badge.textContent = t('popup.hotkeys.badge_change');
+        hotkeysDirty = Object.values(recorders).some((r) => r.box.classList.contains('is-dirty'));
+        syncSaveHotkeysBtnState();
+        showFeedback(
+          t('popup.hotkeys.saved_slot', { action: getGamepadActionLabel(target), display: rec.displayText }),
+          'success',
+          2200
+        );
+        checkHotkeyConflicts();
+      } else {
+        rec.box.classList.add('is-dirty');
+        rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
+        hotkeysDirty = true;
+        syncSaveHotkeysBtnState();
+        showFeedback(
+          t('popup.hotkeys.register_failed', { actions: getGamepadActionLabel(target) }),
+          'error',
+          3200
+        );
+        checkHotkeyConflicts();
+      }
+    });
   }
 
   // Hotkey Recorder Logic (Keyboard + Preset Pills)
@@ -2014,22 +2065,48 @@ document.addEventListener('DOMContentLoaded', () => {
       .join(' + ');
   }
 
-  function renderGamepadFromStatus(gp) {
+  function mergeGamepadStatus(nextGp, authoritativeKey = null) {
+    const prev = (currentLastStatus && currentLastStatus.gamepad && typeof currentLastStatus.gamepad === 'object')
+      ? currentLastStatus.gamepad
+      : {};
+    const merged = { ...nextGp };
+    if (authoritativeKey !== 'gp_enabled' && authoritativeKey !== 'gp_bulk' && isControlBusy('gp_enabled') && !isControlBusy('gp_bulk') && typeof prev.enabled === 'boolean') {
+      merged.enabled = prev.enabled;
+    }
+    if (authoritativeKey !== 'gp_safe_area' && isControlBusy('gp_safe_area') && typeof prev.hud_safe_area === 'boolean') {
+      merged.hud_safe_area = prev.hud_safe_area;
+    }
+    if (authoritativeKey !== 'gp_glyph' && isControlBusy('gp_glyph') && typeof prev.glyph_style === 'string') {
+      merged.glyph_style = prev.glyph_style;
+    }
+    if (currentLastStatus && typeof currentLastStatus === 'object') {
+      currentLastStatus.gamepad = merged;
+    } else {
+      currentLastStatus = { gamepad: merged };
+    }
+    return merged;
+  }
+
+  function renderGamepadFromStatus(gp, authoritativeKey = null) {
     if (!gp || typeof gp !== 'object') {
       syncGamepadOnboardingVisibility(false);
       return;
     }
+    const gpBulkBusy = authoritativeKey !== 'gp_bulk' && isControlBusy('gp_bulk');
+    const busyKey = (k) => k !== authoritativeKey && isControlBusy(k);
     const isEnabled = Boolean(gp.enabled);
-    if (gpEnabledToggle) {
-      gpEnabledToggle.checked = isEnabled;
+    if (!busyKey('gp_enabled') && !gpBulkBusy) {
+      if (gpEnabledToggle) {
+        gpEnabledToggle.checked = isEnabled;
+      }
+      if (gpRecGrid) {
+        gpRecGrid.classList.toggle('is-paused', !isEnabled);
+      }
     }
-    if (gpRecGrid) {
-      gpRecGrid.classList.toggle('is-paused', !isEnabled);
-    }
-    if (gpSafeAreaToggle && typeof gp.hud_safe_area === 'boolean') {
+    if (gpSafeAreaToggle && typeof gp.hud_safe_area === 'boolean' && !busyKey('gp_safe_area')) {
       gpSafeAreaToggle.checked = gp.hud_safe_area;
     }
-    if (gpGlyphSelect && typeof gp.glyph_style === 'string' && document.activeElement !== gpGlyphSelect) {
+    if (gpGlyphSelect && typeof gp.glyph_style === 'string' && (authoritativeKey === 'gp_glyph' || (document.activeElement !== gpGlyphSelect && !busyKey('gp_glyph')))) {
       if (Array.from(gpGlyphSelect.options).some((o) => o.value === gp.glyph_style)) {
         gpGlyphSelect.value = gp.glyph_style;
       }
@@ -2054,7 +2131,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const rawCombo = String(rawMap[act] || '').trim();
       const disp = String(dispMap[act] || (rawCombo ? formatRawGamepadCombo(rawCombo) : '')).trim();
       if (disp) boundCount += 1;
-      if (activeGpRecord === act) continue;
+      if (activeGpRecord === act || busyKey(`gp_slot:${act}`) || gpBulkBusy) continue;
       if (slot.display) renderGamepadComboDisplay(slot.display, disp || '—');
       if (slot.badge) slot.badge.textContent = t('popup.gamepad.badge_set');
       slot.box.classList.toggle('is-bound', Boolean(disp));
@@ -2063,7 +2140,7 @@ document.addEventListener('DOMContentLoaded', () => {
         slot.unbindBtn.hidden = !disp;
       }
     }
-    if (btnGpSafePreset) {
+    if (btnGpSafePreset && !gpBulkBusy) {
       btnGpSafePreset.classList.toggle('pill-btn--primary', boundCount === 0);
       btnGpSafePreset.classList.toggle('pill-btn--secondary', boundCount > 0);
     }
@@ -2140,7 +2217,8 @@ document.addEventListener('DOMContentLoaded', () => {
             t('popup.gamepad.saved_slot', {
               action: actionLabel,
               display: sug.display || sug.combo
-            })
+            }),
+            `gp_slot:${firstIssue.action}`
           );
         });
         sugWrap.appendChild(pill);
@@ -2162,30 +2240,52 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  async function applyGamepadPatch(patch, okToastText) {
+  function setGpBulkButtonsDisabled(disabled) {
+    if (btnGpSafePreset) btnGpSafePreset.disabled = disabled;
+    if (btnGpClearAll) btnGpClearAll.disabled = disabled;
+  }
+
+  let gpApiTail = Promise.resolve();
+
+  function enqueueGamepadApi(fn) {
+    const run = gpApiTail.then(fn, fn);
+    gpApiTail = run.catch(() => {});
+    return run;
+  }
+
+  function applyGamepadPatch(patch, okToastText, controlKey = 'gp_bulk', onFailure = null) {
     if (!currentConnected) {
       showFeedback(t('popup.gamepad.offline_error'), 'error', 2800);
-      return null;
+      if (typeof onFailure === 'function') onFailure(patch);
+      return;
     }
-    const res = await apiRequest('/set_gamepad', 'POST', patch);
-    if (res && res.ok && res.data && res.data.gamepad) {
-      if (currentLastStatus && typeof currentLastStatus === 'object') {
-        currentLastStatus.gamepad = res.data.gamepad;
-      } else {
-        currentLastStatus = { gamepad: res.data.gamepad };
+    if (controlKey === 'gp_bulk') setGpBulkButtonsDisabled(true);
+    runControlSerialized(controlKey, { patch, okToastText, onFailure }, async (cur, hasMore) => {
+      try {
+        const res = await enqueueGamepadApi(() => apiRequest('/set_gamepad', 'POST', cur.patch));
+        if (res && res.ok && res.data && res.data.gamepad) {
+          const merged = mergeGamepadStatus(res.data.gamepad, controlKey);
+          if (hasMore()) return;
+          if (controlKey === 'gp_bulk') setGpBulkButtonsDisabled(false);
+          renderGamepadFromStatus(merged, controlKey);
+          checkGamepadConflicts();
+          if (cur.okToastText) {
+            showFeedback(cur.okToastText, 'success', 2600);
+          }
+          return;
+        }
+        if (hasMore()) return;
+        if (typeof cur.onFailure === 'function') cur.onFailure(cur.patch);
+        showFeedback(t('popup.gamepad.offline_error'), 'error', 2800);
+      } finally {
+        if (controlKey === 'gp_bulk' && !hasMore()) setGpBulkButtonsDisabled(false);
       }
-      renderGamepadFromStatus(res.data.gamepad);
-      checkGamepadConflicts();
-      if (okToastText) {
-        showFeedback(okToastText, 'success', 2600);
-      }
-      return res.data.gamepad;
-    }
-    showFeedback(t('popup.gamepad.offline_error'), 'error', 2800);
-    return null;
+    });
   }
 
   function stopGamepadRecording(sendCancel = false) {
+    gpRecordOpSeq += 1;
+    gpRecordPollBusy = false;
     if (gpRecordPollTimer) {
       clearInterval(gpRecordPollTimer);
       gpRecordPollTimer = null;
@@ -2212,7 +2312,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (activeGpRecord) {
       stopGamepadRecording(true);
     }
+    const opSeq = ++gpRecordOpSeq;
     const startRes = await apiRequest('/gamepad/record/start', 'POST', { action: act });
+    if (opSeq !== gpRecordOpSeq) return;
     if (!startRes || !startRes.ok || !startRes.data || startRes.data.ok === false) {
       showFeedback(t('popup.gamepad.offline_error'), 'error', 2800);
       return;
@@ -2228,11 +2330,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     gpRecordPollTimer = setInterval(async () => {
-      if (activeGpRecord !== act) {
+      if (opSeq !== gpRecordOpSeq || activeGpRecord !== act) {
         stopGamepadRecording(false);
         return;
       }
-      const stRes = await apiRequest('/gamepad/record/status', 'GET');
+      if (gpRecordPollBusy) return;
+      gpRecordPollBusy = true;
+      let stRes = null;
+      try {
+        stRes = await apiRequest('/gamepad/record/status', 'GET');
+      } finally {
+        gpRecordPollBusy = false;
+      }
+      if (opSeq !== gpRecordOpSeq || activeGpRecord !== act) return;
       if (!stRes || !stRes.ok || !stRes.data || !stRes.data.record) return;
       const rec = stRes.data.record;
       if (rec.state === 'listening') {
@@ -2251,12 +2361,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const wasEnabled = Boolean(currentLastStatus && currentLastStatus.gamepad && currentLastStatus.gamepad.enabled);
         stopGamepadRecording(false);
         const patch = wasEnabled ? { action: act, combo: capturedCombo } : { enabled: true, action: act, combo: capturedCombo };
-        await applyGamepadPatch(
+        applyGamepadPatch(
           patch,
           t('popup.gamepad.saved_slot', {
             action: getGamepadActionLabel(act),
             display: capturedDisplay
-          })
+          }),
+          `gp_slot:${act}`
         );
         return;
       }
@@ -2325,29 +2436,38 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   if (gpEnabledToggle) {
     gpEnabledToggle.addEventListener('change', () => {
-      applyGamepadPatch({ enabled: Boolean(gpEnabledToggle.checked) });
+      const want = Boolean(gpEnabledToggle.checked);
+      if (gpRecGrid) gpRecGrid.classList.toggle('is-paused', !want);
+      applyGamepadPatch({ enabled: want }, null, 'gp_enabled', (p) => {
+        gpEnabledToggle.checked = !p.enabled;
+        if (gpRecGrid) gpRecGrid.classList.toggle('is-paused', Boolean(p.enabled));
+      });
     });
   }
   if (gpSafeAreaToggle) {
     gpSafeAreaToggle.addEventListener('change', () => {
-      applyGamepadPatch({ hud_safe_area: Boolean(gpSafeAreaToggle.checked) });
+      const want = Boolean(gpSafeAreaToggle.checked);
+      applyGamepadPatch({ hud_safe_area: want }, null, 'gp_safe_area', (p) => {
+        gpSafeAreaToggle.checked = !p.hud_safe_area;
+      });
     });
   }
   if (gpGlyphSelect) {
     gpGlyphSelect.addEventListener('change', () => {
-      applyGamepadPatch({ glyph_style: gpGlyphSelect.value });
+      applyGamepadPatch({ glyph_style: gpGlyphSelect.value }, null, 'gp_glyph');
     });
   }
   if (btnGpSafePreset) {
     btnGpSafePreset.addEventListener('click', () => {
-      applyGamepadPatch({ enabled: true, preset: 'safe' }, t('popup.gamepad.preset_applied'));
+      if (btnGpSafePreset.disabled) return;
+      applyGamepadPatch({ enabled: true, preset: 'safe' }, t('popup.gamepad.preset_applied'), 'gp_bulk');
     });
   }
   armInlineConfirm(
     btnGpClearAll,
     () => t('popup.gamepad.clear_all_btn'),
     () => t('popup.gamepad.clear_all_confirm'),
-    () => applyGamepadPatch({ clear: true }, t('popup.gamepad.cleared_all'))
+    () => applyGamepadPatch({ clear: true }, t('popup.gamepad.cleared_all'), 'gp_bulk')
   );
   for (const [act, slot] of Object.entries(gpBoxes)) {
     slot.box.addEventListener('click', (e) => {
@@ -2375,7 +2495,8 @@ document.addEventListener('DOMContentLoaded', () => {
       if (activeGpRecord) return;
       applyGamepadPatch(
         { action: act, combo: '' },
-        t('popup.gamepad.unbound_slot', { action: getGamepadActionLabel(act) })
+        t('popup.gamepad.unbound_slot', { action: getGamepadActionLabel(act) }),
+        `gp_slot:${act}`
       );
     });
     if (slot.unbindBtn) {
@@ -2384,7 +2505,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (activeGpRecord) return;
         applyGamepadPatch(
           { action: act, combo: '' },
-          t('popup.gamepad.unbound_slot', { action: getGamepadActionLabel(act) })
+          t('popup.gamepad.unbound_slot', { action: getGamepadActionLabel(act) }),
+          `gp_slot:${act}`
         );
       });
     }
@@ -2392,62 +2514,71 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Event Listeners
   if (btnLangToggle) {
-    btnLangToggle.addEventListener('change', async () => {
+    btnLangToggle.addEventListener('change', () => {
       const targetLang = btnLangToggle.value;
       if (!targetLang || targetLang === getActiveLang()) return;
-
-      if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
-        await window.GHI18n.setLang(targetLang);
-      }
-      applyLanguageToPopup();
-      notifyMapTabs({ kind: 'GH_SET_LANG', lang: targetLang });
-      if (currentConnected) {
-        await apiRequest('/set_language', 'POST', { language: targetLang }).catch(() => null);
-        const st = await apiRequest('/status', 'GET').catch(() => null);
-        if (st && st.ok && st.data) {
-          const nextSync = Object.prototype.hasOwnProperty.call(st.data, 'last_sync')
-            ? st.data.last_sync
-            : currentLastSync;
-          applyState({
-            connected: true,
-            engineActive: typeof st.data.engine_active === 'boolean' ? st.data.engine_active : currentEngineActive,
-            statusData: st.data,
-            lastSync: nextSync,
-            tabCount: cachedTabCount
-          });
-          refreshRouteStatus();
+      runControlSerialized('lang', targetLang, async (lang, hasMore) => {
+        if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
+          await window.GHI18n.setLang(lang);
         }
-        checkHotkeyConflicts();
-      } else {
-        renderConflictAnalysis(buildLocalDuplicateResults(collectCurrentBindings()));
-      }
+        if (hasMore()) return;
+        applyLanguageToPopup();
+        notifyMapTabs({ kind: 'GH_SET_LANG', lang });
+        if (currentConnected) {
+          await apiRequest('/set_language', 'POST', { language: lang }).catch(() => null);
+          if (hasMore()) return;
+          const st = await apiRequest('/status', 'GET').catch(() => null);
+          if (hasMore()) return;
+          if (st && st.ok && st.data) {
+            const nextSync = Object.prototype.hasOwnProperty.call(st.data, 'last_sync')
+              ? st.data.last_sync
+              : currentLastSync;
+            applyState({
+              connected: true,
+              engineActive: typeof st.data.engine_active === 'boolean' ? st.data.engine_active : currentEngineActive,
+              statusData: st.data,
+              lastSync: nextSync,
+              tabCount: cachedTabCount
+            });
+            refreshRouteStatus();
+          }
+          checkHotkeyConflicts();
+        } else {
+          renderConflictAnalysis(buildLocalDuplicateResults(collectCurrentBindings()));
+        }
+      });
     });
   }
 
   if (toggleRadarEnabled) {
-    toggleRadarEnabled.addEventListener('change', async () => {
+    toggleRadarEnabled.addEventListener('change', () => {
       const want = Boolean(toggleRadarEnabled.checked);
       showFeedback('');
-      const res = await apiRequest('/set_radar', 'POST', {
-        enabled: want,
-        radar_enabled: want
-      });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.radar_enabled === 'boolean'
-          ? res.data.radar_enabled
-          : (typeof res.data.enabled === 'boolean' ? res.data.enabled : want);
-        toggleRadarEnabled.checked = nextVal;
-      } else {
-        toggleRadarEnabled.checked = !want;
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
       syncRadarResetVisibility();
+      runControlSerialized('radar', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_radar', 'POST', {
+          enabled: w,
+          radar_enabled: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.radar_enabled === 'boolean'
+            ? res.data.radar_enabled
+            : (typeof res.data.enabled === 'boolean' ? res.data.enabled : w);
+          toggleRadarEnabled.checked = nextVal;
+        } else {
+          toggleRadarEnabled.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+        syncRadarResetVisibility();
+      });
     });
   }
 
   if (btnRadarReset) {
     btnRadarReset.addEventListener('click', async () => {
       if (!currentConnected) return;
+      localControlEditGen += 1;
       btnRadarReset.disabled = true;
       showFeedback('');
       const res = await apiRequest('/set_radar', 'POST', { radar_rect: null });
@@ -2622,87 +2753,108 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   );
 
-  toggleAutoSync.addEventListener('change', async () => {
+  toggleAutoSync.addEventListener('change', () => {
     const want = Boolean(toggleAutoSync.checked);
     showFeedback('');
-    const res = await apiRequest('/set_auto_sync', 'POST', { auto_sync_m: want });
-    if (res && res.ok && res.data) {
-      toggleAutoSync.checked = Boolean(res.data.auto_sync_m);
-    } else {
-      toggleAutoSync.checked = !want;
-      showFeedback(t('popup.modes.offline_error'), 'error');
-    }
+    runControlSerialized('auto_sync', want, async (w, hasMore) => {
+      const res = await apiRequest('/set_auto_sync', 'POST', { auto_sync_m: w });
+      if (hasMore()) return;
+      if (res && res.ok && res.data) {
+        toggleAutoSync.checked = Boolean(res.data.auto_sync_m);
+      } else {
+        toggleAutoSync.checked = !w;
+        showFeedback(t('popup.modes.offline_error'), 'error');
+      }
+    });
   });
 
   if (toggleMinimapTracking) {
-    toggleMinimapTracking.addEventListener('change', async () => {
+    toggleMinimapTracking.addEventListener('change', () => {
       const want = Boolean(toggleMinimapTracking.checked);
       showFeedback('');
-      const res = await apiRequest('/set_minimap_tracking', 'POST', {
-        enabled: want,
-        minimap_tracking: want
+      runControlSerialized('minimap_tracking', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_minimap_tracking', 'POST', {
+          enabled: w,
+          minimap_tracking: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.minimap_tracking === 'boolean'
+            ? res.data.minimap_tracking
+            : Boolean(res.data.enabled);
+          toggleMinimapTracking.checked = nextVal;
+        } else {
+          toggleMinimapTracking.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
       });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.minimap_tracking === 'boolean'
-          ? res.data.minimap_tracking
-          : Boolean(res.data.enabled);
-        toggleMinimapTracking.checked = nextVal;
-      } else {
-        toggleMinimapTracking.checked = !want;
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
     });
   }
 
   if (toggleNavHud) {
-    toggleNavHud.addEventListener('change', async () => {
+    toggleNavHud.addEventListener('change', () => {
       const want = Boolean(toggleNavHud.checked);
       syncHudSubGroupState();
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', {
-        enabled: want,
-        nav_hud_enabled: want
+      runControlSerialized('nav_hud', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          enabled: w,
+          nav_hud_enabled: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.nav_hud_enabled === 'boolean'
+            ? res.data.nav_hud_enabled
+            : Boolean(res.data.enabled);
+          toggleNavHud.checked = nextVal;
+        } else {
+          toggleNavHud.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+        syncHudSubGroupState();
       });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.nav_hud_enabled === 'boolean'
-          ? res.data.nav_hud_enabled
-          : Boolean(res.data.enabled);
-        toggleNavHud.checked = nextVal;
-      } else {
-        toggleNavHud.checked = !want;
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
-      syncHudSubGroupState();
     });
   }
 
   if (selectHudPosition) {
-    selectHudPosition.addEventListener('change', async () => {
+    selectHudPosition.addEventListener('change', () => {
       const want = selectHudPosition.value;
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', { position: want, nav_hud_position: want });
-      if (res && res.ok && res.data) {
-        if (res.data.edit_mode === true) {
-          showFeedback(t('popup.nav_hud.edit_started'), 'success', 4200);
-        } else if (typeof res.data.position === 'string') {
-          selectHudPosition.value = res.data.position;
+      runControlSerialized('hud_position', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', { position: w, nav_hud_position: w });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          if (res.data.edit_mode === true) {
+            showFeedback(t('popup.nav_hud.edit_started'), 'success', 4200);
+          } else if (typeof res.data.position === 'string') {
+            selectHudPosition.value = res.data.position;
+          }
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
         }
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
+      });
     });
   }
 
   if (btnHudEdit) {
     btnHudEdit.addEventListener('click', async () => {
+      if (hudEditBusy || !currentConnected) return;
+      hudEditBusy = true;
+      localControlEditGen += 1;
+      btnHudEdit.disabled = true;
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', { edit_mode: 'toggle' });
-      if (res && res.ok && res.data) {
-        const editing = res.data.edit_mode === true;
-        btnHudEdit.classList.toggle('is-active', editing);
-        showFeedback(t(editing ? 'popup.nav_hud.edit_started' : 'popup.nav_hud.edit_saved'), 'success', editing ? 4200 : 2200);
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
+      try {
+        const res = await apiRequest('/set_nav_hud', 'POST', { edit_mode: 'toggle' });
+        if (res && res.ok && res.data) {
+          const editing = res.data.edit_mode === true;
+          btnHudEdit.classList.toggle('is-active', editing);
+          showFeedback(t(editing ? 'popup.nav_hud.edit_started' : 'popup.nav_hud.edit_saved'), 'success', editing ? 4200 : 2200);
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      } finally {
+        hudEditBusy = false;
+        btnHudEdit.disabled = !currentConnected || (toggleNavHud && !toggleNavHud.checked);
       }
     });
   }
@@ -2717,7 +2869,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // permission. Without the permission it shows off, so switching it on asks for it.
   function syncGuideVideoToggle() {
     const enabled = currentLastStatus && currentLastStatus.nav_hud_guide_video_enabled;
-    if (!toggleHudGuideVideo || guideVideoToggleBusy || typeof enabled !== 'boolean') return;
+    if (!toggleHudGuideVideo || isControlBusy('hud_guide_video') || typeof enabled !== 'boolean') return;
     toggleHudGuideVideo.checked = enabled && guideVideoPermitted;
     if (enabled && !guideVideoPermitted && !guideVideoPermissionHinted) {
       guideVideoPermissionHinted = true;
@@ -2768,91 +2920,95 @@ document.addEventListener('DOMContentLoaded', () => {
     toggleHudGuideVideo.addEventListener('change', () => {
       const want = Boolean(toggleHudGuideVideo.checked);
       showFeedback('');
-      guideVideoToggleBusy = true;
       if (want) {
         // Fire-and-forget BEFORE permissions.request() so Firefox MV3 keeps the user gesture
         // AND Chromium still enables the feature via permissions.onAdded if the popup closes.
         try { chrome.runtime.sendMessage({ kind: 'GH_GV_PENDING_ENABLE' }); } catch (e) {}
       }
+      // Call permissions.request() synchronously inside the change handler for Firefox MV3.
       const permPromise = want ? requestGuideVideoOriginPermissions() : Promise.resolve(true);
-      permPromise.then(async (granted) => {
-        try {
-          if (want && !granted) {
-            try { chrome.runtime.sendMessage({ kind: 'GH_GV_CLEAR_PENDING_ENABLE' }); } catch (e) {}
-            toggleHudGuideVideo.checked = false;
-            showFeedback(t('popup.nav_hud.guide_video_perm_denied'), 'warning');
-            return;
-          }
-          if (want) guideVideoPermitted = true;
-          const res = await apiRequest('/set_nav_hud', 'POST', {
-            guide_video_enabled: want,
-            nav_hud_guide_video_enabled: want
-          });
+      runControlSerialized('hud_guide_video', { want, permPromise }, async (cur, hasMore) => {
+        const granted = await cur.permPromise.catch(() => false);
+        if (hasMore()) return;
+        if (cur.want && !granted) {
           try { chrome.runtime.sendMessage({ kind: 'GH_GV_CLEAR_PENDING_ENABLE' }); } catch (e) {}
-          if (res && res.ok && res.data) {
-            const nextVal = typeof res.data.nav_hud_guide_video_enabled === 'boolean'
-              ? res.data.nav_hud_guide_video_enabled
-              : (typeof res.data.guide_video_enabled === 'boolean' ? res.data.guide_video_enabled : want);
-            toggleHudGuideVideo.checked = nextVal;
-            if (!nextVal) {
-              try { chrome.runtime.sendMessage({ kind: 'GH_GV_CLOSE_MANAGED_TAB' }); } catch (e) {}
-            }
-          } else {
-            toggleHudGuideVideo.checked = !want;
-            showFeedback(t('popup.modes.offline_error'), 'error');
-          }
-        } finally {
-          guideVideoToggleBusy = false;
+          toggleHudGuideVideo.checked = false;
+          showFeedback(t('popup.nav_hud.guide_video_perm_denied'), 'warning');
+          return;
         }
-      }).catch(() => {
-        guideVideoToggleBusy = false;
+        if (cur.want) guideVideoPermitted = true;
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          guide_video_enabled: cur.want,
+          nav_hud_guide_video_enabled: cur.want
+        });
+        try { chrome.runtime.sendMessage({ kind: 'GH_GV_CLEAR_PENDING_ENABLE' }); } catch (e) {}
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.nav_hud_guide_video_enabled === 'boolean'
+            ? res.data.nav_hud_guide_video_enabled
+            : (typeof res.data.guide_video_enabled === 'boolean' ? res.data.guide_video_enabled : cur.want);
+          toggleHudGuideVideo.checked = nextVal;
+          if (!nextVal) {
+            try { chrome.runtime.sendMessage({ kind: 'GH_GV_CLOSE_MANAGED_TAB' }); } catch (e) {}
+          }
+        } else {
+          toggleHudGuideVideo.checked = !cur.want;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
       });
     });
   }
 
   if (toggleHudCapture) {
-    toggleHudCapture.addEventListener('change', async () => {
+    toggleHudCapture.addEventListener('change', () => {
       const want = Boolean(toggleHudCapture.checked);
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', {
-        capture_visible: want,
-        nav_hud_capture_visible: want
+      runControlSerialized('hud_capture', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          capture_visible: w,
+          nav_hud_capture_visible: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.nav_hud_capture_visible === 'boolean'
+            ? res.data.nav_hud_capture_visible
+            : (typeof res.data.capture_visible === 'boolean' ? res.data.capture_visible : w);
+          toggleHudCapture.checked = nextVal;
+        } else {
+          toggleHudCapture.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
       });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.nav_hud_capture_visible === 'boolean'
-          ? res.data.nav_hud_capture_visible
-          : (typeof res.data.capture_visible === 'boolean' ? res.data.capture_visible : want);
-        toggleHudCapture.checked = nextVal;
-      } else {
-        toggleHudCapture.checked = !want;
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
     });
   }
 
   if (selectHudGuideZoom) {
-    selectHudGuideZoom.addEventListener('change', async () => {
+    selectHudGuideZoom.addEventListener('change', () => {
       const want = selectHudGuideZoom.value;
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', {
-        guide_zoom_mode: want,
-        nav_hud_guide_zoom_mode: want
-      });
-      if (res && res.ok && res.data) {
-        const nextMode = res.data.nav_hud_guide_zoom_mode || res.data.guide_zoom_mode || want;
-        if (Array.from(selectHudGuideZoom.options).some((o) => o.value === nextMode)) {
-          selectHudGuideZoom.value = nextMode;
+      runControlSerialized('hud_guide_zoom', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          guide_zoom_mode: w,
+          nav_hud_guide_zoom_mode: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextMode = res.data.nav_hud_guide_zoom_mode || res.data.guide_zoom_mode || w;
+          if (Array.from(selectHudGuideZoom.options).some((o) => o.value === nextMode)) {
+            selectHudGuideZoom.value = nextMode;
+          }
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
         }
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
+      });
     });
   }
 
-  function syncAudioCuesUi(cuesObj) {
+  function syncAudioCuesUi(cuesObj, authoritativeCueKey = null) {
     const src = cuesObj && typeof cuesObj === 'object' ? cuesObj : {};
     for (const btn of audioCueButtons) {
       const key = btn.dataset.audioCue;
+      if (key && key !== authoritativeCueKey && isControlBusy(`audio_cue:${key}`)) continue;
       const on = src[key] !== false;
       btn.classList.toggle('is-active', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -2860,7 +3016,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (toggleAudioEnabled) {
-    toggleAudioEnabled.addEventListener('change', async () => {
+    toggleAudioEnabled.addEventListener('change', () => {
       const want = Boolean(toggleAudioEnabled.checked);
       showFeedback('');
       if (audioVolRow) {
@@ -2869,37 +3025,40 @@ document.addEventListener('DOMContentLoaded', () => {
       if (audioCuesRow) {
         audioCuesRow.classList.toggle('is-muted', !want);
       }
-      const res = await apiRequest('/set_audio', 'POST', {
-        audio_enabled: want,
-        enabled: want
+      runControlSerialized('audio_enabled', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_audio', 'POST', {
+          audio_enabled: w,
+          enabled: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.audio_enabled === 'boolean' ? res.data.audio_enabled : w;
+          toggleAudioEnabled.checked = nextVal;
+          if (audioVolRow) {
+            audioVolRow.classList.toggle('is-muted', !nextVal);
+          }
+          if (audioCuesRow) {
+            audioCuesRow.classList.toggle('is-muted', !nextVal);
+          }
+          if (res.data.audio_cues && typeof res.data.audio_cues === 'object') {
+            syncAudioCuesUi(res.data.audio_cues);
+          }
+        } else {
+          toggleAudioEnabled.checked = !w;
+          if (audioVolRow) {
+            audioVolRow.classList.toggle('is-muted', w);
+          }
+          if (audioCuesRow) {
+            audioCuesRow.classList.toggle('is-muted', w);
+          }
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
       });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.audio_enabled === 'boolean' ? res.data.audio_enabled : want;
-        toggleAudioEnabled.checked = nextVal;
-        if (audioVolRow) {
-          audioVolRow.classList.toggle('is-muted', !nextVal);
-        }
-        if (audioCuesRow) {
-          audioCuesRow.classList.toggle('is-muted', !nextVal);
-        }
-        if (res.data.audio_cues && typeof res.data.audio_cues === 'object') {
-          syncAudioCuesUi(res.data.audio_cues);
-        }
-      } else {
-        toggleAudioEnabled.checked = !want;
-        if (audioVolRow) {
-          audioVolRow.classList.toggle('is-muted', want);
-        }
-        if (audioCuesRow) {
-          audioCuesRow.classList.toggle('is-muted', want);
-        }
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
     });
   }
 
   for (const btn of audioCueButtons) {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       const cueKey = btn.dataset.audioCue;
       if (!cueKey) return;
       const prevVal = btn.getAttribute('aria-pressed') !== 'false';
@@ -2907,18 +3066,21 @@ document.addEventListener('DOMContentLoaded', () => {
       btn.classList.toggle('is-active', wantVal);
       btn.setAttribute('aria-pressed', wantVal ? 'true' : 'false');
       showFeedback('');
-      const res = await apiRequest('/set_audio', 'POST', {
-        audio_cues: { [cueKey]: wantVal }
-      });
-      if (res && res.ok && res.data) {
-        if (res.data.audio_cues && typeof res.data.audio_cues === 'object') {
-          syncAudioCuesUi(res.data.audio_cues);
+      runControlSerialized(`audio_cue:${cueKey}`, wantVal, async (w, hasMore) => {
+        const res = await apiRequest('/set_audio', 'POST', {
+          audio_cues: { [cueKey]: w }
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          if (res.data.audio_cues && typeof res.data.audio_cues === 'object') {
+            syncAudioCuesUi(res.data.audio_cues, cueKey);
+          }
+        } else {
+          btn.classList.toggle('is-active', !w);
+          btn.setAttribute('aria-pressed', !w ? 'true' : 'false');
+          showFeedback(t('popup.modes.offline_error'), 'error');
         }
-      } else {
-        btn.classList.toggle('is-active', prevVal);
-        btn.setAttribute('aria-pressed', prevVal ? 'true' : 'false');
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
+      });
     });
   }
 
@@ -2930,41 +3092,58 @@ document.addEventListener('DOMContentLoaded', () => {
       if (audioVolThumb) audioVolThumb.style.left = `${pct}%`;
     };
     syncAudioSliderCss(rangeAudioVolume.value);
+    rangeAudioVolume.addEventListener('pointerdown', () => { audioVolumeDragging = true; });
+    rangeAudioVolume.addEventListener('mousedown', () => { audioVolumeDragging = true; });
+    rangeAudioVolume.addEventListener('touchstart', () => { audioVolumeDragging = true; }, { passive: true });
+    rangeAudioVolume.addEventListener('pointerup', () => { audioVolumeDragging = false; });
+    rangeAudioVolume.addEventListener('mouseup', () => { audioVolumeDragging = false; });
+    rangeAudioVolume.addEventListener('blur', () => { audioVolumeDragging = false; });
     rangeAudioVolume.addEventListener('input', () => {
       syncAudioSliderCss(rangeAudioVolume.value);
       if (audioVolumeValue) {
         audioVolumeValue.textContent = `${rangeAudioVolume.value}%`;
       }
     });
-    rangeAudioVolume.addEventListener('change', async () => {
+    rangeAudioVolume.addEventListener('change', () => {
+      audioVolumeDragging = false;
       const wantVol = Math.max(0, Math.min(100, Math.round(Number(rangeAudioVolume.value) || 0)));
       syncAudioSliderCss(wantVol);
-      showFeedback('');
-      const res = await apiRequest('/set_audio', 'POST', {
-        audio_volume: wantVol,
-        volume: wantVol
-      });
-      if (res && res.ok && res.data && typeof res.data.audio_volume === 'number') {
-        const actual = Math.max(0, Math.min(100, Math.round(res.data.audio_volume)));
-        rangeAudioVolume.value = String(actual);
-        syncAudioSliderCss(actual);
-        if (audioVolumeValue) {
-          audioVolumeValue.textContent = `${actual}%`;
-        }
-      } else if (!res || !res.ok) {
-        showFeedback(t('popup.modes.offline_error'), 'error');
+      if (audioVolumeValue) {
+        audioVolumeValue.textContent = `${wantVol}%`;
       }
+      showFeedback('');
+      runControlSerialized('audio_volume', wantVol, async (w, hasMore) => {
+        const res = await apiRequest('/set_audio', 'POST', {
+          audio_volume: w,
+          volume: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data && typeof res.data.audio_volume === 'number') {
+          const actual = Math.max(0, Math.min(100, Math.round(res.data.audio_volume)));
+          rangeAudioVolume.value = String(actual);
+          syncAudioSliderCss(actual);
+          if (audioVolumeValue) {
+            audioVolumeValue.textContent = `${actual}%`;
+          }
+        } else if (!res || !res.ok) {
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      });
     });
   }
 
   if (btnAudioTest) {
     btnAudioTest.addEventListener('click', async () => {
+      if (btnAudioTest.disabled) return;
       btnAudioTest.disabled = true;
       showFeedback('');
-      const res = await apiRequest('/set_audio', 'POST', { test: true });
-      btnAudioTest.disabled = false;
-      if (!res || !res.ok) {
-        showFeedback(t('popup.modes.offline_error'), 'error');
+      try {
+        const res = await apiRequest('/set_audio', 'POST', { test: true });
+        if (!res || !res.ok) {
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      } finally {
+        btnAudioTest.disabled = false;
       }
     });
   }
@@ -3015,7 +3194,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
       selectSavedRoute.value = '';
     }
-    selectSavedRoute.disabled = !currentConnected || cachedSavedRoutes.length === 0;
+    selectSavedRoute.disabled = routeActionBusy || !currentConnected || cachedSavedRoutes.length === 0;
   }
 
   async function refreshSavedRoutesDropdown() {
@@ -3051,9 +3230,9 @@ document.addEventListener('DOMContentLoaded', () => {
         routeStatusText.textContent = t('popup.route.idle');
       }
     }
-    if (btnRouteExport) btnRouteExport.disabled = !active;
-    if (btnRouteClear) btnRouteClear.disabled = !active;
-    if (btnRouteReset) btnRouteReset.disabled = !active;
+    if (btnRouteExport) btnRouteExport.disabled = routeActionBusy || !active;
+    if (btnRouteClear) btnRouteClear.disabled = routeActionBusy || !active;
+    if (btnRouteReset) btnRouteReset.disabled = routeActionBusy || !active;
   }
 
   async function refreshRouteStatus() {
@@ -3092,34 +3271,45 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (selectMmapOverlayMode) {
-    selectMmapOverlayMode.addEventListener('change', async () => {
+    selectMmapOverlayMode.addEventListener('change', () => {
       const want = selectMmapOverlayMode.value;
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', { mmap_overlay_mode: want });
-      if (res && res.ok && res.data && typeof res.data.mmap_overlay_mode === 'string') {
-        selectMmapOverlayMode.value = res.data.mmap_overlay_mode;
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
+      runControlSerialized('mmap_overlay_mode', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', { mmap_overlay_mode: w });
+        if (hasMore()) return;
+        if (res && res.ok && res.data && typeof res.data.mmap_overlay_mode === 'string') {
+          selectMmapOverlayMode.value = res.data.mmap_overlay_mode;
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      });
     });
   }
 
   if (selectSavedRoute) {
     selectSavedRoute.addEventListener('change', async () => {
+      if (routeActionBusy || selectSavedRoute.disabled) return;
       const fname = String(selectSavedRoute.value || '').trim();
       if (!fname) return;
+      routeActionBusy = true;
+      localControlEditGen += 1;
       selectSavedRoute.disabled = true;
       showFeedback('');
-      const res = await apiRequest('/route', 'POST', { action: 'load_saved', filename: fname });
-      selectSavedRoute.disabled = false;
-      if (res && res.ok && res.data && res.data.active) {
-        renderRouteCardStatus(res.data);
-        await sendBg({ kind: 'GH_CMD_ROUTE_IMPORT', payload: { fit: true } }).catch(() => {});
-        await refreshSavedRoutesDropdown();
-        showFeedback(t('popup.route.imported', { title: String(res.data.title || fname) }), 'success', 2400);
-      } else {
-        await refreshSavedRoutesDropdown();
-        showFeedback((res && res.error) || t('popup.modes.offline_error'), 'error');
+      try {
+        const res = await apiRequest('/route', 'POST', { action: 'load_saved', filename: fname });
+        if (res && res.ok && res.data && res.data.active) {
+          renderRouteCardStatus(res.data);
+          await sendBg({ kind: 'GH_CMD_ROUTE_IMPORT', payload: { fit: true } }).catch(() => {});
+          await refreshSavedRoutesDropdown();
+          showFeedback(t('popup.route.imported', { title: String(res.data.title || fname) }), 'success', 2400);
+        } else {
+          await refreshSavedRoutesDropdown();
+          showFeedback((res && res.error) || t('popup.modes.offline_error'), 'error');
+        }
+      } finally {
+        routeActionBusy = false;
+        renderRouteCardStatus(cachedRouteStatus);
+        renderSavedRoutesSelect();
       }
     });
   }
@@ -3129,33 +3319,47 @@ document.addEventListener('DOMContentLoaded', () => {
     () => '↺',
     () => t('popup.route.reset_confirm'),
     async () => {
+      if (routeActionBusy || btnRouteReset.disabled) return;
+      routeActionBusy = true;
+      localControlEditGen += 1;
       btnRouteReset.disabled = true;
       showFeedback('');
-      const res = await apiRequest('/route', 'POST', { action: 'reset' });
-      if (res && res.ok) {
-        await refreshRouteStatus();
-        showFeedback(t('popup.route.reset_ok'), 'success', 2200);
-      } else {
+      try {
+        const res = await apiRequest('/route', 'POST', { action: 'reset' });
+        if (res && res.ok) {
+          await refreshRouteStatus();
+          showFeedback(t('popup.route.reset_ok'), 'success', 2200);
+        } else {
+          showFeedback((res && res.error) || t('popup.modes.offline_error'), 'error');
+        }
+      } finally {
+        routeActionBusy = false;
         renderRouteCardStatus(cachedRouteStatus);
-        showFeedback((res && res.error) || t('popup.modes.offline_error'), 'error');
+        renderSavedRoutesSelect();
       }
     }
   );
 
   if (btnRouteExport) {
     btnRouteExport.addEventListener('click', async () => {
+      if (routeActionBusy || btnRouteExport.disabled) return;
+      routeActionBusy = true;
       btnRouteExport.disabled = true;
       showFeedback('');
-      const res = await apiRequest('/route', 'POST', { action: 'export' });
-      btnRouteExport.disabled = false;
-      if (res && res.ok && res.data && res.data.doc) {
-        const fname = String(res.data.filename || 'route.ghroute.json');
-        triggerPopupDownload(fname, JSON.stringify(res.data.doc, null, 2));
-        showFeedback(t('popup.route.exported', { file: fname }), 'success', 2600);
-      } else {
-        showFeedback(t('popup.route.none_active'), 'warn', 2600);
+      try {
+        const res = await apiRequest('/route', 'POST', { action: 'export' });
+        if (res && res.ok && res.data && res.data.doc) {
+          const fname = String(res.data.filename || 'route.ghroute.json');
+          triggerPopupDownload(fname, JSON.stringify(res.data.doc, null, 2));
+          showFeedback(t('popup.route.exported', { file: fname }), 'success', 2600);
+        } else {
+          showFeedback(t('popup.route.none_active'), 'warn', 2600);
+        }
+      } finally {
+        routeActionBusy = false;
+        renderRouteCardStatus(cachedRouteStatus);
+        renderSavedRoutesSelect();
       }
-      renderRouteCardStatus(cachedRouteStatus);
     });
   }
 
@@ -3171,8 +3375,11 @@ document.addEventListener('DOMContentLoaded', () => {
       inputRouteFile.click();
     });
     inputRouteFile.addEventListener('change', async () => {
+      if (routeActionBusy) return;
       const file = inputRouteFile.files && inputRouteFile.files[0];
       if (!file) return;
+      routeActionBusy = true;
+      localControlEditGen += 1;
       showFeedback('');
       try {
         const rawText = await file.text();
@@ -3190,12 +3397,17 @@ document.addEventListener('DOMContentLoaded', () => {
       } catch (err) {
         const msg = (err && err.message) ? err.message : 'Invalid JSON';
         showFeedback(t('popup.route.invalid_file', { error: msg }), 'error');
+      } finally {
+        routeActionBusy = false;
+        renderRouteCardStatus(cachedRouteStatus);
+        renderSavedRoutesSelect();
       }
     });
   }
 
   if (btnRouteOpenUrl && inputRouteUrl) {
     btnRouteOpenUrl.addEventListener('click', async () => {
+      if (btnRouteOpenUrl.disabled) return;
       const rawUrl = (inputRouteUrl.value || '').trim();
       if (!rawUrl.startsWith('https://act.hoyolab.com/ys/app/interactive-map/')) {
         showFeedback(t('popup.route.invalid_url'), 'warn', 2800);
@@ -3203,30 +3415,41 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       btnRouteOpenUrl.disabled = true;
       showFeedback('');
-      const res = await sendBg({ kind: 'GH_CMD_OPEN_ROUTE_URL', url: rawUrl });
-      btnRouteOpenUrl.disabled = false;
-      if (res && res.ok) {
-        if (routeImportTray) routeImportTray.hidden = true;
-        showFeedback(t('popup.route.opening_url'), 'success', 2400);
-      } else {
-        showFeedback((res && res.error) || t('popup.route.invalid_url'), 'error');
+      try {
+        const res = await sendBg({ kind: 'GH_CMD_OPEN_ROUTE_URL', url: rawUrl });
+        if (res && res.ok) {
+          if (routeImportTray) routeImportTray.hidden = true;
+          showFeedback(t('popup.route.opening_url'), 'success', 2400);
+        } else {
+          showFeedback((res && res.error) || t('popup.route.invalid_url'), 'error');
+        }
+      } finally {
+        btnRouteOpenUrl.disabled = false;
       }
     });
   }
 
   if (btnRouteClear) {
     btnRouteClear.addEventListener('click', async () => {
+      if (routeActionBusy || btnRouteClear.disabled) return;
+      routeActionBusy = true;
+      localControlEditGen += 1;
       btnRouteClear.disabled = true;
       showFeedback('');
-      const res = await apiRequest('/route', 'POST', { action: 'clear' });
-      btnRouteClear.disabled = false;
-      if (res && res.ok) {
-        renderRouteCardStatus({ active: false });
-        await sendBg({ kind: 'GH_CMD_ROUTE_CLEAR' }).catch(() => {});
-        await refreshSavedRoutesDropdown();
-        showFeedback(t('popup.route.cleared'), 'success', 2000);
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
+      try {
+        const res = await apiRequest('/route', 'POST', { action: 'clear' });
+        if (res && res.ok) {
+          renderRouteCardStatus({ active: false });
+          await sendBg({ kind: 'GH_CMD_ROUTE_CLEAR' }).catch(() => {});
+          await refreshSavedRoutesDropdown();
+          showFeedback(t('popup.route.cleared'), 'success', 2000);
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      } finally {
+        routeActionBusy = false;
+        renderRouteCardStatus(cachedRouteStatus);
+        renderSavedRoutesSelect();
       }
     });
   }
@@ -3253,17 +3476,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnExportPins) {
     btnExportPins.addEventListener('click', async () => {
+      if (btnExportPins.disabled) return;
       const fmt = selectExportFormat ? selectExportFormat.value : 'canonical';
       btnExportPins.disabled = true;
       showFeedback('');
-      const res = await sendBg({ kind: 'GH_CMD_EXPORT_PINS', targetFormat: fmt });
-      btnExportPins.disabled = false;
-      if (res && res.ok) {
-        showFeedback(t('popup.export.started', { format: fmt }), 'success', 2800);
-      } else if (res && res.noTab) {
-        showFeedback(t('popup.tools.need_map_tab'), 'warn', 3200);
-      } else {
-        showFeedback((res && res.error) || t('popup.tools.need_map_tab'), 'error');
+      try {
+        const res = await sendBg({ kind: 'GH_CMD_EXPORT_PINS', targetFormat: fmt });
+        if (res && res.ok) {
+          showFeedback(t('popup.export.started', { format: fmt }), 'success', 2800);
+        } else if (res && res.noTab) {
+          showFeedback(t('popup.tools.need_map_tab'), 'warn', 3200);
+        } else {
+          showFeedback((res && res.error) || t('popup.tools.need_map_tab'), 'error');
+        }
+      } finally {
+        btnExportPins.disabled = false;
       }
     });
   }
@@ -3273,6 +3500,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (lanBusy) return;
       const wantStart = !lanRunning;
       lanBusy = true;
+      localControlEditGen += 1;
       btnToggleLan.disabled = true;
       setBtnLabel(btnToggleLan, wantStart ? t('popup.lan.starting') : t('popup.lan.stopping'));
       showFeedback('');
@@ -3314,18 +3542,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnLaunchBorderless) {
     btnLaunchBorderless.addEventListener('click', async () => {
+      if (btnLaunchBorderless.disabled) return;
       btnLaunchBorderless.disabled = true;
       setBtnLabel(btnLaunchBorderless, t('popup.borderless.launching'));
       showFeedback('');
-      const res = await apiRequest('/launch_borderless', 'POST', {});
-      btnLaunchBorderless.disabled = false;
-      setBtnLabel(btnLaunchBorderless, t('popup.borderless.btn'));
-
-      if (res && res.ok && res.data && (res.data.ok || res.data.launched)) {
-        showFeedback(t('popup.borderless.launched'), 'success', 3000);
-      } else {
-        const errMsg = (res && res.data && (res.data.message || res.data.error)) || (res && res.error) || t('popup.modes.offline_error');
-        showFeedback(t('popup.borderless.failed', { error: errMsg }), 'error');
+      try {
+        const res = await apiRequest('/launch_borderless', 'POST', {});
+        if (res && res.ok && res.data && (res.data.ok || res.data.launched)) {
+          showFeedback(t('popup.borderless.launched'), 'success', 3000);
+        } else {
+          const errMsg = (res && res.data && (res.data.message || res.data.error)) || (res && res.error) || t('popup.modes.offline_error');
+          showFeedback(t('popup.borderless.failed', { error: errMsg }), 'error');
+        }
+      } finally {
+        btnLaunchBorderless.disabled = false;
+        setBtnLabel(btnLaunchBorderless, t('popup.borderless.btn'));
       }
     });
   }
@@ -3346,22 +3577,25 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   btnSwitchGame.addEventListener('click', async () => {
+    if (btnSwitchGame.disabled) return;
     btnSwitchGame.disabled = true;
     showFeedback('');
-    const res = await apiRequest('/quick_switch', 'POST', {});
-    btnSwitchGame.disabled = false;
-
-    if (!res || !res.ok || !res.data) {
-      showFeedback(t('popup.action.switch_offline'), 'error');
-      return;
-    }
-    const target = res.data.target;
-    if (target === 'game' || target === 'browser') {
-      window.close();
-    } else if (target === 'no_browser') {
-      showFeedback(t('popup.action.switch_no_browser'));
-    } else {
-      showFeedback(t('popup.action.switch_no_game'));
+    try {
+      const res = await apiRequest('/quick_switch', 'POST', {});
+      if (!res || !res.ok || !res.data) {
+        showFeedback(t('popup.action.switch_offline'), 'error');
+        return;
+      }
+      const target = res.data.target;
+      if (target === 'game' || target === 'browser') {
+        window.close();
+      } else if (target === 'no_browser') {
+        showFeedback(t('popup.action.switch_no_browser'));
+      } else {
+        showFeedback(t('popup.action.switch_no_game'));
+      }
+    } finally {
+      btnSwitchGame.disabled = false;
     }
   });
 
@@ -3638,13 +3872,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnWishSwitchGame) {
     btnWishSwitchGame.addEventListener('click', async () => {
+      if (btnWishSwitchGame.disabled) return;
       btnWishSwitchGame.disabled = true;
-      const res = await apiRequest('/quick_switch', 'POST', {});
-      btnWishSwitchGame.disabled = false;
-      if (res && res.ok && res.data && res.data.target === 'game') {
-        window.close();
-      } else {
-        showFeedback(t('popup.action.switch_no_game'));
+      try {
+        const res = await apiRequest('/quick_switch', 'POST', {});
+        if (res && res.ok && res.data && res.data.target === 'game') {
+          window.close();
+        } else {
+          showFeedback(t('popup.action.switch_no_game'));
+        }
+      } finally {
+        btnWishSwitchGame.disabled = false;
       }
     });
   }
@@ -3685,14 +3923,18 @@ document.addEventListener('DOMContentLoaded', () => {
       seenKeys.set(v, k);
     }
 
+    if (btnSaveHotkeys.disabled) return;
     btnSaveHotkeys.disabled = true;
+    localControlEditGen += 1;
     setBtnLabel(btnSaveHotkeys, t('popup.hotkeys.saving'));
     showFeedback('');
-
-    const res = await apiRequest('/set_hotkeys', 'POST', payload);
-
-    btnSaveHotkeys.disabled = false;
-    setBtnLabel(btnSaveHotkeys, t('popup.hotkeys.save_btn'));
+    let res = null;
+    try {
+      res = await apiRequest('/set_hotkeys', 'POST', payload);
+    } finally {
+      btnSaveHotkeys.disabled = false;
+      setBtnLabel(btnSaveHotkeys, t('popup.hotkeys.save_btn'));
+    }
 
     if (!res || !res.ok || !res.data || !res.data.results) {
       showFeedback(t('popup.hotkeys.offline_error'), 'error');
@@ -3760,9 +4002,15 @@ document.addEventListener('DOMContentLoaded', () => {
         checkHotkeyConflicts();
         return;
       }
+      if (btnResetHotkeys.disabled) return;
       btnResetHotkeys.disabled = true;
-      const res = await apiRequest('/set_hotkeys', 'POST', payload);
-      btnResetHotkeys.disabled = false;
+      localControlEditGen += 1;
+      let res = null;
+      try {
+        res = await apiRequest('/set_hotkeys', 'POST', payload);
+      } finally {
+        btnResetHotkeys.disabled = false;
+      }
       if (!res || !res.ok || !res.data || !res.data.results) {
         showFeedback(t('popup.hotkeys.offline_error'), 'error');
         return;
@@ -3931,7 +4179,7 @@ document.addEventListener('DOMContentLoaded', () => {
     return null;
   }
 
-  function renderUpdateDrawerUI() {
+  function renderUpdateDrawerUI(authoritativeKey = null) {
     if (!updateDrawer) return;
     const st = currentUpdateState || {};
     const summary = (currentLastStatus && currentLastStatus.app_update && typeof currentLastStatus.app_update === 'object')
@@ -4086,7 +4334,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    if (selectUpdateMode && document.activeElement !== selectUpdateMode) {
+    if (selectUpdateMode && (authoritativeKey === 'update_mode' || (document.activeElement !== selectUpdateMode && !isControlBusy('update_mode')))) {
       const resolvedMode = typeof st.app_update_mode === 'string'
         ? st.app_update_mode
         : (typeof summary.app_update_mode === 'string'
@@ -4129,7 +4377,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     if (btnSyncMapData) {
-      const syncing = mapPhase === 'checking' || mapPhase === 'updating';
+      const syncing = mapDataSyncBusy || mapPhase === 'checking' || mapPhase === 'updating';
       btnSyncMapData.disabled = !currentConnected || syncing;
       setBtnLabel(btnSyncMapData, syncing ? t('popup.update.map_syncing_btn') : t('popup.update.map_sync_btn'));
     }
@@ -4204,9 +4452,11 @@ document.addEventListener('DOMContentLoaded', () => {
       diagMmMeta.textContent = t('popup.diag.mm_preview_offline');
       return;
     }
+    const previewSeq = ++diagMmPreviewSeq;
     diagMmMeta.textContent = t('popup.diag.mm_preview_loading');
     if (btnDiagMmRefresh) btnDiagMmRefresh.disabled = true;
     const res = await apiRequest('/minimap_preview', 'GET');
+    if (previewSeq !== diagMmPreviewSeq) return;
     if (btnDiagMmRefresh) btnDiagMmRefresh.disabled = false;
     if (!diagDrawer || diagDrawer.hidden) return;
     const d = res && res.ok ? res.data : null;
@@ -4348,12 +4598,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnDiagOpenFolder) {
     btnDiagOpenFolder.addEventListener('click', async () => {
-      const folderName = (lastDiagBundle && lastDiagBundle.folder_name) || '';
-      const res = await apiRequest('/open_diagnostics', 'POST', folderName ? { folder_name: folderName } : {});
-      if (res && res.ok && res.data && res.data.opened) {
-        showFeedback(t('popup.diag.folder_opened'), 'success', 2400);
-      } else {
-        showFeedback(t('popup.diag.folder_open_err'), 'error', 3000);
+      if (btnDiagOpenFolder.disabled) return;
+      btnDiagOpenFolder.disabled = true;
+      try {
+        const folderName = (lastDiagBundle && lastDiagBundle.folder_name) || '';
+        const res = await apiRequest('/open_diagnostics', 'POST', folderName ? { folder_name: folderName } : {});
+        if (res && res.ok && res.data && res.data.opened) {
+          showFeedback(t('popup.diag.folder_opened'), 'success', 2400);
+        } else {
+          showFeedback(t('popup.diag.folder_open_err'), 'error', 3000);
+        }
+      } finally {
+        btnDiagOpenFolder.disabled = false;
       }
     });
   }
@@ -4427,6 +4683,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const canOneClick = Boolean(st.can_one_click);
 
       updateActionBusy = true;
+      localControlEditGen += 1;
       renderUpdateDrawerUI();
       try {
         if (phase === 'install_timeout' && !currentConnected) {
@@ -4513,37 +4770,45 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (selectUpdateMode) {
-    selectUpdateMode.addEventListener('change', async () => {
+    selectUpdateMode.addEventListener('change', () => {
       const wantMode = selectUpdateMode.value;
-      const res = await apiRequest('/app_update', 'POST', {
-        action: 'set_mode',
-        mode: wantMode
+      runControlSerialized('update_mode', wantMode, async (w, hasMore) => {
+        const res = await apiRequest('/app_update', 'POST', {
+          action: 'set_mode',
+          mode: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          currentUpdateState = res.data;
+          renderUpdateDrawerUI('update_mode');
+          ensureUpdatePollingIfActive();
+          applyState({});
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error', 2800);
+        }
       });
-      if (res && res.ok && res.data) {
-        currentUpdateState = res.data;
-        renderUpdateDrawerUI();
-        ensureUpdatePollingIfActive();
-        applyState({});
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error', 2800);
-      }
     });
   }
 
   if (btnSyncMapData) {
     btnSyncMapData.addEventListener('click', async () => {
-      if (!currentConnected) return;
+      if (!currentConnected || mapDataSyncBusy || btnSyncMapData.disabled) return;
+      mapDataSyncBusy = true;
       currentUpdateState = {
         ...(currentUpdateState || {}),
         map_data: { ...((currentUpdateState && currentUpdateState.map_data) || {}), phase: 'checking' }
       };
       renderUpdateDrawerUI();
-      const res = await apiRequest('/app_update', 'POST', { action: 'sync_map_data' });
-      if (res && res.ok && res.data) {
-        currentUpdateState = res.data;
+      try {
+        const res = await apiRequest('/app_update', 'POST', { action: 'sync_map_data' });
+        if (res && res.ok && res.data) {
+          currentUpdateState = res.data;
+        }
+      } finally {
+        mapDataSyncBusy = false;
+        renderUpdateDrawerUI();
+        ensureUpdatePollingIfActive();
       }
-      renderUpdateDrawerUI();
-      ensureUpdatePollingIfActive();
     });
   }
 

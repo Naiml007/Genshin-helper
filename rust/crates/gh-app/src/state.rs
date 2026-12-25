@@ -89,6 +89,8 @@ use tokio::sync::watch;
 
 pub const WINDOW_TITLES: [&str; 2] = ["Genshin Impact", "原神"];
 pub const NAV_MARK_CONFIRM_DIST_M: f64 = 25.0;
+/// Minimum pause after arming a far-pin confirmation so rapid multi-taps cannot auto-confirm.
+pub const NAV_MARK_CONFIRM_MIN_DELAY_SECS: f64 = 0.5;
 
 /// Hotkey actions whose handlers are pure app-state changes safe to dispatch during offline replay.
 /// Excludes `sync` (real game window capture), `switch` (real window focus), and `debug` (writes a
@@ -259,6 +261,7 @@ fn current_epoch_ms() -> u64 {
 #[derive(Debug, Clone, Default)]
 pub struct NavMarkConfirm {
     pub pin_id: Option<String>,
+    pub armed_at: Option<f64>,
     pub until: Option<f64>,
 }
 
@@ -6279,33 +6282,43 @@ impl AppState {
             return;
         }
 
-        let confirmed = {
+        let (armed, too_soon) = {
             let conf = self
                 .nav_mark_confirm
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            conf.pin_id.as_deref() == Some(target.id.as_str())
-                && conf.until.is_some_and(|u| now_s < u)
+            let is_armed = conf.pin_id.as_deref() == Some(target.id.as_str())
+                && conf.until.is_some_and(|u| now_s < u);
+            let early = is_armed
+                && conf
+                    .armed_at
+                    .is_some_and(|a| now_s < a + NAV_MARK_CONFIRM_MIN_DELAY_SECS);
+            (is_armed, early)
         };
         if let Some(d) = dist
             && d > NAV_MARK_CONFIRM_DIST_M
-            && !confirmed
         {
-            let mut conf = self
-                .nav_mark_confirm
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            conf.pin_id = Some(target.id.clone());
-            conf.until = Some(now_s + 3.0);
-            let meters = (d.round() as i64).to_string();
-            let hk = self.hotkey_mgr.get_display_name("nav_mark");
-            self.nav_flash(
-                "hud.flash.far_confirm",
-                HudPalette::Warning,
-                3.0,
-                &[("meters", &meters), ("hotkey", &hk)],
-            );
-            return;
+            if !armed {
+                let mut conf = self
+                    .nav_mark_confirm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                conf.pin_id = Some(target.id.clone());
+                conf.armed_at = Some(now_s);
+                conf.until = Some(now_s + 3.0);
+                let meters = (d.round() as i64).to_string();
+                let hk = self.hotkey_mgr.get_display_name("nav_mark");
+                self.nav_flash(
+                    "hud.flash.far_confirm",
+                    HudPalette::Warning,
+                    3.0,
+                    &[("meters", &meters), ("hotkey", &hk)],
+                );
+                return;
+            }
+            if too_soon {
+                return;
+            }
         }
 
         {
@@ -6314,6 +6327,7 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             conf.pin_id = None;
+            conf.armed_at = None;
             conf.until = None;
         }
 
@@ -12285,6 +12299,94 @@ mod tests {
         }
 
         state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn far_pin_confirm_enforces_min_delay_for_hotkey_and_controller() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_far_confirm_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![
+                    NavPin::new("far_1", "Far Chest 1", -44.0, 0.0),
+                    NavPin::new("far_2", "Far Chest 2", -46.0, 0.0),
+                ],
+                true,
+                None,
+            );
+            let g = nav.compute_guidance(0.0, 0.0, None, 2, None, false, "TRACKING", "");
+            assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("far_1"));
+            assert!(g.target_distance_m.unwrap_or(0.0) > NAV_MARK_CONFIRM_DIST_M);
+        }
+
+        // Press 1 arms confirmation without marking.
+        state.handle_nav_mark_hotkey();
+        assert!(!state.nav_controller.lock().unwrap().collected_ids.contains("far_1"));
+        let armed_at = {
+            let conf = state.nav_mark_confirm.lock().unwrap();
+            assert_eq!(conf.pin_id.as_deref(), Some("far_1"));
+            assert!(conf.until.is_some());
+            conf.armed_at.expect("armed_at must be set")
+        };
+
+        // Immediate press 2 via shared keyboard/controller dispatcher must not confirm or re-arm.
+        dispatch_hotkey_action(&state, "nav_mark");
+        assert!(!state.nav_controller.lock().unwrap().collected_ids.contains("far_1"));
+        assert_eq!(state.nav_mark_confirm.lock().unwrap().armed_at, Some(armed_at));
+
+        // After the minimum read delay, confirming press via shared dispatcher collects the pin.
+        {
+            let now_s = state.nav_controller.lock().unwrap().now_s();
+            let mut conf = state.nav_mark_confirm.lock().unwrap();
+            conf.armed_at = Some(now_s - NAV_MARK_CONFIRM_MIN_DELAY_SECS - 0.05);
+        }
+        dispatch_hotkey_action(&state, "nav_mark");
+        assert!(state.nav_controller.lock().unwrap().collected_ids.contains("far_1"));
+        {
+            let conf = state.nav_mark_confirm.lock().unwrap();
+            assert!(conf.pin_id.is_none());
+            assert!(conf.armed_at.is_none());
+            assert!(conf.until.is_none());
+        }
+
+        // Next far pin: expired confirmation must re-arm instead of collecting.
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let g = nav.compute_guidance(0.0, 0.0, None, 2, None, false, "TRACKING", "");
+            assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("far_2"));
+            assert!(g.target_distance_m.unwrap_or(0.0) > NAV_MARK_CONFIRM_DIST_M);
+        }
+        dispatch_hotkey_action(&state, "nav_mark");
+        assert!(!state.nav_controller.lock().unwrap().collected_ids.contains("far_2"));
+        let prev_until = {
+            let now_s = state.nav_controller.lock().unwrap().now_s();
+            let mut conf = state.nav_mark_confirm.lock().unwrap();
+            conf.until = Some(now_s - 0.1);
+            conf.until.unwrap()
+        };
+        dispatch_hotkey_action(&state, "nav_mark");
+        assert!(!state.nav_controller.lock().unwrap().collected_ids.contains("far_2"));
+        {
+            let conf = state.nav_mark_confirm.lock().unwrap();
+            assert_eq!(conf.pin_id.as_deref(), Some("far_2"));
+            assert!(conf.until.unwrap_or(0.0) > prev_until);
+            assert!(conf.armed_at.is_some());
+        }
+
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

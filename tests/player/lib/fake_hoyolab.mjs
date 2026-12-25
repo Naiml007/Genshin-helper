@@ -27,12 +27,20 @@ const SEEN_BEFORE = {
 };
 
 // Installs the fake on a page session, before the page navigates to HoYoLAB. It owns the Fetch domain
-// of that session. `marked` seeds the store: { 2: [pinId, ...] }.
-export async function installFakeAccount(page, { marked = {} } = {}) {
-  const store = new Map(); // mapId -> Map(pointId -> mark record id)
-  const calls = []; // mark changes only, in order: { endpoint, map_id, ids, is_delete, ok }
-  const failures = new Map(); // endpoint -> queued failNext() options
-  let nextRecordId = 1;
+// of that session. `marked` seeds the store: { 2: [pinId, ...] }. Pass `shared` from another tab's
+// returned handle to share one in-memory account store across multiple map tabs.
+export async function installFakeAccount(page, { marked = {}, shared = null } = {}) {
+  const state = shared || {
+    store: new Map(), // mapId -> Map(pointId -> mark record id)
+    calls: [], // mark changes only, in order: { endpoint, map_id, ids, is_delete, ok }
+    failures: new Map(), // endpoint -> queued failNext() options
+    reqWaiters: [], // { match: Set<string>, resolve, timer }
+    pages: new Set(),
+    offline: false,
+    nextRecordId: 1,
+  };
+  const { store, calls, failures, reqWaiters, pages } = state;
+  pages.add(page);
   const marksOf = (mapId) => {
     if (!store.has(Number(mapId))) store.set(Number(mapId), new Map());
     return store.get(Number(mapId));
@@ -40,7 +48,7 @@ export async function installFakeAccount(page, { marked = {} } = {}) {
   const setMark = (mapId, pointId, on) => {
     const marks = marksOf(mapId);
     if (!on) marks.delete(Number(pointId));
-    else if (!marks.has(Number(pointId))) marks.set(Number(pointId), nextRecordId++);
+    else if (!marks.has(Number(pointId))) marks.set(Number(pointId), state.nextRecordId++);
     return marks.get(Number(pointId));
   };
   for (const [mapId, ids] of Object.entries(marked)) for (const id of ids) setMark(mapId, id, true);
@@ -86,10 +94,13 @@ export async function installFakeAccount(page, { marked = {} } = {}) {
   const nameOf = (url) => url.slice(url.lastIndexOf('/') + 1);
 
   const answer = async ({ requestId, request }) => {
+    if (state.offline) {
+      return page.send('Fetch.failRequest', { requestId, errorReason: 'InternetDisconnected' }).catch((err) => { void err; });
+    }
     const url = new URL(request.url);
     const key = url.origin + url.pathname;
     const route = routes[key];
-    if (!route) return page.send('Fetch.continueRequest', { requestId }).catch(() => {});
+    if (!route) return page.send('Fetch.continueRequest', { requestId }).catch((err) => { void err; });
     const header = (name) => (Object.entries(request.headers).find(([k]) => k.toLowerCase() === name) || [])[1];
     const cors = { 'Access-Control-Allow-Origin': header('origin') || 'https://act.hoyolab.com', 'Access-Control-Allow-Credentials': 'true' };
     if (request.method === 'OPTIONS') {
@@ -101,6 +112,13 @@ export async function installFakeAccount(page, { marked = {} } = {}) {
 
     const endpoint = nameOf(key);
     const body = request.postData ? JSON.parse(request.postData) : {};
+    for (let i = reqWaiters.length - 1; i >= 0; i--) {
+      if (reqWaiters[i].match.has(endpoint)) {
+        const w = reqWaiters.splice(i, 1)[0];
+        clearTimeout(w.timer);
+        w.resolve({ endpoint, requestId, body });
+      }
+    }
     const fail = (failures.get(endpoint) || []).shift() || {};
     let { status = 200, retcode = 0, message } = fail;
     const changes = route.changes && route.changes(body);
@@ -121,8 +139,14 @@ export async function installFakeAccount(page, { marked = {} } = {}) {
     return fulfillJson(page, requestId, reply, { status, headers: cors });
   };
 
+  const onlinePatterns = Object.keys(routes).map((url) => ({ urlPattern: `${url}*` }));
+  const offlinePatterns = [{ urlPattern: 'https://*.hoyolab.com/*' }, { urlPattern: 'https://*.hoyoverse.com/*' }];
+  const applyFetchMode = async (p) => {
+    await p.send('Fetch.enable', { patterns: state.offline ? offlinePatterns : onlinePatterns }).catch((err) => { void err; });
+  };
+
   page.on((method, params) => { if (method === 'Fetch.requestPaused') answer(params); });
-  await page.send('Fetch.enable', { patterns: Object.keys(routes).map((url) => ({ urlPattern: `${url}*` })) });
+  await applyFetchMode(page);
   await page.send('Page.addScriptToEvaluateOnNewDocument', {
     source: `if (location.host === 'act.hoyolab.com') Object.assign(localStorage, ${JSON.stringify(SEEN_BEFORE)});`,
   });
@@ -130,6 +154,8 @@ export async function installFakeAccount(page, { marked = {} } = {}) {
   await page.send('Network.setCookie', { name: 'ltuid_v2', value: UID, domain: '.hoyolab.com', path: '/', secure: true });
 
   return {
+    uid: UID,
+    shared: state,
     markedIds: (mapId) => [...marksOf(mapId).keys()],
     calls,
     // The next request to `endpoint` (last path segment, e.g. 'add_mark_map_point') is answered with
@@ -138,5 +164,22 @@ export async function installFakeAccount(page, { marked = {} } = {}) {
       if (!Object.keys(routes).some((url) => nameOf(url) === endpoint)) throw new Error(`failNext: unknown endpoint ${endpoint}`);
       failures.set(endpoint, [...(failures.get(endpoint) || []), options]);
     },
+    async setOffline(offline) {
+      state.offline = Boolean(offline);
+      await Promise.all([...pages].map((p) => applyFetchMode(p)));
+    },
+    waitNextRequest(endpointOrList, timeoutMs = 8000) {
+      const match = new Set(Array.isArray(endpointOrList) ? endpointOrList : [endpointOrList]);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const idx = reqWaiters.findIndex((w) => w.resolve === resolve);
+          if (idx >= 0) reqWaiters.splice(idx, 1);
+          reject(new Error(`fake account saw no request to ${[...match].join('|')} within ${timeoutMs} ms`));
+        }, timeoutMs);
+        reqWaiters.push({ match, resolve, timer });
+      });
+    },
+    setAccountCookie: (uid) => page.send('Network.setCookie', { name: 'ltuid_v2', value: String(uid), domain: '.hoyolab.com', path: '/', secure: true }),
+    detach: () => { pages.delete(page); },
   };
 }
