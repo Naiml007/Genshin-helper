@@ -1,5 +1,6 @@
 import { EXT_ID, waitUntil } from '../lib/cdp.mjs';
 import { click, untilPage } from '../lib/pages.mjs';
+import { photographPopup } from '../lib/popup.mjs';
 import { openTools } from '../lib/routes.mjs';
 import { closePopup, popupIsOpen } from './popup_opens.mjs';
 
@@ -8,13 +9,23 @@ export const title = 'Trình nhập đọc tiến độ trực tiếp từ tab H
 export const covers = [
   'importer:btn-read-hoyolab', 'importer:btn-read-appsample',
   'importer:btn-open-source', 'importer:btn-open-hoyolab',
-  'importer:src-tab-hoyolab', 'importer:btn-swap-direction', 'importer:tgt-tab-appsample',
-  'route:POST /cross_map_import_preview', 'route:POST /cross_map_import_history',
+  'importer:btn-swap-direction',
+  'route:POST /cross_map_import_preview',
 ];
 
 // 8 real Map 2 common chests pre-marked on the fake HoYoLAB account (zero files involved).
 const HOYO_MARKED = [106870, 106902, 96051, 96050, 96049, 96048, 96047, 96046];
 export const world = { session: 'sess_20261127_011306', account: { marked: { 2: HOYO_MARKED } } };
+
+// The link log keeps only the first 20 KB of the catalog. The progress IDs precede it.
+function hasProgress(req, source, ids) {
+  if (!req) return false;
+  const body = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+  const key = source === 'appsample' ? 'found_ids' : '2';
+  const match = body.match(new RegExp('"' + key + '":(\\[[0-9,]+\\])'));
+  return body.includes('"source":"' + source + '"') && match
+    && JSON.parse(match[1]).sort().join() === [...ids].sort().join();
+}
 
 async function openImporterPage(w) {
   const popup = await openTools(w);
@@ -72,10 +83,7 @@ export async function run(w, t) {
       const st = ctx && ctx.store && ctx.store.getState && ctx.store.getState();
       return Boolean(st && st.markersComplete && Array.isArray(st.markers) && st.markers.length > 500);
     })()`), 30000, 200);
-    if (!asReady) {
-      t.note('SKIP_APPSAMPLE', 'live guest AppSample catalog did not finish loading within 30 s');
-      return;
-    }
+    if (!asReady) throw new Error('AppSample guest catalog did not load');
 
     // Seed 12 real Map 2 common chests into guest AppSample's localStorage ('gim-local-markers'), zero files.
     const seededIds = await asTab.eval(`(() => {
@@ -102,15 +110,14 @@ export async function run(w, t) {
       banner: document.querySelector('#source-banner').textContent.trim(),
     })`);
     t.check('#btn-read-appsample reads progress from the open guest AppSample tab and matches pins to HoYoLAB',
-      Boolean(asReq) && asKpi.src === 12 && (asKpi.sel + asKpi.already) >= 8, asKpi);
-    await t.photo('from_appsample_tab');
+      hasProgress(asReq, 'appsample', seededIds) && asKpi.src === 12 && (asKpi.sel + asKpi.already) >= 8, asKpi);
+    await photographPopup(page, t.dir, 'from_appsample_tab');
 
     // 4. Swap direction (#btn-swap-direction) -> HoYoLAB source -> AppSample target, and verify #src-tab-hoyolab.
     await click(page, '#btn-swap-direction');
     const swappedOk = await untilPage(page, `!document.querySelector('#panel-hoyolab').hidden && document.querySelector('#src-tab-hoyolab').classList.contains('is-active') && document.querySelector('#tgt-tab-appsample').classList.contains('is-active')`, 3000, 'swapped direction to HoYoLAB -> AppSample');
     t.check('#btn-swap-direction flips source to HoYoLAB and target to AppSample', Boolean(swappedOk));
-    await click(page, '#src-tab-hoyolab');
-    await click(page, '#tgt-tab-appsample');
+    await untilPage(page, "document.querySelector('#dot-engine.is-ok') && document.querySelector('#dot-source.is-ok')", 8000, 'source ready after swap');
 
     // 5. Read directly from the open fake-account HoYoLAB tab (#btn-read-hoyolab) -> preview against AppSample.
     const prevHoyoBefore = w.link.log.length;
@@ -124,8 +131,8 @@ export async function run(w, t) {
       banner: document.querySelector('#source-banner').textContent.trim(),
     })`);
     t.check('#btn-read-hoyolab reads all 8 marked pins from the open HoYoLAB tab and matches them to AppSample',
-      Boolean(hoyoReq) && hoyoKpi.src === HOYO_MARKED.length && (hoyoKpi.sel + hoyoKpi.already) >= 6, hoyoKpi);
-    await t.photo('from_hoyolab_tab');
+      hasProgress(hoyoReq, 'hoyolab', HOYO_MARKED) && hoyoKpi.src === HOYO_MARKED.length && (hoyoKpi.sel + hoyoKpi.already) >= 6, hoyoKpi);
+    await photographPopup(page, t.dir, 'from_hoyolab_tab');
   } finally {
     if (asTab) await asTab.send('Page.close').catch((err) => void err);
     await page.send('Page.close').catch((err) => void err);
