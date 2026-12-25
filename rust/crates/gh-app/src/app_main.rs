@@ -63,6 +63,10 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 #[cfg(windows)]
 use windows::core::{PCWSTR, w};
 
+fn clone_slot<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "GenshinHelper",
@@ -505,14 +509,11 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     let label_catalog = HoYoLABLabelCatalog::with_config(LabelCatalogConfig {
         cache_dir: Some(paths.cache_dir.clone()),
         on_loaded: Some(Arc::new(move |_, loaded_lang| {
-            if let Some(ref hud) = *label_hud_ref.lock().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(hud) = clone_slot(&label_hud_ref) {
                 hud.invalidate_render();
             }
             if get_language().eq_ignore_ascii_case(loaded_lang)
-                && let Some(st) = state_slot_lbl
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
+                && let Some(st) = clone_slot(&state_slot_lbl)
             {
                 st.refresh_last_sync_localization(loaded_lang);
                 st.push_lan_snapshot(true);
@@ -550,20 +551,12 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             screen_offset: (0, 0),
         })
         .with_position_callback(Arc::new(move |mode, pos| {
-            if let Some(st) = state_slot_pos
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
+            if let Some(st) = clone_slot(&state_slot_pos) {
                 st.on_hud_position_changed(mode, pos);
             }
         }))
         .with_scale_callback(Arc::new(move |scale| {
-            if let Some(st) = state_slot_scale
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
+            if let Some(st) = clone_slot(&state_slot_scale) {
                 st.on_hud_scale_changed(scale);
             }
         }))
@@ -603,17 +596,10 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             Arc::clone(&config_arc),
             Arc::new(move || srv_for_diag.last_browser_state()),
             Arc::new(move || {
-                nav_snap_reader_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .and_then(|st| st.build_nav_diag_snapshot_json())
+                clone_slot(&nav_snap_reader_slot).and_then(|st| st.build_nav_diag_snapshot_json())
             }),
             Arc::new(move || {
-                game_rect_reader_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
+                clone_slot(&game_rect_reader_slot)
                     .and_then(|st| st.game_state.lock().unwrap_or_else(|e| e.into_inner()).rect)
             }),
         )
@@ -621,10 +607,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         .with_minimap_ring(minimap_ring.clone())
         .with_event_ring(event_ring.clone())
         .with_env_health_reader(Arc::new(move || {
-            env_health_reader_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
+            clone_slot(&env_health_reader_slot)
                 .map(|st| st.build_diag_env_health())
                 .unwrap_or(serde_json::Value::Null)
         })),
@@ -638,16 +621,8 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     let gamepad_mgr = GamepadManager::new(
         cfg.gamepad.clone(),
         Arc::new(move |act: &str| {
-            if let Some(st) = state_slot_gp
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                if let Some(srec) = st
-                    .session_recorder
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
+            if let Some(st) = clone_slot(&state_slot_gp) {
+                if let Some(srec) = clone_slot(&st.session_recorder)
                     && srec.active()
                 {
                     srec.record_hotkey_event(st.start_instant.elapsed().as_secs_f64(), act);
@@ -1801,5 +1776,19 @@ mod tests {
         assert!(cache.get_valid(101, 1001, t0 + Duration::from_secs(13)).is_none());
         assert!(cache.get_valid(102, 1002, t0 + Duration::from_secs(13)).is_some());
         assert!(cache.get_valid(103, 1003, t0 + Duration::from_secs(13)).is_some());
+    }
+
+    #[test]
+    fn clone_slot_releases_mutex_before_if_let_body_runs() {
+        let slot = Mutex::new(Some(Arc::new(42usize)));
+        if let Some(v) = clone_slot(&slot) {
+            assert!(
+                slot.try_lock().is_ok(),
+                "slot mutex must be released before entering the if-let body"
+            );
+            assert_eq!(*v, 42);
+        } else {
+            panic!("expected Some value");
+        }
     }
 }

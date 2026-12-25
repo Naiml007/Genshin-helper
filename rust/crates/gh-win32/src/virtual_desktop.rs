@@ -49,6 +49,26 @@ pub struct Surface {
     pub presents: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualGamepadKind {
+    Xbox,
+    PlayStation,
+    Nintendo,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualGamepadState {
+    pub kind: VirtualGamepadKind,
+    pub buttons: u32,
+    pub lt: f32,
+    pub rt: f32,
+    pub lx: f32,
+    pub ly: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub packet: u32,
+}
+
 struct State {
     screen: (i32, i32),
     monitors: usize,
@@ -60,6 +80,9 @@ struct State {
     cursor: Option<(i32, i32)>,
     keys_down: BTreeSet<i32>,
     surfaces: BTreeMap<isize, Surface>,
+    gamepads: BTreeMap<u8, VirtualGamepadState>,
+    next_gamepad_packet: u32,
+    gamepad_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct VirtualDesktop {
@@ -98,6 +121,9 @@ pub fn install(screen: (i32, i32), events: Sender<DesktopEvent>) -> &'static Vir
             cursor: None,
             keys_down: BTreeSet::new(),
             surfaces: BTreeMap::new(),
+            gamepads: BTreeMap::new(),
+            next_gamepad_packet: 1,
+            gamepad_waker: None,
         }),
         events: Mutex::new(events),
     })
@@ -146,6 +172,145 @@ impl VirtualDesktop {
             s.focus = focus;
         }
         self.emit(DesktopEvent::Focus(focus));
+        self.wake_gamepad();
+    }
+
+    pub fn set_gamepad_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.lock().gamepad_waker = waker;
+    }
+
+    fn wake_gamepad(&self) {
+        let waker = self.lock().gamepad_waker.clone();
+        if let Some(w) = waker {
+            w();
+        }
+    }
+
+    fn bump_packet(s: &mut State) -> u32 {
+        let p = s.next_gamepad_packet;
+        s.next_gamepad_packet = p.wrapping_add(1).max(1);
+        p
+    }
+
+    pub fn gamepad_plug(&self, slot: u8, kind: VirtualGamepadKind) -> VirtualGamepadState {
+        let st = {
+            let mut s = self.lock();
+            let packet = Self::bump_packet(&mut s);
+            let st = VirtualGamepadState {
+                kind,
+                buttons: 0,
+                lt: 0.0,
+                rt: 0.0,
+                lx: 0.0,
+                ly: 0.0,
+                rx: 0.0,
+                ry: 0.0,
+                packet,
+            };
+            s.gamepads.insert(slot, st.clone());
+            st
+        };
+        self.wake_gamepad();
+        st
+    }
+
+    pub fn gamepad_unplug(&self, slot: u8) -> bool {
+        let removed = self.lock().gamepads.remove(&slot).is_some();
+        self.wake_gamepad();
+        removed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gamepad_set(
+        &self,
+        slot: u8,
+        buttons: Option<u32>,
+        lt: Option<f32>,
+        rt: Option<f32>,
+        lx: Option<f32>,
+        ly: Option<f32>,
+        rx: Option<f32>,
+        ry: Option<f32>,
+    ) -> Result<VirtualGamepadState, String> {
+        let st = {
+            let mut s = self.lock();
+            let packet = Self::bump_packet(&mut s);
+            let pad = s
+                .gamepads
+                .get_mut(&slot)
+                .ok_or_else(|| format!("no virtual controller on slot {slot}"))?;
+            if let Some(b) = buttons {
+                pad.buttons = b;
+            }
+            if let Some(v) = lt {
+                pad.lt = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = rt {
+                pad.rt = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = lx {
+                pad.lx = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = ly {
+                pad.ly = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = rx {
+                pad.rx = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = ry {
+                pad.ry = v.clamp(-1.0, 1.0);
+            }
+            pad.packet = packet;
+            pad.clone()
+        };
+        self.wake_gamepad();
+        Ok(st)
+    }
+
+    pub fn gamepad_modify_buttons(
+        &self,
+        slot: u8,
+        add_mask: u32,
+        remove_mask: u32,
+    ) -> Result<VirtualGamepadState, String> {
+        let st = {
+            let mut s = self.lock();
+            let packet = Self::bump_packet(&mut s);
+            let pad = s
+                .gamepads
+                .get_mut(&slot)
+                .ok_or_else(|| format!("no virtual controller on slot {slot}"))?;
+            pad.buttons = (pad.buttons | add_mask) & !remove_mask;
+            pad.packet = packet;
+            pad.clone()
+        };
+        self.wake_gamepad();
+        Ok(st)
+    }
+
+    pub fn virtual_xinput_state(&self, slot: u8) -> Option<VirtualGamepadState> {
+        self.lock()
+            .gamepads
+            .get(&slot)
+            .filter(|st| st.kind == VirtualGamepadKind::Xbox)
+            .cloned()
+    }
+
+    pub fn virtual_raw_hid_gamepads(&self) -> Vec<(u8, VirtualGamepadState)> {
+        self.lock()
+            .gamepads
+            .iter()
+            .filter(|(_, st)| st.kind != VirtualGamepadKind::Xbox)
+            .map(|(&slot, st)| (slot, st.clone()))
+            .collect()
+    }
+
+    pub fn virtual_gamepads(&self) -> Vec<(u8, VirtualGamepadState)> {
+        self.lock()
+            .gamepads
+            .iter()
+            .map(|(&slot, st)| (slot, st.clone()))
+            .collect()
     }
 
     pub fn set_key(&self, vk: i32, down: bool) {

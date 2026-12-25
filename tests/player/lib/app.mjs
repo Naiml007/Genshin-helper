@@ -265,6 +265,10 @@ export class App {
   }
   metrics() { return this.send('metrics', {}, 10000); }
   press(keys, holdMs = 60) { return this.send('press', { keys, hold_ms: holdMs }); }
+  gamepad(action, opts = {}) { return this.send('gamepad', { action, ...opts }); }
+  plugGamepad(kind = 'xbox', slot = 0) { return this.gamepad('plug', { kind, slot }); }
+  unplugGamepad(slot = 0) { return this.gamepad('unplug', { slot }); }
+  pressGamepad(combo, { slot = 0, holdMs = 60 } = {}) { return this.gamepad('press', { combo, slot, hold_ms: holdMs }); }
   mouse(x, y, action = 'move', delta = 0) { return this.send('mouse', { x, y, action, delta }); }
   desktop(changes) { return this.send('desktop', changes); }
   tray(action) { return this.send('tray', { action }); }

@@ -22,7 +22,9 @@ use gh_app::capture_backend::FrameCapturer;
 use gh_app::state::AppState;
 use gh_core::atomic_io::{create_dir_all_no_reparse, next_temp_nonce, replace_with_retry};
 use gh_core::frame::{FrameBuf, FrameView, PixelFormat, RectI32};
+use gh_core::gamepad::{GamepadButton, parse_gamepad_combo};
 use gh_core::traits::OcrProvider;
+use gh_core::ui_layout::compute_ui_layout;
 use gh_cv::chat_ui::chat_ui_bottom_strip_roi;
 use gh_cv::map_state::MapState;
 use gh_hud::layered::OFFSCREEN_TEST_OFFSET;
@@ -30,7 +32,9 @@ use gh_win32::game_settings::GenshinDisplayPrefs;
 use gh_win32::hotkey::send_virtual_key;
 use gh_win32::hotkey_conflicts::hotkey_to_vk_sequence;
 use gh_win32::tray::TrayCallbacks;
-use gh_win32::virtual_desktop::{self, DesktopEvent, Surface, VirtualDesktop, VirtualFocus};
+use gh_win32::virtual_desktop::{
+    self, DesktopEvent, Surface, VirtualDesktop, VirtualFocus, VirtualGamepadKind,
+};
 use gh_win32::wgc_hdr::{MonitorHdrInfo, WgcWindowCaptureOutcome};
 use gh_win32::win_ocr::WindowsOcrService;
 use serde_json::{Value, json};
@@ -481,12 +485,133 @@ struct CachedReader {
     next_idx: usize,
 }
 
+/// Shifts the recorded Desktop top-left minimap and Paimon badge into Genshin's Gamepad safe-area
+/// layout so the real tracker auto-detects and switches to Controller HUD mode.
+fn transform_top_left_to_gamepad_hud(frame: &mut FrameBuf, full_w: u32, full_h: u32) {
+    let bpp = match frame.format {
+        PixelFormat::Bgr8 => 3usize,
+        PixelFormat::Bgra8 => 4usize,
+        _ => return,
+    };
+    let (Ok(lay_desk), Ok(lay_gp)) = (
+        compute_ui_layout(full_w, full_h, false),
+        compute_ui_layout(full_w, full_h, true),
+    ) else {
+        return;
+    };
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let fits = |r: RectI32| {
+        r.x >= 0
+            && r.y >= 0
+            && r.width > 0
+            && r.height > 0
+            && r.x + r.width <= fw
+            && r.y + r.height <= fh
+    };
+    if !fits(lay_desk.minimap_rect)
+        || !fits(lay_desk.paimon_rect)
+        || !fits(lay_gp.minimap_rect)
+        || !fits(lay_gp.paimon_rect)
+    {
+        return;
+    }
+
+    let copy_rect = |src: &FrameBuf, r: RectI32| -> Vec<u8> {
+        let (w, h) = (r.width as usize, r.height as usize);
+        let mut out = vec![0u8; w * h * bpp];
+        for row in 0..h {
+            let s0 = (r.y as usize + row) * src.stride + r.x as usize * bpp;
+            let d0 = row * w * bpp;
+            out[d0..d0 + w * bpp].copy_from_slice(&src.data[s0..s0 + w * bpp]);
+        }
+        out
+    };
+    let mm_src = copy_rect(frame, lay_desk.minimap_rect);
+    let pm_src = copy_rect(frame, lay_desk.paimon_rect);
+
+    let fill_rect = |dst: &mut FrameBuf, r: RectI32, pad: i32| {
+        let x0 = (r.x - pad).max(0) as usize;
+        let y0 = (r.y - pad).max(0) as usize;
+        let x1 = (r.x + r.width + pad).min(fw) as usize;
+        let y1 = (r.y + r.height + pad).min(fh) as usize;
+        for y in y0..y1 {
+            let row0 = y * dst.stride;
+            for x in x0..x1 {
+                let p = row0 + x * bpp;
+                dst.data[p] = 24;
+                dst.data[p + 1] = 24;
+                dst.data[p + 2] = 24;
+                if bpp == 4 {
+                    dst.data[p + 3] = 255;
+                }
+            }
+        }
+    };
+    fill_rect(frame, lay_desk.paimon_rect, 4);
+    fill_rect(frame, lay_desk.minimap_rect, 4);
+
+    let stamp_bilinear = |dst: &mut FrameBuf, src: &[u8], sw: usize, sh: usize, dr: RectI32| {
+        let (dw, dh) = (dr.width as usize, dr.height as usize);
+        let sx_scale = if dw > 1 {
+            (sw.saturating_sub(1) as f64) / ((dw - 1) as f64)
+        } else {
+            0.0
+        };
+        let sy_scale = if dh > 1 {
+            (sh.saturating_sub(1) as f64) / ((dh - 1) as f64)
+        } else {
+            0.0
+        };
+        for dy in 0..dh {
+            let sy = dy as f64 * sy_scale;
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh.saturating_sub(1));
+            let fy = sy - y0 as f64;
+            let row_off = (dr.y as usize + dy) * dst.stride;
+            for dx in 0..dw {
+                let sx = dx as f64 * sx_scale;
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(sw.saturating_sub(1));
+                let fx = sx - x0 as f64;
+                let i00 = (y0 * sw + x0) * bpp;
+                let i10 = (y0 * sw + x1) * bpp;
+                let i01 = (y1 * sw + x0) * bpp;
+                let i11 = (y1 * sw + x1) * bpp;
+                let dp = row_off + (dr.x as usize + dx) * bpp;
+                for c in 0..bpp {
+                    let top = f64::from(src[i00 + c]) * (1.0 - fx) + f64::from(src[i10 + c]) * fx;
+                    let bot = f64::from(src[i01 + c]) * (1.0 - fx) + f64::from(src[i11 + c]) * fx;
+                    let val = top * (1.0 - fy) + bot * fy;
+                    dst.data[dp + c] = val.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    };
+    stamp_bilinear(
+        frame,
+        &mm_src,
+        lay_desk.minimap_rect.width as usize,
+        lay_desk.minimap_rect.height as usize,
+        lay_gp.minimap_rect,
+    );
+    stamp_bilinear(
+        frame,
+        &pm_src,
+        lay_desk.paimon_rect.width as usize,
+        lay_desk.paimon_rect.height as usize,
+        lay_gp.paimon_rect,
+    );
+}
+
 /// Wraps [`ReplayCapturer`] so any `.ghfc` ROI cache miss is reported immediately as an event and
 /// latched into playback results instead of silently returning `None`.
 struct PlayCapturer {
     inner: Arc<ReplayCapturer>,
     shown: Arc<AtomicUsize>,
     using_ghfc: Arc<AtomicBool>,
+    frame_size: (i32, i32),
+    gamepad_hud: AtomicBool,
     started: Instant,
     seed_roi_miss: AtomicBool,
     miss_reported: AtomicBool,
@@ -498,6 +623,7 @@ impl PlayCapturer {
         inner: Arc<ReplayCapturer>,
         shown: Arc<AtomicUsize>,
         using_ghfc: Arc<AtomicBool>,
+        frame_size: (i32, i32),
         started: Instant,
     ) -> Self {
         let seed_roi_miss = std::env::var_os("GH_PLAY_SEED_ROI_MISS").is_some_and(|v| {
@@ -508,6 +634,8 @@ impl PlayCapturer {
             inner,
             shown,
             using_ghfc,
+            frame_size,
+            gamepad_hud: AtomicBool::new(false),
             started,
             seed_roi_miss: AtomicBool::new(seed_roi_miss),
             miss_reported: AtomicBool::new(false),
@@ -566,9 +694,20 @@ impl FrameCapturer for PlayCapturer {
         if self.maybe_trigger_seeded_miss(left, top, width, height) {
             return None;
         }
-        let res = self.inner.capture_region(left, top, width, height);
+        let mut res = self.inner.capture_region(left, top, width, height);
         if res.is_none() && self.inner.had_roi_cache_miss() {
             self.record_miss(left, top, width, height, false);
+        }
+        if let Some(ref mut frame) = res
+            && self.gamepad_hud.load(Ordering::Acquire)
+            && left == 0
+            && top == 0
+        {
+            transform_top_left_to_gamepad_hud(
+                frame,
+                self.frame_size.0.max(1) as u32,
+                self.frame_size.1.max(1) as u32,
+            );
         }
         res
     }
@@ -583,9 +722,20 @@ impl FrameCapturer for PlayCapturer {
         if self.maybe_trigger_seeded_miss(left, top, width, height) {
             return None;
         }
-        let res = self.inner.capture_region_bgra(left, top, width, height);
+        let mut res = self.inner.capture_region_bgra(left, top, width, height);
         if res.is_none() && self.inner.had_roi_cache_miss() {
             self.record_miss(left, top, width, height, false);
+        }
+        if let Some(ref mut frame) = res
+            && self.gamepad_hud.load(Ordering::Acquire)
+            && left == 0
+            && top == 0
+        {
+            transform_top_left_to_gamepad_hud(
+                frame,
+                self.frame_size.0.max(1) as u32,
+                self.frame_size.1.max(1) as u32,
+            );
         }
         res
     }
@@ -1297,6 +1447,7 @@ impl Host {
             "last_pos": st.game_state.lock().unwrap_or_else(|e| e.into_inner()).last_pos.clone(),
             "toast": {"seq": toast_seq, "title": toast_title, "subtitle": st.hud_toast.last_subtitle()},
             "surfaces": surfaces,
+            "gamepad": st.gamepad_status_json(),
             "hotkeys": gh_net::sync_server::HOTKEY_ACTIONS.iter().map(|a| {
                 (a.to_string(), json!(st.hotkey_mgr.get_hotkey_str(a)))
             }).collect::<serde_json::Map<_, _>>(),
@@ -1344,6 +1495,9 @@ impl Host {
             }
             rec.decode_one(idx)?
         };
+        if self.player.play_capturer.gamepad_hud.load(Ordering::Acquire) {
+            transform_top_left_to_gamepad_hud(&mut out, w.max(1) as u32, h.max(1) as u32);
+        }
         for (_, s) in self.surfaces().iter().filter(|(_, s)| s.visible) {
             on_top(&mut out, s, s.x, s.y);
         }
@@ -1482,6 +1636,211 @@ impl Host {
         Ok(json!({}))
     }
 
+    fn gamepad(&self, cmd: &Value) -> Result<Value, String> {
+        let desk = self.player.desk;
+        let slot_i64 = cmd.get("slot").and_then(Value::as_i64).unwrap_or(0);
+        if !(0..=15).contains(&slot_i64) {
+            return Err(format!("invalid controller slot {slot_i64} (expected 0..=15)"));
+        }
+        let slot = slot_i64 as u8;
+        let parse_buttons = |val: &Value| -> Result<u32, String> {
+            let arr = val.as_array().ok_or("buttons must be an array of strings")?;
+            let mut mask = 0u32;
+            for item in arr {
+                let tok = item.as_str().ok_or("button name must be a string")?;
+                let btn = GamepadButton::parse_token(tok)
+                    .ok_or_else(|| format!("unknown gamepad button {tok}"))?;
+                mask |= btn.bit();
+            }
+            Ok(mask)
+        };
+        let analog = |key: &str| -> Result<Option<f32>, String> {
+            match cmd.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .map(|n| Some(n as f32))
+                    .ok_or_else(|| format!("{key} must be a finite number")),
+            }
+        };
+        let action = cmd["action"].as_str().ok_or("gamepad needs action")?;
+        match action {
+            "plug" => {
+                let kind = match cmd
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("xbox")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "xbox" => VirtualGamepadKind::Xbox,
+                    "playstation" | "ps" | "ps4" | "ps5" | "dualsense" | "ds4" => {
+                        VirtualGamepadKind::PlayStation
+                    }
+                    "nintendo" | "switch" | "procon" => VirtualGamepadKind::Nintendo,
+                    other => return Err(format!("unknown controller kind {other}")),
+                };
+                let st = desk.gamepad_plug(slot, kind);
+                Ok(json!({ "slot": slot, "connected": true, "packet": st.packet }))
+            }
+            "unplug" => {
+                let removed = desk.gamepad_unplug(slot);
+                Ok(json!({ "slot": slot, "connected": false, "removed": removed }))
+            }
+            "set" => {
+                let reset = cmd.get("reset").and_then(Value::as_bool).unwrap_or(false);
+                let buttons = match cmd.get("buttons") {
+                    None | Some(Value::Null) => reset.then_some(0),
+                    Some(v) => Some(parse_buttons(v)?),
+                };
+                let pick = |key: &str| -> Result<Option<f32>, String> {
+                    Ok(analog(key)?.or_else(|| reset.then_some(0.0)))
+                };
+                let st = desk.gamepad_set(
+                    slot,
+                    buttons,
+                    pick("lt")?,
+                    pick("rt")?,
+                    pick("lx")?,
+                    pick("ly")?,
+                    pick("rx")?,
+                    pick("ry")?,
+                )?;
+                Ok(json!({ "slot": slot, "packet": st.packet }))
+            }
+            "hold" => {
+                let add_mask = match cmd.get("buttons") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => parse_buttons(v)?,
+                };
+                let mut packet = 0u32;
+                if add_mask != 0 {
+                    packet = desk.gamepad_modify_buttons(slot, add_mask, 0)?.packet;
+                }
+                let (lt, rt, lx, ly, rx, ry) = (
+                    analog("lt")?,
+                    analog("rt")?,
+                    analog("lx")?,
+                    analog("ly")?,
+                    analog("rx")?,
+                    analog("ry")?,
+                );
+                if add_mask == 0
+                    || lt.is_some()
+                    || rt.is_some()
+                    || lx.is_some()
+                    || ly.is_some()
+                    || rx.is_some()
+                    || ry.is_some()
+                {
+                    packet = desk.gamepad_set(slot, None, lt, rt, lx, ly, rx, ry)?.packet;
+                }
+                Ok(json!({ "slot": slot, "packet": packet }))
+            }
+            "release" => {
+                let has_buttons = matches!(cmd.get("buttons"), Some(v) if !v.is_null());
+                let (lt, rt, lx, ly, rx, ry) = (
+                    analog("lt")?,
+                    analog("rt")?,
+                    analog("lx")?,
+                    analog("ly")?,
+                    analog("rx")?,
+                    analog("ry")?,
+                );
+                let has_analog = lt.is_some()
+                    || rt.is_some()
+                    || lx.is_some()
+                    || ly.is_some()
+                    || rx.is_some()
+                    || ry.is_some();
+                if !has_buttons && !has_analog {
+                    let st = desk.gamepad_set(
+                        slot,
+                        Some(0),
+                        Some(0.0),
+                        Some(0.0),
+                        Some(0.0),
+                        Some(0.0),
+                        Some(0.0),
+                        Some(0.0),
+                    )?;
+                    return Ok(json!({ "slot": slot, "packet": st.packet }));
+                }
+                let rm_mask = if has_buttons {
+                    parse_buttons(&cmd["buttons"])?
+                } else {
+                    0
+                };
+                let mut packet = 0u32;
+                if rm_mask != 0 {
+                    packet = desk.gamepad_modify_buttons(slot, 0, rm_mask)?.packet;
+                }
+                let lt_eff = lt.or_else(|| ((rm_mask & GamepadButton::Lt.bit()) != 0).then_some(0.0));
+                let rt_eff = rt.or_else(|| ((rm_mask & GamepadButton::Rt.bit()) != 0).then_some(0.0));
+                if lt_eff.is_some()
+                    || rt_eff.is_some()
+                    || lx.is_some()
+                    || ly.is_some()
+                    || rx.is_some()
+                    || ry.is_some()
+                {
+                    packet = desk
+                        .gamepad_set(slot, None, lt_eff, rt_eff, lx, ly, rx, ry)?
+                        .packet;
+                }
+                Ok(json!({ "slot": slot, "packet": packet }))
+            }
+            "press" => {
+                let hold_ms = cmd.get("hold_ms").and_then(Value::as_u64).unwrap_or(60);
+                let (modifiers, trigger) = if let Some(raw) = cmd.get("combo").and_then(Value::as_str) {
+                    let parsed = parse_gamepad_combo(raw)
+                        .ok_or_else(|| format!("unknown gamepad combo {raw}"))?;
+                    (parsed.modifiers, parsed.trigger)
+                } else if let Some(raw) = cmd.get("button").and_then(Value::as_str) {
+                    let btn = GamepadButton::parse_token(raw)
+                        .ok_or_else(|| format!("unknown gamepad button {raw}"))?;
+                    (Vec::new(), btn)
+                } else {
+                    return Err("gamepad press needs combo or button".to_owned());
+                };
+                let apply_btn = |btn: GamepadButton, down: bool| -> Result<u32, String> {
+                    if btn == GamepadButton::Lt {
+                        Ok(desk
+                            .gamepad_set(slot, None, Some(if down { 0.9 } else { 0.0 }), None, None, None, None, None)?
+                            .packet)
+                    } else if btn == GamepadButton::Rt {
+                        Ok(desk
+                            .gamepad_set(slot, None, None, Some(if down { 0.9 } else { 0.0 }), None, None, None, None)?
+                            .packet)
+                    } else if down {
+                        Ok(desk.gamepad_modify_buttons(slot, btn.bit(), 0)?.packet)
+                    } else {
+                        Ok(desk.gamepad_modify_buttons(slot, 0, btn.bit())?.packet)
+                    }
+                };
+                for &m in &modifiers {
+                    apply_btn(m, true)?;
+                }
+                if !modifiers.is_empty() {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                apply_btn(trigger, true)?;
+                std::thread::sleep(Duration::from_millis(hold_ms));
+                let mut packet = apply_btn(trigger, false)?;
+                if !modifiers.is_empty() {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                for &m in modifiers.iter().rev() {
+                    packet = apply_btn(m, false)?;
+                }
+                Ok(json!({ "slot": slot, "packet": packet }))
+            }
+            other => Err(format!("unknown gamepad action {other}")),
+        }
+    }
+
     fn handle(&self, cmd: &Value) -> Result<Value, String> {
         let text = |key: &str| cmd[key].as_str();
         let int = |key: &str| cmd[key].as_i64();
@@ -1525,6 +1884,7 @@ impl Host {
                 let vk = int("vk").ok_or("key needs vk")? as u32;
                 Ok(json!({"swallowed": send_virtual_key(vk, flag("down").unwrap_or(true)) == Some(true)}))
             }
+            "gamepad" => self.gamepad(cmd),
             "desktop" => {
                 if let Some(open) = flag("game_open") {
                     desk.set_game(open, flag("game_minimized").unwrap_or(false));
@@ -1537,6 +1897,12 @@ impl Host {
                 }
                 if let Some(n) = int("monitors") {
                     desk.set_monitors(n as usize);
+                }
+                if let Some(gp_hud) = flag("gamepad_hud") {
+                    self.player
+                        .play_capturer
+                        .gamepad_hud
+                        .store(gp_hud, Ordering::Release);
                 }
                 match text("focus") {
                     Some("game") => desk.set_focus(VirtualFocus::Game),
@@ -1654,6 +2020,7 @@ pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
         Arc::clone(&capturer),
         Arc::clone(&shown),
         Arc::clone(&used_ghfc),
+        recording.size(),
         started,
     ));
     let player = Arc::new(Player {
@@ -1834,7 +2201,9 @@ fn process_metrics() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{ffmpeg_buffer_plan, process_metrics};
+    use super::{ffmpeg_buffer_plan, process_metrics, transform_top_left_to_gamepad_hud};
+    use gh_core::frame::{FrameBuf, PixelFormat};
+    use gh_core::ui_layout::compute_ui_layout;
 
     #[test]
     fn ffmpeg_buffer_plan_prefills_short_and_fast_clips() {
@@ -1853,5 +2222,49 @@ mod tests {
         assert!(m["private_bytes"].as_u64().unwrap_or(0) > 0, "metrics={m}");
         assert!(m["handles"].as_u64().unwrap_or(0) > 0, "metrics={m}");
         assert!(m["threads"].as_u64().unwrap_or(0) >= 1, "metrics={m}");
+    }
+
+    #[test]
+    fn transform_top_left_to_gamepad_hud_moves_paimon_and_minimap_for_bgr_and_bgra() {
+        let (full_w, full_h) = (2560u32, 1440u32);
+        let lay_desk = compute_ui_layout(full_w, full_h, false).unwrap();
+        let lay_gp = compute_ui_layout(full_w, full_h, true).unwrap();
+        for (fmt, bpp) in [(PixelFormat::Bgr8, 3usize), (PixelFormat::Bgra8, 4usize)] {
+            let cw = 500u32;
+            let ch = 400u32;
+            let stride = cw as usize * bpp + 16; // non-compact stride
+            let mut frame = FrameBuf {
+                width: cw,
+                height: ch,
+                stride,
+                format: fmt,
+                data: vec![10u8; ch as usize * stride],
+            };
+            let paint = |f: &mut FrameBuf, r: gh_core::frame::RectI32, px: [u8; 4]| {
+                for y in r.y..(r.y + r.height) {
+                    for x in r.x..(r.x + r.width) {
+                        let i = y as usize * f.stride + x as usize * bpp;
+                        f.data[i..i + bpp].copy_from_slice(&px[..bpp]);
+                    }
+                }
+            };
+            paint(&mut frame, lay_desk.minimap_rect, [20, 180, 40, 255]);
+            paint(&mut frame, lay_desk.paimon_rect, [40, 90, 230, 255]);
+            transform_top_left_to_gamepad_hud(&mut frame, full_w, full_h);
+
+            let sample = |r: gh_core::frame::RectI32| {
+                let x = (r.x + r.width / 2) as usize;
+                let y = (r.y + r.height / 2) as usize;
+                let i = y * frame.stride + x * bpp;
+                [frame.data[i], frame.data[i + 1], frame.data[i + 2]]
+            };
+            // Gamepad target rects hold the moved minimap & Paimon colors.
+            assert_eq!(sample(lay_gp.minimap_rect), [20, 180, 40]);
+            assert_eq!(sample(lay_gp.paimon_rect), [40, 90, 230]);
+            // Old desktop-only Paimon corner is cleared.
+            let old_i = (lay_desk.paimon_rect.y as usize) * frame.stride
+                + (lay_desk.paimon_rect.x as usize) * bpp;
+            assert_eq!([frame.data[old_i], frame.data[old_i + 1], frame.data[old_i + 2]], [24, 24, 24]);
+        }
     }
 }
