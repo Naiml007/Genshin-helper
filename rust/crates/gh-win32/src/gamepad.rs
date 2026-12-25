@@ -41,6 +41,9 @@ const RECORD_TIMEOUT_MS: u64 = 15_000;
 const ACTIVE_POLL_INTERVAL_MS: u64 = 16; // ~60 Hz
 const BACKGROUND_POLL_INTERVAL_MS: u64 = 250; // ~4 Hz
 const IDLE_POLL_INTERVAL_MS: u64 = 1000; // ~1 Hz when no pad connected
+// Match HotkeyManager so a slow action (e.g. `debug` snapshot) cannot block other chords or exit.
+const GAMEPAD_DISPATCH_WORKERS: usize = 2;
+const GAMEPAD_DISPATCH_JOIN_TIMEOUT_MS: u64 = 1000;
 
 const XINPUT_GAMEPAD_DPAD_UP: u16 = 0x0001;
 const XINPUT_GAMEPAD_DPAD_DOWN: u16 = 0x0002;
@@ -697,6 +700,9 @@ fn normalize_or_join(parts: &[&str]) -> Option<String> {
     if norm.is_empty() { Some(joined) } else { Some(norm) }
 }
 
+const VIRTUAL_RAW_HID_BASE: usize = 0x7FFF_0000;
+const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+
 fn xinput_buttons_to_mask(w_buttons: u16) -> u32 {
     let mut mask = 0u32;
     let map = [
@@ -721,6 +727,241 @@ fn xinput_buttons_to_mask(w_buttons: u16) -> u32 {
         }
     }
     mask
+}
+
+fn mask_to_xinput_buttons(mask: u32) -> u16 {
+    let mut w_buttons = 0u16;
+    let map = [
+        (XINPUT_GAMEPAD_A, GamepadButton::South),
+        (XINPUT_GAMEPAD_B, GamepadButton::East),
+        (XINPUT_GAMEPAD_X, GamepadButton::West),
+        (XINPUT_GAMEPAD_Y, GamepadButton::North),
+        (XINPUT_GAMEPAD_DPAD_UP, GamepadButton::DpadUp),
+        (XINPUT_GAMEPAD_DPAD_DOWN, GamepadButton::DpadDown),
+        (XINPUT_GAMEPAD_DPAD_LEFT, GamepadButton::DpadLeft),
+        (XINPUT_GAMEPAD_DPAD_RIGHT, GamepadButton::DpadRight),
+        (XINPUT_GAMEPAD_LEFT_SHOULDER, GamepadButton::Lb),
+        (XINPUT_GAMEPAD_RIGHT_SHOULDER, GamepadButton::Rb),
+        (XINPUT_GAMEPAD_BACK, GamepadButton::View),
+        (XINPUT_GAMEPAD_START, GamepadButton::Menu),
+        (XINPUT_GAMEPAD_LEFT_THUMB, GamepadButton::L3),
+        (XINPUT_GAMEPAD_RIGHT_THUMB, GamepadButton::R3),
+    ];
+    for (bit, btn) in map {
+        if (mask & btn.bit()) != 0 {
+            w_buttons |= bit;
+        }
+    }
+    w_buttons
+}
+
+fn fill_virtual_xinput_state(
+    desk: &crate::virtual_desktop::VirtualDesktop,
+    slot: u8,
+    xstate: &mut windows::Win32::UI::Input::XboxController::XINPUT_STATE,
+) -> u32 {
+    let Some(st) = desk.virtual_xinput_state(slot) else {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    };
+    let eff_lt = if (st.buttons & GamepadButton::Lt.bit()) != 0 {
+        st.lt.max(1.0)
+    } else {
+        st.lt
+    };
+    let eff_rt = if (st.buttons & GamepadButton::Rt.bit()) != 0 {
+        st.rt.max(1.0)
+    } else {
+        st.rt
+    };
+    xstate.dwPacketNumber = st.packet;
+    xstate.Gamepad.wButtons =
+        windows::Win32::UI::Input::XboxController::XINPUT_GAMEPAD_BUTTON_FLAGS(
+            mask_to_xinput_buttons(st.buttons),
+        );
+    xstate.Gamepad.bLeftTrigger = (eff_lt.clamp(0.0, 1.0) * 255.0).round() as u8;
+    xstate.Gamepad.bRightTrigger = (eff_rt.clamp(0.0, 1.0) * 255.0).round() as u8;
+    xstate.Gamepad.sThumbLX = (st.lx.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    xstate.Gamepad.sThumbLY = (st.ly.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    xstate.Gamepad.sThumbRX = (st.rx.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    xstate.Gamepad.sThumbRY = (st.ry.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    0
+}
+
+fn dpad_mask_to_hat_nibble(mask: u32) -> u8 {
+    let up = (mask & GamepadButton::DpadUp.bit()) != 0;
+    let down = (mask & GamepadButton::DpadDown.bit()) != 0;
+    let left = (mask & GamepadButton::DpadLeft.bit()) != 0;
+    let right = (mask & GamepadButton::DpadRight.bit()) != 0;
+    match (up, down, left, right) {
+        (true, false, false, false) => 0,
+        (true, false, false, true) => 1,
+        (false, false, false, true) => 2,
+        (false, true, false, true) => 3,
+        (false, true, false, false) => 4,
+        (false, true, true, false) => 5,
+        (false, false, true, false) => 6,
+        (true, false, true, false) => 7,
+        _ => 8,
+    }
+}
+
+fn stick_axis_to_u8(v: f32) -> u8 {
+    ((v.clamp(-1.0, 1.0) * 127.0) + 128.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn encode_virtual_dualsense_usb_report(
+    st: &crate::virtual_desktop::VirtualGamepadState,
+) -> [u8; 64] {
+    let mut rpt = [0u8; 64];
+    rpt[0] = 0x01;
+    rpt[1] = stick_axis_to_u8(st.lx);
+    rpt[2] = stick_axis_to_u8(-st.ly);
+    rpt[3] = stick_axis_to_u8(st.rx);
+    rpt[4] = stick_axis_to_u8(-st.ry);
+    let eff_lt = if (st.buttons & GamepadButton::Lt.bit()) != 0 {
+        st.lt.max(1.0)
+    } else {
+        st.lt
+    };
+    let eff_rt = if (st.buttons & GamepadButton::Rt.bit()) != 0 {
+        st.rt.max(1.0)
+    } else {
+        st.rt
+    };
+    rpt[5] = (eff_lt.clamp(0.0, 1.0) * 255.0).round() as u8;
+    rpt[6] = (eff_rt.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+    let mut btn1 = dpad_mask_to_hat_nibble(st.buttons);
+    if (st.buttons & GamepadButton::West.bit()) != 0 {
+        btn1 |= 0x10;
+    }
+    if (st.buttons & GamepadButton::South.bit()) != 0 {
+        btn1 |= 0x20;
+    }
+    if (st.buttons & GamepadButton::East.bit()) != 0 {
+        btn1 |= 0x40;
+    }
+    if (st.buttons & GamepadButton::North.bit()) != 0 {
+        btn1 |= 0x80;
+    }
+
+    let mut btn2 = 0u8;
+    if (st.buttons & GamepadButton::Lb.bit()) != 0 {
+        btn2 |= 0x01;
+    }
+    if (st.buttons & GamepadButton::Rb.bit()) != 0 {
+        btn2 |= 0x02;
+    }
+    if (st.buttons & GamepadButton::View.bit()) != 0 {
+        btn2 |= 0x10;
+    }
+    if (st.buttons & GamepadButton::Menu.bit()) != 0 {
+        btn2 |= 0x20;
+    }
+    if (st.buttons & GamepadButton::L3.bit()) != 0 {
+        btn2 |= 0x40;
+    }
+    if (st.buttons & GamepadButton::R3.bit()) != 0 {
+        btn2 |= 0x80;
+    }
+
+    let mut btn3 = 0u8;
+    if (st.buttons & GamepadButton::Touchpad.bit()) != 0 {
+        btn3 |= 0x02;
+    }
+
+    rpt[8] = btn1;
+    rpt[9] = btn2;
+    rpt[10] = btn3;
+    rpt
+}
+
+fn encode_virtual_switch_pro_report(
+    st: &crate::virtual_desktop::VirtualGamepadState,
+) -> [u8; 12] {
+    let mut rpt = [0u8; 12];
+    rpt[0] = 0x30;
+    let mut right = 0u8;
+    if (st.buttons & GamepadButton::West.bit()) != 0 {
+        right |= 0x01;
+    }
+    if (st.buttons & GamepadButton::North.bit()) != 0 {
+        right |= 0x02;
+    }
+    if (st.buttons & GamepadButton::South.bit()) != 0 {
+        right |= 0x04;
+    }
+    if (st.buttons & GamepadButton::East.bit()) != 0 {
+        right |= 0x08;
+    }
+    if (st.buttons & GamepadButton::Rb.bit()) != 0 {
+        right |= 0x40;
+    }
+    if (st.buttons & GamepadButton::Rt.bit()) != 0 || st.rt >= 0.5 {
+        right |= 0x80;
+    }
+
+    let mut shared = 0u8;
+    if (st.buttons & GamepadButton::View.bit()) != 0 {
+        shared |= 0x01;
+    }
+    if (st.buttons & GamepadButton::Menu.bit()) != 0 {
+        shared |= 0x02;
+    }
+    if (st.buttons & GamepadButton::R3.bit()) != 0 {
+        shared |= 0x04;
+    }
+    if (st.buttons & GamepadButton::L3.bit()) != 0 {
+        shared |= 0x08;
+    }
+    if (st.buttons & GamepadButton::Touchpad.bit()) != 0 {
+        shared |= 0x20;
+    }
+
+    let mut left = 0u8;
+    if (st.buttons & GamepadButton::DpadDown.bit()) != 0 {
+        left |= 0x01;
+    }
+    if (st.buttons & GamepadButton::DpadUp.bit()) != 0 {
+        left |= 0x02;
+    }
+    if (st.buttons & GamepadButton::DpadRight.bit()) != 0 {
+        left |= 0x04;
+    }
+    if (st.buttons & GamepadButton::DpadLeft.bit()) != 0 {
+        left |= 0x08;
+    }
+    if (st.buttons & GamepadButton::Lb.bit()) != 0 {
+        left |= 0x40;
+    }
+    if (st.buttons & GamepadButton::Lt.bit()) != 0 || st.lt >= 0.5 {
+        left |= 0x80;
+    }
+
+    rpt[3] = right;
+    rpt[4] = shared;
+    rpt[5] = left;
+    rpt
+}
+
+fn virtual_raw_hid_spec(
+    st: &crate::virtual_desktop::VirtualGamepadState,
+) -> Option<(u16, u16, Vec<u8>)> {
+    use crate::gamepad_hid::{PID_DUALSENSE, PID_SWITCH_PRO, VID_NINTENDO, VID_SONY};
+    use crate::virtual_desktop::VirtualGamepadKind;
+    match st.kind {
+        VirtualGamepadKind::PlayStation => Some((
+            VID_SONY,
+            PID_DUALSENSE,
+            encode_virtual_dualsense_usb_report(st).to_vec(),
+        )),
+        VirtualGamepadKind::Nintendo => Some((
+            VID_NINTENDO,
+            PID_SWITCH_PRO,
+            encode_virtual_switch_pro_report(st).to_vec(),
+        )),
+        VirtualGamepadKind::Xbox => None,
+    }
 }
 
 struct RawHidDeviceEntry {
@@ -930,7 +1171,7 @@ pub struct GamepadManager {
     epoch: Arc<Instant>,
     worker: Mutex<Option<JoinHandle<()>>>,
     dispatcher_tx: Mutex<Option<std::sync::mpsc::Sender<GamepadDispatchEvent>>>,
-    dispatcher_thread: Mutex<Option<JoinHandle<()>>>,
+    dispatcher_threads: Mutex<Vec<JoinHandle<()>>>,
     msg_hwnd: Arc<Mutex<Option<isize>>>,
 }
 
@@ -945,7 +1186,7 @@ impl GamepadManager {
             epoch: Arc::new(Instant::now()),
             worker: Mutex::new(None),
             dispatcher_tx: Mutex::new(None),
-            dispatcher_thread: Mutex::new(None),
+            dispatcher_threads: Mutex::new(Vec::new()),
             msg_hwnd: Arc::new(Mutex::new(None)),
         })
     }
@@ -1070,7 +1311,7 @@ impl GamepadManager {
         {
             return Some(tx.clone());
         }
-        let mut dt_guard = self.dispatcher_thread.lock().ok()?;
+        let mut dt_guard = self.dispatcher_threads.lock().ok()?;
         if !self.running.load(Ordering::Acquire) {
             return None;
         }
@@ -1079,40 +1320,59 @@ impl GamepadManager {
         {
             return Some(tx.clone());
         }
-        if dt_guard.is_some() {
+        if !dt_guard.is_empty() {
             return None;
         }
 
         let (tx, rx) = std::sync::mpsc::channel::<GamepadDispatchEvent>();
-        let running_disp = Arc::clone(&self.running);
-        let on_action_disp = Arc::clone(&self.on_action);
-        let me_disp = Arc::downgrade(self);
-        let handle = std::thread::Builder::new()
-            .name("gh-gamepad-dispatch".into())
-            .spawn(move || {
-                while let Ok(evt) = rx.recv() {
-                    if !running_disp.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match evt {
-                        GamepadDispatchEvent::Action(act) => on_action_disp(&act),
-                        GamepadDispatchEvent::ControllersChanged => {
-                            if let Some(mgr) = me_disp.upgrade()
-                                && let Some(cb) = mgr
-                                    .on_controllers_changed
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone())
-                            {
-                                cb();
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut spawned = Vec::with_capacity(GAMEPAD_DISPATCH_WORKERS);
+        for idx in 0..GAMEPAD_DISPATCH_WORKERS {
+            let rx_worker = Arc::clone(&shared_rx);
+            let running_disp = Arc::clone(&self.running);
+            let on_action_disp = Arc::clone(&self.on_action);
+            let me_disp = Arc::downgrade(self);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("gh-gamepad-dispatch-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let next_evt = {
+                            let Ok(guard) = rx_worker.lock() else {
+                                break;
+                            };
+                            guard.recv().ok()
+                        };
+                        let Some(evt) = next_evt else {
+                            break;
+                        };
+                        if !running_disp.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match evt {
+                            GamepadDispatchEvent::Action(act) => on_action_disp(&act),
+                            GamepadDispatchEvent::ControllersChanged => {
+                                if let Some(mgr) = me_disp.upgrade()
+                                    && let Some(cb) = mgr
+                                        .on_controllers_changed
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.clone())
+                                {
+                                    cb();
+                                }
                             }
                         }
                     }
-                }
-            })
-            .ok()?;
+                })
+            {
+                spawned.push(handle);
+            }
+        }
+        if spawned.is_empty() {
+            return None;
+        }
 
-        *dt_guard = Some(handle);
+        *dt_guard = spawned;
         if let Ok(mut guard) = self.dispatcher_tx.lock() {
             *guard = Some(tx.clone());
         }
@@ -1129,9 +1389,20 @@ impl GamepadManager {
             let _ = h.join();
         }
         let _ = self.dispatcher_tx.lock().ok().and_then(|mut g| g.take());
-        let disp = self.dispatcher_thread.lock().ok().and_then(|mut g| g.take());
-        if let Some(h) = disp {
-            let _ = h.join();
+        let disps = self
+            .dispatcher_threads
+            .lock()
+            .ok()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_millis(GAMEPAD_DISPATCH_JOIN_TIMEOUT_MS);
+        for h in disps {
+            while !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
     }
 
@@ -1314,9 +1585,12 @@ impl GamepadManager {
             unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
+        let virtual_desk = crate::virtual_desktop::active();
         let db = GamepadDb::load_default();
         let mut raw_devices: HashMap<usize, RawHidDeviceEntry> = HashMap::new();
         let mut rejected_raw_handles: HashSet<usize> = HashSet::new();
+        let mut virtual_raw_packets: HashMap<usize, u32> = HashMap::new();
+        let mut virtual_raw_fg: HashMap<usize, bool> = HashMap::new();
         let mut xinput_connected = [false; 4];
         let mut xinput_prev_packet: [Option<u32>; 4] = [None; 4];
         let mut xinput_prev_fg = [false; 4];
@@ -1363,25 +1637,32 @@ impl GamepadManager {
             if let Ok(mut guard) = self.msg_hwnd.lock() {
                 *guard = Some(h.0 as isize);
             }
-            let rids = [
-                RAWINPUTDEVICE {
-                    usUsagePage: 0x01,
-                    usUsage: 0x05, // Gamepad
-                    dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
-                    hwndTarget: h,
-                },
-                RAWINPUTDEVICE {
-                    usUsagePage: 0x01,
-                    usUsage: 0x04, // Joystick
-                    dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
-                    hwndTarget: h,
-                },
-            ];
-            if unsafe { RegisterRawInputDevices(&rids, size_of::<RAWINPUTDEVICE>() as u32) }.is_ok() {
-                refresh_raw_device_catalog(&mut raw_devices, &db);
-                let init_ms = self.now_ms();
-                for (&handle_key, dev) in &raw_devices {
-                    self.register_raw_hid_entry(handle_key, dev, init_ms);
+            if let Some(desk) = virtual_desk {
+                let wake_me = Arc::clone(&self);
+                desk.set_gamepad_waker(Some(Arc::new(move || wake_me.wake_worker())));
+            } else {
+                let rids = [
+                    RAWINPUTDEVICE {
+                        usUsagePage: 0x01,
+                        usUsage: 0x05, // Gamepad
+                        dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
+                        hwndTarget: h,
+                    },
+                    RAWINPUTDEVICE {
+                        usUsagePage: 0x01,
+                        usUsage: 0x04, // Joystick
+                        dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
+                        hwndTarget: h,
+                    },
+                ];
+                if unsafe { RegisterRawInputDevices(&rids, size_of::<RAWINPUTDEVICE>() as u32) }
+                    .is_ok()
+                {
+                    refresh_raw_device_catalog(&mut raw_devices, &db);
+                    let init_ms = self.now_ms();
+                    for (&handle_key, dev) in &raw_devices {
+                        self.register_raw_hid_entry(handle_key, dev, init_ms);
+                    }
                 }
             }
         }
@@ -1418,7 +1699,7 @@ impl GamepadManager {
                         WM_APP_WAKE => {
                             wake_requested = true;
                         }
-                        WM_INPUT_DEVICE_CHANGE => {
+                        WM_INPUT_DEVICE_CHANGE if virtual_desk.is_none() => {
                             wake_requested = true;
                             let handle_key = msg.lParam.0 as usize;
                             match msg.wParam.0 {
@@ -1442,7 +1723,7 @@ impl GamepadManager {
                                 _ => {}
                             }
                         }
-                        WM_INPUT => {
+                        WM_INPUT if virtual_desk.is_none() => {
                             let hraw = HRAWINPUT(msg.lParam.0 as *mut c_void);
                             let hdr_size = size_of::<RAWINPUTHEADER>() as u32;
                             let mut header = RAWINPUTHEADER::default();
@@ -1584,54 +1865,133 @@ impl GamepadManager {
 
             // Lazily open OverlappedHidReader handles only while active or recording, and close
             // immediately when disabled (zero idle CreateFileW handles on user peripherals).
-            sync_raw_hid_readers(&mut raw_devices, should_stream);
-
-            // 1b. Drain non-blocking shared overlapped HID streams (works reliably even when Win11 withholds background WM_INPUT).
-            if should_stream {
+            if let Some(desk) = virtual_desk {
+                let v_hids = desk.virtual_raw_hid_gamepads();
+                let mut active_keys = HashSet::with_capacity(v_hids.len());
+                for &(slot, _) in &v_hids {
+                    active_keys.insert(VIRTUAL_RAW_HID_BASE + usize::from(slot));
+                }
                 disconnected_raw.clear();
-                for (&handle_key, dev) in &mut raw_devices {
-                    let RawHidDeviceEntry {
-                        vid,
-                        pid,
-                        vid_pid,
-                        glyph,
-                        is_bluetooth,
-                        generic_desc,
-                        reader,
-                        ..
-                    } = dev;
-                    let Some(reader) = reader.as_mut() else {
-                        continue;
-                    };
-                    let vid = *vid;
-                    let pid = *pid;
-                    let glyph = *glyph;
-                    let is_bluetooth = *is_bluetooth;
-                    let vid_pid_ref = vid_pid.as_str();
-                    let generic_desc_ref = generic_desc.as_ref();
-                    let ok = reader.drain_ready(16, |report| {
-                        self.process_raw_hid_report(
-                            handle_key,
-                            vid,
-                            pid,
-                            vid_pid_ref,
-                            glyph,
-                            is_bluetooth,
-                            generic_desc_ref,
-                            &db,
-                            report,
-                            now_ms,
-                            fg_active,
-                            &mut scratch_report,
-                        );
-                    });
-                    if !ok {
+                for &handle_key in raw_devices.keys() {
+                    if !active_keys.contains(&handle_key) {
                         disconnected_raw.push(handle_key);
                     }
                 }
                 for handle_key in disconnected_raw.drain(..) {
                     raw_devices.remove(&handle_key);
+                    virtual_raw_packets.remove(&handle_key);
+                    virtual_raw_fg.remove(&handle_key);
                     self.remove_device(DeviceKey::RawHid(handle_key), now_ms);
+                }
+                for (slot, st) in v_hids {
+                    let handle_key = VIRTUAL_RAW_HID_BASE + usize::from(slot);
+                    let Some((vid, pid, report)) = virtual_raw_hid_spec(&st) else {
+                        continue;
+                    };
+                    let needs_register = raw_devices
+                        .get(&handle_key)
+                        .is_none_or(|d| d.vid != vid || d.pid != pid);
+                    if needs_register {
+                        if raw_devices.remove(&handle_key).is_some() {
+                            virtual_raw_packets.remove(&handle_key);
+                            virtual_raw_fg.remove(&handle_key);
+                            self.remove_device(DeviceKey::RawHid(handle_key), now_ms);
+                        }
+                        let entry = RawHidDeviceEntry {
+                            vid,
+                            pid,
+                            vid_pid: format_vid_pid(vid, pid),
+                            glyph: infer_glyph_family(vid, pid),
+                            is_bluetooth: false,
+                            device_path: None,
+                            report_len: report.len(),
+                            generic_desc: None,
+                            reader_open_attempted: false,
+                            reader: None,
+                        };
+                        self.register_raw_hid_entry(handle_key, &entry, now_ms);
+                        raw_devices.insert(handle_key, entry);
+                        if should_stream && !fg_refreshed_this_tick {
+                            cached_fg_active = self.is_foreground_active();
+                            next_fg_refresh = Instant::now() + FG_REFRESH_INTERVAL;
+                            fg_active = cached_fg_active;
+                            fg_refreshed_this_tick = true;
+                        }
+                    }
+                    if should_stream
+                        && (virtual_raw_packets.get(&handle_key) != Some(&st.packet)
+                            || virtual_raw_fg.get(&handle_key) != Some(&fg_active)
+                            || is_recording)
+                        && let Some(dev) = raw_devices.get(&handle_key)
+                    {
+                        virtual_raw_packets.insert(handle_key, st.packet);
+                        virtual_raw_fg.insert(handle_key, fg_active);
+                        self.process_raw_hid_report(
+                            handle_key,
+                            dev.vid,
+                            dev.pid,
+                            &dev.vid_pid,
+                            dev.glyph,
+                            false,
+                            None,
+                            &db,
+                            &report,
+                            now_ms,
+                            fg_active,
+                            &mut scratch_report,
+                        );
+                    }
+                }
+            } else {
+                sync_raw_hid_readers(&mut raw_devices, should_stream);
+
+                // 1b. Drain non-blocking shared overlapped HID streams (works reliably even when Win11 withholds background WM_INPUT).
+                if should_stream {
+                    disconnected_raw.clear();
+                    for (&handle_key, dev) in &mut raw_devices {
+                        let RawHidDeviceEntry {
+                            vid,
+                            pid,
+                            vid_pid,
+                            glyph,
+                            is_bluetooth,
+                            generic_desc,
+                            reader,
+                            ..
+                        } = dev;
+                        let Some(reader) = reader.as_mut() else {
+                            continue;
+                        };
+                        let vid = *vid;
+                        let pid = *pid;
+                        let glyph = *glyph;
+                        let is_bluetooth = *is_bluetooth;
+                        let vid_pid_ref = vid_pid.as_str();
+                        let generic_desc_ref = generic_desc.as_ref();
+                        let ok = reader.drain_ready(16, |report| {
+                            self.process_raw_hid_report(
+                                handle_key,
+                                vid,
+                                pid,
+                                vid_pid_ref,
+                                glyph,
+                                is_bluetooth,
+                                generic_desc_ref,
+                                &db,
+                                report,
+                                now_ms,
+                                fg_active,
+                                &mut scratch_report,
+                            );
+                        });
+                        if !ok {
+                            disconnected_raw.push(handle_key);
+                        }
+                    }
+                    for handle_key in disconnected_raw.drain(..) {
+                        raw_devices.remove(&handle_key);
+                        self.remove_device(DeviceKey::RawHid(handle_key), now_ms);
+                    }
                 }
             }
 
@@ -1652,7 +2012,11 @@ impl GamepadManager {
                         continue;
                     }
                     let mut xstate = XINPUT_STATE::default();
-                    let rc = unsafe { XInputGetState(slot_idx as u32, &mut xstate) };
+                    let rc = if let Some(desk) = virtual_desk {
+                        fill_virtual_xinput_state(desk, slot_idx as u8, &mut xstate)
+                    } else {
+                        unsafe { XInputGetState(slot_idx as u32, &mut xstate) }
+                    };
                     if rc == 0 {
                         let newly_connected = !*was_connected;
                         *was_connected = true;
@@ -1760,6 +2124,9 @@ impl GamepadManager {
             }
         }
 
+        if let Some(desk) = virtual_desk {
+            desk.set_gamepad_waker(None);
+        }
         if let Ok(mut guard) = self.msg_hwnd.lock() {
             *guard = None;
         }
@@ -2489,5 +2856,175 @@ mod tests {
         bt31[9] = 0x18; // Square + neutral D-pad
         bt31[10] = 0x80; // R3
         assert_eq!(feed(&bt31, 200), vec!["nav_mark".to_string()]);
+    }
+
+    #[test]
+    fn xinput_button_mask_roundtrips_all_bits() {
+        let all_xinput = [
+            GamepadButton::South,
+            GamepadButton::East,
+            GamepadButton::West,
+            GamepadButton::North,
+            GamepadButton::DpadUp,
+            GamepadButton::DpadDown,
+            GamepadButton::DpadLeft,
+            GamepadButton::DpadRight,
+            GamepadButton::Lb,
+            GamepadButton::Rb,
+            GamepadButton::View,
+            GamepadButton::Menu,
+            GamepadButton::L3,
+            GamepadButton::R3,
+        ];
+        let mut full = 0u32;
+        for btn in all_xinput {
+            let bit = btn.bit();
+            full |= bit;
+            assert_eq!(xinput_buttons_to_mask(mask_to_xinput_buttons(bit)), bit);
+        }
+        assert_eq!(xinput_buttons_to_mask(mask_to_xinput_buttons(full)), full);
+    }
+
+    #[test]
+    fn virtual_dualsense_usb_report_roundtrips_all_buttons_and_analog_triggers() {
+        use crate::gamepad_hid::decode_dualsense_report_with_transport;
+        use crate::virtual_desktop::{VirtualGamepadKind, VirtualGamepadState};
+
+        let all_buttons = [
+            GamepadButton::South,
+            GamepadButton::East,
+            GamepadButton::West,
+            GamepadButton::North,
+            GamepadButton::Lb,
+            GamepadButton::Rb,
+            GamepadButton::L3,
+            GamepadButton::R3,
+            GamepadButton::View,
+            GamepadButton::Menu,
+            GamepadButton::Touchpad,
+        ];
+        for btn in all_buttons {
+            let st = VirtualGamepadState {
+                kind: VirtualGamepadKind::PlayStation,
+                buttons: btn.bit(),
+                lt: 0.0,
+                rt: 0.0,
+                lx: 0.0,
+                ly: 0.0,
+                rx: 0.0,
+                ry: 0.0,
+                packet: 1,
+            };
+            let rpt = encode_virtual_dualsense_usb_report(&st);
+            let dec = decode_dualsense_report_with_transport(&rpt, false, 0.5).unwrap();
+            assert_eq!(dec.protocol, "dualsense_usb_01");
+            assert_eq!(dec.button_mask, btn.bit(), "button {btn:?}");
+        }
+        let dpad_combos = [
+            GamepadButton::DpadUp.bit(),
+            GamepadButton::DpadUp.bit() | GamepadButton::DpadRight.bit(),
+            GamepadButton::DpadRight.bit(),
+            GamepadButton::DpadDown.bit() | GamepadButton::DpadRight.bit(),
+            GamepadButton::DpadDown.bit(),
+            GamepadButton::DpadDown.bit() | GamepadButton::DpadLeft.bit(),
+            GamepadButton::DpadLeft.bit(),
+            GamepadButton::DpadUp.bit() | GamepadButton::DpadLeft.bit(),
+            0,
+        ];
+        for mask in dpad_combos {
+            let st = VirtualGamepadState {
+                kind: VirtualGamepadKind::PlayStation,
+                buttons: mask,
+                lt: 0.0,
+                rt: 0.0,
+                lx: 0.0,
+                ly: 0.0,
+                rx: 0.0,
+                ry: 0.0,
+                packet: 1,
+            };
+            let rpt = encode_virtual_dualsense_usb_report(&st);
+            let dec = decode_dualsense_report_with_transport(&rpt, false, 0.5).unwrap();
+            assert_eq!(dec.button_mask, mask, "dpad mask {mask:#x}");
+        }
+        let analog = VirtualGamepadState {
+            kind: VirtualGamepadKind::PlayStation,
+            buttons: 0,
+            lt: 0.42,
+            rt: 0.85,
+            lx: 0.5,
+            ly: -0.5,
+            rx: 0.0,
+            ry: 0.0,
+            packet: 2,
+        };
+        let rpt = encode_virtual_dualsense_usb_report(&analog);
+        let dec = decode_dualsense_report_with_transport(&rpt, false, 0.5).unwrap();
+        assert!((dec.lt - 0.42).abs() < 0.01);
+        assert!((dec.rt - 0.85).abs() < 0.01);
+        assert_eq!(dec.button_mask, GamepadButton::Rt.bit());
+    }
+
+    #[test]
+    fn virtual_switch_pro_report_roundtrips_buttons() {
+        use crate::gamepad_hid::decode_switch_pro_report;
+        use crate::virtual_desktop::{VirtualGamepadKind, VirtualGamepadState};
+
+        let mask = GamepadButton::R3.bit()
+            | GamepadButton::Lb.bit()
+            | GamepadButton::South.bit()
+            | GamepadButton::DpadUp.bit()
+            | GamepadButton::Lt.bit();
+        let st = VirtualGamepadState {
+            kind: VirtualGamepadKind::Nintendo,
+            buttons: mask,
+            lt: 0.0,
+            rt: 0.0,
+            lx: 0.0,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            packet: 1,
+        };
+        let rpt = encode_virtual_switch_pro_report(&st);
+        let dec = decode_switch_pro_report(&rpt).unwrap();
+        assert_eq!(dec.protocol, "switch_pro_30");
+        assert_eq!(dec.button_mask, mask);
+    }
+
+    #[test]
+    fn slow_gamepad_action_does_not_block_subsequent_action() {
+        let (slow_started_tx, slow_started_rx) = std::sync::mpsc::channel();
+        let (release_slow_tx, release_slow_rx) = std::sync::mpsc::channel();
+        let release_slow_rx = Arc::new(Mutex::new(release_slow_rx));
+        let (fast_done_tx, fast_done_rx) = std::sync::mpsc::channel();
+
+        let mgr = GamepadManager::new(
+            GamepadConfig::default(),
+            Arc::new(move |act: &str| match act {
+                "slow" => {
+                    let _ = slow_started_tx.send(());
+                    if let Ok(rx) = release_slow_rx.lock() {
+                        let _ = rx.recv_timeout(Duration::from_secs(3));
+                    }
+                }
+                "fast" => {
+                    let _ = fast_done_tx.send(());
+                }
+                _ => {}
+            }),
+        );
+        mgr.running.store(true, Ordering::SeqCst);
+        mgr.dispatch_actions(vec!["slow".to_owned(), "fast".to_owned()]);
+        slow_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow action should start");
+        let fast_res = fast_done_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_slow_tx.send(());
+        mgr.stop();
+        assert!(
+            fast_res.is_ok(),
+            "fast gamepad action must not wait behind a slow action such as debug snapshot"
+        );
     }
 }
