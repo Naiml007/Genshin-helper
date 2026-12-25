@@ -29,7 +29,7 @@ export async function run(w, t) {
   await flip(popup, 'gp-enabled-toggle');
   await waitReq(w, '/set_gamepad', req);
   t.check('enabling controller support reaches the app and unpauses the grid', app.config().gamepad.enabled === true
-    && await popup.eval(`document.querySelector('#gp-enabled-toggle').checked && !document.querySelector('#gp-rec-grid').classList.contains('is-paused')`),
+    && await untilPage(popup, `document.querySelector('#gp-enabled-toggle').checked && !document.querySelector('#gp-rec-grid').classList.contains('is-paused')`, 1500, 'active controller grid'),
     app.config().gamepad);
 
   req = w.link.log.length;
@@ -63,6 +63,8 @@ export async function run(w, t) {
   req = w.link.log.length;
   await click(popup, '#btn-gp-safe-preset');
   await waitReq(w, '/set_gamepad', req);
+  await untilPage(popup, `document.querySelectorAll('#gp-rec-grid .gp-box.is-bound').length >= 6
+    && !document.querySelector('#gp-onboarding-tip').checkVisibility()`, 1500, 'safe bindings rendered');
   const boundAfterPreset = await popup.eval(`document.querySelectorAll('#gp-rec-grid .gp-box.is-bound').length`);
   const markBefore = await textOf(popup, '#gp-display-nav_mark');
   t.check('safe preset fills bindings in the popup and config', boundAfterPreset >= 6 && markBefore !== '—'
@@ -76,6 +78,9 @@ export async function run(w, t) {
     await waitReq(w, '/set_gamepad', req);
     t.check(`glyph style "${style}" is saved`, app.config().gamepad.glyph_style === style, app.config().gamepad.glyph_style);
     if (style === 'playstation') {
+      await untilPage(popup, `document.querySelector('#gp-rec-grid .gp-ps-glyph') !== null ||
+        [...document.querySelectorAll('#gp-rec-grid .recorder-value')].some((e) => /L1|R1|L2|R2|L3|R3|Share|Options/i.test(e.textContent))`,
+      1500, 'PlayStation glyphs or labels');
       const psSvgs = await popup.eval(`document.querySelectorAll('#gp-rec-grid .gp-ps-glyph').length`);
       const anyPsLabel = await popup.eval(`[...document.querySelectorAll('#gp-rec-grid .recorder-value')].map((e) => e.textContent).join(' ')`);
       t.check('PlayStation glyph style renders PlayStation symbols or labels', psSvgs > 0 || /L1|R1|L2|R2|L3|R3|Share|Options/i.test(anyPsLabel), { psSvgs, anyPsLabel });
@@ -122,6 +127,8 @@ export async function run(w, t) {
   req = w.link.log.length;
   await click(popup, '#btn-gp-clear-all');
   await waitReq(w, '/set_gamepad', req);
+  await untilPage(popup, `!document.querySelector('#gp-rec-grid .gp-box.is-bound')
+    && document.querySelector('#gp-onboarding-tip').checkVisibility()`, 1500, 'cleared controller grid');
   const boundAfterClear = await popup.eval(`document.querySelectorAll('#gp-rec-grid .gp-box.is-bound').length`);
   t.check('Clear all removes every controller binding in UI and config', boundAfterClear === 0
     && Object.keys(app.config().gamepad.bindings).length === 0 && await shown(popup, '#gp-onboarding-tip'),

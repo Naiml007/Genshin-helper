@@ -48,7 +48,7 @@ export async function run(w, t) {
   let req = w.link.log.length;
   await sendCombo(popup, { key: 'k', code: 'KeyK', vk: 75, alt: true });
   await waitReq(w, '/set_hotkeys', req);
-  t.check('recording Alt+K updates the box', await textOf(popup, '#rec-display-nav_toggle') === 'Alt + K', await textOf(popup, '#rec-display-nav_toggle'));
+  t.check('recording Alt+K updates the box', await waitUntil(async () => await textOf(popup, '#rec-display-nav_toggle') === 'Alt + K', 1500, 40), await textOf(popup, '#rec-display-nav_toggle'));
 
   // Explicit Save button round-trips the full hotkey set.
   req = w.link.log.length;
@@ -70,8 +70,10 @@ export async function run(w, t) {
   t.check('the new key Alt+K is taken from the game', newKey.swallowed && newKey.up_swallowed, newKey);
   t.check('the new key Alt+K hides the Mini-HUD', Boolean(await until('nav_hud', (o) => !o, 1500, 'Mini-HUD hidden by Alt+K')));
   t.check('toast confirms HUD hidden', await untilReads(app, 'toast', 'Đã tắt Mini-HUD'), await app.read('toast').catch((e) => e.message));
+  t.check('first Alt+K saves the hidden state', await waitUntil(() => app.config().nav_hud_enabled === false, 1500, 40));
   await app.press('alt+k');
-  t.check('second Alt+K turns Mini-HUD back on in config', app.config().nav_hud_enabled === true, app.config().nav_hud_enabled);
+  t.check('second Alt+K turns Mini-HUD back on in config',
+    await waitUntil(() => app.config().nav_hud_enabled === true, 1500, 40), app.config().nav_hud_enabled);
   // Same last_hud_sig fault as popup_hud_settings: if no tracking tick ran while disabled, play a few
   // frames while off before enabling again so the Mini-HUD is visible for the final Alt+X check.
   if (!await waitUntil(async () => (await app.state()).surfaces.find((s) => s.name === 'nav_hud' && s.visible), 2000, 40)) {
@@ -88,7 +90,8 @@ export async function run(w, t) {
   req = w.link.log.length;
   await click(popup, '.preset-btn[data-target="switch"][data-key="alt+m"]');
   await waitReq(w, '/set_hotkeys', req);
-  t.check('preset updates quick-switch to Alt + M', await textOf(popup, '#rec-display-switch') === 'Alt + M' && app.config().hotkey_switch === 'alt+m',
+  t.check('preset updates quick-switch to Alt + M', await waitUntil(async () =>
+    await textOf(popup, '#rec-display-switch') === 'Alt + M' && app.config().hotkey_switch === 'alt+m', 1500, 40),
     { ui: await textOf(popup, '#rec-display-switch'), cfg: app.config().hotkey_switch });
   await closePopup(w);
 

@@ -12,7 +12,7 @@ export const covers = ['popup:toggle-auto-sync', 'popup:toggle-minimap-tracking'
   'popup:select-mmap-overlay-mode', 'popup:btn-route-import', 'popup:input-route-file', 'popup:btn-route-clear',
   'route:POST /set_auto_sync', 'route:POST /set_minimap_tracking', 'callback:on_auto_sync_change', 'callback:on_set_minimap_tracking'];
 // Snezhnaya: walk, the player opens the big map at frame 451.
-export const world = { session: 'sess_20261127_011306', mapId: '2?shown_types=838,17,833' };
+export const world = { session: 'sess_20261127_011306', mapId: '2?shown_types=838,17,833', frames: 'full' };
 
 const ROUTE = { format: 'genshin-helper-route', version: 1, title: 'Frozen Loop', description: '', map_id: 2, source: { provider: 'manual' },
   sections: [{ title: 'One', stops: [{ id: 'a', type: 'collect', name: 'Red Chest', map_id: 2, lat: -7150, lng: -5050 }, { id: 'b', type: 'collect', name: 'Blue Chest', map_id: 2, lat: -7000, lng: -4900 }] }] };
@@ -104,8 +104,9 @@ export async function run(w, t) {
   const syncToast = await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 3000, 'auto-sync toast', syncSince).catch(() => null);
   t.check('with auto sync on it beeps and names the region again', seen.includes('sound info') && Boolean(syncToast), { seen, syncToast });
   t.check('a route draws its guide on the big map', seen.includes('shown mmap_guide'), seen);
-  const full = (await app.state()).surfaces.find((s) => s.name === 'mmap_guide');
-  t.check('the full guide names the route', plain(await app.read('mmap_guide')).includes('frozen loop'), await app.read('mmap_guide'));
+  const full = await until('mmap_guide', (o) => o, 1500, 'full guide visible');
+  t.check('the full guide names the route', await waitUntil(async () =>
+    plain(await app.read('mmap_guide')).includes('frozen loop'), 1500, 60), await app.read('mmap_guide'));
   await t.photo('full_guide');
 
   await visit(async () => {
@@ -115,7 +116,7 @@ export async function run(w, t) {
     await waitReq(w, '/set_nav_hud', req);
   });
   seen = await play(440, 470, 1.5);
-  const arrow = (await app.state()).surfaces.find((s) => s.name === 'mmap_guide');
+  const arrow = await until('mmap_guide', (o) => o && o.w < full.w / 2, 1500, 'arrow without a card');
   t.check('"arrow only" leaves the card out', seen.includes('shown mmap_guide') && arrow.w < full.w / 2, { seen, full, arrow });
 
   await visit(async () => {
@@ -136,6 +137,6 @@ export async function run(w, t) {
   await click(popup, '#tab-btn-tools');
   await click(popup, '#btn-route-clear');
   await untilPage(popup, `!document.querySelector('#route-status-text').textContent.includes('Frozen Loop')`, 3000, 'the stopped route leaving the popup');
-  t.check('stopping the route ends it in the app', (await app.http('GET', '/route')).body.active === false, (await app.http('GET', '/route')).body);
+  t.check('stopping the route ends it in the app', await waitUntil(async () => (await app.http('GET', '/route')).body.active === false, 1500, 60), (await app.http('GET', '/route')).body);
   t.check('no script error in the popup', !popup.errors.length, popup.errors);
 }

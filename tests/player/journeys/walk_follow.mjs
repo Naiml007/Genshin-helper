@@ -16,7 +16,8 @@ export async function run(w, t) {
     t.check(`the arrow stays in view at frame ${frame}`, web.marker && web.marker.x > 0 && web.marker.x < web.size.w && web.marker.y > 0 && web.marker.y < web.size.h, web);
   }
   const { guidance: { heading } } = await w.app.state();
-  const { player } = await w.web();
+  const { player } = await w.untilWeb((s) => s.player && turn(heading.body, s.player.heading) < 20
+    && turn(heading.camera, s.player.camera_heading) < 20, 1500, 'arrow and camera heading');
   t.check('the arrow turns with the character', turn(heading.body, player.heading) < 20, { heading, player });
   t.check('the view cone turns with the camera', turn(heading.camera, player.camera_heading) < 20, { heading, player });
 }

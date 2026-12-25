@@ -140,10 +140,10 @@ export async function run(w, t) {
   const mmRefresh = w.link.log.length;
   await click(popup, '#btn-diag-mm-refresh');
   await waitReq(w, '/minimap_preview', mmRefresh, 'GET');
-  t.check('refreshing the minimap preview fetches a fresh picture', await popup.eval(`(() => {
+  t.check('refreshing the minimap preview fetches a fresh picture', await untilPage(popup, `(() => {
     const img = document.querySelector('#diag-mm-img');
-    return !img.hidden && img.complete && img.naturalWidth > 20;
-  })()`));
+    return !document.querySelector('#btn-diag-mm-refresh').disabled && !img.hidden && img.complete && img.naturalWidth > 20;
+  })()`, 3000, 'refreshed preview decoded'));
 
   await click(popup, '.diag-cat-chip[data-diag-cat="wrong_pos"]');
   const popupNote = 'Popup note: chest arrow offset check';

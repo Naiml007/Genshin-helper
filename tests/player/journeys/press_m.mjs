@@ -1,3 +1,5 @@
+import { waitUntil } from '../lib/cdp.mjs';
+
 export const id = 'press-m';
 export const title = 'Đang đi thì bấm M: nghe bíp, thấy thông báo tên vùng, web map nhảy tới đúng chỗ';
 export const covers = ['play:open_map', 'overlay:GenshinHelperHudToast', 'callback:on_action_feedback', 'route:POST /action_feedback'];
@@ -23,13 +25,17 @@ export async function run(w, t) {
   t.note('toast after', `${Date.now() - pressed} ms`);
   // The app beeps on its own as soon as it reads the map. Waiting for the web page to answer first
   // still beeps, only later, and that is the delay players complained about.
-  const answer = w.link.requests('/action_feedback').find((r) => r.t > pressed);
-  t.check('it beeps before the web page has answered', answer && sound.at <= answer.t, { beep: sound.at - pressed, web: answer && answer.t - pressed });
+  const answer = waitUntil(() => w.link.requests('/action_feedback').find((r) => r.t > pressed), 2000, 40);
+  const toast = await w.app.until((s) => /Snezhnaya/.test(s.toast?.subtitle || '') && s.toast, 1500, 'region in toast');
+  const seen = await waitUntil(async () => {
+    const text = await w.app.read('toast');
+    return /Snezhnaya/i.test(text) && text;
+  }, 1500, 40);
+  const feedback = await answer;
+  t.check('it beeps before the web page has answered', feedback && sound.at <= feedback.t, { beep: sound.at - pressed, web: feedback && feedback.t - pressed });
   t.check('the Mini-HUD leaves the big map alone', !(await w.app.state()).surfaces.find((s) => s.name === 'nav_hud').visible);
 
-  const { toast } = await w.app.state();
   t.check('the toast names the region', /Snezhnaya/.test(toast.subtitle || ''), toast);
-  const seen = await w.app.read('toast');
   t.check('the region is readable on screen', /Snezhnaya/i.test(seen), seen);
 
   const web = await w.untilWeb((s) => Math.hypot(s.center.lat - HERE.lat, s.center.lng - HERE.lng) < 15 && s, 4000, 'the web map centred on the player');
