@@ -378,7 +378,7 @@ def _skip_rust_literal_or_comment(text: str, i: int) -> int:
 _RUST_TEST_ATTR_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 # `virtual_desktop::active()` is a constant `None` in every shipped build.
 _RUST_VIRTUAL_DESKTOP_RE = re.compile(
-    r"^[ \t]*if let Some\(\w+\) = (?:crate::|gh_win32::)?virtual_desktop::active\(\) (?=\{)", re.M)
+    r"^[ \t]*(?:#\[cfg\(windows\)\]\s*)?if let Some\(\w+\) = (?:crate::|gh_win32::)?virtual_desktop::active\(\) (?=\{)", re.M)
 
 
 def _strip_rust_tests(text: str) -> str:
@@ -386,7 +386,8 @@ def _strip_rust_tests(text: str) -> str:
 
 
 def _shipped_rust(text: str) -> str:
-    """The part of a Rust file that reaches the shipped program, with all whitespace removed."""
+    """The part of a Rust file that reaches the shipped program, without comment lines and whitespace."""
+    text = re.sub(r"^[ \t]*//.*$", "", text, flags=re.M)
     return "".join(_strip_rust_blocks(_strip_rust_tests(text), _RUST_VIRTUAL_DESKTOP_RE).split())
 
 
@@ -783,6 +784,7 @@ def self_test() -> int:
     virtual = shipped.replace("{\n", "{\n    if let Some(desk) = crate::virtual_desktop::active() {\n"
                               "        return desk.at(\"}\");\n    }\n", 1)
     expect("hand list: test-only code is not a change", _shipped_rust(virtual) == _shipped_rust(shipped)
+           and _shipped_rust(virtual.replace("    if let", "    // Why.\n    #[cfg(windows)]\n    if let", 1)) == _shipped_rust(shipped)
            and _shipped_rust(shipped + "#[cfg(test)]\nmod tests { fn t() {} }\n") == _shipped_rust(shipped))
     expect("hand list: shipped code is a change", _shipped_rust(virtual.replace("real()", "other()")) != _shipped_rust(shipped)
            and _shipped_rust(shipped.replace("    real()", "    if let Some(d) = real() { return d; }\n    real()"))
