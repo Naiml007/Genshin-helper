@@ -2,8 +2,9 @@
 """Guard: every user-facing surface is listed in `tests/feature_coverage.json`, with honest tests.
 
 The surfaces are read from the code, so a new feature cannot be forgotten: `hotkey:`, `callback:`,
-`route:`, `lan:`, `tray:`, `popup:`, `routes:`, `importer:`, `extcmd:`, `event:` and `overlay:` (the
-windows drawn over the game). Only `play:`, the things the app follows in the game, is a fixed list.
+`route:`, `lan:`, `tray:`, `popup:`, `routes:`, `importer:`, `web:`, `phone:`, `extcmd:`, `event:`
+and `overlay:` (the windows drawn over the game). Only `play:`, the things the app follows in the
+game, is a fixed list.
 
 Each surface is `{"tests": [...], "level": "e2e"|"part"|"none", "hand_checks": [...]}`:
 
@@ -41,8 +42,8 @@ from pathlib import Path
 COVERAGE_FILE = "tests/feature_coverage.json"
 JOURNEY_DIR = "tests/player/journeys"
 LEVELS = ("e2e", "part", "none")
-TYPES = ("hotkey", "callback", "route", "lan", "tray", "popup", "routes", "importer", "extcmd", "event",
-         "overlay", "play")
+TYPES = ("hotkey", "callback", "route", "lan", "tray", "popup", "routes", "importer", "web", "phone",
+         "extcmd", "event", "overlay", "play")
 HTML_PAGES = ("popup", "routes", "importer")
 CONTROL_ROLES = {"button", "switch", "tab", "slider"}
 TRANSPORT_EVENTS = {"HEARTBEAT", "BATCH"}  # poll envelopes, not something a user sees
@@ -51,10 +52,13 @@ PLAY = ["play:walk", "play:teleport", "play:cave", "play:submap", "play:open_map
 
 SYNC_SERVER = "rust/crates/gh-net/src/sync_server.rs"
 LAN_SERVER = "rust/crates/gh-net/src/lan_companion.rs"
+LAN_UI = "rust/crates/gh-net/src/lan_companion_ui.html"
 TRAITS = "rust/crates/gh-core/src/traits.rs"
 TRAY = "rust/crates/gh-win32/src/tray.rs"
 HOTKEY = "rust/crates/gh-win32/src/hotkey.rs"
 BACKGROUND = "extension/background.js"
+PAGE_MAIN = "extension/page_main.js"
+PROVIDER_RUNTIME = "extension/provider_runtime.js"
 HUD_DIR = "rust/crates/gh-hud/src"
 
 
@@ -168,6 +172,58 @@ def controls(root: Path, page: str) -> list[str]:
     return [f"{page}:{i}" for i in found(parser.ids, "controls with an id", rel)]
 
 
+def phone_controls(root: Path) -> list[str]:
+    parser = Controls()
+    parser.feed(read(root, LAN_UI))
+    return [f"phone:{i}" for i in found(parser.ids, "controls with an id", LAN_UI)]
+
+
+def web_controls(root: Path) -> list[str]:
+    create = re.compile(r"\b(\w+)\s*=\s*document\.createElement(?:NS)?\(\s*([^)]*)\)")
+    control = re.compile(r"""['"](?:button|input|select|textarea)['"]""")
+    attr = r"""['"]([\w -]+)['"]"""
+    mk = re.compile(r"""mkEl\(\s*['"](?:button|input|select|textarea)['"]\s*,[^{}]*\{([^}]+)\}""")
+    names: set[str] = set()
+    for rel in (PAGE_MAIN, PROVIDER_RUNTIME):
+        text = read(root, rel)
+        for props in found(mk.findall(text), "mkEl controls", rel):
+            key = re.search(r"\bid:\s*" + attr, props) or re.search(r"\bclassName:\s*" + attr, props)
+            if not key:
+                raise ExtractError(f"{rel}: unrecognized mkEl control properties {props}")
+            names.add(key[1].split()[0])
+
+        # Include clickable labels, section rows and SVG hit targets as well as native controls.
+        svg_targets = set()
+        for bind in re.finditer(r"bindOverviewEvents\((\w+),", text):
+            decl = rf"\b{bind[1]}\s*=\s*document\.createElementNS\("
+            matches = list(re.finditer(decl, text[:bind.start()]))
+            if not matches:
+                raise ExtractError(f"{rel}: missing SVG control for {bind[1]}")
+            svg_targets.add(matches[-1].start())
+        elements = list(create.finditer(text))
+        created = []
+        for i, m in enumerate(elements):
+            var = re.escape(m[1])
+            end = elements[i + 1].start() if i + 1 < len(elements) else len(text)
+            setup = text[m.end():end]
+            if not control.search(m[2]) and m.start() not in svg_targets:
+                click = rf"""\b{var}\.addEventListener\(['"]click['"]"""
+                # A section row has role=option and installs its click listener after its children.
+                if not re.search(click, setup) and not re.search(rf"""{var}\.setAttribute\(['"]role['"],\s*['"]option['"]""", setup):
+                    continue
+            key = re.search(rf"\b{var}\.id\s*=\s*" + attr, setup)
+            if key:
+                created.append(key[1])
+                continue
+            cls = re.search(rf"""\b{var}\.(?:className\s*=|setAttribute\(['"]class['"],)\s*""" + attr, setup)
+            if cls:
+                stable = [c for c in cls[1].split() if c.startswith("gh-") and c != "gh-root"]
+                if stable:
+                    created.append(stable[-1])
+        names.update(found(created, "createElement controls", rel))
+    return [f"web:{n}" for n in sorted(names)]
+
+
 def extension_commands(root: Path) -> list[str]:
     names: set[str] = set()
     for path in (root / "extension").glob("*.js"):
@@ -198,7 +254,7 @@ def extract_surfaces(root: Path) -> list[str]:
     out = hotkeys(root) + callbacks(root) + routes(root) + lan_routes(root) + tray(root)
     for page in HTML_PAGES:
         out += controls(root, page)
-    return out + extension_commands(root) + server_events(root) + overlays(root) + PLAY
+    return out + web_controls(root) + phone_controls(root) + extension_commands(root) + server_events(root) + overlays(root) + PLAY
 
 
 # --- tests in the tree -----------------------------------------------------------------------
@@ -485,6 +541,40 @@ def self_test() -> int:
         raises("HUD crate without windows fails loudly", "no overlay windows", lambda: overlays(root))
         write("extension/popup.html", "<div id='x'></div>")
         raises("page without controls fails loudly", "no controls", lambda: controls(root, "popup"))
+        write(LAN_UI, "<div id='x'></div>")
+        raises("phone page without controls fails loudly", "no controls", lambda: phone_controls(root))
+        write(LAN_UI, "<button id='btnA'></button><input id='inB'/><select id='selC'></select><a id='lnk'></a>")
+        expect("phone controls extraction", phone_controls(root) == ["phone:btnA", "phone:inB", "phone:selC"],
+               phone_controls(root))
+        sample_web = (
+            "const a = document.createElement('button');\na.id = 'gh-one';\na.className = 'gh-root';\n"
+            "const b = document.createElement('button');\nb.className = 'gh-route-sec gh-route-sec-btn';\n"
+            "const c = document.createElement('textarea');\nc.value = 'tmp';\n"
+            "mkEl('button', '', { id: 'gh-two', type: 'button' });\n"
+        )
+        write(PAGE_MAIN, "mkEl('button', '', { id: 'gh-two', type: 'button' });\n")
+        write(PROVIDER_RUNTIME, sample_web)
+        raises("web page_main without createElement controls fails loudly", "no createElement controls",
+               lambda: web_controls(root))
+        write(PAGE_MAIN, "const a = document.createElement('button');\na.id = 'gh-one';\n")
+        raises("web page_main without mkEl controls fails loudly", "no mkEl controls", lambda: web_controls(root))
+        write(PAGE_MAIN, sample_web)
+        write(PROVIDER_RUNTIME, "// empty\n")
+        raises("web provider_runtime without controls fails loudly", "no mkEl controls", lambda: web_controls(root))
+        write(PROVIDER_RUNTIME, sample_web)
+        expect("web controls extraction", web_controls(root) == ["web:gh-one", "web:gh-route-sec-btn", "web:gh-two"],
+               web_controls(root))
+        write(PROVIDER_RUNTIME, sample_web + """
+            const label = document.createElement("span"); label.className = 'gh-click';
+            label.addEventListener('click', go);
+            const hit = document.createElementNS(SVG_NS, 'path');
+            hit.setAttribute('class', 'gh-hit');
+            bindOverviewEvents(hit, idx);
+            const plain = document.createElement('div'); plain.id = 'gh-static';
+        """)
+        expect("clickable labels and SVG, no decorations",
+               set(web_controls(root)) == {"web:gh-click", "web:gh-hit", "web:gh-one", "web:gh-route-sec-btn", "web:gh-two"},
+               web_controls(root))
         write(SYNC_SERVER, 'fn is_mutating_route(path: &str) -> bool { "/a" }\n'
                            'fn is_read_only_route(path: &str) -> bool { "/b" }\n'
                            'fn is_dual_method_route(path: &str) -> bool { "/c" }\n'
