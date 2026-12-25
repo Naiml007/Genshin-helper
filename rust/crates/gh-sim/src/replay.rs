@@ -2663,13 +2663,14 @@ mod tests {
         let sess_fp = fingerprint_data_dir(&sess_data);
         let fallback_fp = fingerprint_data_dir(&fallback_data_dir);
         assert_ne!(sess_fp, fallback_fp);
+        let (current_commit, _) = resolve_current_git_commit_and_root(BUILD_GIT_COMMIT);
         write_json_atomic(
             &s_hermetic.join("info.json"),
             &json!({
                 "schema_version": 1,
                 "provenance": {
                     "app_version": gh_app::BUILD_APP_VERSION,
-                    "git_commit": BUILD_GIT_COMMIT,
+                    "git_commit": current_commit,
                     "data_source": "installed",
                     "datasets": sess_fp,
                 }
@@ -2700,7 +2701,7 @@ mod tests {
         assert_eq!(rep_hermetic.provenance.replay_data_source, "session");
         assert_eq!(rep_hermetic.provenance.replay_datasets, sess_fp);
         assert_eq!(rep_hermetic.provenance.datasets_match, Some(true));
-        if !BUILD_GIT_COMMIT.eq_ignore_ascii_case("unknown") {
+        if !current_commit.eq_ignore_ascii_case("unknown") {
             assert_eq!(rep_hermetic.provenance.same_commit, Some(true));
         }
 
@@ -2744,7 +2745,7 @@ mod tests {
         assert_eq!(rep_mismatch.provenance.replay_data_source, "data_dir");
         assert_eq!(rep_mismatch.provenance.replay_datasets, fallback_fp);
         assert_eq!(rep_mismatch.provenance.datasets_match, Some(false));
-        if !BUILD_GIT_COMMIT.eq_ignore_ascii_case("unknown") {
+        if !current_commit.eq_ignore_ascii_case("unknown") {
             assert_eq!(rep_mismatch.provenance.same_commit, Some(false));
         }
     }
