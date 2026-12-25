@@ -134,7 +134,7 @@ export async function run(w, t) {
     const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
     return hit ? { id: hit.id, cls: hit.className, text: hit.textContent.trim().slice(0, 60) } : null;
   })()`);
-  t.known('Reset button stays reachable after a duplicate Save error', Boolean(resetReachable), coverInfo);
+  t.check('Reset button stays reachable after a duplicate Save error', Boolean(resetReachable), coverInfo);
   if (!resetReachable) {
     await closePopup(w);
     popup = await openHotkeys();

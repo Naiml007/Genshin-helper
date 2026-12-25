@@ -130,9 +130,8 @@ export async function run(w, t) {
       { mode: await popup.eval(`document.querySelector('#select-update-mode').value`) });
     await closePopup(w);
 
-    // Reported 2026-12-25: handle_tray_update_click() in rust/crates/gh-app/src/updater.rs:1958-1963
-    // locks self.updater.inner and calls release_page_url() (line 671) which locks the same mutex,
-    // deadlocking the tray thread. Run this last so the deadlock cannot affect earlier checks.
+    // From 5.7.0 to 5.14.0 this click froze the app for good. It runs last, so that a new freeze
+    // cannot hide what the checks above found.
     const sinceTray = w.app.mark();
     let trayOpened = null;
     let trayErr = null;
@@ -142,7 +141,7 @@ export async function run(w, t) {
     } catch (e) {
       trayErr = e.message;
     }
-    t.known('tray check_update opens the release URL without deadlocking',
+    t.check('tray check_update opens the release URL without deadlocking',
       Boolean(trayOpened && trayOpened.target === RELEASE_URL), trayOpened || trayErr);
   } finally {
     unsub();
