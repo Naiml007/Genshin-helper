@@ -36,6 +36,7 @@ const STARVED_CPU_PCT = 90;
 const SLOW_TICK_MS = 1000;
 // Seconds each journey took in the last run on this PC, so the longest start first.
 const TIMES_FILE = join(process.env.LOCALAPPDATA || homedir(), 'GenshinHelperDev', 'player_times.json');
+const activeRuns = new Map();
 const argv = process.argv.slice(2);
 const has = (f) => argv.includes(f);
 const val = (f, d) => (has(f) ? argv[argv.indexOf(f) + 1] : d);
@@ -127,6 +128,12 @@ async function playJourney(j, outDir) {
 }
 
 async function playInSlot(j, outDir, worldOverrides = {}) {
+  const peerSet = new Set();
+  for (const [peerId, otherSet] of activeRuns) {
+    peerSet.add(peerId);
+    otherSet.add(j.id);
+  }
+  activeRuns.set(j.id, peerSet);
   const started = Date.now();
   const cpu0 = cpuSnapshot();
   const el = monitorEventLoopDelay({ resolution: 20 });
@@ -201,8 +208,9 @@ async function playInSlot(j, outDir, worldOverrides = {}) {
   const closing = Date.now();
   if (world) await world.close().catch((e) => { error ||= e; });
   phase.close = Date.now() - closing;
+  activeRuns.delete(j.id);
   if (ok && !has('--photos')) await rm(dir, { recursive: true, force: true });
-  return { id: j.id, title: j.title, ok: ok && !error, checks, notes, timing, phase, error, seconds: (Date.now() - started) / 1000, dir };
+  return { id: j.id, title: j.title, ok: ok && !error, checks, notes, timing, phase, peers: [...peerSet], error, seconds: (Date.now() - started) / 1000, dir };
 }
 
 function report(r, note = '') {
@@ -215,13 +223,17 @@ function report(r, note = '') {
     lines.push(`    [ROI MISS -> FULL FRAMES] .ghfc missed at frame ${m.frame} rect ${JSON.stringify(m.rect)}${m.seeded ? ' (seeded)' : ''}; replayed from real frames (ffmpeg) and counted only this result`);
   }
   const tm = r.timing;
+  const peersText = r.peers && r.peers.length ? `other worlds: ${r.peers.join(', ')}` : 'alone';
+  const showPeers = Boolean(!r.ok || note || (tm && (tm.lateFrames > 0 || tm.eventLoopMaxMs > STARVED_EL_LAG_MS)));
   if (tm) {
     if (tm.lateFrames > 0) {
-      lines.push(`    [LATE] recording slipped: ${tm.lateFrames}/${tm.frames} frame(s) >${LATE_FRAME_MS} ms late (max ${tm.maxLateMs} ms at frame ${tm.worstLateFrame}, source ${tm.source}, host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms)`);
+      lines.push(`    [LATE] recording slipped: ${tm.lateFrames}/${tm.frames} frame(s) >${LATE_FRAME_MS} ms late (max ${tm.maxLateMs} ms at frame ${tm.worstLateFrame}, source ${tm.source}, host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms, ${peersText})`);
     } else if (tm.eventLoopMaxMs > STARVED_EL_LAG_MS || (!r.ok && tm.cpuPct >= STARVED_CPU_PCT)) {
-      lines.push(`    [BUSY] host was busy/starved (host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms, max frame late ${tm.maxLateMs} ms, source ${tm.source})`);
+      lines.push(`    [BUSY] host was busy/starved (host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms, max frame late ${tm.maxLateMs} ms, source ${tm.source}, ${peersText})`);
     } else if (!r.ok) {
-      lines.push(`    [TIMING OK] recording on time (max frame late ${tm.maxLateMs} ms, source ${tm.source}, host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms)`);
+      lines.push(`    [TIMING OK] recording on time (max frame late ${tm.maxLateMs} ms, source ${tm.source}, host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms, ${peersText})`);
+    } else if (showPeers) {
+      lines.push(`    [RETRY CONTEXT] host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms, max frame late ${tm.maxLateMs} ms, source ${tm.source}, ${peersText}`);
     }
     // A player would feel this as a frozen arrow or HUD, even when no check looked at that moment.
     if (tm.maxTickMs > SLOW_TICK_MS) lines.push(`    [SLOW TICK] one tracking-loop tick took ${tm.maxTickMs} ms (host CPU ${tm.cpuPct}%, max frame late ${tm.maxLateMs} ms)`);
@@ -286,6 +298,13 @@ async function main() {
   console.log(`Longest: ${longest.join('; ')}`);
   const failed = results.filter((r) => !r.ok);
   const checks = results.reduce((n, r) => n + r.checks.length, 0);
+  if (failed.length) {
+    for (const r of failed) {
+      const reasons = r.checks.filter((c) => !c.ok).map((c) => c.name);
+      if (r.error) reasons.push(`error: ${r.error.message}`);
+      console.log(`  [FAILED] ${r.id}: ${reasons.join('; ') || 'no checks recorded'}`);
+    }
+  }
   console.log(`${failed.length ? `FAILED ${failed.length}/${results.length} journeys` : `ALL ${results.length} JOURNEYS PASSED`} (${checks} checks, ${((Date.now() - started) / 1000).toFixed(0)} s)`);
   if (!failed.length && !has('--photos') && !has('--out')) rmSync(outDir, { recursive: true, force: true });
   return failed.length ? 1 : 0;

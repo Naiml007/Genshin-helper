@@ -72,7 +72,6 @@ export async function run(w, t) {
   const navBeep = await app.waitEvent((e) => e.ev === 'sound', 2000, 'nav cue beep on unlock', since);
   t.check('nav cue plays when unlocking a target', navBeep.volume === newVol, navBeep);
 
-  await until('toast', (o) => !o, 5000, 'any old toast leaving');
   await app.desktop({ browser_open: false });
   since = app.mark();
   await app.press('alt+q');
@@ -85,10 +84,10 @@ export async function run(w, t) {
   const markBeep = await app.waitEvent((e) => e.ev === 'sound', 4000, 'pin_mark cue beep on mark', since);
   t.check('pin_mark cue plays when marking a pin', Boolean(markBeep) && await waitUntil(() => w.account.markedIds(2).length > 0, 4000, 40), { markBeep, marked: w.account.markedIds(2) });
 
-  await until('toast', (o) => !o, 5000, 'any old toast leaving');
+  const mOnToastSeq = (await app.state()).toast.seq;
   since = app.mark();
   await play(446, 464, 1.2);
-  const mOnToast = await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 4000, 'M-map synced toast', since).catch(() => null);
+  const mOnToast = await app.until((s) => s.toast.seq > mOnToastSeq && s.surfaces.some((f) => f.name === 'toast' && f.visible), 4000, 'M-map synced toast').catch(() => null);
   const mOn = app.events.slice(since);
   t.check('map_sync cue plays when opening M', mOn.some((e) => e.ev === 'sound' && e.kind === 'info') && Boolean(mOnToast), mOn);
   // Leave the big map before the next M-map check so the state machine always sees a fresh open.
@@ -106,10 +105,10 @@ export async function run(w, t) {
   t.check('disabling all 4 cues saves false for each', !cuesOff.map_sync && !cuesOff.pin_mark && !cuesOff.nav && !cuesOff.alerts, cuesOff);
   await closePopup(w);
 
-  await until('toast', (o) => !o, 5000, 'old M-map toast leaving');
+  const mOffToastSeq = (await app.state()).toast.seq;
   since = app.mark();
   await play(446, 464, 1.2);
-  const mOffToast = await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 4000, 'M-map synced toast without sound', since).catch(() => null);
+  const mOffToast = await app.until((s) => s.toast.seq > mOffToastSeq && s.surfaces.some((f) => f.name === 'toast' && f.visible), 4000, 'M-map synced toast without sound').catch(() => null);
   const mOff = app.events.slice(since);
   t.check('with map_sync cue off, opening M still shows the toast without a sound',
     Boolean(mOffToast) && !mOff.some((e) => e.ev === 'sound'), mOff);
@@ -123,11 +122,11 @@ export async function run(w, t) {
     await waitUntil(() => w.account.markedIds(2).length === 0, 6000, 40) && !soundsSince(since).length,
     { marked: w.account.markedIds(2), sounds: soundsSince(since) });
 
-  await until('toast', (o) => !o, 5000, 'any old toast leaving');
+  const alertToastSeq = (await app.state()).toast.seq;
   await app.desktop({ browser_open: false });
   since = app.mark();
   await app.press('alt+q');
-  const alertToastOff = await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 2500, 'warning toast without sound', since);
+  const alertToastOff = await app.until((s) => s.toast.seq > alertToastSeq && s.surfaces.some((f) => f.name === 'toast' && f.visible), 2500, 'warning toast without sound');
   t.check('with alerts cue off, warning toast shows without a sound',
     Boolean(alertToastOff) && !soundsSince(since).length,
     { alertToastOff, sounds: soundsSince(since) });
@@ -169,7 +168,6 @@ export async function run(w, t) {
   // In game: HUD flash and toast text are now in English.
   await app.press('alt+f2');
   t.check('in-game HUD switches to English', await untilReads(app, 'nav_hud', 'Target lock cleared'), await app.read('nav_hud'));
-  await until('toast', (o) => !o, 5000, 'any old toast leaving');
   await app.press('alt+x');
   t.check('in-game toast switches to English', await untilReads(app, 'toast', 'Mini-HUD hidden', 5000), await app.read('toast').catch((e) => e.message));
 

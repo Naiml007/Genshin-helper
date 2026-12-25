@@ -129,9 +129,22 @@ impl ReplayCapturer {
         client_h: i32,
         is_hdr: bool,
     ) {
+        let _ = self.swap_frame(frame, origin_x, origin_y, client_w, client_h, is_hdr);
+    }
+
+    /// Replaces the stored full frame and returns the previous buffer so callers can recycle it.
+    pub fn swap_frame(
+        &self,
+        frame: Option<FrameBuf>,
+        origin_x: i32,
+        origin_y: i32,
+        client_w: i32,
+        client_h: i32,
+        is_hdr: bool,
+    ) -> Option<FrameBuf> {
         let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         s.multi_roi = None;
-        s.frame = frame;
+        let prev = std::mem::replace(&mut s.frame, frame);
         s.origin_x = origin_x;
         s.origin_y = origin_y;
         s.client_w = client_w;
@@ -139,6 +152,7 @@ impl ReplayCapturer {
         s.is_hdr = is_hdr;
         s.tick_needed_full = false;
         s.tick_used_roi_mask = 0;
+        prev
     }
 
     /// Loads pre-cropped multi-ROI regions for a cached non-M-Map tick at `(client_w, client_h)`.
@@ -583,5 +597,18 @@ mod tests {
         // In-bounds full-frame read on a Multi-ROI frame triggers miss flag cleanly
         assert!(cap_roi.capture_region(0, 0, w, h).is_none());
         assert!(cap_roi.had_roi_cache_miss());
+    }
+
+    #[test]
+    fn swap_frame_returns_previous_buffer_for_recycling() {
+        let cap = ReplayCapturer::new();
+        let f1 = FrameBuf::new_zeroed(4, 4, PixelFormat::Bgr8);
+        let mut f2 = FrameBuf::new_zeroed(4, 4, PixelFormat::Bgr8);
+        f2.data[0] = 77;
+        assert!(cap.swap_frame(Some(f1), 0, 0, 4, 4, false).is_none());
+        let prev1 = cap.swap_frame(Some(f2), 0, 0, 4, 4, false).expect("returns f1");
+        assert_eq!(prev1.data[0], 0);
+        let prev2 = cap.swap_frame(None, 0, 0, 4, 4, false).expect("returns f2");
+        assert_eq!(prev2.data[0], 77);
     }
 }

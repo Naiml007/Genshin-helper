@@ -1,8 +1,10 @@
 // Shared steps of the journeys about hotkeys: pins switched on by hand, the target as the web map and
 // the game show it, and pictures of the overlays compared by pixels.
-import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { inflate } from 'node:zlib';
 import { App, PATHS, plain } from './app.mjs';
 import { waitUntil } from './cdp.mjs';
 import { click, untilPage } from './pages.mjs';
@@ -109,12 +111,89 @@ export async function webPicture(w, x, y, size) {
   return decode('pipe:0', Buffer.from(data, 'base64'));
 }
 
-function decode(source, input) {
-  const run = (args) => spawnSync(PATHS.ffmpeg, ['-v', 'error', '-i', source, ...args, 'pipe:1'], { input, windowsHide: true, maxBuffer: 1 << 28 });
-  const png = input || readFileSync(source);
-  const [width, height] = [png.readUInt32BE(16), png.readUInt32BE(20)];
-  const data = run(['-f', 'rawvideo', '-pix_fmt', 'rgb24']).stdout;
-  if (data.length !== width * height * 3) throw new Error(`cannot read the picture ${source}`);
+const inflateAsync = promisify(inflate);
+
+function decodeFfmpeg(source, input) {
+  return new Promise((res, rej) => {
+    const child = spawn(PATHS.ffmpeg, ['-v', 'error', '-i', source, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], { windowsHide: true });
+    const out = [];
+    const err = [];
+    child.stdout.on('data', (c) => out.push(c));
+    child.stderr.on('data', (c) => err.push(c));
+    child.on('error', rej);
+    child.on('close', (code) => {
+      if (code !== 0) return rej(new Error(`cannot read the picture ${source}: ${Buffer.concat(err).toString('utf8').trim() || `exit ${code}`}`));
+      res(Buffer.concat(out));
+    });
+    child.stdin.on('error', (e) => { if (e.code !== 'EPIPE') rej(e); });
+    child.stdin.end(input);
+  });
+}
+
+async function decode(source, input) {
+  const png = input || await readFile(source);
+  const isPng = png.length >= 33 && png.readUInt32BE(0) === 0x89504e47 && png.readUInt32BE(4) === 0x0d0a1a0a;
+  const width = isPng ? png.readUInt32BE(16) : 0;
+  const height = isPng ? png.readUInt32BE(20) : 0;
+  const bitDepth = isPng ? png[24] : 0;
+  const colorType = isPng ? png[25] : 0;
+  const simpleRgb = isPng && bitDepth === 8 && (colorType === 2 || colorType === 6) && png[26] === 0 && png[27] === 0 && png[28] === 0;
+  if (simpleRgb) {
+    const idats = [];
+    let off = 8;
+    while (off + 8 <= png.length) {
+      const len = png.readUInt32BE(off);
+      const type = png.toString('ascii', off + 4, off + 8);
+      if (type === 'IDAT') idats.push(png.subarray(off + 8, off + 8 + len));
+      if (type === 'IEND') break;
+      off += 12 + len;
+    }
+    const raw = await inflateAsync(idats.length === 1 ? idats[0] : Buffer.concat(idats));
+    const bpp = colorType === 6 ? 4 : 3;
+    const stride = width * bpp;
+    if (raw.length !== height * (stride + 1)) throw new Error(`cannot read the picture ${source}: unexpected PNG data length`);
+    const work = Buffer.allocUnsafe(height * stride);
+    for (let y = 0; y < height; y++) {
+      const filter = raw[y * (stride + 1)];
+      const src = y * (stride + 1) + 1;
+      const dst = y * stride;
+      if (filter === 0) {
+        raw.copy(work, dst, src, src + stride);
+      } else if (filter === 1) {
+        for (let x = 0; x < stride; x++) work[dst + x] = (raw[src + x] + (x >= bpp ? work[dst + x - bpp] : 0)) & 0xff;
+      } else if (filter === 2) {
+        for (let x = 0; x < stride; x++) work[dst + x] = (raw[src + x] + (y > 0 ? work[dst - stride + x] : 0)) & 0xff;
+      } else if (filter === 3) {
+        for (let x = 0; x < stride; x++) {
+          const a = x >= bpp ? work[dst + x - bpp] : 0;
+          const b = y > 0 ? work[dst - stride + x] : 0;
+          work[dst + x] = (raw[src + x] + ((a + b) >> 1)) & 0xff;
+        }
+      } else if (filter === 4) {
+        for (let x = 0; x < stride; x++) {
+          const a = x >= bpp ? work[dst + x - bpp] : 0;
+          const b = y > 0 ? work[dst - stride + x] : 0;
+          const c = (x >= bpp && y > 0) ? work[dst - stride + x - bpp] : 0;
+          const p = a + b - c;
+          const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+          const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+          work[dst + x] = (raw[src + x] + pr) & 0xff;
+        }
+      } else {
+        throw new Error(`cannot read the picture ${source}: unsupported PNG filter ${filter}`);
+      }
+    }
+    if (bpp === 3) return { width, height, data: work };
+    const data = Buffer.allocUnsafe(width * height * 3);
+    for (let s = 0, d = 0; s < work.length; s += 4, d += 3) {
+      data[d] = work[s];
+      data[d + 1] = work[s + 1];
+      data[d + 2] = work[s + 2];
+    }
+    return { width, height, data };
+  }
+  const data = await decodeFfmpeg(source, input);
+  if (!isPng || data.length !== width * height * 3) throw new Error(`cannot read the picture ${source}`);
   return { width, height, data };
 }
 

@@ -185,6 +185,7 @@ export async function run(w, t) {
 
   const popup = await openTools(w);
   await click(popup, '#btn-route-import');
+  await untilPage(popup, '!document.querySelector("#route-import-tray").hidden', 3000, 'route import tray open');
   await type(popup, '#input-route-url', 'https://example.com/bad');
   await click(popup, '#btn-route-open-url');
   t.check('popup URL box rejects an invalid route URL', Boolean(await popupSays(popup, /HoYoLAB Interactive Map|hợp lệ|valid/i, 4000)));
