@@ -819,6 +819,7 @@
   "routes.err.invalid_json": "無効な JSON ファイル: {file}",
   "routes.err.invalid_url": "有効な HoYoLAB インタラクティブマップ URL を入力してください。",
   "routes.err.no_map_tab": "サポート対象のマップタブが開かれていません。",
+  "routes.err.no_matching_sections": "結合対象に一致するルート区間がありません。",
   "popup.wish.title": "Paimon.moe — 祈願履歴",
   "popup.wish.subtitle": "ローカルキャッシュ読取 · PowerShell不要",
   "popup.wish.refresh_title": "祈願キャッシュを再確認",

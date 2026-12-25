@@ -819,6 +819,7 @@
   "routes.err.invalid_json": "Неверный JSON-файл: {file}",
   "routes.err.invalid_url": "Ссылка должна вести на интерактивную карту HoYoLAB.",
   "routes.err.no_map_tab": "Не найдена открытая вкладка карты (HoYoLAB / Appsample / Kongying).",
+  "routes.err.no_matching_sections": "Нет подходящих участков маршрута для объединения.",
   "popup.wish.title": "Paimon.moe — Импорт молитв",
   "popup.wish.subtitle": "Чтение локального кэша · Без PowerShell",
   "popup.wish.refresh_title": "Перепроверить кэш молитв",

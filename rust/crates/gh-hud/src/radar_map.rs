@@ -53,6 +53,9 @@ pub const TIMER_ID_RADAR_PERSIST: usize = 303;
 
 pub const RADAR_ANIM_TICK_MS: u32 = 16;
 pub const RADAR_LEASE_MS: u64 = 400;
+/// Lease window granted by [`RadarMapController::renew_lease`] while the game stays visible
+/// unfocused (checked every 250 ms by the tracking loop).
+pub const RADAR_UNFOCUSED_LEASE_MS: u64 = 750;
 const RADAR_LEASE_CHECK_MS: u32 = 140;
 const RADAR_PERSIST_DEBOUNCE_MS: u32 = 300;
 
@@ -836,6 +839,7 @@ pub(crate) fn step_critically_damped_axis(
 struct RadarShared {
     scene: Option<Arc<RadarScene>>,
     last_scene_at: Option<Instant>,
+    lease_expires_at: Option<Instant>,
     /// Counts `update` calls, so an off-screen renderer can tell a new scene from an old one on
     /// its own clock.
     scene_seq: u64,
@@ -861,6 +865,7 @@ impl RadarShared {
         Self {
             scene: None,
             last_scene_at: None,
+            lease_expires_at: None,
             scene_seq: 0,
             edit_mode: false,
             edit_started: Instant::now(),
@@ -1386,8 +1391,8 @@ impl RadarUiState {
                 g.edit_mode = false;
             }
             let scene_fresh = g
-                .last_scene_at
-                .is_some_and(|t0| t0.elapsed() <= Duration::from_millis(RADAR_LEASE_MS));
+                .lease_expires_at
+                .is_some_and(|dl| Instant::now() <= dl);
             (
                 choose_radar_frame_arc(
                     g.scene.as_ref(),
@@ -2933,8 +2938,8 @@ impl LayeredHandler for RadarUiState {
                 (
                     g.edit_mode,
                     radar_edit_timed_out(g.edit_mode, g.edit_started.elapsed()),
-                    g.last_scene_at
-                        .is_none_or(|t0| t0.elapsed() > Duration::from_millis(RADAR_LEASE_MS)),
+                    g.lease_expires_at
+                        .is_none_or(|dl| Instant::now() > dl),
                 )
             };
             if edit_expired {
@@ -3446,7 +3451,9 @@ impl RadarMapController {
                 }
                 g.capture_visible = scene.capture_visible;
                 g.scene = Some(Arc::new(scene));
-                g.last_scene_at = Some(Instant::now());
+                let now = Instant::now();
+                g.last_scene_at = Some(now);
+                g.lease_expires_at = Some(now + Duration::from_millis(RADAR_LEASE_MS));
                 g.scene_seq = g.scene_seq.wrapping_add(1);
                 true
             }
@@ -3464,6 +3471,24 @@ impl RadarMapController {
         self.request_update();
     }
 
+    /// Extends the live scene lease while the game window stays visible unfocused,
+    /// without queuing a repaint or waking the render thread (zero idle CPU overhead).
+    pub fn renew_lease(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if g.scene.is_some() && g.last_scene_at.is_some() {
+            let now = Instant::now();
+            g.last_scene_at = Some(now);
+            g.lease_expires_at = Some(now + Duration::from_millis(RADAR_UNFOCUSED_LEASE_MS));
+            g.scene_seq = g.scene_seq.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn hide(&self) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -3472,6 +3497,7 @@ impl RadarMapController {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let had = g.last_scene_at.is_some();
             g.last_scene_at = None;
+            g.lease_expires_at = None;
             had
         };
         if was_active {
@@ -3538,8 +3564,8 @@ impl RadarMapController {
                 .shared
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .last_scene_at
-                .is_some_and(|t0| t0.elapsed() <= Duration::from_millis(RADAR_LEASE_MS))
+                .lease_expires_at
+                .is_some_and(|dl| Instant::now() <= dl)
     }
 
     pub fn is_edit_mode(&self) -> bool {
@@ -3618,6 +3644,7 @@ impl RadarMapController {
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         g.scene = None;
         g.last_scene_at = None;
+        g.lease_expires_at = None;
         g.edit_placeholder = None;
     }
 }
@@ -3660,6 +3687,7 @@ impl HeadlessRadarRenderer {
             opacity: 0.94,
             capture_visible: false,
             last_scene_at: None,
+            lease_expires_at: None,
             last_tile_gen: 0,
             last_icon_gen: 0,
         }));
@@ -7141,6 +7169,41 @@ mod tests {
             ctrl.host.wda_refresh_count() > before
         }));
         assert!(!ctrl.is_visible(), "stale asset-ready must not show hidden radar");
+        ctrl.close();
+    }
+
+    #[test]
+    fn renew_lease_keeps_radar_alive_without_redraw_and_hide_still_drops() {
+        let ctrl = headless_radar(None, 0.94);
+        let mut off = ctrl.offscreen();
+
+        // Renewal before any scene exists is a no-op.
+        assert!(!ctrl.renew_lease());
+        assert!(!ctrl.has_live_scene());
+
+        ctrl.update(offscreen_scene(100.0, -50.0));
+        assert!(ctrl.render_offscreen(&mut off, 10.0).is_some());
+        ctrl.update_dirty.store(false, Ordering::Release);
+
+        // Renewing every 250 ms keeps both wall-clock lease and offscreen lease alive past 400 ms,
+        // without marking update_dirty (zero repaint / idle CPU).
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(ctrl.renew_lease());
+        assert!(!ctrl.update_dirty.load(Ordering::Acquire));
+        assert!(ctrl.render_offscreen(&mut off, 10.25).is_some());
+
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(ctrl.renew_lease());
+        assert!(!ctrl.update_dirty.load(Ordering::Acquire));
+        assert!(ctrl.has_live_scene());
+        assert!(ctrl.render_offscreen(&mut off, 10.50).is_some());
+
+        // hide() drops the lease immediately and subsequent renew_lease() does not resurrect it.
+        ctrl.hide();
+        assert!(!ctrl.has_live_scene());
+        assert!(ctrl.render_offscreen(&mut off, 10.55).is_none());
+        assert!(!ctrl.renew_lease());
+        assert!(!ctrl.has_live_scene());
         ctrl.close();
     }
 }

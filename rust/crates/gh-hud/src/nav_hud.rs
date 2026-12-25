@@ -5339,6 +5339,7 @@ struct NavHudShared {
     guidance: Option<NavGuidance>,
     hold_progress: f32,
     spot_image: Option<Arc<Vec<u8>>>,
+    user_enabled: bool,
     want_visible: bool,
     state_version: u64,
     force_invalidate: bool,
@@ -5947,7 +5948,7 @@ impl NavHandler {
             let need_snap = self.cached_snap.is_none() || g.state_version != self.cached_state_ver;
             let refreshed = if need_snap {
                 Some(CachedNavSnapshot {
-                    want_visible: g.want_visible,
+                    want_visible: g.want_visible && g.user_enabled,
                     guidance: g.guidance.clone(),
                     window_rect: g.window_rect,
                     work_area: g.work_area,
@@ -6166,6 +6167,20 @@ impl NavHandler {
             snap.work_area,
             snap.custom_pos,
         );
+        let still_allowed = {
+            let g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.edit_mode || (g.want_visible && g.user_enabled)
+        };
+        if !still_allowed {
+            self.clear_video_controls(ctx);
+            if ctx.is_visible() {
+                ctx.hide();
+                self.last_uploaded_sig = None;
+            }
+            self.stop_guide_anim(ctx);
+            self.set_render_timer(ctx, 0);
+            return;
+        }
         if ctx
             .present_premultiplied_rgba(
                 x,
@@ -6240,6 +6255,8 @@ impl LayeredHandler for NavHandler {
                     self.render_cv.notify_all();
                     return Some(0);
                 }
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                self.update_coalescer.consume_immediate();
                 self.set_render_timer(ctx, 0);
                 self.stop_guide_anim(ctx);
                 self.clear_video_controls(ctx);
@@ -6432,6 +6449,7 @@ impl NavMiniHud {
             guidance: None,
             hold_progress: 0.0,
             spot_image: None,
+            user_enabled: true,
             want_visible: false,
             state_version: 0,
             force_invalidate: false,
@@ -6626,6 +6644,39 @@ impl NavMiniHud {
 
     pub fn is_visible(&self) -> bool {
         self.host.is_visible()
+    }
+
+    /// True while the Mini-HUD is enabled by user/engine config and currently expects to show.
+    pub fn want_visible(&self) -> bool {
+        let g = self.shared.lock().expect("nav hud shared lock poisoned");
+        g.user_enabled && g.want_visible
+    }
+
+    pub fn is_user_enabled(&self) -> bool {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .user_enabled
+    }
+
+    /// Atomically enables or disables the Mini-HUD under the shared state lock so stale/in-flight
+    /// tracking ticks cannot resurrect the window after it has been switched off.
+    pub fn set_user_enabled(&self, enabled: bool) {
+        let should_hide = {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.user_enabled = enabled;
+            g.state_version += 1;
+            if !enabled {
+                g.want_visible = false;
+                g.guide_zoomed = false;
+                !g.edit_mode
+            } else {
+                false
+            }
+        };
+        if should_hide {
+            let _ = self.host.post_message(WM_APP_HIDE, 0, 0);
+        }
     }
 
     pub fn is_edit_mode(&self) -> bool {
@@ -6984,7 +7035,7 @@ impl NavMiniHud {
         let inputs = {
             let g = self.shared.lock().expect("nav hud shared lock poisoned");
             OffscreenInputs {
-                visible: g.want_visible,
+                visible: g.want_visible && g.user_enabled,
                 guidance: g.guidance.clone(),
                 win_rect: g.window_rect,
                 work_area: g.work_area,
@@ -7315,11 +7366,17 @@ impl NavMiniHud {
         spot_image: Option<&[u8]>,
         guide_hotkey_label: Option<&str>,
     ) -> bool {
+        if !self.is_user_enabled() && !self.is_edit_mode() {
+            return false;
+        }
         let Some(_) = self.ensure_started() else {
             return false;
         };
         {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if !g.user_enabled && !g.edit_mode {
+                return false;
+            }
             g.guidance = Some(guidance);
             if let Some(wr) = window_rect {
                 g.window_rect = Some(wr);
@@ -10603,6 +10660,37 @@ mod tests {
         wait_until(Duration::from_secs(5), || paints() > idle, "update without pictures");
         let (arrived, painted) = hud.guide_video_gaps_ms();
         assert!(arrived.is_some() && painted.is_some());
+        hud.close();
+    }
+
+    #[test]
+    fn user_enabled_false_blocks_update_and_re_enabling_allows_redraw() {
+        let hud = NavMiniHud::new(NavHudConfig {
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        });
+        let mut off = hud.offscreen();
+        let rect = Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 });
+        let wa = Some((0, 0, 1920, 1080));
+
+        assert!(hud.update(tracking_to("p1", 10.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.0, (1920, 1080)).is_some());
+
+        // Switching user_enabled off hides immediately and blocks any concurrent/stale update().
+        hud.set_user_enabled(false);
+        assert!(!hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.1, (1920, 1080)).is_none());
+        assert!(!hud.update(tracking_to("p1", 25.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(!hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.2, (1920, 1080)).is_none());
+
+        // Re-enabling keeps want_visible=false until the next update() redraws it.
+        hud.set_user_enabled(true);
+        assert!(!hud.want_visible());
+        assert!(hud.update(tracking_to("p1", 25.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.3, (1920, 1080)).is_some());
         hud.close();
     }
 }

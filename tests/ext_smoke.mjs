@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const TESTS = ['extension_dom_fixtures.mjs', 'guide_video_smoke.mjs', 'extension_browser_smoke.mjs'];
+const TESTS = ['extension_dom_fixtures.mjs', 'guide_video_smoke.mjs', 'extension_browser_smoke.mjs', 'ext_faults_unit.test.mjs'];
 
 function run(name) {
   return new Promise((done) => {

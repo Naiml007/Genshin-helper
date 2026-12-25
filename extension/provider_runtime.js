@@ -5168,8 +5168,9 @@
 
   function handleRouteUpdatedEvent(statusData, opts = {}) {
     const prevSecIdx = (activeWebRoute && activeWebRoute.active) ? Number(activeWebRoute.active_section || 0) : null;
+    const hadActiveRoute = Boolean(activeWebRoute && activeWebRoute.active);
     const hadActiveThisProvider = Boolean(
-      activeWebRoute && activeWebRoute.active && (!activeWebRoute.provider || activeWebRoute.provider === activeAdapter.id)
+      hadActiveRoute && (!activeWebRoute.provider || activeWebRoute.provider === activeAdapter.id)
     );
     activeWebRoute = (statusData && statusData.active) ? statusData : null;
     if (!activeWebRoute) {
@@ -5177,10 +5178,14 @@
       routeInspecting = false;
       lastSyncedNativeFoundSig = '';
       renderRouteBar(null);
-      if (activeTspRoute) drawRouteOverlaySvg(getLiveContext(), activeTspRoute, 'tsp');
+      const liveCtx = getLiveContext();
+      if (activeTspRoute) drawRouteOverlaySvg(liveCtx, activeTspRoute, 'tsp');
       else clearRouteOverlaySvg();
       if (hadActiveThisProvider || (opts && opts.closeNative)) {
-        closeProviderNativeRoute(getLiveContext());
+        closeProviderNativeRoute(liveCtx);
+      }
+      if ((hadActiveRoute || (opts && opts.closeNative)) && liveCtx) {
+        pushNearbyPins(liveCtx, { force: true, filterChanged: false, userInitiated: false });
       }
       return;
     }
@@ -5722,6 +5727,43 @@
   // 5. Inbound Desktop Event Handling
   // =========================================================================
 
+  let pendingPositionEvent = null;
+  let pendingPositionTimer = null;
+  let pendingPositionTries = 0;
+
+  function clearPendingPositionEvent() {
+    pendingPositionEvent = null;
+    pendingPositionTries = 0;
+    if (pendingPositionTimer) {
+      clearTimeout(pendingPositionTimer);
+      pendingPositionTimer = null;
+    }
+  }
+
+  function schedulePendingPositionEvent(data, opts) {
+    pendingPositionEvent = { data, opts };
+    if (pendingPositionTimer) return;
+    const retry = () => {
+      pendingPositionTimer = null;
+      const latest = pendingPositionEvent;
+      if (!latest) return;
+      if (getLiveContext()) {
+        pendingPositionEvent = null;
+        pendingPositionTries = 0;
+        handlePositionEvent(latest.data, latest.opts);
+        return;
+      }
+      pendingPositionTries += 1;
+      if (pendingPositionTries < 75) {
+        pendingPositionTimer = setTimeout(retry, 200);
+      } else {
+        pendingPositionEvent = null;
+        pendingPositionTries = 0;
+      }
+    };
+    pendingPositionTimer = setTimeout(retry, 200);
+  }
+
   function handlePositionEvent(data, { isManualSync = false, keepZoom = false } = {}) {
     if (!data || !engineActive) return;
     if (!isManualSync && !autoSyncEnabled) return;
@@ -5732,7 +5774,11 @@
     lastCanonicalPos = { lat, lng, map_id: targetMapId };
 
     const ctx = getLiveContext();
-    if (!ctx) return;
+    if (!ctx) {
+      schedulePendingPositionEvent(data, { isManualSync, keepZoom });
+      return;
+    }
+    clearPendingPositionEvent();
 
     syncRouteOverlayForMapChange(ctx);
     const curMapId = activeAdapter.getCurrentMapId(ctx);
@@ -6366,6 +6412,11 @@
   injectStyles();
   installManualLocUi();
   window.addEventListener('message', onWindowMessage);
+  try {
+    window.postMessage({ __gh_ext: true, dir: 'to-isolated', kind: 'PAGE_READY' }, window.location.origin);
+  } catch (err) {
+    void err;
+  }
 
   if (window.GHI18n && typeof window.GHI18n.onChange === 'function') {
     i18nUnsub = window.GHI18n.onChange(() => refreshLocalizedUi());
@@ -6657,6 +6708,7 @@
   window.__gh_provider_teardown = () => {
     clearInterval(visTimer);
     clearInterval(stateTimer);
+    clearPendingPositionEvent();
     if (popupSyncTimer) {
       clearTimeout(popupSyncTimer);
       popupSyncTimer = null;

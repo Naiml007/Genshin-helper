@@ -262,10 +262,15 @@
     let popupNavDebounceTimer = null;
     let lastOpenedPopupRef = null;
     let lastEnabledCatSig = null;
+    let lastNearbyPushedSig = null;
     const preRoutePinSnapshotByMap = new Map();
     let routeDetailWasOpen = false;
     let routeOverlayRedrawTimers = [];
-    let filterRefreshTimer = null;
+    let filterRefreshTimers = [];
+    let pendingMinimapPos = null;
+    let pendingMinimapPosTimer = null;
+    let pendingMinimapPosTries = 0;
+    let lastReportedMarkersCount = null;
     try {
         const savedDebug = localStorage.getItem('gh_hotkey_debug_display');
         if (savedDebug) currentHotkeyDebugDisplay = savedDebug;
@@ -3828,6 +3833,11 @@
         }
     };
     window.addEventListener('message', onWindowMessage);
+    try {
+        window.postMessage({ __gh_ext: true, dir: 'to-isolated', kind: 'PAGE_READY' }, window.location.origin);
+    } catch (err) {
+        void err;
+    }
 
     function sendActionFeedback(eventType, status, title = '', detail = '', seq = 0) {
         apiRequest('/action_feedback', {
@@ -3952,6 +3962,20 @@
             const center = ctx.map.getCenter();
             const zoom = ctx.map.getZoom();
             const markersCount = (ctx.markerList && ctx.markerList.length) || countRbushItems(ctx.ciLayer && ctx.ciLayer._latlngMarkers);
+            if (lastReportedMarkersCount !== null && markersCount !== lastReportedMarkersCount) {
+                lastReportedMarkersCount = markersCount;
+                if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+                    pushNearbyPinsToServer(
+                        playerLastState.lat,
+                        playerLastState.lng,
+                        getCurrentWebMapId(),
+                        playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
+                        { force: true, userInitiated: false, filterChanged: false, onlyIfPinsChanged: true, preserveSelection: true }
+                    );
+                }
+            } else if (lastReportedMarkersCount === null) {
+                lastReportedMarkersCount = markersCount;
+            }
             const gisVm = resolveGisVm(ctx);
             const st = gisVm && gisVm.$store && gisVm.$store.state ? gisVm.$store.state : {};
             const areaInfo = st.areaInfo || {};
@@ -4677,11 +4701,49 @@
         scheduleMinimapAuxTimer(refreshNearby, 1600);
     }
 
+    function clearPendingMinimapPos() {
+        pendingMinimapPos = null;
+        pendingMinimapPosTries = 0;
+        if (pendingMinimapPosTimer) {
+            clearTimeout(pendingMinimapPosTimer);
+            pendingMinimapPosTimer = null;
+        }
+    }
+
+    function schedulePendingMinimapPos(data) {
+        pendingMinimapPos = data;
+        if (pendingMinimapPosTimer) return;
+        const retry = () => {
+            pendingMinimapPosTimer = null;
+            const latest = pendingMinimapPos;
+            if (!latest) return;
+            const c = findMapContext();
+            if (c && c.map) {
+                pendingMinimapPos = null;
+                pendingMinimapPosTries = 0;
+                handleContinuousMinimapUpdate(latest);
+                return;
+            }
+            pendingMinimapPosTries += 1;
+            if (pendingMinimapPosTries < 75) {
+                pendingMinimapPosTimer = setTimeout(retry, 200);
+            } else {
+                pendingMinimapPos = null;
+                pendingMinimapPosTries = 0;
+            }
+        };
+        pendingMinimapPosTimer = setTimeout(retry, 200);
+    }
+
     function handleContinuousMinimapUpdate(data) {
         try {
             if (!data || typeof data.lat !== 'number' || typeof data.lng !== 'number') return;
             const ctx = findMapContext();
-            if (!ctx || !ctx.map) return;
+            if (!ctx || !ctx.map) {
+                schedulePendingMinimapPos(data);
+                return;
+            }
+            clearPendingMinimapPos();
             _ensureMarkRedrawHooks(ctx);
             bindDragUnpinListeners(ctx);
             const targetMapId = data.map_id ? parseInt(data.map_id, 10) : 2;
@@ -7955,6 +8017,8 @@
                 ? String(floorId)
                 : null;
             const force = Boolean(opts && opts.force);
+            const skipIfUnchanged = Boolean(opts && opts.onlyIfPinsChanged);
+            const preserveSelection = Boolean(opts && opts.preserveSelection);
             const now = Date.now();
             const elapsed = now - lastNearbyPushTs;
             const moved = (lastNearbyPushLat !== null && lastNearbyPushLng !== null)
@@ -7971,12 +8035,6 @@
                 }
             }
 
-            lastNearbyPushTs = now;
-            lastNearbyPushLat = lat;
-            lastNearbyPushLng = lng;
-            lastNearbyPushMapId = resolvedMapId;
-            lastNearbyPushFloorId = resolvedFloorId;
-
             // Keep authoritative HoYoLAB mark_map_point_list cache fresh (auto-re-pushes if marked set updates)
             _refreshMarkedPinIds(resolvedMapId, false);
 
@@ -7988,9 +8046,13 @@
             let autoFilterChanged = false;
             if (!inRouteDetail && curCatSig !== null && curCatSig !== lastEnabledCatSig) {
                 lastEnabledCatSig = curCatSig;
-                autoFilterChanged = true;
+                if (!preserveSelection) {
+                    autoFilterChanged = true;
+                }
             }
-            const filterChanged = Boolean(((opts && opts.filterChanged) && !inRouteDetail) || autoFilterChanged);
+            const filterChanged = preserveSelection
+                ? false
+                : Boolean(((opts && opts.filterChanged) && !inRouteDetail) || autoFilterChanged);
 
             const bridge = window.__GH_BRIDGE__;
             const canReuseCollected = Boolean(
@@ -8070,7 +8132,20 @@
                 description: p.description || ''
             }));
 
-            const userInitiated = Boolean(opts && (opts.userInitiated || opts.force));
+            const pinsSig = `${resolvedMapId}|${resolvedFloorId || ''}|${pins.map((p) => `${p.id}@${Number(p.lat).toFixed(2)},${Number(p.lng).toFixed(2)}`).join(',')}`;
+            if (skipIfUnchanged && pinsSig === lastNearbyPushedSig) {
+                return false;
+            }
+            lastNearbyPushedSig = pinsSig;
+            lastNearbyPushTs = now;
+            lastNearbyPushLat = lat;
+            lastNearbyPushLng = lng;
+            lastNearbyPushMapId = resolvedMapId;
+            lastNearbyPushFloorId = resolvedFloorId;
+
+            const userInitiated = (opts && typeof opts.userInitiated === 'boolean')
+                ? opts.userInitiated
+                : Boolean(opts && opts.force);
             extRequest('/nearby_pins', {
                 method: 'POST',
                 body: {
@@ -8306,7 +8381,7 @@
                     provider_id: 'hoyolab',
                     tab_visible: !document.hidden,
                     tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
-                    user_initiated: Boolean(userInitiated || force),
+                    user_initiated: (typeof userInitiated === 'boolean') ? userInitiated : Boolean(force),
                     map_id: resolvedMapId,
                     names,
                     icon_urls: iconUrls,
@@ -10137,8 +10212,9 @@
 
     function handleRouteUpdatedEvent(statusData, opts = {}) {
         const prevSecIdx = (activeWebRoute && activeWebRoute.active) ? Number(activeWebRoute.active_section || 0) : null;
+        const hadActiveRoute = Boolean(activeWebRoute && activeWebRoute.active);
         const hadActiveHoyolabRoute = Boolean(
-            activeWebRoute && activeWebRoute.active && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab')
+            hadActiveRoute && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab')
         );
         activeWebRoute = (statusData && statusData.active) ? statusData : null;
         if (!activeWebRoute) {
@@ -10148,6 +10224,9 @@
             clearTspRouteFromMap();
             if (hadActiveHoyolabRoute || (opts && opts.closeNative)) {
                 closeNativeRouteUi();
+            }
+            if (hadActiveRoute || (opts && opts.closeNative)) {
+                scheduleFilterPinRefresh(false, false);
             }
             return;
         }
@@ -11158,26 +11237,49 @@
     _refreshMarkedPinIds(getCurrentWebMapId(), false);
     syncInitialRouteState();
     tryCaptureOpenRouteFromVue();
+    function clearFilterRefreshTimers() {
+        for (let i = 0; i < filterRefreshTimers.length; i++) {
+            clearTimeout(filterRefreshTimers[i]);
+        }
+        filterRefreshTimers.length = 0;
+    }
+
     const scheduleFilterPinRefresh = (userInitiated = true, filterChanged = true) => {
-        if (filterRefreshTimer) clearTimeout(filterRefreshTimer);
-        filterRefreshTimer = setTimeout(() => {
-            filterRefreshTimer = null;
-            try {
-                const midNow = getCurrentWebMapId();
-                const c = findMapContext();
-                if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
-                    pushNearbyPinsToServer(
-                        playerLastState.lat,
-                        playerLastState.lng,
-                        midNow,
-                        playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
-                        { force: true, userInitiated: Boolean(userInitiated), filterChanged: Boolean(filterChanged) }
-                    );
-                } else {
-                    pushLanPinsSnapshot(c, midNow, true, Boolean(userInitiated));
+        clearFilterRefreshTimers();
+        const delays = filterChanged ? [220, 750, 1600, 3000] : [220, 900];
+        for (let i = 0; i < delays.length; i++) {
+            const isFollowUp = i > 0;
+            const id = setTimeout(() => {
+                const idx = filterRefreshTimers.indexOf(id);
+                if (idx >= 0) filterRefreshTimers.splice(idx, 1);
+                try {
+                    const midNow = getCurrentWebMapId();
+                    const c = findMapContext();
+                    const effUserInitiated = isFollowUp ? false : Boolean(userInitiated);
+                    const effFilterChanged = isFollowUp ? false : Boolean(filterChanged);
+                    if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+                        pushNearbyPinsToServer(
+                            playerLastState.lat,
+                            playerLastState.lng,
+                            midNow,
+                            playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
+                            {
+                                force: true,
+                                userInitiated: effUserInitiated,
+                                filterChanged: effFilterChanged,
+                                onlyIfPinsChanged: isFollowUp,
+                                preserveSelection: isFollowUp
+                            }
+                        );
+                    } else {
+                        pushLanPinsSnapshot(c, midNow, !isFollowUp, effUserInitiated);
+                    }
+                } catch (err) {
+                    void err;
                 }
-            } catch (e) {}
-        }, 220);
+            }, delays[i]);
+            filterRefreshTimers.push(id);
+        }
     };
     // Refresh marked pin cache after popup clicks, and force nearby/radar pin sync on filter toggles.
     const onDocClick = (ev) => {
@@ -11224,6 +11326,7 @@
         cachedMapCtx = null;
         lastOpenedPopupRef = null;
         lastEnabledCatSig = null;
+        lastNearbyPushedSig = null;
         preRoutePinSnapshotByMap.clear();
         routeDetailWasOpen = false;
         _clearRouteOverlayRedrawTimers();
@@ -11238,10 +11341,9 @@
                 clearTimeout(popupNavDebounceTimer);
                 popupNavDebounceTimer = null;
             }
-            if (filterRefreshTimer) {
-                clearTimeout(filterRefreshTimer);
-                filterRefreshTimer = null;
-            }
+            clearFilterRefreshTimers();
+            clearPendingMinimapPos();
+            lastReportedMarkersCount = null;
         } catch (e) {}
         try { window.removeEventListener('message', onWindowMessage); } catch (e) {}
         try { document.removeEventListener('visibilitychange', onVisibilityChange); } catch (e) {}
