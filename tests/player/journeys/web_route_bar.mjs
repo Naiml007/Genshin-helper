@@ -7,7 +7,7 @@ export const id = 'web-route-bar';
 export const title = 'Mọi nút trên thanh tuyến bản đồ (trước, sau, xem tuyến, về nhân vật, xuất, đặt lại chặng/toàn tuyến, dừng) và ngăn chặng (tìm, tick bật/tắt, chip, đặt lại chặng, xuất, đóng) đều đồng bộ HUD, app và bản đồ';
 export const covers = [
   'web:gh-route-btn', 'web:gh-route-sec-btn', 'web:gh-reset-opt',
-  'web:gh-drawer-chk', 'web:gh-drawer-reset', 'web:gh-drawer-close',
+  'web:gh-drawer-row', 'web:gh-drawer-chk', 'web:gh-drawer-reset', 'web:gh-drawer-close',
   'web:gh-drawer-search', 'web:gh-drawer-chip', 'web:gh-drawer-export',
 ];
 export const world = { session: 'sess_20261127_012040', account: {} };
@@ -18,7 +18,6 @@ async function getRouteState(app) {
 }
 
 export async function run(w, t) {
-  const { app } = w;
   const downloads = await catchDownloads(w);
   const hijacks = [];
   const { targetInfos } = await w.chrome.browser.send('Target.getTargets');
@@ -76,8 +75,8 @@ async function runRouteBar(w, t, downloads, hijacks) {
   // 2. View Route & Follow ("Về nhân vật") buttons.
   const webAtPlayer = await w.web();
   await click(w.page, '#gh-route-bar .gh-route-btn.is-primary');
-  await untilPage(w.page, `Boolean(document.querySelector('#gh-route-bar .gh-route-btn.is-follow'))`, 4000, 'To Player button highlighted while inspecting route');
-  t.check('View Route switches to inspecting mode and highlights To Player button', true);
+  const inspecting = await untilPage(w.page, `Boolean(document.querySelector('#gh-route-bar .gh-route-btn.is-follow'))`, 4000, 'To Player button highlighted while inspecting route');
+  t.check('View Route switches to inspecting mode and highlights To Player button', inspecting);
 
   await click(w.page, '#gh-route-bar .gh-route-btn.is-follow');
   await untilPage(w.page, `!document.querySelector('#gh-route-bar .gh-route-btn.is-follow')`, 4000, 'To Player button unhighlighted after re-attaching');
@@ -90,7 +89,7 @@ async function runRouteBar(w, t, downloads, hijacks) {
 
   // 3. Walk to finish 2/3 spots in S1 so section reset & drawer reset buttons become active.
   await app.desktop({ focus: 'game' });
-  await walk(app, 149, 214, 1.5);
+  await walk(app, 149, 235, 1.5);
   await untilBar(w, 'S1/2 2/3');
   t.check('walking completes 2/3 spots of S1 on route bar', (await getRouteState(app)).section_done === 2);
 
@@ -124,7 +123,7 @@ async function runRouteBar(w, t, downloads, hijacks) {
   // Uncheck S2 checkbox -> app disables S2 in sections_summary and drawer shows hint; re-check restores it.
   await click(w.page, '#gh-route-drawer .gh-drawer-row[data-sec-idx="1"] .gh-drawer-chk');
   const disabledHint = await untilPage(w.page, `!document.querySelector('#gh-route-drawer .gh-drawer-hint').hidden`, 4000, 'disabled section hint');
-  await waitUntil(async () => !isSecEnabled(await getRouteState(app), 1), 4000, 60);
+  t.check('S2 disabled', await waitUntil(async () => !isSecEnabled(await getRouteState(app), 1), 4000, 60));
   st = await getRouteState(app);
   t.check('unchecking a section disables it in app and shows drawer hint',
     Boolean(disabledHint) && !isSecEnabled(st, 1),
@@ -134,15 +133,18 @@ async function runRouteBar(w, t, downloads, hijacks) {
   const chipsCount = await w.page.eval(`document.querySelectorAll('#gh-route-drawer .gh-drawer-chip').length`);
   t.check('drawer shows all 4 quick-action chips', chipsCount === 4, chipsCount);
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(2)'); // All
-  await waitUntil(async () => isSecEnabled(await getRouteState(app), 1), 4000, 60);
+  t.check('All restores S2', await waitUntil(async () => isSecEnabled(await getRouteState(app), 1), 4000, 60));
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(3)'); // Active only
-  await waitUntil(async () => !isSecEnabled(await getRouteState(app), 1), 4000, 60);
+  t.check('S2 disabled', await waitUntil(async () => !isSecEnabled(await getRouteState(app), 1), 4000, 60));
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(2)'); // All again
-  await waitUntil(async () => isSecEnabled(await getRouteState(app), 1), 4000, 60);
+  t.check('All restores S2', await waitUntil(async () => isSecEnabled(await getRouteState(app), 1), 4000, 60));
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(1)'); // Fit all
+  await untilPage(w.page, "document.querySelector('#gh-route-bar .gh-route-btn.is-follow') && document.querySelector('.gh-route-sec-badge[data-sec-idx=\"1\"]') && document.querySelector('.gh-tsp-stop')", 4000, 'both sections drawn in overview');
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(4)'); // Hide done toggle on
+  await untilPage(w.page, "document.querySelector('.gh-drawer-chip:nth-child(4).is-on')", 2000, 'Hide done active');
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(4)'); // Hide done toggle off
-  t.check('drawer chips (Fit all, All, Active only, Hide done) update app and UI', isSecEnabled(await getRouteState(app), 1));
+  t.check('drawer chips (Fit all, All, Active only, Hide done) update app and UI',
+    isSecEnabled(await getRouteState(app), 1) && await w.page.eval("!document.querySelector('.gh-drawer-chip:nth-child(4).is-on')"));
 
   // Clicking a section row switches to S2, then back to S1.
   await click(w.page, '#gh-route-drawer .gh-drawer-row[data-sec-idx="1"] .gh-drawer-name');
@@ -152,7 +154,7 @@ async function runRouteBar(w, t, downloads, hijacks) {
   t.check('clicking a row in the drawer switches the active section', (await getRouteState(app)).active_section === 0);
 
   // Per-section reset button (.gh-drawer-reset) inside S1 resets S1 from 2/3 back to 0/3.
-  // From frame 214 (>60 m from S1's start), the HUD leads either to the S1 teleport anchor or Spot One.
+  // Stop between pickups. At frame 214 auto-pass can collect Spot Two immediately after reset.
   await click(w.page, '#gh-route-drawer .gh-drawer-row[data-sec-idx="0"] .gh-drawer-reset');
   await untilBar(w, 'S1/2 0/3');
   await untilRead(app, 'nav_hud', /S[1l]\b.*#?[1l]\/?3|Spot One/i, 4000, 'HUD back on S1 stop 1 after drawer reset');
@@ -173,14 +175,14 @@ async function runRouteBar(w, t, downloads, hijacks) {
   t.check('drawer export requests enabled-sections export from desktop app', Boolean(expRes1), expRes1);
   const started1 = await waitUntil(() => downloads.count() > dlBefore1 || hijacks.length > hjBefore1, 3000, 50);
   const drawerDl = downloads.count() > dlBefore1 ? await downloads.next(5000) : null;
-  t.known('drawer export downloads .ghroute.json without HoYoLAB hijacking <a download> into window.open',
+  (hijacks.length > hjBefore1 && !drawerDl ? t.known : t.check)('drawer export downloads .ghroute.json without HoYoLAB hijacking <a download> into window.open',
     Boolean(drawerDl && /\.json$/i.test(drawerDl.name) && drawerDl.json && drawerDl.json.sections && drawerDl.json.sections.length === 2),
     { started1, dl: drawerDl && drawerDl.name, hijacked: hijacks.slice(hjBefore1) });
 
   // Close drawer button (.gh-drawer-close).
   await click(w.page, '#gh-route-drawer .gh-drawer-close');
-  await untilPage(w.page, `!document.querySelector('#gh-route-drawer')`, 3000, 'drawer closed');
-  t.check('drawer close button closes #gh-route-drawer', true);
+  const closed = await untilPage(w.page, `!document.querySelector('#gh-route-drawer')`, 3000, 'drawer closed');
+  t.check('drawer close button closes #gh-route-drawer', closed);
 
   // 5. Route bar Export button posts POST /route { action: 'export' } and triggers download.
   const dlBefore2 = downloads.count();
@@ -195,13 +197,13 @@ async function runRouteBar(w, t, downloads, hijacks) {
   t.check('route bar Export button requests route export from desktop app', Boolean(expRes2), expRes2);
   await waitUntil(() => downloads.count() > dlBefore2 || hijacks.length > hjBefore2, 3000, 50);
   const barDl = downloads.count() > dlBefore2 ? await downloads.next(5000) : null;
-  t.known('route bar Export downloads .ghroute.json without HoYoLAB hijacking <a download> into window.open',
+  (hijacks.length > hjBefore2 && !barDl ? t.known : t.check)('route bar Export downloads .ghroute.json without HoYoLAB hijacking <a download> into window.open',
     Boolean(barDl && /\.json$/i.test(barDl.name) && barDl.json && barDl.json.title === 'Mora Line'),
     { dl: barDl && barDl.name, hijacked: hijacks.slice(hjBefore2) });
 
   // 6. Walk again so S1 has progress, switch to S2, then test Reset menu (section reset + reset all).
   await app.desktop({ focus: 'game' });
-  await walk(app, 149, 214, 1.5);
+  await walk(app, 149, 235, 1.5);
   await untilBar(w, 'S1/2 2/3');
 
   // Reset this section via bar dropdown menu.

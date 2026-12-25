@@ -1,6 +1,7 @@
 import { waitUntil } from '../lib/cdp.mjs';
 import { click, clickAt, untilPage } from '../lib/pages.mjs';
 import { CHESTS, startAtChests, untilReads, untilTargeted, zoomIn } from '../lib/pins.mjs';
+import { photographPopup } from '../lib/popup.mjs';
 import { walk } from '../lib/routes.mjs';
 import { checkHudLeadsTo, clickHoyolabPin, closeHoyolabPopup, openProviderMap } from '../lib/webmap.mjs';
 
@@ -57,7 +58,7 @@ async function pickTwoAppSamplePins(asTab, playerPos) {
         lng: Number(p.lng),
         dist: Math.hypot(p.lat - ${playerPos.lat}, p.lng - ${playerPos.lng}),
       }))
-      .filter((p) => p.dist > 5 && p.dist < 600)
+      .filter((p) => p.name === 'Cryoculus' && p.dist > 5 && p.dist < 600)
       .sort((a, b) => a.dist - b.dist);
     if (near.length < 2) return null;
     const first = near[0];
@@ -82,17 +83,10 @@ async function clickAppSamplePin(asTab, pin, timeoutMs = 10000) {
       const box = ctx.map.getContainer().getBoundingClientRect();
       const p = ctx.map.latLngToContainerPoint(ll);
       const inView = p.x > 100 && p.x < box.width - 100 && p.y > 100 && p.y < box.height - 100;
-      if (!inView || ctx.map.getZoom() < 15) {
-        ctx.map.setView(ll, Math.max(ctx.map.getZoom(), 15), { animate: false });
-        return { recentered: true };
-      }
-      return { x: box.x + p.x, y: box.y + p.y };
+      return { x: box.x + p.x, y: box.y + p.y, inView };
     })()`);
     if (!pt) throw new Error('AppSample map context unavailable');
-    if (pt.recentered) {
-      await asTab.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
-      continue;
-    }
+    if (!pt.inView) throw new Error('pin outside AppSample viewport');
     const dy = offsets[attempt % offsets.length];
     attempt += 1;
     await clickAt(asTab, pt.x, pt.y + dy);
@@ -170,7 +164,6 @@ export async function run(w, t) {
   t.check('HoYoLAB: cancel on web unlocks both web reticle and HUD', !afterUnlock.locked_target_id && !afterUnlock.user_locked_id, afterUnlock);
 
   // ---- Part 2: AppSample map ----
-  const calBefore = w.link.log.length;
   const asTab = await openProviderMap(w, 'appsample', /appsample\.com/i);
   try {
     const asReady = await waitUntil(() => asTab.eval(`(() => {
@@ -179,12 +172,9 @@ export async function run(w, t) {
       const st = ctx && ctx.store && ctx.store.getState && ctx.store.getState();
       return Boolean(st && st.markersComplete && b.queryNearbyUncollectedPins && b.queryNearbyUncollectedPins().length > 0);
     })()`), 30000, 200);
-    if (!asReady) {
-      t.note('SKIP_APPSAMPLE', 'live AppSample catalog did not finish loading within 30 s');
-      return;
-    }
-    await asTab.eval(`window.__GH_BRIDGE__.calibrateNow()`);
-    await waitUntil(() => w.link.requests('/calibrate_provider', calBefore).some((r) => r.status === 200), 10000, 100);
+    if (!asReady) throw new Error('AppSample guest catalog did not load');
+    await untilPage(asTab, 'window.__GH_BRIDGE__.getTransform()', 10000, 'automatic calibration');
+    t.check('AppSample has a map transform for the current map', await asTab.eval('Boolean(window.__GH_BRIDGE__.getTransform())'));
     await asTab.send('Page.bringToFront');
     await app.desktop({ focus: 'game' });
     await walk(app, 111, 122, 2);
@@ -201,6 +191,17 @@ export async function run(w, t) {
     // Click first AppSample pin -> Navigate -> HUD leads to it + reticle locked.
     await app.desktop({ focus: 'browser', browser_open: true });
     await asTab.send('Page.bringToFront');
+    const zoom = 'window.__GH_BRIDGE__.getContext().map.getZoom()';
+    while (await asTab.eval(zoom) < 15) {
+      const level = await asTab.eval(zoom);
+      const plus = await asTab.eval(`(() => {
+        const b = [...document.querySelectorAll('button[aria-label="Zoom in"]')].find(e => e.checkVisibility());
+        const r = b.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      })()`);
+      await clickAt(asTab, plus.x, plus.y);
+      await untilPage(asTab, `${zoom} > ${level} && !document.querySelector('.leaflet-zoom-anim')`, 2000, 'AppSample zoomed in');
+    }
     await clickAppSamplePin(asTab, pair[0]);
     const asLock1 = w.link.log.length;
     await click(asTab, '#gh-popup-navigate-btn');
@@ -218,6 +219,9 @@ export async function run(w, t) {
     await checkHudLeadsTo(w, t, pair[0], 'AppSample first pin', asPlayer);
 
     // Check AppSample's own popup footer button (mark/sign-in) is uncovered and clickable alongside #gh-popup-navigate-btn.
+    t.check('AppSample: the HUD names the locked Cryoculus', pair[0].name === 'Cryoculus' &&
+      await untilReads(app, 'nav_hud', 'Băng Thần Đồng'), await app.read('nav_hud'));
+    await photographPopup(asTab, t.dir, 'as_locked');
     const asNativeBtn = await asTab.eval(`(() => {
       const win = document.querySelector('[data-testid="info-window"][data-marker-id]');
       if (!win) return null;
@@ -225,6 +229,7 @@ export async function run(w, t) {
       const others = [...win.querySelectorAll('footer button, button')].filter((b) => b !== nav && b.checkVisibility());
       const nr = nav.getBoundingClientRect();
       const hit = others.find((b) => {
+        if (!/Mark As Found/i.test(b.textContent)) return false;
         const r = b.getBoundingClientRect();
         const ix = Math.max(0, Math.min(nr.right, r.right) - Math.max(nr.left, r.left));
         const iy = Math.max(0, Math.min(nr.bottom, r.bottom) - Math.max(nr.top, r.top));
@@ -233,6 +238,12 @@ export async function run(w, t) {
       return hit ? { text: hit.textContent.trim().slice(0, 40) } : null;
     })()`);
     t.check('AppSample: native popup button remains unobstructed next to Navigate button', Boolean(asNativeBtn), asNativeBtn);
+
+    await click(asTab, '[data-testid="info-window"] button', { text: 'Mark As Found' });
+    await photographPopup(asTab, t.dir, 'guest');
+    t.check('AppSample guest sees a sign-in prompt when marking', await untilPage(asTab,
+      "document.body.innerText.includes('Please sign in first') || document.body.innerText.includes('Sign in with Google')",
+      3000, 'guest sign-in required'));
 
     // Switch to second AppSample pin -> HUD & reticle switch.
     await app.desktop({ focus: 'browser', browser_open: true });
@@ -245,6 +256,8 @@ export async function run(w, t) {
       const e = document.querySelector('.gh-target-reticle-wrap');
       return e && e.classList.contains('is-locked') && e.dataset.targetId === ${JSON.stringify(pair[1].id)} ? e.dataset.targetId : null;
     })()`, 5000, 'AppSample reticle switched to pin 2');
+    t.check('AppSample: the HUD names the second Cryoculus', pair[1].name === 'Cryoculus' &&
+      await untilReads(app, 'nav_hud', 'Băng Thần Đồng'), await app.read('nav_hud'));
     const hudLocked2 = await app.until((s) => s.nav && (s.nav.locked_target_id === pair[1].id || s.nav.user_locked_id === pair[1].id) && s.nav, 6000, 'HUD switched to AppSample pin 2');
     t.check('AppSample: choosing a second pin switches both reticle and HUD', asRet2 === pair[1].id && hudLocked2.target_id === pair[1].id, { asRet2, hudLocked2 });
     await checkHudLeadsTo(w, t, pair[1], 'AppSample second pin', asPlayer);
@@ -254,6 +267,7 @@ export async function run(w, t) {
     await click(asTab, '#gh-target-lock-pill .gh-lock-pill-cancel');
     await waitUntil(() => w.link.requests('/nav_command', asUnlock).some((r) => r.status === 200 && r.body && r.body.action === 'unlock_target'), 5000, 40);
     await untilPage(asTab, `!document.querySelector('#gh-target-lock-pill.is-visible')`, 4000, 'AppSample lock pill hidden');
+    await untilPage(asTab, "!document.querySelector('.gh-target-reticle-wrap.is-locked')", 4000, 'AppSample reticle unlocked');
     const asHudUnlocked = await app.until((s) => s.nav && !s.nav.locked_target_id && !s.nav.user_locked_id && s.nav, 4000, 'HUD unlocked from AppSample');
     t.check('AppSample: cancel on web unlocks the HUD and hides the lock pill', !asHudUnlocked.locked_target_id && !asHudUnlocked.user_locked_id, asHudUnlocked);
   } finally {

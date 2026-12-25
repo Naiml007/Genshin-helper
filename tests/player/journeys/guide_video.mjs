@@ -18,7 +18,7 @@ export const covers = [
   'callback:on_guide_video_frame',
   'event:GUIDE_VIDEO_CMD',
 ];
-export const world = { session: 'sess_20261127_011306', url: null, account: false };
+export const world = { session: 'sess_20261127_011306', url: null, account: false, config: { nav_hud_guide_zoom_mode: 'compact' } };
 
 const ALT = 0x12;
 
@@ -291,24 +291,25 @@ function findControlBarRect(img) {
   };
 }
 
-/**
- * Alt+clicks a local (lx, ly) position inside nav_hud, keeping the pointer over the control long
- * enough (>= 50 ms) for TIMER_ID_ALT_INTERACT (12 ms) to disarm WS_EX_TRANSPARENT before clicking.
- */
-async function altClickHud(app, lx, ly) {
+async function altClickHud(w, lx, ly) {
+  const { app, page } = w;
   const hud = await overlay(app, 'nav_hud');
   if (!hud) throw new Error('nav_hud is hidden before Alt+click');
   const sx = hud.x + Math.round(lx);
   const sy = hud.y + Math.round(ly);
   await app.send('key', { vk: ALT, down: true });
-  const hoverStart = Date.now();
-  do {
-    await app.mouse(sx, sy, 'move');
-    await app.state();
-  } while (Date.now() - hoverStart < 55);
-  await app.mouse(sx, sy, 'down');
-  await app.mouse(sx, sy, 'up');
-  await app.send('key', { vk: ALT, down: false });
+  try {
+    // Move into the control across animation frames. Windows polls the Alt hit area on a timer.
+    for (const offset of [-3, -2, -1, 0]) {
+      await app.mouse(sx + offset, sy, 'move');
+      await page.eval('new Promise(resolve => requestAnimationFrame(resolve))');
+    }
+    await app.mouse(sx, sy, 'down');
+    await app.mouse(sx, sy, 'up');
+    await page.eval('new Promise(resolve => requestAnimationFrame(resolve))');
+  } finally {
+    await app.send('key', { vk: ALT, down: false });
+  }
 }
 
 export async function run(w, t) {
@@ -319,12 +320,12 @@ export async function run(w, t) {
   // host permissions pre-granted and intercepts the offscreen document's embed with local MP4s.
   const extCopy = makePermittedExtensionCopy();
   const interceptedEmbeds = [];
-  w.chrome.close();
+  await w.chrome.close();
   try {
     w.chrome = await launchChromium({
       extDir: extCopy.extDir,
       lang: 'vi',
-      extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${w.link.port}`],
+      extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${w.link.port},MAP *.bilibili.com ~NOTFOUND,MAP *.youtube.com ~NOTFOUND`],
     });
     w.page = w.chrome.page;
 
@@ -398,26 +399,26 @@ export async function run(w, t) {
 
     // 3. Measure live moving pictures in the Mini-HUD overlay over 3 seconds (>= 10 different pictures/s).
     const shotPath = join(t.dir, 'gv_sample.png');
-    let prevSig = null;
-    let distinct = 0;
+    const unique = [[], [], []];
+    const pictures = [0, 0, 0];
     let totalSamples = 0;
     let barRect = null;
     const tStart = Date.now();
-    while (Date.now() - tStart < 3100) {
+    while (Date.now() - tStart < 3000) {
+      const second = Math.floor((Date.now() - tStart) / 1000);
       await app.screenshot(shotPath, 'nav_hud');
       const img = decodePngRgb(readFileSync(shotPath));
       if (!barRect) barRect = findControlBarRect(img);
       const sig = videoAreaSample(img, barRect);
       totalSamples += 1;
-      if (!prevSig || sampleDiffShare(sig, prevSig) > 0.002) {
-        distinct += 1;
-        prevSig = sig;
+      if (second < 3 && unique[second].every(other => sampleDiffShare(sig, other) > 0.002)) {
+        pictures[second] += 1;
+        unique[second].push(sig);
       }
     }
-    const elapsedS = (Date.now() - tStart) / 1000;
-    const fps = distinct / elapsedS;
+    t.note('HUD frames/s', pictures.join(', '));
     t.check('Mini-HUD shows >= 10 distinct video pictures per second over 3 s',
-      fps >= 10, { distinct, totalSamples, elapsedS: Number(elapsedS.toFixed(2)), fps: Number(fps.toFixed(1)) });
+      pictures.every(n => n >= 10), { pictures, totalSamples });
     t.check('located video control bar inside Mini-HUD pixels', Boolean(barRect), barRect);
     if (!barRect) return;
 
@@ -425,24 +426,38 @@ export async function run(w, t) {
     const { pauseX, restartX, muteX, imagesX } = barRect;
 
     const pauseReqIdx = w.link.log.length;
-    await altClickHud(app, pauseX, barRect.btnY);
+    await altClickHud(w, pauseX, barRect.btnY);
     const pausedFrame = await waitUntil(
-      () => w.link.requests('/guide_video_frame', pauseReqIdx).map(frameParams).find((f) => f.paused === true),
+      () => w.link.requests('/guide_video_frame', pauseReqIdx).filter(r => r.status === 200)
+        .map(frameParams).find(f => f.state === 'paused' && f.paused),
       4000,
       60,
     );
-    await app.screenshot(shotPath, 'nav_hud');
-    const frozen1 = videoAreaSample(decodePngRgb(readFileSync(shotPath)), barRect);
-    await waitUntil(() => false, 450, 150);
-    await app.screenshot(shotPath, 'nav_hud');
-    const frozen2 = videoAreaSample(decodePngRgb(readFileSync(shotPath)), barRect);
+    // The last JPEG is painted asynchronously after the link has received the pause ACK.
+    const sample = async () => {
+      await app.screenshot(shotPath, 'nav_hud');
+      return videoAreaSample(decodePngRgb(readFileSync(shotPath)), barRect);
+    };
+    let last = await sample();
+    const frozen1 = await waitUntil(async () => {
+      const current = await sample();
+      const same = sampleDiffShare(last, current) < 0.01;
+      last = current;
+      return same && current;
+    }, 500, 50);
+    const changed = await waitUntil(async () => {
+      return sampleDiffShare(frozen1, await sample()) >= 0.01
+        || w.link.requests('/guide_video_frame', pauseReqIdx).map(frameParams)
+          .some(f => f.at > pausedFrame?.at && !f.paused);
+    }, 450, 50);
+    const frozen2 = await sample();
     t.check('Alt+click Pause pauses playback and freezes the HUD picture',
-      Boolean(pausedFrame) && sampleDiffShare(frozen1, frozen2) < 0.01,
+      Boolean(pausedFrame) && !changed && sampleDiffShare(frozen1, frozen2) < 0.01,
       { pausedFrame, frozenDiff: Number(sampleDiffShare(frozen1, frozen2).toFixed(4)) });
 
     // Resume playback.
     const resumeReqIdx = w.link.log.length;
-    await altClickHud(app, pauseX, barRect.btnY);
+    await altClickHud(w, pauseX, barRect.btnY);
     const resumedFrame = await waitUntil(
       () => w.link.requests('/guide_video_frame', resumeReqIdx).map(frameParams).find((f) => f.paused === false),
       4000,
@@ -452,14 +467,14 @@ export async function run(w, t) {
 
     // 5. Alt+click Volume (Mute/Unmute) -> toggles muted=false then back to muted=true.
     const muteIdx1 = w.link.log.length;
-    await altClickHud(app, muteX, barRect.btnY);
+    await altClickHud(w, muteX, barRect.btnY);
     const unmuted = await waitUntil(
       () => w.link.requests('/guide_video_frame', muteIdx1).map(frameParams).find((f) => f.muted === false),
       4000,
       60,
     );
     const muteIdx2 = w.link.log.length;
-    await altClickHud(app, muteX, barRect.btnY);
+    await altClickHud(w, muteX, barRect.btnY);
     const remuted = await waitUntil(
       () => w.link.requests('/guide_video_frame', muteIdx2).map(frameParams).find((f) => f.muted === true),
       4000,
@@ -470,32 +485,32 @@ export async function run(w, t) {
     // 6. Alt+click Seek bar (~82% of the 0..8s pin segment -> ~6.5s) AND verify only pin's own part [0..8s] plays.
     const seekIdx = w.link.log.length;
     const seekX = barRect.barX + 12 + Math.round((barRect.barW - 24) * 0.82);
-    await altClickHud(app, seekX, barRect.seekY);
+    await altClickHud(w, seekX, barRect.seekY);
     const sought = await waitUntil(
-      () => w.link.requests('/guide_video_frame', seekIdx).map(frameParams).find((f) => f.t >= 5.2 && f.t <= 7.8),
-      5000,
-      60,
+      () => w.link.requests('/guide_video_frame', seekIdx).map(frameParams).find((f) => f.t >= 6 && f.t <= 7.1 && f.end === 8),
+      1000,
+      30,
     );
     t.check('Alt+click on the seek track jumps playback to the requested point in the pin segment', Boolean(sought), sought);
 
-    // Let playback run past 8.0s: guide_video_player.js must wrap back to start (0s) and NEVER play >= 8.5s.
+    // Let playback run past 8.0s: guide_video_player.js must wrap back to start (0s) and never show pictures beyond the boundary.
     const wrapIdx = w.link.log.length;
     const wrapped = await waitUntil(
       () => w.link.requests('/guide_video_frame', wrapIdx).map(frameParams).find((f) => f.t < 2.2),
       5000,
       60,
     );
-    const afterSeekFrames = w.link.requests('/guide_video_frame', seekIdx).map(frameParams);
+    const afterSeekFrames = w.link.requests('/guide_video_frame', framesBefore).map(frameParams).filter(f => f.state === 'playing');
     const maxT = afterSeekFrames.reduce((m, f) => Math.max(m, f.t), 0);
     t.check('only the pin own segment [0..8s] plays and loops back without running into the next pin',
-      Boolean(wrapped) && maxT < 8.5, { wrapped, maxT: Number(maxT.toFixed(2)), endSecs: sought && sought.end });
+      Boolean(wrapped) && maxT <= 8 && maxT >= 7.7, { wrapped, maxT: Number(maxT.toFixed(2)), endSecs: sought && sought.end });
 
     // Also test Alt+click Restart (?t=) after seeking forward to ~4.4s.
     const seekMidIdx = w.link.log.length;
-    await altClickHud(app, barRect.barX + 12 + Math.round((barRect.barW - 24) * 0.55), barRect.seekY);
-    await waitUntil(() => w.link.requests('/guide_video_frame', seekMidIdx).map(frameParams).find((f) => f.t >= 3.2), 4000, 60);
+    await altClickHud(w, barRect.barX + 12 + Math.round((barRect.barW - 24) * 0.55), barRect.seekY);
+    t.check('seek to the middle of the pin clip', await waitUntil(() => w.link.requests('/guide_video_frame', seekMidIdx).map(frameParams).find(f => f.t >= 4 && f.t <= 5), 1000, 30));
     const restartIdx = w.link.log.length;
-    await altClickHud(app, restartX, barRect.btnY);
+    await altClickHud(w, restartX, barRect.btnY);
     const restarted = await waitUntil(
       () => w.link.requests('/guide_video_frame', restartIdx).map(frameParams).find((f) => f.t < 1.5),
       4000,
@@ -504,7 +519,7 @@ export async function run(w, t) {
     t.check('Alt+click Restart jumps back to the pin start timestamp', Boolean(restarted), restarted);
 
     // 7. Alt+click Images (SwitchToImage) -> switches to official image guide, then Alt+click [▶ Video] switches back.
-    await altClickHud(app, imagesX, barRect.btnY);
+    await altClickHud(w, imagesX, barRect.btnY);
     const toImageOk = await untilReads(app, 'nav_hud', 'batch of ship', 4000);
     const imgOffscreenGone = await waitUntil(async () => {
       const { targetInfos } = await w.chrome.browser.send('Target.getTargets');
@@ -520,7 +535,7 @@ export async function run(w, t) {
     await app.screenshot(shotPath, 'nav_hud');
     const vidPill = findRightGoldPill(decodePngRgb(readFileSync(shotPath)));
     const backVidMark = w.link.log.length;
-    if (vidPill) await altClickHud(app, vidPill.cx, vidPill.cy);
+    if (vidPill) await altClickHud(w, vidPill.cx, vidPill.cy);
     const backVidPlaying = await waitUntil(
       () => w.link.requests('/guide_video_frame', backVidMark).map(frameParams).find((f) => f.state === 'playing'),
       8000,
@@ -530,6 +545,7 @@ export async function run(w, t) {
 
     // Next pin (Alt+E twice -> CHESTS.containers) switches the video player to the next pin's video (p=1).
     const nextEmbedCount = interceptedEmbeds.length;
+    const nextFrame = w.link.log.length;
     await app.press('alt+e');
     await app.press('alt+e');
     const switchedPinVideo = await waitUntil(
@@ -537,19 +553,16 @@ export async function run(w, t) {
       8000,
       80,
     );
-    t.check('switching to the next pin loads that pin own video', Boolean(switchedPinVideo), interceptedEmbeds);
+    const nextPlaying = await waitUntil(() => w.link.requests('/guide_video_frame', nextFrame)
+      .map(frameParams).find(f => f.state === 'playing' && f.sid !== backVidPlaying?.sid), 4000, 60);
+    t.check('switching to the next pin plays its video', Boolean(switchedPinVideo && nextPlaying), interceptedEmbeds);
 
     // 8. Alt+H closes the guide card, and nothing keeps playing or sending frames afterwards.
-    for (let i = 0; i < 3; i++) {
-      const o = await overlay(app, 'nav_hud');
-      if (o && o.h < 250) break;
-      await app.press('alt+h');
-      await waitUntil(async () => {
-        const cur = await overlay(app, 'nav_hud');
-        return cur && cur.h !== (o && o.h);
-      }, 2000, 50);
-    }
-    const closedRect = await overlay(app, 'nav_hud');
+    await app.press('alt+h');
+    const closedRect = await waitUntil(async () => {
+      const cur = await overlay(app, 'nav_hud');
+      return cur && cur.h < 250 && cur;
+    }, 3000, 50);
     t.check('Alt+H closes the guide video card', Boolean(closedRect && closedRect.h < 250), closedRect);
 
     // Wait briefly for in-flight close command, then verify zero frames arrive over the next 1.5 s and offscreen doc is gone.
