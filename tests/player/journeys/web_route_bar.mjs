@@ -152,11 +152,17 @@ async function runRouteBar(w, t, downloads, hijacks) {
       && document.querySelector('.gh-tsp-stop'));
   })()`, 5000, 'both sections drawn and map settled in overview');
   const findOverviewHit = (secIdx) => w.page.eval(`(() => {
-    const path = document.querySelector('.gh-route-overview-hit[data-sec-idx="${secIdx}"]');
-    if (!path || typeof path.getTotalLength !== 'function') return { found: false, reason: 'missing' };
+    const ctx = window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext && window.__GH_BRIDGE__.getContext();
+    const map = ctx && ctx.map;
+    const path = document.querySelector('#gh-tsp-route-svg .gh-route-overview-hit[data-sec-idx="${secIdx}"]');
+    if (!map || !path || typeof path.getTotalLength !== 'function') return { found: false, reason: 'missing' };
+    const ci = ctx.ciLayer;
+    const mapEl = map.getContainer();
+    const cr = mapEl.getBoundingClientRect();
     const len = path.getTotalLength();
     const ctm = path.getScreenCTM();
     if (!ctm || len <= 0) return { found: false, reason: 'empty', len };
+    const uiBlock = '#gh-route-bar,#gh-route-drawer,#gh-route-reset-menu,.filter-panel,.mhy-map__control,.leaflet-popup,.gt-popup-root,#gh-manual-loc-dock,#gh-manual-loc-banner';
     const fracs = [0.9, 0.85, 0.95, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2, 0.15, 0.1, 0.97];
     const blockers = [];
     for (const frac of fracs) {
@@ -165,21 +171,39 @@ async function runRouteBar(w, t, downloads, hijacks) {
       const sy = ctm.b * p.x + ctm.d * p.y + ctm.f;
       if (sx < 10 || sy < 10 || sx > innerWidth - 10 || sy > innerHeight - 10) continue;
       const top = document.elementFromPoint(sx, sy);
-      if (top === path) return { found: true, x: sx, y: sy, frac };
+      const blockedByUi = !top || Boolean(top.closest(uiBlock)) || !(mapEl.contains(top) || top === mapEl);
+      const cx = sx - cr.left;
+      const cy = sy - cr.top;
+      const hasPin = Boolean(ci && ci._markers && typeof ci._markers.search === 'function'
+        && ci._markers.search({ minX: cx, minY: cy + 12, maxX: cx, maxY: cy + 22 })
+          .some((item) => item && item.data && (!item.data.options || item.data.options.opacity !== 0)));
+      if (!blockedByUi && !hasPin) return { found: true, x: sx, y: sy, frac };
       if (blockers.length < 4) {
-        blockers.push({ frac, x: Math.round(sx), y: Math.round(sy), top: top && (top.tagName + (top.id ? '#' + top.id : '') + '.' + String(top.className && top.className.baseVal !== undefined ? top.className.baseVal : top.className || '').slice(0, 40)), stack: document.elementsFromPoint(sx, sy).slice(0, 6).map((e) => e.tagName + (e.id ? '#' + e.id : '') + '.' + String(e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className || '').slice(0, 28)) });
+        blockers.push({ frac, x: Math.round(sx), y: Math.round(sy), hasPin, top: top && (top.tagName + (top.id ? '#' + top.id : '') + '.' + String(top.className && top.className.baseVal !== undefined ? top.className.baseVal : top.className || '').slice(0, 40)) });
       }
     }
     return { found: false, reason: 'covered', len: Math.round(len), blockers };
   })()`);
   const findBadgePt = (secIdx) => w.page.eval(`(() => {
-    const badge = document.querySelector('.gh-route-sec-badge[data-sec-idx="${secIdx}"]');
-    if (!badge) return null;
+    const ctx = window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext && window.__GH_BRIDGE__.getContext();
+    const map = ctx && ctx.map;
+    const badge = document.querySelector('#gh-tsp-route-svg .gh-route-sec-badge[data-sec-idx="${secIdx}"]');
+    if (!map || !badge) return null;
+    const ci = ctx.ciLayer;
+    const mapEl = map.getContainer();
+    const cr = mapEl.getBoundingClientRect();
     const r = badge.getBoundingClientRect();
     const x = r.x + r.width / 2;
     const y = r.y + r.height / 2;
     const top = document.elementFromPoint(x, y);
-    return top && badge.contains(top) ? { x, y } : null;
+    const uiBlock = '#gh-route-bar,#gh-route-drawer,#gh-route-reset-menu,.filter-panel,.mhy-map__control,.leaflet-popup,.gt-popup-root,#gh-manual-loc-dock,#gh-manual-loc-banner';
+    if (!top || top.closest(uiBlock) || !(mapEl.contains(top) || top === mapEl)) return null;
+    const cx = x - cr.left;
+    const cy = y - cr.top;
+    const hasPin = Boolean(ci && ci._markers && typeof ci._markers.search === 'function'
+      && ci._markers.search({ minX: cx, minY: cy + 12, maxX: cx, maxY: cy + 22 })
+        .some((item) => item && item.data && (!item.data.options || item.data.options.opacity !== 0)));
+    return hasPin ? null : { x, y };
   })()`);
   let closedDrawerForOverview = false;
   let hitRes = await findOverviewHit(1);

@@ -2083,8 +2083,10 @@ async function main() {
         'sendRouteSectionsEnabled',
         '_renderRouteDrawerBody',
         'renderRouteDrawer',
+        'handleRouteUpdatedEvent',
       ];
       const optional = [
+        '_routeIdentityKey',
         '_normalizeDisabledSections',
         '_currentDisabledSections',
         '_syncRouteDrawerDisabledUi',
@@ -2099,7 +2101,7 @@ async function main() {
       await lp;
       const res = await hubPage.eval(`(async () => {
         document.body.innerHTML = '';
-        const makeState = (disabled) => {
+        const makeState = (disabled, title = 'Rapid Route', pathId = 'route-a') => {
           const dis = new Set(disabled);
           const sums = [0, 1, 2].map((i) => ({
             index: i,
@@ -2112,7 +2114,10 @@ async function main() {
           }));
           return {
             active: true,
-            title: 'Rapid Route',
+            provider: 'manual',
+            path_id: pathId,
+            map_id: 2,
+            title,
             active_section: 0,
             section_count: 3,
             enabled_section_count: sums.filter((s) => s.enabled).length,
@@ -2129,14 +2134,30 @@ async function main() {
         let routeSecWantedDisabled = null;
         let routeSecToggleQueued = false;
         let routeSecToggleGen = 0;
+        let routeResetMenuOpen = false;
+        let routeInspecting = false;
         const injectThemeStyles = () => {};
         const _syncRouteDrawerKeyListener = () => {};
+        const _syncRouteResetMenuListeners = () => {};
+        const _clearPendingRouteFit = () => {};
+        const renderWebRouteOverlay = () => {};
+        const clearTspRouteFromMap = () => {};
+        const closeNativeRouteUi = () => {};
+        const scheduleFilterPinRefresh = () => {};
         const setHoveredRouteSection = () => {};
         const focusAllRouteSectionsOnMap = () => {};
+        const focusActiveRouteOnMap = () => {};
         const sendRouteSectionSelect = () => {};
         const sendRouteReset = () => {};
         const handleRouteExportCommand = () => {};
-        const renderRouteBar = () => {};
+        const renderRouteBar = (r) => {
+          if (r && r.active) {
+            if (routeSecPickerOpen) renderRouteDrawer(r);
+          } else if (routeDrawerEl) {
+            routeDrawerEl.remove();
+            routeDrawerEl = null;
+          }
+        };
         const tr = (k, p) => (p ? k + ':' + JSON.stringify(p) : k);
         const queue = [];
         const sent = [];
@@ -2148,10 +2169,6 @@ async function main() {
           return new Promise((resolve, reject) => {
             queue.push({ disabled, resolve, reject });
           });
-        };
-        const handleRouteUpdatedEvent = (res) => {
-          activeWebRoute = res;
-          _renderRouteDrawerBody(activeWebRoute);
         };
         const flushMicro = () => new Promise((r) => setTimeout(r, 15));
         const chkState = () => [0, 1, 2].map((i) => {
@@ -2205,7 +2222,68 @@ async function main() {
         await flushMicro();
         const c3AfterFailDom = chkState();
 
-        return { c1PendingSent, c1PendingDom, c1AfterFirstSent, c1FinalDom, c2PendingDom, c2Sent, c2FinalDom, c3Optimistic, c3AfterFailDom };
+        // Case 4: stop A -> start B -> tick 2 sections on B -> A's late reply arrives.
+        // A's stale reply must NOT wipe B's busy/queued/wanted state.
+        queue.length = 0;
+        sent.length = 0;
+        handleRouteUpdatedEvent(makeState([], 'Route A', 'route-a'));
+        toggleChk(1, false); // A1 in-flight
+        const reqA1 = queue.shift();
+        handleRouteUpdatedEvent({ active: false }); // stop A
+        routeSecPickerOpen = true;
+        handleRouteUpdatedEvent(makeState([], 'Route B', 'route-b')); // start B
+        sent.length = 0;
+        toggleChk(1, false); // B1 in-flight [1]
+        toggleChk(2, false); // B2 queued [1, 2]
+        const reqB1 = queue.shift();
+        reqA1.resolve(makeState([1], 'Route A', 'route-a')); // stale A1 reply
+        await flushMicro();
+        const c4TitleAfterStaleA = activeWebRoute && activeWebRoute.title;
+        reqB1.resolve(makeState([1], 'Route B', 'route-b')); // finish B1 -> must flush [1, 2]
+        await flushMicro();
+        const c4SentB = sent.slice();
+        const reqB2 = queue.shift();
+        if (reqB2) reqB2.resolve(makeState([1, 2], 'Route B', 'route-b'));
+        await flushMicro();
+        const c4FinalDom = chkState();
+
+        // Case 5: direct switch A -> B without stop while A has in-flight + queued toggles.
+        // Neither A's late resolve nor reject may send A's wanted list to B.
+        queue.length = 0;
+        sent.length = 0;
+        handleRouteUpdatedEvent(makeState([], 'Route A2', 'route-a2'));
+        toggleChk(1, false); // A2-1 in-flight [1]
+        toggleChk(2, false); // A2-2 queued [1, 2]
+        const reqA2 = queue.shift();
+        sent.length = 0;
+        handleRouteUpdatedEvent(makeState([], 'Route B2', 'route-b2')); // direct switch (never null)
+        reqA2.resolve(makeState([1], 'Route A2', 'route-a2'));
+        await flushMicro();
+        const c5SentAfterResolve = sent.slice();
+        const c5Title = activeWebRoute && activeWebRoute.title;
+        const c5Dom = chkState();
+        // Repeat with late reject, then confirm a fresh click on B2 still works.
+        toggleChk(1, false);
+        const reqB2a = queue.shift();
+        toggleChk(2, false);
+        handleRouteUpdatedEvent(makeState([], 'Route C2', 'route-c2'));
+        sent.length = 0;
+        reqB2a.reject(new Error('late reject'));
+        await flushMicro();
+        const c5SentAfterReject = sent.slice();
+        toggleChk(2, false);
+        await flushMicro();
+        const c5FreshSent = sent.slice();
+        if (queue.length > 0) queue.shift().resolve(makeState([2], 'Route C2', 'route-c2'));
+        await flushMicro();
+
+        return {
+          c1PendingSent, c1PendingDom, c1AfterFirstSent, c1FinalDom,
+          c2PendingDom, c2Sent, c2FinalDom,
+          c3Optimistic, c3AfterFailDom,
+          c4TitleAfterStaleA, c4SentB, c4FinalDom,
+          c5SentAfterResolve, c5Title, c5Dom, c5SentAfterReject, c5FreshSent,
+        };
       })()`);
       const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
       const ok =
@@ -2226,7 +2304,23 @@ async function main() {
           { checked: true, disabled: false },
           { checked: true, disabled: false },
           { checked: false, disabled: true },
-        ]);
+        ]) &&
+        res.c4TitleAfterStaleA === 'Route B' &&
+        eq(res.c4SentB, [[1], [1, 2]]) &&
+        eq(res.c4FinalDom, [
+          { checked: true, disabled: false },
+          { checked: false, disabled: true },
+          { checked: false, disabled: true },
+        ]) &&
+        eq(res.c5SentAfterResolve, []) &&
+        res.c5Title === 'Route B2' &&
+        eq(res.c5Dom, [
+          { checked: true, disabled: false },
+          { checked: true, disabled: false },
+          { checked: true, disabled: false },
+        ]) &&
+        eq(res.c5SentAfterReject, []) &&
+        eq(res.c5FreshSent, [[2]]);
       if (!ok) {
         throw new Error('HoYoLAB rapid section toggles failed: ' + JSON.stringify(res));
       }

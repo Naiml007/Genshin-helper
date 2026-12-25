@@ -130,6 +130,7 @@
     let tspSvgEl = null;
     let tspMapRef = null;
     let tspRedrawRaf = null;
+    let renderedOverviewHits = [];
     let activeWebRoute = null;
     let routeInspecting = false;
     let ghRouteBarEl = null;
@@ -1630,13 +1631,11 @@
                 stroke-width: 14;
                 stroke-linecap: round;
                 stroke-linejoin: round;
-                pointer-events: stroke;
-                cursor: pointer;
+                pointer-events: none;
             }
             #gh-tsp-route-svg .gh-route-sec-badge,
             #gh-tsp-route-svg .gh-route-sec-badge * {
-                pointer-events: all;
-                cursor: pointer;
+                pointer-events: none;
             }
             .gh-route-sec-badge.is-disabled {
                 opacity: 0.45;
@@ -2951,26 +2950,6 @@
             '<circle cx="8" cy="10.1" r="1.15" fill="#141822"/>' +
             '<path d="M8 10.6v1.9" stroke="#141822" stroke-width="1.15" stroke-linecap="round"/>' +
         '</svg>';
-
-    const ROUTE_PANE_NAME = 'ghRoutePane';
-    const ROUTE_PANE_Z = 670;
-
-    function _ensureRoutePane(map) {
-        try {
-            if (!map || typeof map.getPane !== 'function') return null;
-            let pane = map.getPane(ROUTE_PANE_NAME);
-            if (!pane && typeof map.createPane === 'function') {
-                pane = map.createPane(ROUTE_PANE_NAME);
-            }
-            if (pane) {
-                pane.style.zIndex = String(ROUTE_PANE_Z);
-                pane.style.pointerEvents = 'none';
-            }
-            return pane || null;
-        } catch (e) {
-            return null;
-        }
-    }
 
     function _ensureTargetPane(map) {
         try {
@@ -8500,6 +8479,7 @@
             }
             if (tspMapRef && typeof tspMapRef.off === 'function') {
                 tspMapRef.off('move zoom viewreset zoomend', _scheduleTspRouteRedraw);
+                tspMapRef.off('click', _onRouteOverviewMapClick);
             }
             if (tspSvgEl) {
                 tspSvgEl.remove();
@@ -8509,6 +8489,7 @@
             if (stray) stray.remove();
             const hadRoute = Boolean(activeTspRoute);
             activeTspRoute = null;
+            renderedOverviewHits = [];
             tspMapRef = null;
             if (opts && opts.notifyToast && hadRoute) {
                 setLog(tr('page.tsp.cleared'), '#94a3b8');
@@ -8551,8 +8532,143 @@
         return { fLat, fLng, tLat, tLng };
     }
 
+    function _pickOverviewBadgePoint(pts) {
+        if (!Array.isArray(pts) || pts.length === 0) return null;
+        if (pts.length === 1) return pts[0];
+        let totalLen = 0;
+        const segLens = [];
+        for (let i = 0; i < pts.length - 1; i++) {
+            const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+            segLens.push(len);
+            totalLen += len;
+        }
+        if (totalLen < 16) return pts[0];
+        const targetDist = Math.min(segLens[0] >= 16 ? segLens[0] * 0.5 : totalLen * 0.5, 28);
+        let acc = 0;
+        for (let i = 0; i < segLens.length; i++) {
+            const len = segLens[i];
+            if (len > 0 && acc + len >= targetDist) {
+                const t = (targetDist - acc) / len;
+                return {
+                    x: pts[i].x + (pts[i + 1].x - pts[i].x) * t,
+                    y: pts[i].y + (pts[i + 1].y - pts[i].y) * t
+                };
+            }
+            acc += len;
+        }
+        return pts[0];
+    }
+
+    function _pointToSegDistSq(px, py, ax, ay, bx, by) {
+        const dx = bx - ax;
+        const dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq <= 0) {
+            const ex = px - ax;
+            const ey = py - ay;
+            return ex * ex + ey * ey;
+        }
+        let t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const cx = ax + t * dx;
+        const cy = ay + t * dy;
+        const ex = px - cx;
+        const ey = py - cy;
+        return ex * ex + ey * ey;
+    }
+
+    function _hitTestOverviewSection(layerPt, hitEntries) {
+        if (!layerPt || !Array.isArray(hitEntries) || hitEntries.length === 0) return null;
+        const BADGE_R_SQ = 11 * 11;
+        const LINE_R_SQ = 8 * 8;
+        let bestBadge = null;
+        let bestBadgeDist = BADGE_R_SQ;
+        for (let i = hitEntries.length - 1; i >= 0; i--) {
+            const entry = hitEntries[i];
+            if (!entry || !entry.badgePt) continue;
+            const dx = layerPt.x - entry.badgePt.x;
+            const dy = layerPt.y - entry.badgePt.y;
+            const dSq = dx * dx + dy * dy;
+            if (dSq <= bestBadgeDist) {
+                bestBadgeDist = dSq;
+                bestBadge = { secIdx: entry.secIdx, kind: 'badge', distSq: dSq };
+            }
+        }
+        if (bestBadge) return bestBadge;
+        let bestLine = null;
+        let bestLineDist = LINE_R_SQ;
+        for (let i = hitEntries.length - 1; i >= 0; i--) {
+            const entry = hitEntries[i];
+            const pts = entry && entry.pts;
+            if (!Array.isArray(pts) || pts.length < 2) continue;
+            for (let k = 0; k < pts.length - 1; k++) {
+                const dSq = _pointToSegDistSq(layerPt.x, layerPt.y, pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y);
+                if (dSq <= bestLineDist) {
+                    bestLineDist = dSq;
+                    bestLine = { secIdx: entry.secIdx, kind: 'line', distSq: dSq };
+                }
+            }
+        }
+        return bestLine;
+    }
+
+    function _hasHoyolabPinAtPoint(ctx, cPt) {
+        try {
+            const ci = ctx && ctx.ciLayer;
+            const tree = ci && ci._markers;
+            if (!tree || typeof tree.search !== 'function' || !cPt) return false;
+            const found = tree.search({
+                minX: cPt.x,
+                minY: cPt.y + 12,
+                maxX: cPt.x,
+                maxY: cPt.y + 22
+            });
+            return Array.isArray(found) && found.some((item) =>
+                item && item.data && (!item.data.options || item.data.options.opacity !== 0)
+            );
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function _onRouteOverviewMapClick(ev) {
+        try {
+            if (!activeWebRoute || !activeWebRoute.active || renderedOverviewHits.length === 0 || manualPickMode || !tspMapRef) return;
+            const oe = ev && ev.originalEvent;
+            if (oe) {
+                if (oe.button !== undefined && oe.button !== 0) return;
+                if (oe.defaultPrevented) return;
+                const target = oe.target;
+                if (target && typeof target.closest === 'function' && target.closest(
+                    '.leaflet-marker-icon, .marker-cluster, .leaflet-popup, .map-popup, .expand-popup, .gt-modal, .gt-popup-root, #gh-route-bar, #gh-route-drawer, #gh-route-reset-menu, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-recenter-btn, #gh-focus-clear-btn'
+                )) {
+                    return;
+                }
+            }
+            const cPt = (ev && ev.containerPoint)
+                ? ev.containerPoint
+                : ((ev && ev.latlng && typeof tspMapRef.latLngToContainerPoint === 'function')
+                    ? tspMapRef.latLngToContainerPoint(ev.latlng)
+                    : null);
+            const lPt = (ev && ev.layerPoint)
+                ? ev.layerPoint
+                : ((cPt && typeof tspMapRef.containerPointToLayerPoint === 'function')
+                    ? tspMapRef.containerPointToLayerPoint(cPt)
+                    : ((ev && ev.latlng && typeof tspMapRef.latLngToLayerPoint === 'function')
+                        ? tspMapRef.latLngToLayerPoint(ev.latlng)
+                        : null));
+            const hit = _hitTestOverviewSection(lPt, renderedOverviewHits);
+            if (!hit) return;
+            const ctx = findMapContext();
+            if (cPt && _hasHoyolabPinAtPoint(ctx, cPt)) return;
+            sendRouteSectionSelect(hit.secIdx, { focus: true });
+        } catch (e) {}
+    }
+
     function _drawTspRouteSvg() {
         try {
+            renderedOverviewHits = [];
             if (!activeTspRoute) return false;
             const ctx = findMapContext();
             if (!ctx || !ctx.map || typeof ctx.map.latLngToLayerPoint !== 'function') return false;
@@ -8567,10 +8683,10 @@
             injectThemeStyles();
             const map = ctx.map;
             const panes = (typeof map.getPanes === 'function') ? map.getPanes() : null;
-            const routeHostPane = _ensureRoutePane(map)
-                || ((panes && panes.overlayPane) ? panes.overlayPane : null)
-                || (typeof map.getContainer === 'function' ? map.getContainer() : null);
-            if (!routeHostPane) return false;
+            const overlayPane = (panes && panes.overlayPane)
+                ? panes.overlayPane
+                : (typeof map.getContainer === 'function' ? map.getContainer() : null);
+            if (!overlayPane) return false;
 
             const legs = Array.isArray(activeTspRoute.legs) ? activeTspRoute.legs : [];
             const stops = Array.isArray(activeTspRoute.ordered_pins) ? activeTspRoute.ordered_pins : [];
@@ -8583,7 +8699,7 @@
             const SVG_NS = 'http://www.w3.org/2000/svg';
             const XLINK_NS = 'http://www.w3.org/1999/xlink';
 
-            if (!tspSvgEl || !tspSvgEl.isConnected || tspSvgEl.parentNode !== routeHostPane) {
+            if (!tspSvgEl || !tspSvgEl.isConnected || tspSvgEl.parentNode !== overlayPane) {
                 if (tspSvgEl) tspSvgEl.remove();
                 const old = document.getElementById('gh-tsp-route-svg');
                 if (old) old.remove();
@@ -8591,17 +8707,19 @@
                 tspSvgEl.setAttribute('id', 'gh-tsp-route-svg');
                 tspSvgEl.setAttribute('class', 'gh-tsp-route-svg');
                 tspSvgEl.setAttribute('aria-hidden', 'true');
-                routeHostPane.appendChild(tspSvgEl);
+                overlayPane.appendChild(tspSvgEl);
             }
             tspSvgEl.style.display = '';
 
             if (tspMapRef !== map) {
                 if (tspMapRef && typeof tspMapRef.off === 'function') {
                     tspMapRef.off('move zoom viewreset zoomend', _scheduleTspRouteRedraw);
+                    tspMapRef.off('click', _onRouteOverviewMapClick);
                 }
                 tspMapRef = map;
                 if (typeof map.on === 'function') {
                     map.on('move zoom viewreset zoomend', _scheduleTspRouteRedraw);
+                    map.on('click', _onRouteOverviewMapClick);
                 }
             }
 
@@ -8720,19 +8838,6 @@
             const arrowsGroup = document.createElementNS(SVG_NS, 'g');
             const stopsGroup = document.createElementNS(SVG_NS, 'g');
 
-            const bindOverviewEvents = (node, sIdx) => {
-                node.addEventListener('mouseenter', () => setHoveredRouteSection(sIdx));
-                node.addEventListener('mouseleave', () => {
-                    if (hoveredRouteSectionIdx === sIdx) setHoveredRouteSection(-1);
-                });
-                node.addEventListener('mousedown', (ev) => { ev.stopPropagation(); });
-                node.addEventListener('click', (ev) => {
-                    ev.stopPropagation();
-                    ev.preventDefault();
-                    sendRouteSectionSelect(sIdx, { focus: true });
-                });
-            };
-
             for (const entry of overviewGeom) {
                 const { sec, pts } = entry;
                 const sIdx = Number(sec.index);
@@ -8762,11 +8867,11 @@
                     hit.setAttribute('class', 'gh-route-overview-hit');
                     hit.setAttribute('data-sec-idx', String(sIdx));
                     hit.setAttribute('d', pathD);
-                    bindOverviewEvents(hit, sIdx);
                     overviewGroup.appendChild(hit);
                 }
 
-                const bPt = pts[0];
+                const bPt = _pickOverviewBadgePoint(pts);
+                renderedOverviewHits.push({ secIdx: sIdx, badgePt: bPt, pts });
                 const badge = document.createElementNS(SVG_NS, 'g');
                 badge.setAttribute('class', 'gh-route-sec-badge' + stateCls);
                 badge.setAttribute('data-sec-idx', String(sIdx));
@@ -8787,7 +8892,6 @@
                 bt.setAttribute('dominant-baseline', 'central');
                 bt.textContent = `S${sIdx + 1}`;
                 badge.append(bc, bt);
-                bindOverviewEvents(badge, sIdx);
                 overviewGroup.appendChild(badge);
             }
 
@@ -9516,6 +9620,22 @@
         refs.exportBtn.disabled = enabledCount === 0;
     }
 
+    function _routeIdentityKey(routeStatus) {
+        if (!routeStatus || !routeStatus.active) return '';
+        const sums = Array.isArray(routeStatus.sections_summary) ? routeStatus.sections_summary : [];
+        const sig = sums
+            .map((s, idx) => `${s && s.index !== undefined ? s.index : idx}:${(s && s.name) || ''}:${Number((s && s.total) || 0)}`)
+            .join('|');
+        return [
+            String(routeStatus.provider || ''),
+            String(routeStatus.path_id || ''),
+            String(routeStatus.title || ''),
+            String(Number(routeStatus.map_id || 0)),
+            String(Number(routeStatus.section_count || sums.length || 0)),
+            sig
+        ].join('\x1f');
+    }
+
     function _flushRouteSectionsEnabled() {
         if (!activeWebRoute || !activeWebRoute.active || routeSecWantedDisabled === null) {
             routeSecToggleBusy = false;
@@ -9532,13 +9652,18 @@
             body: { action: 'set_sections_enabled', disabled_indices: payload }
         })
             .then((res) => {
-                if (gen !== routeSecToggleGen || !activeWebRoute || !activeWebRoute.active) {
+                if (gen !== routeSecToggleGen) return;
+                if (!activeWebRoute || !activeWebRoute.active) {
                     routeSecToggleBusy = false;
                     routeSecToggleQueued = false;
                     routeSecWantedDisabled = null;
                     return;
                 }
                 const ok = Boolean(res && res.active);
+                if (ok && _routeIdentityKey(res) !== _routeIdentityKey(activeWebRoute)) {
+                    handleRouteUpdatedEvent(res, { fit: false });
+                    return;
+                }
                 if (ok) activeWebRoute = res;
                 if (routeSecToggleQueued) {
                     _flushRouteSectionsEnabled();
@@ -9553,7 +9678,8 @@
                 }
             })
             .catch(() => {
-                if (gen !== routeSecToggleGen || !activeWebRoute || !activeWebRoute.active) {
+                if (gen !== routeSecToggleGen) return;
+                if (!activeWebRoute || !activeWebRoute.active) {
                     routeSecToggleBusy = false;
                     routeSecToggleQueued = false;
                     routeSecWantedDisabled = null;
@@ -10484,16 +10610,20 @@
 
     function handleRouteUpdatedEvent(statusData, opts = {}) {
         const prevSecIdx = (activeWebRoute && activeWebRoute.active) ? Number(activeWebRoute.active_section || 0) : null;
+        const prevRouteKey = _routeIdentityKey(activeWebRoute);
         const hadActiveRoute = Boolean(activeWebRoute && activeWebRoute.active);
         const hadActiveHoyolabRoute = Boolean(
             hadActiveRoute && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab')
         );
         activeWebRoute = (statusData && statusData.active) ? statusData : null;
-        if (!activeWebRoute) {
+        const nextRouteKey = _routeIdentityKey(activeWebRoute);
+        if (prevRouteKey !== nextRouteKey) {
             routeSecToggleGen += 1;
             routeSecToggleBusy = false;
             routeSecToggleQueued = false;
             routeSecWantedDisabled = null;
+        }
+        if (!activeWebRoute) {
             _clearPendingRouteFit();
             routeInspecting = false;
             renderRouteBar(null);
@@ -11701,6 +11831,13 @@
                 playerMarkerLayer.remove();
             }
         } catch (e) {}
+        try {
+            if (tspMapRef && typeof tspMapRef.off === 'function') {
+                tspMapRef.off('move zoom viewreset zoomend', _scheduleTspRouteRedraw);
+                tspMapRef.off('click', _onRouteOverviewMapClick);
+            }
+        } catch (e) {}
+        renderedOverviewHits = [];
         try {
             if (playerDomMapRef && typeof playerDomMapRef.off === 'function') {
                 playerDomMapRef.off('move zoom viewreset zoomend', _repositionDomPlayerMarker);
