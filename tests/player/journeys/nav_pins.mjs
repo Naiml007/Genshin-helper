@@ -12,7 +12,7 @@ export async function run(w, t) {
   await walkIntoView(w, 97, 110);
   t.check('without a filter the HUD says to switch one on', await untilReads(app, 'nav_hud', 'Bật bộ lọc rương'), await app.read('nav_hud'));
 
-  t.known('the HUD leads to a chest right after the filter is switched on, without a step', await startAtChests(w));
+  t.check('the HUD leads to a chest right after the filter is switched on, without a step', await startAtChests(w));
   await leads(w, t, CHESTS.shipment, 'the nearest chest');
   t.check('the HUD names the pin type', await untilReads(app, 'nav_hud', 'Rương Thường'), await app.read('nav_hud'));
   await zoomIn(w);

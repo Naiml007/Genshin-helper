@@ -29,9 +29,7 @@ export async function run(w, t) {
   await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 2000, 'the radar-on toast', since);
   const toastText = await app.read('toast').catch((e) => e.message);
   t.check('the toast says Radar is on', await untilReads(app, 'toast', 'Đã bật Bản đồ nổi Live'), toastText);
-  // Reported product fault: handle_radar_toggle_hotkey checks radar_waiting_for_position() before
-  // tracking_loop pushes the first RadarScene, so the subtitle says it is waiting for a position.
-  t.known('the radar-on toast does not claim it waits for a position when the position is already known',
+  t.check('the radar-on toast does not claim it waits for a position when the position is already known',
     likeness(toastText, 'Vẫn kéo và đổi cỡ') < 0.6, toastText);
 
   const initial = await waitUntil(radar, 4000, 40);

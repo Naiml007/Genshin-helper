@@ -23,8 +23,7 @@ export async function run(w, t) {
   w.account = await installFakeAccount(w.page);
   await w.page.send('Page.navigate', { url: MAP_URL(2, 'vi-vn') });
   await w.mapReady();
-  // Reported product fault: opening the web map while the character stands still shows no player arrow.
-  t.known('opening the web map while the character stands still shows the player arrow',
+  t.check('opening the web map while the character stands still shows the player arrow',
     Boolean(await waitUntil(async () => (await w.web()).player, 3500, 80)), await w.web());
 
   // Switch Radar on too so we track both Mini-HUD and Radar across every focus/window state.
@@ -85,9 +84,7 @@ export async function run(w, t) {
   const radarDropped = await waitUntil(async () => !await radar(), 900, 40);
   t.check('on a second monitor the Mini-HUD stays visible when another app has focus',
     Boolean(await hud()), await hud());
-  // Reported product fault: tracking_loop stops pushing RadarScene while unfocused, so the Radar's
-  // 400 ms lease timer hides it even though the game window is still uncovered on monitor 1.
-  t.known('on a second monitor the Radar stays visible too instead of disappearing after 0.4 s',
+  t.check('on a second monitor the Radar stays visible too instead of disappearing after 0.4 s',
     !radarDropped && Boolean(await radar()), { radarDropped, radar: await radar() });
   const secondMonKey = await app.press('alt+e');
   t.check('hotkeys are not swallowed when another app on a second monitor has focus',
