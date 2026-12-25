@@ -1,0 +1,572 @@
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
+import { PATHS, ROOT } from '../lib/app.mjs';
+import { launchChromium, waitUntil } from '../lib/cdp.mjs';
+import { installFakeAccount } from '../lib/fake_hoyolab.mjs';
+import { click, untilPage } from '../lib/pages.mjs';
+import { CHESTS, overlay, startAtChests, untilReads } from '../lib/pins.mjs';
+import { closePopup, openConnected, waitReq } from '../lib/popup.mjs';
+import { MAP_URL } from '../lib/world.mjs';
+
+export const id = 'guide-video';
+export const title = 'Bật Video hướng dẫn trong popup, Alt+H mở video cục bộ trong Mini-HUD (>=10 khung/giây trong 3 giây, chỉ phát đoạn của ghim), Alt+click điều khiển (tạm dừng, tua, âm thanh, chuyển ảnh/video), Alt+H đóng sạch';
+export const covers = [
+  'popup:toggle-hud-guide-video',
+  'route:POST /guide_video_frame',
+  'callback:on_guide_video_frame',
+  'event:GUIDE_VIDEO_CMD',
+];
+export const world = { session: 'sess_20261127_011306', url: null, account: false };
+
+const ALT = 0x12;
+
+/** Builds a temporary copy of extension/ with optional_host_permissions folded into host_permissions (headless Chromium cannot click permission prompts). */
+function makePermittedExtensionCopy() {
+  const dir = mkdtempSync(join(tmpdir(), 'gh_gv_ext_'));
+  const extDir = join(dir, 'ext');
+  cpSync(join(ROOT, 'extension'), extDir, { recursive: true });
+  const mfPath = join(extDir, 'manifest.json');
+  const mf = JSON.parse(readFileSync(mfPath, 'utf8'));
+  mf.host_permissions = [...(mf.host_permissions || []), ...(mf.optional_host_permissions || [])];
+  delete mf.optional_host_permissions;
+  writeFileSync(mfPath, JSON.stringify(mf));
+  return { dir, extDir };
+}
+
+/** Local HTML player served via CDP Fetch interception instead of hitting real Bilibili/YouTube. */
+function fakePlayerHtml(url) {
+  const file = url.includes('p=60')
+    ? join(ROOT, 'tests', 'fixtures', 'guide_video', 'chest_count.mp4')
+    : join(ROOT, 'docs', 'media', 'guide', 'ingame-underground.mp4');
+  const clip = readFileSync(file).toString('base64');
+  return `<!doctype html><body><script>
+    const bytes = Uint8Array.from(atob('${clip}'), (c) => c.charCodeAt(0));
+    const v = document.createElement('video');
+    v.muted = true; v.autoplay = true; v.loop = true;
+    v.src = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
+    document.body.id = 'movie_player';
+    document.body.seekTo = (t) => { v.currentTime = t; };
+    document.body.appendChild(v);
+  </script></body>`;
+}
+
+/** Seeds fresh KongyingVideoIndex cache files in app.local/cache using all Map 2 statues/waypoints (exact identity affine, offline). */
+function seedOfflineVideoCache(app) {
+  const db = JSON.parse(readFileSync(join(PATHS.data, 'multimap_v4.json'), 'utf8'));
+  const m2 = (db.maps && (db.maps['2'] || db.maps[2])) || {};
+  const anchors = (m2.waypoints || []).filter((wp) => Number(wp.label_id) === 2 || Number(wp.label_id) === 3);
+  const anchorMarkers = anchors.map((wp, idx) => {
+    const isStatue = Number(wp.label_id) === 2;
+    const grp = isStatue ? 'Statue' : 'Teleport';
+    return {
+      id: 900000 + idx,
+      title: isStatue ? 'Statue of The Seven' : 'Teleport Waypoint',
+      x: Number(wp.x_pos),
+      y: Number(wp.y_pos),
+      map_id: 2,
+      area_code: 'C:TEST',
+      primary_group: grp,
+      all_groups: [grp],
+      item_names: isStatue ? '七天神像' : '传送锚点',
+      is_underground: false,
+      video_path: '',
+    };
+  });
+
+  // Map CHESTS.shipment to Bilibili BV1bCpKe7EGz?p=60&t=0 (12.0 s 30 fps clip with live motion)
+  // and a second far-away pin on the same page at t=8 so set_part bounds CHESTS.shipment strictly
+  // to [0s, 8s] out of the 12.0 s local clip. Map CHESTS.containers to p=1&t=0 so switching pins loads p=1.
+  const catalogMarkers = [
+    {
+      id: 910001,
+      title: 'Shipment Chest',
+      x: CHESTS.shipment.lng,
+      y: CHESTS.shipment.lat,
+      map_id: 2,
+      area_code: 'C:TEST',
+      primary_group: 'CommonChest',
+      all_groups: ['CommonChest'],
+      item_names: '普通宝箱',
+      is_underground: false,
+      video_path: 'https://www.bilibili.com/video/BV1bCpKe7EGz?p=60&t=0',
+    },
+    {
+      id: 910002,
+      title: 'Next Route Chest',
+      x: CHESTS.shipment.lng + 900,
+      y: CHESTS.shipment.lat + 900,
+      map_id: 2,
+      area_code: 'C:TEST',
+      primary_group: 'CommonChest',
+      all_groups: ['CommonChest'],
+      item_names: '普通宝箱',
+      is_underground: false,
+      video_path: 'https://www.bilibili.com/video/BV1bCpKe7EGz?p=60&t=8',
+    },
+    {
+      id: 910003,
+      title: 'Containers Chest',
+      x: CHESTS.containers.lng,
+      y: CHESTS.containers.lat,
+      map_id: 2,
+      area_code: 'C:TEST',
+      primary_group: 'CommonChest',
+      all_groups: ['CommonChest'],
+      item_names: '普通宝箱',
+      is_underground: false,
+      video_path: 'https://www.bilibili.com/video/BV1bCpKe7EGz?p=1&t=0',
+    },
+  ];
+
+  const cacheDir = join(app.local, 'cache');
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(join(cacheDir, 'crossmap_kongying_ref_v1.json'), JSON.stringify({ anchor_markers: anchorMarkers }));
+  writeFileSync(join(cacheDir, 'crossmap_kongying_catalog_map2_v1.json'), JSON.stringify({ markers: catalogMarkers }));
+  writeFileSync(join(cacheDir, 'crossmap_kongying_video_extra_map2_v1.json'), JSON.stringify({ markers: [] }));
+}
+
+/** Fast pure-JS PNG decoder for 8-bit RGB/RGBA screenshots (no ffmpeg spawn overhead during 30 Hz sampling). */
+function decodePngRgb(pngBuf) {
+  const width = pngBuf.readUInt32BE(16);
+  const height = pngBuf.readUInt32BE(20);
+  const colorType = pngBuf[25];
+  const bpp = colorType === 6 ? 4 : 3;
+  const idats = [];
+  let off = 8;
+  while (off < pngBuf.length) {
+    const len = pngBuf.readUInt32BE(off);
+    const type = pngBuf.toString('ascii', off + 4, off + 8);
+    if (type === 'IDAT') idats.push(pngBuf.subarray(off + 8, off + 8 + len));
+    if (type === 'IEND') break;
+    off += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idats));
+  const stride = width * bpp;
+  const out = Buffer.alloc(height * stride);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+  };
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const dst = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? out[dst + x - bpp] : 0;
+      const b = y > 0 ? out[dst - stride + x] : 0;
+      const c = (x >= bpp && y > 0) ? out[dst - stride + x - bpp] : 0;
+      const v = raw[src + x];
+      out[dst + x] = (filter === 0 ? v : filter === 1 ? v + a : filter === 2 ? v + b : filter === 3 ? v + ((a + b) >> 1) : v + paeth(a, b, c)) & 0xff;
+    }
+  }
+  return { width, height, bpp, data: out };
+}
+
+/** Downsampled signature of the video box inside nav_hud (strictly above the bottom control bar). */
+function videoAreaSample(img, barRect) {
+  const x0 = barRect ? barRect.barX + 8 : Math.max(20, Math.round(img.width * 0.08));
+  const x1 = barRect ? barRect.barR - 8 : Math.min(img.width - 20, Math.round(img.width * 0.92));
+  const y0 = 104;
+  const y1 = barRect ? Math.max(y0 + 30, barRect.barY - 6) : Math.max(y0 + 30, img.height - 130);
+  const step = 4;
+  const out = [];
+  for (let y = y0; y < y1; y += step) {
+    for (let x = x0; x < x1; x += step) {
+      const i = (y * img.width + x) * img.bpp;
+      out.push(img.data[i], img.data[i + 1], img.data[i + 2]);
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+function sampleDiffShare(a, b) {
+  if (!a || !b || a.length !== b.length || !a.length) return 1;
+  let diff = 0;
+  const n = a.length / 3;
+  for (let i = 0; i < a.length; i += 3) {
+    if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 20) diff += 1;
+  }
+  return diff / n;
+}
+
+/** Parses query params from a /guide_video_frame link request entry. */
+function frameParams(req) {
+  const q = new URL(req.path, 'http://127.0.0.1').searchParams;
+  return {
+    at: req.t,
+    sid: Number(q.get('session_id')),
+    t: Number(q.get('t')),
+    dur: Number(q.get('dur')),
+    paused: q.get('paused') === 'true',
+    muted: q.get('muted') === 'true',
+    end: Number(q.get('end')),
+    state: q.get('state') || '',
+  };
+}
+
+/** Finds a gold-bordered pill/button in the right half of nav_hud (either [Images] in video mode or [Video] in image mode). */
+function findRightGoldPill(img) {
+  const isGold = (x, y) => {
+    const i = (y * img.width + x) * img.bpp;
+    return img.data[i] > 175 && img.data[i + 1] > 145 && img.data[i + 2] < 185;
+  };
+  const rightMinX = Math.round(img.width * 0.58);
+  let btnBottom = -1;
+  let imgX0 = img.width;
+  let imgX1 = 0;
+  for (let y = img.height - 12; y >= 110; y--) {
+    let cnt = 0;
+    let fx = img.width;
+    let lx = 0;
+    for (let x = rightMinX; x < img.width - 8; x++) {
+      if (isGold(x, y)) {
+        cnt += 1;
+        if (x < fx) fx = x;
+        if (x > lx) lx = x;
+      }
+    }
+    if (cnt >= 16) {
+      btnBottom = y;
+      imgX0 = fx;
+      imgX1 = lx;
+      break;
+    }
+  }
+  if (btnBottom < 0) return null;
+  let btnTop = -1;
+  for (let y = btnBottom - 12; y >= Math.max(90, btnBottom - 44); y--) {
+    let cnt = 0;
+    for (let x = imgX0; x <= imgX1; x++) {
+      if (isGold(x, y)) cnt += 1;
+    }
+    if (cnt >= 16) { btnTop = y; break; }
+  }
+  if (btnTop < 0) return null;
+  return { x0: imgX0, x1: imgX1, top: btnTop, bottom: btnBottom, cx: Math.round((imgX0 + imgX1) / 2), cy: Math.round((btnTop + btnBottom) / 2) };
+}
+
+/**
+ * Locates the video control bar and every button center inside nav_hud directly from the rendered
+ * button borders along `btnTop` (scale-invariant across 1080p/1440p).
+ */
+function findControlBarRect(img) {
+  const imgBtn = findRightGoldPill(img);
+  if (!imgBtn) return null;
+  const btnH = imgBtn.bottom - imgBtn.top;
+  const btnY = imgBtn.cy;
+  const seekH = Math.max(13, Math.round(btnH * 0.75));
+  const barY = imgBtn.top - seekH;
+  const seekY = imgBtn.top - Math.round(seekH * 0.5);
+
+  // Scan button top borders along y = imgBtn.top to read the exact [Play/Pause, Restart, Mute, Images, Ext] spans.
+  const spans = [];
+  let cur = null;
+  for (let x = 6; x < img.width - 6; x++) {
+    const i = (imgBtn.top * img.width + x) * img.bpp;
+    const isBorder = img.data[i] > 70 && img.data[i + 1] > 65;
+    if (isBorder && !cur) cur = [x, x];
+    else if (isBorder) cur[1] = x;
+    else if (cur) {
+      if (cur[1] - cur[0] >= 10) spans.push(cur);
+      cur = null;
+    }
+  }
+  if (cur && cur[1] - cur[0] >= 10) spans.push(cur);
+  const leftSpans = spans.filter(([x0]) => x0 < img.width * 0.45);
+  const rightSpans = spans.filter(([x0]) => x0 >= img.width * 0.55);
+  if (leftSpans.length < 3 || rightSpans.length < 1) return null;
+
+  const mid = ([a, b]) => Math.round((a + b) / 2);
+  const barX = leftSpans[0][0] - 6;
+  const barR = rightSpans[rightSpans.length - 1][1] + 6;
+  return {
+    barX, barR, barY, barW: barR - barX, seekY, btnY,
+    pauseX: mid(leftSpans[0]),
+    restartX: mid(leftSpans[1]),
+    muteX: mid(leftSpans[2]),
+    imagesX: imgBtn.cx,
+  };
+}
+
+/**
+ * Alt+clicks a local (lx, ly) position inside nav_hud, keeping the pointer over the control long
+ * enough (>= 50 ms) for TIMER_ID_ALT_INTERACT (12 ms) to disarm WS_EX_TRANSPARENT before clicking.
+ */
+async function altClickHud(app, lx, ly) {
+  const hud = await overlay(app, 'nav_hud');
+  if (!hud) throw new Error('nav_hud is hidden before Alt+click');
+  const sx = hud.x + Math.round(lx);
+  const sy = hud.y + Math.round(ly);
+  await app.send('key', { vk: ALT, down: true });
+  const hoverStart = Date.now();
+  do {
+    await app.mouse(sx, sy, 'move');
+    await app.state();
+  } while (Date.now() - hoverStart < 55);
+  await app.mouse(sx, sy, 'down');
+  await app.mouse(sx, sy, 'up');
+  await app.send('key', { vk: ALT, down: false });
+}
+
+export async function run(w, t) {
+  const { app } = w;
+  seedOfflineVideoCache(app);
+
+  // Replace default Chromium with one running a temp copy of extension/ that has YouTube/Bilibili
+  // host permissions pre-granted and intercepts the offscreen document's embed with local MP4s.
+  const extCopy = makePermittedExtensionCopy();
+  const interceptedEmbeds = [];
+  w.chrome.close();
+  try {
+    w.chrome = await launchChromium({
+      extDir: extCopy.extDir,
+      lang: 'vi',
+      extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${w.link.port}`],
+    });
+    w.page = w.chrome.page;
+
+    // Intercept offscreen document's embed iframe navigation (type === 'other') and serve local MP4s.
+    w.chrome.browser.on((method, p) => {
+      if (method === 'Target.attachedToTarget' && p.waitingForDebugger && p.targetInfo.type === 'other') {
+        const sess = w.chrome.browser.session(p.sessionId);
+        sess.on((ev, ep) => {
+          if (ev !== 'Fetch.requestPaused') return;
+          interceptedEmbeds.push(ep.request.url);
+          sess.send('Fetch.fulfillRequest', {
+            requestId: ep.requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+            body: Buffer.from(fakePlayerHtml(ep.request.url)).toString('base64'),
+          }).catch((err) => void err);
+        });
+        (async () => {
+          await sess.send('Fetch.enable', {
+            patterns: [
+              { urlPattern: 'https://player.bilibili.com/*', resourceType: 'Document' },
+              { urlPattern: 'https://www.youtube.com/embed/*', resourceType: 'Document' },
+            ],
+          });
+          await sess.send('Runtime.runIfWaitingForDebugger');
+        })().catch((err) => void err);
+      }
+    });
+    await w.chrome.browser.send('Target.setAutoAttach', {
+      autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+      filter: [{ type: 'service_worker', exclude: false }, { type: 'other', exclude: false }, { exclude: true }],
+    });
+
+    w.account = await installFakeAccount(w.page, {});
+    await w.page.send('Page.navigate', { url: MAP_URL(2, 'vi-vn') });
+    await w.mapReady();
+    await startAtChests(w);
+
+    // 1. Switch opt-in Video Guide ON in popup.
+    const popup = await openConnected(w);
+    const cfgBefore = w.link.log.length;
+    await click(popup, 'label[for="toggle-hud-guide-video"]');
+    await waitReq(w, '/set_nav_hud', cfgBefore, 'POST', 5000);
+    const videoEnabled = await waitUntil(() => app.config().nav_hud_guide_video_enabled === true, 4000, 60);
+    t.check('switching Video Guide ON in popup saves nav_hud_guide_video_enabled=true', Boolean(videoEnabled), app.config().nav_hud_guide_video_enabled);
+    await closePopup(w);
+
+    // 2. Press Alt+H on CHESTS.shipment: local video starts streaming into the Mini-HUD.
+    await app.desktop({ focus: 'game' });
+    const framesBefore = w.link.log.length;
+    const hKey = await app.press('alt+h');
+    t.check('Alt+H is intercepted by the app', hKey.swallowed && hKey.up_swallowed, hKey);
+
+    const firstPlaying = await waitUntil(
+      () => w.link.requests('/guide_video_frame', framesBefore).map(frameParams).find((f) => f.state === 'playing'),
+      15000,
+      80,
+    );
+    t.check('local guide video starts streaming frames to POST /guide_video_frame with zero external video fetches',
+      Boolean(firstPlaying) && interceptedEmbeds.length >= 1,
+      { firstPlaying, embeds: interceptedEmbeds });
+    if (!firstPlaying) return;
+
+    // Wait for Mini-HUD to expand for the video guide card.
+    const hudRect = await waitUntil(async () => {
+      const o = await overlay(app, 'nav_hud');
+      return o && o.h > 250 ? o : null;
+    }, 5000, 50);
+    t.check('Mini-HUD opens the video guide card', Boolean(hudRect), hudRect);
+    await t.photo('video_playing');
+
+    // 3. Measure live moving pictures in the Mini-HUD overlay over 3 seconds (>= 10 different pictures/s).
+    const shotPath = join(t.dir, 'gv_sample.png');
+    let prevSig = null;
+    let distinct = 0;
+    let totalSamples = 0;
+    let barRect = null;
+    const tStart = Date.now();
+    while (Date.now() - tStart < 3100) {
+      await app.screenshot(shotPath, 'nav_hud');
+      const img = decodePngRgb(readFileSync(shotPath));
+      if (!barRect) barRect = findControlBarRect(img);
+      const sig = videoAreaSample(img, barRect);
+      totalSamples += 1;
+      if (!prevSig || sampleDiffShare(sig, prevSig) > 0.002) {
+        distinct += 1;
+        prevSig = sig;
+      }
+    }
+    const elapsedS = (Date.now() - tStart) / 1000;
+    const fps = distinct / elapsedS;
+    t.check('Mini-HUD shows >= 10 distinct video pictures per second over 3 s',
+      fps >= 10, { distinct, totalSamples, elapsedS: Number(elapsedS.toFixed(2)), fps: Number(fps.toFixed(1)) });
+    t.check('located video control bar inside Mini-HUD pixels', Boolean(barRect), barRect);
+    if (!barRect) return;
+
+    // 4. Alt+click Pause -> frames report paused=true & overlay stops changing; Alt+click again -> resumes.
+    const { pauseX, restartX, muteX, imagesX } = barRect;
+
+    const pauseReqIdx = w.link.log.length;
+    await altClickHud(app, pauseX, barRect.btnY);
+    const pausedFrame = await waitUntil(
+      () => w.link.requests('/guide_video_frame', pauseReqIdx).map(frameParams).find((f) => f.paused === true),
+      4000,
+      60,
+    );
+    await app.screenshot(shotPath, 'nav_hud');
+    const frozen1 = videoAreaSample(decodePngRgb(readFileSync(shotPath)), barRect);
+    await waitUntil(() => false, 450, 150);
+    await app.screenshot(shotPath, 'nav_hud');
+    const frozen2 = videoAreaSample(decodePngRgb(readFileSync(shotPath)), barRect);
+    t.check('Alt+click Pause pauses playback and freezes the HUD picture',
+      Boolean(pausedFrame) && sampleDiffShare(frozen1, frozen2) < 0.01,
+      { pausedFrame, frozenDiff: Number(sampleDiffShare(frozen1, frozen2).toFixed(4)) });
+
+    // Resume playback.
+    const resumeReqIdx = w.link.log.length;
+    await altClickHud(app, pauseX, barRect.btnY);
+    const resumedFrame = await waitUntil(
+      () => w.link.requests('/guide_video_frame', resumeReqIdx).map(frameParams).find((f) => f.paused === false),
+      4000,
+      60,
+    );
+    t.check('second Alt+click on Play/Pause resumes playback', Boolean(resumedFrame), resumedFrame);
+
+    // 5. Alt+click Volume (Mute/Unmute) -> toggles muted=false then back to muted=true.
+    const muteIdx1 = w.link.log.length;
+    await altClickHud(app, muteX, barRect.btnY);
+    const unmuted = await waitUntil(
+      () => w.link.requests('/guide_video_frame', muteIdx1).map(frameParams).find((f) => f.muted === false),
+      4000,
+      60,
+    );
+    const muteIdx2 = w.link.log.length;
+    await altClickHud(app, muteX, barRect.btnY);
+    const remuted = await waitUntil(
+      () => w.link.requests('/guide_video_frame', muteIdx2).map(frameParams).find((f) => f.muted === true),
+      4000,
+      60,
+    );
+    t.check('Alt+click Volume toggles video audio mute off and back on', Boolean(unmuted && remuted), { unmuted, remuted });
+
+    // 6. Alt+click Seek bar (~82% of the 0..8s pin segment -> ~6.5s) AND verify only pin's own part [0..8s] plays.
+    const seekIdx = w.link.log.length;
+    const seekX = barRect.barX + 12 + Math.round((barRect.barW - 24) * 0.82);
+    await altClickHud(app, seekX, barRect.seekY);
+    const sought = await waitUntil(
+      () => w.link.requests('/guide_video_frame', seekIdx).map(frameParams).find((f) => f.t >= 5.2 && f.t <= 7.8),
+      5000,
+      60,
+    );
+    t.check('Alt+click on the seek track jumps playback to the requested point in the pin segment', Boolean(sought), sought);
+
+    // Let playback run past 8.0s: guide_video_player.js must wrap back to start (0s) and NEVER play >= 8.5s.
+    const wrapIdx = w.link.log.length;
+    const wrapped = await waitUntil(
+      () => w.link.requests('/guide_video_frame', wrapIdx).map(frameParams).find((f) => f.t < 2.2),
+      5000,
+      60,
+    );
+    const afterSeekFrames = w.link.requests('/guide_video_frame', seekIdx).map(frameParams);
+    const maxT = afterSeekFrames.reduce((m, f) => Math.max(m, f.t), 0);
+    t.check('only the pin own segment [0..8s] plays and loops back without running into the next pin',
+      Boolean(wrapped) && maxT < 8.5, { wrapped, maxT: Number(maxT.toFixed(2)), endSecs: sought && sought.end });
+
+    // Also test Alt+click Restart (?t=) after seeking forward to ~4.4s.
+    const seekMidIdx = w.link.log.length;
+    await altClickHud(app, barRect.barX + 12 + Math.round((barRect.barW - 24) * 0.55), barRect.seekY);
+    await waitUntil(() => w.link.requests('/guide_video_frame', seekMidIdx).map(frameParams).find((f) => f.t >= 3.2), 4000, 60);
+    const restartIdx = w.link.log.length;
+    await altClickHud(app, restartX, barRect.btnY);
+    const restarted = await waitUntil(
+      () => w.link.requests('/guide_video_frame', restartIdx).map(frameParams).find((f) => f.t < 1.5),
+      4000,
+      60,
+    );
+    t.check('Alt+click Restart jumps back to the pin start timestamp', Boolean(restarted), restarted);
+
+    // 7. Alt+click Images (SwitchToImage) -> switches to official image guide, then Alt+click [▶ Video] switches back.
+    await altClickHud(app, imagesX, barRect.btnY);
+    const toImageOk = await untilReads(app, 'nav_hud', 'batch of ship', 4000);
+    const imgOffscreenGone = await waitUntil(async () => {
+      const { targetInfos } = await w.chrome.browser.send('Target.getTargets');
+      return !targetInfos.some((x) => x.type === 'other' && x.url.includes('guide_video_host.html'));
+    }, 5000, 60);
+    const imgFramesMark = w.link.log.length;
+    await waitUntil(() => w.link.requests('/guide_video_frame', imgFramesMark).length > 0, 600, 120);
+    const framesInImgMode = w.link.requests('/guide_video_frame', imgFramesMark).length;
+    t.check('Alt+click Images switches the card to the official image guide and stops video frames',
+      Boolean(toImageOk && imgOffscreenGone) && framesInImgMode === 0, { toImageOk, imgOffscreenGone, framesInImgMode });
+
+    // Switch back to Video via the bottom-right [▶ Video] pill (measure its live rect in image mode).
+    await app.screenshot(shotPath, 'nav_hud');
+    const vidPill = findRightGoldPill(decodePngRgb(readFileSync(shotPath)));
+    const backVidMark = w.link.log.length;
+    if (vidPill) await altClickHud(app, vidPill.cx, vidPill.cy);
+    const backVidPlaying = await waitUntil(
+      () => w.link.requests('/guide_video_frame', backVidMark).map(frameParams).find((f) => f.state === 'playing'),
+      8000,
+      80,
+    );
+    t.check('Alt+click [Video] pill resumes video guide mode', Boolean(vidPill && backVidPlaying), { vidPill, backVidPlaying });
+
+    // Next pin (Alt+E twice -> CHESTS.containers) switches the video player to the next pin's video (p=1).
+    const nextEmbedCount = interceptedEmbeds.length;
+    await app.press('alt+e');
+    await app.press('alt+e');
+    const switchedPinVideo = await waitUntil(
+      () => interceptedEmbeds.slice(nextEmbedCount).find((u) => u.includes('p=1')),
+      8000,
+      80,
+    );
+    t.check('switching to the next pin loads that pin own video', Boolean(switchedPinVideo), interceptedEmbeds);
+
+    // 8. Alt+H closes the guide card, and nothing keeps playing or sending frames afterwards.
+    for (let i = 0; i < 3; i++) {
+      const o = await overlay(app, 'nav_hud');
+      if (o && o.h < 250) break;
+      await app.press('alt+h');
+      await waitUntil(async () => {
+        const cur = await overlay(app, 'nav_hud');
+        return cur && cur.h !== (o && o.h);
+      }, 2000, 50);
+    }
+    const closedRect = await overlay(app, 'nav_hud');
+    t.check('Alt+H closes the guide video card', Boolean(closedRect && closedRect.h < 250), closedRect);
+
+    // Wait briefly for in-flight close command, then verify zero frames arrive over the next 1.5 s and offscreen doc is gone.
+    const offscreenGone = await waitUntil(async () => {
+      const { targetInfos } = await w.chrome.browser.send('Target.getTargets');
+      return !targetInfos.some((x) => x.type === 'other' && x.url.includes('guide_video_host.html'));
+    }, 6000, 80);
+    const afterCloseMark = w.link.log.length;
+    const lateFrame = await waitUntil(
+      () => w.link.requests('/guide_video_frame', afterCloseMark).length > 0,
+      1500,
+      100,
+    );
+    t.check('nothing keeps playing or sending frames after Alt+H closes the guide',
+      Boolean(offscreenGone) && !lateFrame,
+      { offscreenGone, lateFrames: w.link.requests('/guide_video_frame', afterCloseMark).length });
+  } finally {
+    rmSync(extCopy.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+}
