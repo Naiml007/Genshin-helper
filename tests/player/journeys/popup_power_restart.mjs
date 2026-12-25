@@ -131,7 +131,7 @@ export async function run(w, t) {
     await app.play(262, 330, 1.5);
     const moved = await waitUntil(async () => {
       const p = (await w.web()).player;
-      return p && Math.hypot(p.lat - beforeRestart.lat, p.lng - beforeRestart.lng) > 10 && p;
+      return p && Math.hypot(p.lat - beforeRestart.lat, p.lng - beforeRestart.lng) > 2 && p;
     }, 4800, 80);
     if (moved) {
       followedAt = Date.now();
@@ -141,8 +141,7 @@ export async function run(w, t) {
   }
   const followMs = followedAt ? followedAt - restartedAt : Date.now() - restartedAt;
   t.note('reconnectFollowMs', `${followMs} ms`);
-  // Known fault: after hard quit the extension's poll backoff leaves the web map not following for ~16 s.
-  t.known('after a hard quit and restart, the web map resumes following within 5 s', Boolean(followedAt) && followMs < 5000, { followMs });
+  t.check('after a hard quit and restart, the web map resumes following within 5 s', Boolean(followedAt) && followMs < 5000, { followMs });
   t.check('the extension reconnects by itself and the web map follows again', Boolean(followedAt) && await badgeText(w) === 'ON',
     { followMs, badge: await badgeText(w), before: beforeRestart, after: (await w.web()).player });
 

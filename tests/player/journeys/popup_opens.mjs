@@ -68,9 +68,7 @@ export async function run(w, t) {
   t.note('openMs', `${popup.openMs} (${JSON.stringify(popup.openTimings)})`);
   t.check('the popup comes within 3 s of the click', popup.openMs < 3000, { openMs: popup.openMs, ...popup.openTimings });
   const initialStatus = await textOf(popup, '#status-text');
-  // Reported 2026-12-25: the 2 s refreshFromBg() interval can call applyState() before GHI18n.init()
-  // finishes loading locale bundles, briefly showing the raw key `popup.status.active`.
-  t.known('it does not show raw key popup.status.active in its first moments', !RAW_KEY.test(initialStatus), initialStatus);
+  t.check('it does not show raw key popup.status.active in its first moments', !RAW_KEY.test(initialStatus), initialStatus);
   const settledStatus = await waitUntil(async () => {
     const s = await textOf(popup, '#status-text');
     return s === locale('vi')['popup.status.active'] && s;
@@ -114,8 +112,7 @@ export async function run(w, t) {
     }
     t.check(`every page of the popup is readable in ${lang}`, !problems.length, problems);
   }
-  // Reported 2026-12-25: one row reads "Chuyển nhanh Game ↔ M…" in Vietnamese, the same row in Russian.
-  t.known('the controller list shows the whole name of every action', !shortened.length, shortened);
+  t.check('the controller list shows the whole name of every action', !shortened.length, shortened);
   t.check('no script error in the popup', !popup.errors.length, popup.errors);
 
   await closePopup(w);

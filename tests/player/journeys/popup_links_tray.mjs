@@ -182,14 +182,14 @@ export async function run(w, t) {
       (await app.state()).engine_active && Boolean(await until('nav_hud', (o) => o, 4000, 'Mini-HUD back after tray resume')));
     await app.waitEvent((e) => e.ev === 'play_done', 8000, 'resume walk', resumePlay);
 
-    // Tray Mini-HUD toggle (same last_hud_sig fault as popup toggle when no target changes).
+    // Tray Mini-HUD toggle.
     await app.tray('toggle_mini_hud');
     t.check('tray toggle_mini_hud hides Mini-HUD and saves false',
       Boolean(await until('nav_hud', (o) => !o, 2000, 'Mini-HUD hidden by tray')) && app.config().nav_hud_enabled === false);
     await app.tray('toggle_mini_hud');
     t.check('tray toggle_mini_hud saves true when switched back on', app.config().nav_hud_enabled === true, app.config().nav_hud_enabled);
     const trayHudBack = await waitUntil(async () => (await app.state()).surfaces.find((s) => s.name === 'nav_hud' && s.visible), 2500, 50);
-    t.known('tray toggle_mini_hud restores the Mini-HUD immediately after hiding it', Boolean(trayHudBack), { nav_hud_enabled: app.config().nav_hud_enabled, visible: Boolean(trayHudBack) });
+    t.check('tray toggle_mini_hud restores the Mini-HUD immediately after hiding it', Boolean(trayHudBack), { nav_hud_enabled: app.config().nav_hud_enabled, visible: Boolean(trayHudBack) });
 
     // Tray Launch Borderless while virtual game is open: never launches real game, notifies already running.
     await until('toast', (o) => !o, 5000, 'any old toast leaving');

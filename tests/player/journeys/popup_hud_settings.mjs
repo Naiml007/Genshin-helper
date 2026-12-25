@@ -70,10 +70,8 @@ export async function run(w, t) {
     await until('nav_hud', (o) => !o, 1500, 'the Mini-HUD going away');
     await flip('toggle-nav-hud');
   });
-  // Reported 2026-12-25: `last_hud_sig` in tracking_loop.rs does not learn that the settings hid the
-  // window, so it stays hidden until its text changes; without a target that never happens.
   const back = await waitUntil(async () => (await hud()).visible, 3000);
-  t.known('switched off and on in one visit, the Mini-HUD is back when the player returns', back, await hud());
+  t.check('switched off and on in one visit, the Mini-HUD is back when the player returns', back, await hud());
   if (!back) {
     await visit(() => flip('toggle-nav-hud'));
     await walk(263, 275);
