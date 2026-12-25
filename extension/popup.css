@@ -3061,13 +3061,14 @@ a:focus-visible,
   color: #FFFFFF;
 }
 
-/* Anchored Floating Feedback & Donate Popover Above Sticky Footer */
+/* Anchored Floating Feedback Banner (Top of Shell, Never Blocks Tab Action Rows) */
 .feedback-bar {
   position: absolute;
   left: 14px;
   right: 14px;
-  bottom: 42px;
+  top: 6px;
   z-index: 60;
+  cursor: pointer;
   font-size: 12px;
   font-weight: 600;
   padding: 7px 10px;

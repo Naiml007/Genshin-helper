@@ -654,13 +654,16 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (variant === 'success') {
       feedbackBar.classList.add('is-success');
     }
-    if (autoHideMs > 0) {
-      feedbackTimer = setTimeout(() => {
-        feedbackBar.hidden = true;
-        feedbackBar.textContent = '';
-        feedbackBar.classList.remove('is-error', 'is-success');
-      }, autoHideMs);
-    }
+    const hideMs = autoHideMs > 0 ? autoHideMs : (variant === 'error' ? 5000 : 4000);
+    feedbackTimer = setTimeout(() => {
+      feedbackBar.hidden = true;
+      feedbackBar.textContent = '';
+      feedbackBar.classList.remove('is-error', 'is-success');
+    }, hideMs);
+  }
+
+  if (feedbackBar) {
+    feedbackBar.addEventListener('click', () => showFeedback(''));
   }
 
   function renderSafeQrSvg(container, svgMarkup) {

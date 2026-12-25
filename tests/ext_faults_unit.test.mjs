@@ -1151,6 +1151,190 @@ await test('fault16_popup_does_not_render_raw_i18n_keys_before_i18n_init_complet
   );
 });
 
+// Fault 18 (extension/popup.js):
+// Saving with a duplicate hotkey (and any other error feedback omitting autoHideMs) must schedule
+// an auto-hide timer long enough to read (3.5-6 s) instead of sticking permanently, and clicking
+// the feedback bar must dismiss it immediately.
+await test('fault18_popup_duplicate_hotkey_and_other_error_feedback_auto_hide_after_readable_delay', async () => {
+  const elements = new Map();
+  const getEl = (id, tag = 'div') => {
+    if (!elements.has(id)) {
+      const el = new FakeElement(id, tag);
+      if (id === 'popup-feedback') el.hidden = true;
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+
+  const docListeners = new Map();
+  const document = {
+    title: 'Genshin Helper',
+    getElementById: (id) => getEl(id),
+    createElement: (tag) => new FakeElement('', tag),
+    querySelector: (sel) => (sel.startsWith('#') ? getEl(sel.slice(1)) : new FakeElement(sel, 'div')),
+    querySelectorAll: () => [],
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    body: new FakeElement('body', 'body'),
+    documentElement: new FakeElement('html', 'html'),
+    activeElement: null,
+  };
+
+  const windowObj = {
+    addEventListener: () => {},
+    open: () => {},
+    GHI18n: {
+      init: async () => 'en',
+      isReady: () => true,
+      getLang: () => 'en',
+      setLang: async () => 'en',
+      hasExplicitPreference: () => true,
+      applyDom: () => {},
+      onChange: () => () => {},
+      t: (key, params) => {
+        let s = EXT_BUNDLES.en[key] || key;
+        if (params && typeof params === 'object') {
+          for (const [k, v] of Object.entries(params)) {
+            s = s.replaceAll(`{${k}}`, String(v));
+          }
+        }
+        return s;
+      },
+    },
+  };
+
+  const timeouts = [];
+  const intervals = [];
+  const sandbox = {
+    window: windowObj,
+    document,
+    navigator: { clipboard: { writeText: async () => {} } },
+    HTMLElement: FakeElement,
+    URL,
+    URLSearchParams,
+    Blob,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    Promise,
+    JSON,
+    RegExp,
+    setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timeouts.push(entry); return timeouts.length; },
+    clearTimeout: (id) => { if (timeouts[id - 1]) timeouts[id - 1].cleared = true; },
+    setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length; },
+    clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true; },
+    chrome: {
+      runtime: {
+        lastError: null,
+        getURL: (p) => `chrome-extension://test/${p}`,
+        sendMessage: (msg, cb) => {
+          if (msg && msg.kind === 'GET_STATE') {
+            cb({
+              connected: true,
+              engineActive: true,
+              tabCount: 1,
+              lastStatus: {
+                version: EXT_VERSION,
+                engine_active: true,
+                language: 'en',
+                language_setting: 'en',
+                // Deliberately give two actions the same hotkey so clicking Save hits duplicate_error.
+                hotkey_switch: 'alt+f',
+                display_name_switch: 'Alt + F',
+                hotkey_nav_mark: 'alt+f',
+                display_name_nav_mark: 'Alt + F',
+              },
+              lastSync: null,
+            });
+            return;
+          }
+          if (msg && msg.kind === 'API_REQUEST' && msg.path === '/status') {
+            cb({
+              ok: true,
+              data: {
+                version: EXT_VERSION,
+                engine_active: true,
+                language: 'en',
+                language_setting: 'en',
+                hotkey_switch: 'alt+f',
+                display_name_switch: 'Alt + F',
+                hotkey_nav_mark: 'alt+f',
+                display_name_nav_mark: 'Alt + F',
+              },
+            });
+            return;
+          }
+          if (msg && msg.kind === 'API_REQUEST' && msg.path === '/quick_switch') {
+            cb({ ok: false, error: 'offline' });
+            return;
+          }
+          cb({ ok: true, data: {} });
+        },
+      },
+      storage: {
+        local: {
+          get: (_k, cb) => cb({}),
+          set: (_v, cb) => cb && cb(),
+        },
+      },
+      tabs: { query: (_q, cb) => cb([]), create: () => {} },
+      permissions: { contains: (_p, cb) => cb(true) },
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(POPUP_JS, sandbox, { filename: 'extension/popup.js' });
+
+  for (const fn of docListeners.get('DOMContentLoaded') || []) {
+    fn();
+  }
+  await flushMicrotasks(20);
+
+  const fb = getEl('popup-feedback');
+  const btnSave = getEl('btn-save-hotkeys', 'button');
+  const btnSwitch = getEl('btn-switch-game', 'button');
+
+  // 1. Clicking Save with a duplicate hotkey shows error feedback and schedules an auto-hide timer.
+  const beforeSaveTimers = timeouts.length;
+  await btnSave.click();
+  await flushMicrotasks(8);
+  assert.equal(fb.hidden, false, 'duplicate hotkey error must be shown');
+  assert.ok(fb.classList.contains('is-error'), 'duplicate hotkey feedback must have is-error');
+  const saveAutoHide = timeouts.slice(beforeSaveTimers).find((t) => !t.cleared && t.ms >= 3500 && t.ms <= 6000);
+  assert.ok(
+    saveAutoHide,
+    `duplicate hotkey error must schedule a readable auto-hide timer (3500-6000 ms), saw timers: ${JSON.stringify(timeouts.slice(beforeSaveTimers).map((t) => t.ms))}`
+  );
+
+  // Firing the auto-hide timer clears the feedback bar cleanly.
+  saveAutoHide.fn();
+  assert.equal(fb.hidden, true, 'feedback bar must hide after auto-hide timeout');
+  assert.equal(fb.textContent, '');
+
+  // 2. Other previously permanent errors (e.g., quick-switch offline error) also auto-hide,
+  //    and clicking the feedback bar dismisses it immediately.
+  const beforeSwitchTimers = timeouts.length;
+  await btnSwitch.click();
+  await flushMicrotasks(8);
+  assert.equal(fb.hidden, false, 'switch offline error must be shown');
+  const switchAutoHide = timeouts.slice(beforeSwitchTimers).find((t) => !t.cleared && t.ms >= 3500 && t.ms <= 6000);
+  assert.ok(
+    switchAutoHide,
+    `other error toasts without explicit autoHideMs must also auto-hide, saw: ${JSON.stringify(timeouts.slice(beforeSwitchTimers).map((t) => t.ms))}`
+  );
+
+  await fb.click();
+  assert.equal(fb.hidden, true, 'clicking the feedback bar must dismiss it immediately');
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\nExt/docs fault tests: ${results.length - failed.length} passed, ${failed.length} failed`);
 process.exit(failed.length === 0 ? 0 : 1);
