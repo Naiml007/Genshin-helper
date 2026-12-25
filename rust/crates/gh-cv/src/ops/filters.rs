@@ -52,16 +52,27 @@ pub fn gaussian_kernel_1d(ksize: usize, sigma: f64) -> CvResult<Vec<f64>> {
     Ok(k)
 }
 
-/// Largest intermediate row buffer kept per thread (4 MiB; a tracking patch needs 1.2 MiB).
-const BLUR_TMP_MAX_KEPT: usize = 1 << 20;
-
 thread_local! {
-    static BLUR_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Rows already blurred horizontally that the vertical pass still needs.
+    static BLUR_ROWS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Half-open column range of each row outside which every value is exactly `+0.0`.
+pub(crate) type RowSpans = Vec<(usize, usize)>;
+
+pub(crate) fn span_union(a: (usize, usize), b: (usize, usize)) -> (usize, usize) {
+    if a.0 >= a.1 {
+        b
+    } else if b.0 >= b.1 {
+        a
+    } else {
+        (a.0.min(b.0), a.1.max(b.1))
+    }
 }
 
 /// `dst[i] = center[i]*kc + (a1[i]+b1[i])*k1 + (a2[i]+b2[i])*k2 + ...`, summed left to right, where
-/// `side(d)` returns the rows `d` taps away. Up to four taps share one pass over the row: the same
-/// sums in the same order as one tap per pass, with a quarter of the loads and stores of `dst`.
+/// `side(d)` returns the rows `d` taps away. Works on small blocks held in local arrays: with plain
+/// loops over the rows the compiler cannot rule out overlap and falls back to one pixel at a time.
 #[inline]
 fn symmetric_taps<'a>(
     dst: &mut [f32],
@@ -70,35 +81,48 @@ fn symmetric_taps<'a>(
     right_k: &[f32],
     side: impl Fn(usize) -> (&'a [f32], &'a [f32]),
 ) {
+    const BLOCK: usize = 16;
+    const TAPS: usize = 16;
     let n = dst.len();
-    for (d, &v) in dst.iter_mut().zip(&center[..n]) {
-        *d = v * kc;
-    }
-    let row = |dist: usize| {
-        let (a, b) = side(dist);
-        (&a[..n], &b[..n])
-    };
+    let center = &center[..n];
     let mut dist = 1;
-    let (groups, rest) = right_k.as_chunks::<4>();
-    for k in groups {
-        let [(a0, b0), (a1, b1), (a2, b2), (a3, b3)] =
-            [row(dist), row(dist + 1), row(dist + 2), row(dist + 3)];
-        let dst = &mut dst[..n];
-        for i in 0..n {
-            dst[i] = dst[i]
-                + (a0[i] + b0[i]) * k[0]
-                + (a1[i] + b1[i]) * k[1]
-                + (a2[i] + b2[i]) * k[2]
-                + (a3[i] + b3[i]) * k[3];
+    let mut first = true;
+    // More than `TAPS` taps take several passes, each going on from the sums in `dst`.
+    while first || dist <= right_k.len() {
+        let mut taps: [(&[f32], &[f32], f32); TAPS] = [(&[], &[], 0.0); TAPS];
+        let used = (right_k.len() + 1 - dist).min(TAPS);
+        for (t, &k) in taps.iter_mut().zip(&right_k[dist - 1..]) {
+            let (a, b) = side(dist);
+            *t = (&a[..n], &b[..n], k);
+            dist += 1;
         }
-        dist += 4;
-    }
-    for &k in rest {
-        let (a, b) = row(dist);
-        for ((d, &a), &b) in dst.iter_mut().zip(a).zip(b) {
-            *d += (a + b) * k;
+        let taps = &taps[..used];
+        let (blocks, rest) = dst.as_chunks_mut::<BLOCK>();
+        let tail = blocks.len() * BLOCK;
+        for (block, out) in blocks.iter_mut().enumerate() {
+            let at = block * BLOCK;
+            let mut acc = *out;
+            if first {
+                let c: &[f32; BLOCK] = center[at..at + BLOCK].try_into().unwrap();
+                acc = c.map(|v| v * kc);
+            }
+            for &(a, b, k) in taps {
+                let a: &[f32; BLOCK] = a[at..at + BLOCK].try_into().unwrap();
+                let b: &[f32; BLOCK] = b[at..at + BLOCK].try_into().unwrap();
+                for i in 0..BLOCK {
+                    acc[i] += (a[i] + b[i]) * k;
+                }
+            }
+            *out = acc;
         }
-        dist += 1;
+        for (i, out) in (tail..).zip(rest) {
+            let mut acc = if first { center[i] * kc } else { *out };
+            for &(a, b, k) in taps {
+                acc += (a[i] + b[i]) * k;
+            }
+            *out = acc;
+        }
+        first = false;
     }
 }
 
@@ -110,6 +134,20 @@ pub fn gaussian_blur_f32(
     sigma_x: f64,
     sigma_y: f64,
 ) -> CvResult<Array2<f32>> {
+    let spans = vec![(0, src.ncols()); src.nrows()];
+    gaussian_blur_spanned(src, &spans, kx, ky, sigma_x, sigma_y).map(|(out, _)| out)
+}
+
+/// [`gaussian_blur_f32`] of an image that is `+0.0` outside `spans`: the same bits, without the work
+/// (or the memory pages) for the empty part. Also returns the spans of the result.
+pub(crate) fn gaussian_blur_spanned(
+    src: ArrayView2<'_, f32>,
+    spans: &[(usize, usize)],
+    kx: usize,
+    ky: usize,
+    sigma_x: f64,
+    sigma_y: f64,
+) -> CvResult<(Array2<f32>, RowSpans)> {
     let (h, w) = src.dim();
     if h == 0 || w == 0 {
         return Err(CvError::EmptyInput("gaussian_blur_f32 empty".into()));
@@ -122,10 +160,7 @@ pub fn gaussian_blur_f32(
         .into_iter()
         .map(|v| v as f32)
         .collect();
-    let rx = (kx / 2) as isize;
-    let ry = (ky / 2) as isize;
-    let rx_u = rx as usize;
-    let ry_u = ry as usize;
+    let (rx, ry) = (kx / 2, ky / 2);
 
     let src_contig;
     let src_s = if let Some(s) = src.as_slice() {
@@ -135,83 +170,96 @@ pub fn gaussian_blur_f32(
         src_contig.as_slice().unwrap()
     };
 
-    // Every value is overwritten below, so the buffer is reused as is.
-    let mut tmp = BLUR_TMP.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    tmp.resize(h * w, 0.0);
-    let right_kx = &kern_x[rx_u + 1..];
-    let kc_x = kern_x[rx_u];
+    // A reflected sample lies no further from its pixel than the kernel radius, so both passes
+    // spread content by at most that much, at the borders too.
+    let wide: RowSpans = spans
+        .iter()
+        .map(|&(lo, hi)| if lo < hi { (lo.saturating_sub(rx), (hi + rx).min(w)) } else { (0, 0) })
+        .collect();
+    let out_spans: RowSpans = (0..h)
+        .map(|y| {
+            wide[y.saturating_sub(ry)..(y + ry + 1).min(h)]
+                .iter()
+                .fold((0, 0), |a, &b| span_union(a, b))
+        })
+        .collect();
+
+    // Column read for position `x - rx`, the same in every row.
+    let cols: Vec<usize> = (0..w + 2 * rx)
+        .map(|p| {
+            if p >= rx && p < w + rx { p - rx } else { border_reflect_101(p as isize - rx as isize, w) }
+        })
+        .collect();
+    let right_kx = &kern_x[rx + 1..];
+    let kc_x = kern_x[rx];
     let blur_horiz_row = |y: usize, trow: &mut [f32]| {
         let srow = &src_s[y * w..(y + 1) * w];
-        if w > kx {
-            for (x, dst) in trow.iter_mut().enumerate().take(rx_u) {
-                let mut acc = 0.0f32;
-                for (i, &kv) in kern_x.iter().enumerate() {
-                    acc += srow[border_reflect_101(x as isize + i as isize - rx, w)] * kv;
-                }
-                *dst = acc;
+        let (lo, hi) = wide[y];
+        trow[..lo].fill(0.0);
+        trow[hi..].fill(0.0);
+        // `a..b` is far enough from both borders for the plain kernel.
+        let (a, b) = (lo.max(rx), hi.min(w.saturating_sub(rx)));
+        let (a, b) = if w > kx && a < b { (a, b) } else { (hi, hi) };
+        for x in (lo..a).chain(b..hi) {
+            let mut acc = 0.0f32;
+            for (&col, &kv) in cols[x..].iter().zip(&kern_x) {
+                acc += srow[col] * kv;
             }
-            symmetric_taps(&mut trow[rx_u..w - rx_u], &srow[rx_u..], kc_x, right_kx, |dist| {
-                (&srow[rx_u - dist..], &srow[rx_u + dist..])
+            trow[x] = acc;
+        }
+        if a < b {
+            symmetric_taps(&mut trow[a..b], &srow[a..], kc_x, right_kx, |dist| {
+                (&srow[a - dist..], &srow[a + dist..])
             });
-            for x in (w - rx_u)..w {
-                let mut acc = 0.0f32;
-                for (i, &kv) in kern_x.iter().enumerate() {
-                    acc += srow[border_reflect_101(x as isize + i as isize - rx, w)] * kv;
-                }
-                trow[x] = acc;
-            }
-        } else {
-            for (x, dst) in trow.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for (i, &kv) in kern_x.iter().enumerate() {
-                    acc += srow[border_reflect_101(x as isize + i as isize - rx, w)] * kv;
-                }
-                *dst = acc;
-            }
         }
     };
-    if h * w >= 262_144 {
-        tmp.par_chunks_mut(w).enumerate().for_each(|(y, trow)| {
-            blur_horiz_row(y, trow);
-        });
-    } else {
-        for (y, trow) in tmp.chunks_exact_mut(w).enumerate() {
-            blur_horiz_row(y, trow);
-        }
-    }
 
     let mut out = Array2::<f32>::zeros((h, w));
     let out_s = out.as_slice_mut().unwrap();
-    let right_ky = &kern_y[ry_u + 1..];
-    let kc_y = kern_y[ry_u];
-    let blur_vert_row = |y: usize, out_row: &mut [f32]| {
-        if y >= ry_u && y + ry_u < h {
-            symmetric_taps(out_row, &tmp[y * w..], kc_y, right_ky, |dist| {
-                (&tmp[(y - dist) * w..], &tmp[(y + dist) * w..])
-            });
-        } else {
-            for (j, &kv) in kern_y.iter().enumerate() {
-                let sy = border_reflect_101(y as isize + j as isize - ry, h);
-                let trow = &tmp[sy * w..(sy + 1) * w];
-                for (dst, &v) in out_row.iter_mut().zip(trow.iter()) {
-                    *dst += v * kv;
+    let right_ky = &kern_y[ry + 1..];
+    let kc_y = kern_y[ry];
+    // Only the rows under the kernel are kept, so they stay in the CPU cache.
+    let kept = ky.min(h);
+    let blur_band = |y0: usize, band: &mut [f32]| {
+        let mut rows = BLUR_ROWS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        rows.resize(kept * w, 0.0);
+        let mut next = y0.saturating_sub(ry);
+        for (y, out_row) in (y0..).zip(band.chunks_exact_mut(w)) {
+            while next < (y + ry + 1).min(h) {
+                let at = (next % kept) * w;
+                blur_horiz_row(next, &mut rows[at..at + w]);
+                next += 1;
+            }
+            let (lo, hi) = out_spans[y];
+            if lo >= hi {
+                continue;
+            }
+            let row = |sy: usize| &rows[(sy % kept) * w..][lo..hi];
+            let out_row = &mut out_row[lo..hi];
+            if y >= ry && y + ry < h {
+                symmetric_taps(out_row, row(y), kc_y, right_ky, |dist| (row(y - dist), row(y + dist)));
+            } else {
+                for (j, &kv) in kern_y.iter().enumerate() {
+                    let sy = border_reflect_101(y as isize + j as isize - ry as isize, h);
+                    for (dst, &v) in out_row.iter_mut().zip(row(sy)) {
+                        *dst += v * kv;
+                    }
                 }
             }
         }
+        BLUR_ROWS.with(|b| *b.borrow_mut() = rows);
     };
     if h * w >= 262_144 {
-        out_s.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
-            blur_vert_row(y, out_row);
-        });
+        // Each band blurs `2 * ry` rows of its neighbours again.
+        let band = (h / (3 * rayon::current_num_threads())).clamp(64, 512);
+        out_s
+            .par_chunks_mut(band * w)
+            .enumerate()
+            .for_each(|(i, rows)| blur_band(i * band, rows));
     } else {
-        for (y, out_row) in out_s.chunks_exact_mut(w).enumerate() {
-            blur_vert_row(y, out_row);
-        }
+        blur_band(0, out_s);
     }
-    if tmp.capacity() <= BLUR_TMP_MAX_KEPT {
-        BLUR_TMP.with(|b| *b.borrow_mut() = tmp);
-    }
-    Ok(out)
+    Ok((out, out_spans))
 }
 
 /// Separable 2D Gaussian blur on 2D `u8` array (`BORDER_REFLECT_101`).
@@ -638,9 +686,9 @@ mod tests {
         let row = |seed: usize| -> Vec<f32> {
             (0..67).map(|x| ((x * 31 + seed * 17) % 251) as f32 / 255.0).collect()
         };
-        let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..12).map(|d| (row(d), row(d + 40))).collect();
-        // Every group remainder, including none and only a remainder.
-        for taps in 0..=11usize {
+        let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..36).map(|d| (row(d), row(d + 40))).collect();
+        // Less than one pass, exactly one, and several.
+        for taps in 0..=35usize {
             let k: Vec<f32> = (0..taps).map(|d| 0.2 / (d as f32 + 1.7)).collect();
             let center = row(99);
             let mut want: Vec<f32> = center.iter().map(|v| v * 0.31).collect();
@@ -653,6 +701,53 @@ mod tests {
             symmetric_taps(&mut got, &center, 0.31, &k, |d| (&rows[d].0, &rows[d].1));
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&got), bits(&want), "taps={taps}");
+        }
+    }
+
+    /// One pixel of a separable pass: the kernel folded around its centre away from the borders,
+    /// summed in order near them and in images no wider than the kernel.
+    fn reference_tap(at: impl Fn(usize) -> f32, x: usize, len: usize, k: &[f32], fold: bool) -> f32 {
+        let r = k.len() / 2;
+        if fold && x >= r && x + r < len {
+            (1..=r).fold(at(x) * k[r], |acc, d| acc + (at(x - d) + at(x + d)) * k[r + d])
+        } else {
+            k.iter().enumerate().fold(0.0, |acc, (i, &kv)| {
+                acc + at(border_reflect_101((x + i) as isize - r as isize, len)) * kv
+            })
+        }
+    }
+
+    #[test]
+    fn blur_of_partly_empty_image_is_bit_exact_with_the_full_one() {
+        // Narrower than the kernel, exactly as wide, one wider; large enough for several bands.
+        let sizes = [(9usize, 11usize), (30, 13), (30, 14), (13, 60), (7, 200), (700, 390)];
+        for (n, (h, w)) in sizes.into_iter().enumerate() {
+            let spans: RowSpans = (0..h)
+                .map(|y| match (y * 7 + n) % 5 {
+                    _ if (h / 3..h / 2).contains(&y) => (0, 0),
+                    0 => (0, w),
+                    1 => (0, w.div_ceil(3)),
+                    2 => (w / 2, w),
+                    _ => (w / 4, w / 4 + (y * 3) % (w / 2) + 1),
+                })
+                .collect();
+            let src = Array2::from_shape_fn((h, w), |(y, x)| {
+                if (spans[y].0..spans[y].1).contains(&x) {
+                    ((y * 29 + x * 47 + y * x * 3) % 255 + 1) as f32 / 255.0
+                } else {
+                    0.0
+                }
+            });
+            let k: Vec<f32> = gaussian_kernel_1d(13, 1.946).unwrap().into_iter().map(|v| v as f32).collect();
+            let tmp = Array2::from_shape_fn((h, w), |(y, x)| reference_tap(|i| src[[y, i]], x, w, &k, w > 13));
+            let want = Array2::from_shape_fn((h, w), |(y, x)| reference_tap(|i| tmp[[i, x]], y, h, &k, true));
+            let (got, out_spans) = gaussian_blur_spanned(src.view(), &spans, 13, 13, 1.946, 1.946).unwrap();
+            let full = gaussian_blur_f32(src.view(), 13, 13, 1.946, 1.946).unwrap();
+            for ((y, x), v) in want.indexed_iter() {
+                assert_eq!(got[[y, x]].to_bits(), v.to_bits(), "{h}x{w} at ({y}, {x})");
+                assert_eq!(full[[y, x]].to_bits(), v.to_bits(), "full {h}x{w} at ({y}, {x})");
+                assert!(*v == 0.0 || (out_spans[y].0..out_spans[y].1).contains(&x), "span {h}x{w} at ({y}, {x})");
+            }
         }
     }
 }

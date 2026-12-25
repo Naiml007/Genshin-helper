@@ -5107,6 +5107,7 @@ impl HybridMinimapTracker {
     /// every tick. Replays keep pure timestamp arithmetic so their results never depend on speed.
     pub fn set_live_clock(&mut self, live: bool) {
         self.live_clock = live;
+        self.ug_layered_sift.set_background(live);
     }
 
     /// Earliest time for the next attempt of a search that began at `ts` / `started`.
@@ -8167,7 +8168,14 @@ impl HybridMinimapTracker {
             return None;
         }
         target.departed = true;
-        Some(first.clone())
+        let place = first.clone();
+        // The loading screen is time to build the cave floors the landing is checked against.
+        if let (Some(fid), Some(db), Some(ug)) = (place.floor_id, &self.multimap_db, &self.ug_provider)
+            && let Some(gid) = db.resolve_floor_group_id(place.map_id, fid)
+        {
+            self.ug_layered_sift.prepare_group(place.map_id, i64::from(gid), db, ug.as_ref());
+        }
+        Some(place)
     }
 
     /// The destination is known for sure, so searching whole maps for it would be wasted work.
@@ -8265,6 +8273,12 @@ impl HybridMinimapTracker {
                 self.last_match_ms = t_start.elapsed().as_secs_f64() * 1000.0;
                 return Some(self.build_pose(ts, false, "teleport_target", None, true, p_score, ninl));
             }
+        }
+        if self.ug_layered_sift.is_building() {
+            // Live only: the search is not finished, so neither give up nor take the panel's word.
+            target.live_since = Some(live_since.max(ts - TELEPORT_TRUST_AFTER_S));
+            self.teleport_target = Some(target);
+            return None;
         }
         if target.certain
             && ts - live_since >= TELEPORT_TRUST_AFTER_S
@@ -8440,7 +8454,16 @@ impl HybridMinimapTracker {
                     false,
                     t_now,
                 )
-            })?;
+            });
+        let Some(pose) = pose else {
+            if self.ug_layered_sift.is_building()
+                && let Some(watch) = self.ug_landing_watch.as_mut()
+            {
+                // Live only: look once more when the floors are there.
+                watch.until_ts = watch.until_ts.max(ts + 2.0 * UG_LANDING_RETRY_S);
+            }
+            return None;
+        };
         self.ug_landing_watch = None;
         Some(pose)
     }
@@ -9293,6 +9316,9 @@ impl HybridMinimapTracker {
         {
             return None;
         }
+        if self.ug_layered_sift.is_building() {
+            return None;
+        }
         let db = self.multimap_db.as_ref().map(Arc::clone)?;
         let ug_provider = self.ug_provider.as_ref().map(Arc::clone)?;
         let attempt_start = Instant::now();
@@ -9330,7 +9356,7 @@ impl HybridMinimapTracker {
             &db,
             ug_provider.as_ref(),
         ) else {
-            if enforce_cooldown {
+            if enforce_cooldown && !self.ug_layered_sift.is_building() {
                 self.ug_layered_sift_next_ts = self.retry_at(ts, attempt_start, 0.30);
             }
             return None;
@@ -15375,11 +15401,14 @@ mod tests {
         let tmp = TempDirGuard::new("gh_mt_tp_departure");
         // The player is on map 7, the picked waypoint on map 2.
         let (mut tracker, _) = after_picking_cave(&tmp, false, 14.2);
+        tracker.set_live_clock(true);
         assert!(tracker.take_departure(14.3).is_none(), "map closed, nothing loading");
         tracker.blank_since_ts = Some(14.4);
         assert!(tracker.take_departure(14.45).is_none(), "could be a flash");
+        assert!(!tracker.ug_layered_sift.has_started_building());
         let dest = tracker.take_departure(14.6).expect("loading another map");
         assert_eq!((dest.map_id, dest.waypoint_id, dest.floor_id), (2, 106195, Some(356)));
+        assert!(tracker.ug_layered_sift.has_started_building(), "the cave is prepared while loading");
         assert!(tracker.take_departure(14.7).is_none(), "once per teleport");
 
         // Panel closed long before the map: the loading screen belongs to something else.
@@ -15418,6 +15447,48 @@ mod tests {
             assert_eq!(late.map_id, Some(if certain { 2 } else { 7 }));
             assert_eq!(late.floor_id, certain.then_some(356));
         }
+    }
+
+    #[test]
+    fn landing_searches_wait_for_cave_floors_built_in_the_background() {
+        let tmp = TempDirGuard::new("gh_mt_tp_building");
+        let unknown = build_textured_gray(218, 218, 0.53, 0.47, 0.9);
+        let unknown = make_circular_minimap_from_gray(unknown.view());
+
+        // A picked destination: neither trusted unseen after a second nor given up after six.
+        let (mut tracker, _) = after_picking_cave(&tmp, true, 14.2);
+        tracker.set_live_clock(true);
+        let _ = tracker.pause(Some(16.0), "loading_screen", 0.0).unwrap();
+        let held = tracker.ug_layered_sift.hold_building();
+        for k in 0..32 {
+            let pose = tracker.step_array3(Some(unknown.view()), Some(16.5 + 0.25 * k as f64), None).unwrap();
+            assert_eq!(pose.map_id, Some(7), "after {k} looks");
+        }
+        drop(held);
+        while tracker.ug_layered_sift.is_building() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tracker.set_live_clock(false);
+        let pose = tracker.step_array3(Some(unknown.view()), Some(24.5), None).unwrap();
+        assert_eq!((pose.map_id, pose.floor_id), (Some(2), Some(356)));
+
+        // The cave below a waypoint the player landed on: looked at once more afterwards.
+        let mut tracker = make_cave_waypoint_tracker(&tmp);
+        tracker.fsm.set_anchor(2, 1353.0, 1012.0, 10.0, false, None, "G").unwrap();
+        tracker.ug_landing_watch =
+            Some(UgLandingWatch { map_id: 2, x: 1353.0, y: 1012.0, until_ts: 11.1, next_ts: 10.0 });
+        let held = tracker.ug_layered_sift.hold_building();
+        for ts in [11.0, 11.3, 11.6, 11.9] {
+            assert!(tracker.check_ug_landing_watch(unknown.slice(s![.., .., 0]), None, ts, 1.0).is_none());
+            assert!(tracker.ug_landing_watch.is_some(), "still watching at {ts}");
+        }
+        drop(held);
+        while tracker.ug_layered_sift.is_building() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(tracker.check_ug_landing_watch(unknown.slice(s![.., .., 0]), None, 12.2, 1.0).is_none());
+        assert!(tracker.check_ug_landing_watch(unknown.slice(s![.., .., 0]), None, 12.5, 1.0).is_none());
+        assert!(tracker.ug_landing_watch.is_none(), "the watch ends once floors are built");
     }
 
     #[test]

@@ -23,6 +23,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 /// Minimum affine RANSAC inliers required for nearby underground cascade matches.
 pub const UG_MIN_NEARBY_INLIERS: usize = 8;
@@ -684,23 +685,23 @@ pub fn build_floor_features_from_png(
     })
 }
 
+/// Squared distance, or some value `>= limit` as soon as it is certain to reach `limit` (the running
+/// sums never decrease).
 #[inline]
-fn l2_sq_128_f32_u8(q: &[f32; 128], t: &[u8; 128]) -> f32 {
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    for i in (0..128).step_by(4) {
-        let d0 = q[i] - t[i] as f32;
-        let d1 = q[i + 1] - t[i + 1] as f32;
-        let d2 = q[i + 2] - t[i + 2] as f32;
-        let d3 = q[i + 3] - t[i + 3] as f32;
-        s0 += d0 * d0;
-        s1 += d1 * d1;
-        s2 += d2 * d2;
-        s3 += d3 * d3;
+fn l2_sq_128_f32_u8(q: &[f32; 128], t: &[u8; 128], limit: f32) -> f32 {
+    let mut s = [0.0f32; 4];
+    for (q, t) in q.as_chunks::<32>().0.iter().zip(t.as_chunks::<32>().0) {
+        for (q, t) in q.as_chunks::<4>().0.iter().zip(t.as_chunks::<4>().0) {
+            for i in 0..4 {
+                let d = q[i] - t[i] as f32;
+                s[i] += d * d;
+            }
+        }
+        if (s[0] + s[1]) + (s[2] + s[3]) >= limit {
+            break;
+        }
     }
-    (s0 + s1) + (s2 + s3)
+    (s[0] + s[1]) + (s[2] + s[3])
 }
 
 /// Converts query descriptors (either RootSIFT L2≈1 or raw SIFT L2≈512) into `SCALE_FACTOR`-scaled
@@ -737,7 +738,7 @@ fn match_scaled_queries_to_u8(
         let mut b0_idx = 0usize;
         let mut b1_d2 = f32::INFINITY;
         for (ti, t) in train_u8.iter().enumerate() {
-            let d2 = l2_sq_128_f32_u8(q, t);
+            let d2 = l2_sq_128_f32_u8(q, t, b1_d2);
             if d2 < b0_d2 {
                 b1_d2 = b0_d2;
                 b0_d2 = d2;
@@ -861,6 +862,12 @@ fn coarse_record_contains(rec: &FloorOverlayRecord, wx: f64, wy: f64, pad: f64) 
 
 type FloorKey = (i32, i64, i64);
 
+fn cached_floor_png(source: &dyn UndergroundOverlaySource, (map_id, gid, fid): FloorKey) -> Option<Vec<u8>> {
+    source
+        .get_cached_overlay_bytes(map_id, &format!("{gid}:{fid}"))
+        .or_else(|| source.get_cached_overlay_bytes(map_id, &fid.to_string()))
+}
+
 struct CachedFloorEntry {
     features: Arc<UgFloorLayerFeatures>,
     ram_bytes: usize,
@@ -873,7 +880,14 @@ pub struct UgLayeredSiftCache {
     ram_bytes: usize,
     tick: u64,
     entries: HashMap<FloorKey, CachedFloorEntry>,
+    /// See [`Self::set_background`].
+    background: bool,
+    building: Option<JoinHandle<Vec<BuiltFloor>>>,
+    /// Floors of the last background build that no search has used yet.
+    built: HashMap<FloorKey, Option<UgFloorLayerFeatures>>,
 }
+
+type BuiltFloor = (FloorKey, Option<UgFloorLayerFeatures>);
 
 impl Default for UgLayeredSiftCache {
     fn default() -> Self {
@@ -888,7 +902,95 @@ impl UgLayeredSiftCache {
             ram_bytes: 0,
             tick: 0,
             entries: HashMap::new(),
+            background: false,
+            building: None,
+            built: HashMap::new(),
         }
+    }
+
+    /// Building a floor takes from a few milliseconds to over a second. In the background, a search
+    /// that lacks floors finds nothing until they are built ([`Self::is_building`]) instead of
+    /// holding up its caller.
+    pub fn set_background(&mut self, on: bool) {
+        self.background = on;
+    }
+
+    /// Whether floors are being built right now. The next search after that has them.
+    pub fn is_building(&mut self) -> bool {
+        if let Some(job) = self.building.take_if(|job| job.is_finished()) {
+            self.built = job.join().unwrap_or_default().into_iter().collect();
+        }
+        self.building.is_some()
+    }
+
+    /// Starts building the floors of `group_id` ahead of a search there (background mode only).
+    pub fn prepare_group(
+        &mut self,
+        map_id: i32,
+        group_id: i64,
+        db: &MultimapDb,
+        overlay_source: &dyn UndergroundOverlaySource,
+    ) {
+        if !self.background || self.is_building() {
+            return;
+        }
+        let all_records = db.floor_overlays_for_map(map_id);
+        let floors: Vec<_> = all_records.iter().filter(|r| i64::from(r.group_id) == group_id).collect();
+        self.floors_ready(map_id, &floors, overlay_source);
+    }
+
+    /// `false` when floors are missing and a background build of them has just started.
+    fn floors_ready(
+        &mut self,
+        map_id: i32,
+        floors: &[&FloorOverlayRecord],
+        overlay_source: &dyn UndergroundOverlaySource,
+    ) -> bool {
+        if !self.background {
+            return true;
+        }
+        let missing: Vec<_> = floors
+            .iter()
+            .map(|r| ((map_id, i64::from(r.group_id), i64::from(r.floor_id)), r))
+            .filter(|(key, _)| !self.entries.contains_key(key) && !self.built.contains_key(key))
+            .filter_map(|(key, r)| Some((key, r.overlay.clone(), cached_floor_png(overlay_source, key)?)))
+            .collect();
+        if missing.is_empty() {
+            return true;
+        }
+        let threads = rayon::current_num_threads();
+        let job = std::thread::Builder::new().name("gh-ug-floors".to_owned()).spawn(move || {
+            let build = || {
+                missing
+                    .into_iter()
+                    .map(|(key, meta, png)| (key, build_floor_features_from_png(key.0, key.1, key.2, &meta, &png)))
+                    .collect()
+            };
+            // Not in the shared pool: the tracker's short jobs would queue behind these long ones.
+            match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+                Ok(pool) => pool.install(build),
+                Err(_) => build(),
+            }
+        });
+        self.building = job.ok();
+        // Without a thread the search builds them itself.
+        self.building.is_none()
+    }
+
+    /// Pretends floors are being built until the returned sender is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_building(&mut self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.building = Some(std::thread::spawn(move || {
+            let _ = rx.recv();
+            Vec::new()
+        }));
+        tx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_started_building(&self) -> bool {
+        self.building.is_some() || !self.built.is_empty()
     }
 
     pub fn cached_floor_count(&self) -> usize {
@@ -902,6 +1004,8 @@ impl UgLayeredSiftCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.ram_bytes = 0;
+        self.building = None;
+        self.built.clear();
     }
 
     /// Directly inserts prebuilt floor features into the bounded LRU cache.
@@ -959,12 +1063,13 @@ impl UgLayeredSiftCache {
             return Some(Arc::clone(&entry.features));
         }
 
-        let spec = format!("{group_id}:{floor_id}");
-        let bytes = overlay_source
-            .get_cached_overlay_bytes(map_id, &spec)
-            .or_else(|| overlay_source.get_cached_overlay_bytes(map_id, &floor_id.to_string()))?;
-
-        let built = build_floor_features_from_png(map_id, group_id, floor_id, overlay_meta, &bytes)?;
+        let built = match self.built.remove(&key) {
+            Some(built) => built?,
+            None => {
+                let png = cached_floor_png(overlay_source, key)?;
+                build_floor_features_from_png(map_id, group_id, floor_id, overlay_meta, &png)?
+            }
+        };
         let ram = built.approx_ram_bytes();
         let arc = Arc::new(built);
         self.tick = self.tick.wrapping_add(1);
@@ -988,6 +1093,8 @@ impl UgLayeredSiftCache {
     /// 3. Other underground groups on `map_id` whose `highlight_rect` expanded by
     ///    [`UG_NEARBY_HIGHLIGHT_PAD_W`] contains `prev_pos` (evaluating all matching floors and
     ///    picking maximum inliers).
+    ///
+    /// Finds nothing while floors it needs are being built, see [`Self::set_background`].
     #[allow(clippy::too_many_arguments)]
     pub fn locate_nearby(
         &mut self,
@@ -1007,6 +1114,7 @@ impl UgLayeredSiftCache {
             || mm_size_px < 16
             || !prev_pos.0.is_finite()
             || !prev_pos.1.is_finite()
+            || self.is_building()
         {
             return None;
         }
@@ -1029,6 +1137,10 @@ impl UgLayeredSiftCache {
                 let is_prev = i64::from(r.floor_id) == prev_fid;
                 (if is_prev { 0u8 } else { 1u8 }, r.floor_id)
             });
+
+            if !self.floors_ready(map_id, &prev_group_recs, overlay_source) {
+                return None;
+            }
 
             let mut best_group: Option<UgLayeredMatch> = None;
             for rec in prev_group_recs {
@@ -1063,15 +1175,19 @@ impl UgLayeredSiftCache {
 
         // Stage 3: other underground groups on `map_id` whose `highlight_rect + 100w` contains `prev_pos`.
         let skip_gid = prev_floor.map(|(g, _)| g);
+        let other_recs: Vec<&FloorOverlayRecord> = all_records
+            .iter()
+            .filter(|rec| {
+                skip_gid != Some(i64::from(rec.group_id))
+                    && coarse_record_contains(rec, prev_pos.0, prev_pos.1, UG_NEARBY_HIGHLIGHT_PAD_W)
+            })
+            .collect();
+        if !self.floors_ready(map_id, &other_recs, overlay_source) {
+            return None;
+        }
         let mut best_other: Option<UgLayeredMatch> = None;
-        for rec in &all_records {
+        for rec in other_recs {
             let gid = i64::from(rec.group_id);
-            if skip_gid == Some(gid) {
-                continue;
-            }
-            if !coarse_record_contains(rec, prev_pos.0, prev_pos.1, UG_NEARBY_HIGHLIGHT_PAD_W) {
-                continue;
-            }
             let fid = i64::from(rec.floor_id);
             let Some(feats) =
                 self.get_or_build_floor(map_id, gid, fid, &rec.overlay, overlay_source)
@@ -1487,6 +1603,28 @@ mod tests {
             )
             .expect("expected underground match on sibling F2");
 
+        // In the background: nothing until the floors are built, then exactly the same.
+        for prepared in [false, true] {
+            let mut later = UgLayeredSiftCache::default();
+            later.set_background(true);
+            let find = |cache: &mut UgLayeredSiftCache| {
+                cache.locate_nearby(
+                    &mm_kps, &mm_des, mm_sz, 2, (true_wx, true_wy), Some((10, 101)), true, &db, &source,
+                )
+            };
+            if prepared {
+                later.prepare_group(2, 10, &db, &source);
+            } else {
+                assert_eq!(find(&mut later), None);
+            }
+            assert!(later.building.is_some());
+            while later.is_building() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(find(&mut later), Some(matched), "prepared={prepared}");
+            assert!(later.built.is_empty() && later.cached_floor_count() == 2);
+        }
+
         assert_eq!(matched.map_id, 2);
         assert_eq!(matched.group_id, 10);
         assert_eq!(
@@ -1655,5 +1793,41 @@ mod tests {
             small_cache.approx_ram_bytes()
         );
         assert!(small_cache.cached_floor_count() <= 2);
+    }
+
+    #[test]
+    fn matching_that_stops_early_finds_the_same_pairs() {
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 16
+        };
+        let train: Vec<[u8; 128]> = (0..300).map(|_| std::array::from_fn(|_| (next() % 90) as u8)).collect();
+        // Close to one of them, with growing noise, so some pass the ratio test and some do not.
+        let queries: Vec<[f32; 128]> = (0..120)
+            .map(|q| {
+                let t = train[next() as usize % train.len()];
+                std::array::from_fn(|i| t[i] as f32 + (next() % (q + 1)) as f32 * 0.9)
+            })
+            .collect();
+        let distance = |q: &[f32; 128], t: &[u8; 128]| {
+            let mut s = [0.0f32; 4];
+            for i in 0..128 {
+                let d = q[i] - t[i] as f32;
+                s[i % 4] += d * d;
+            }
+            (s[0] + s[1]) + (s[2] + s[3])
+        };
+        let want: Vec<(usize, usize)> = queries
+            .iter()
+            .enumerate()
+            .filter_map(|(qi, q)| {
+                let mut d: Vec<(f32, usize)> = train.iter().map(|t| distance(q, t)).zip(0..).collect();
+                d.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                (d[1].0 > 1e-6 && d[0].0 < UG_LOWE_RATIO * UG_LOWE_RATIO * d[1].0).then_some((qi, d[0].1))
+            })
+            .collect();
+        assert!((1..queries.len()).contains(&want.len()), "{} pairs", want.len());
+        assert_eq!(match_scaled_queries_to_u8(&queries, &train, UG_LOWE_RATIO), want);
     }
 }
