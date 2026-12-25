@@ -10,27 +10,42 @@
 
 use crate::capturer::ReplayCapturer;
 use crate::compositor::{blend_premul_rgba_onto_bgra, save_bgra_png};
-use crate::replay::{MetaRecord, load_meta_jsonl, session_fps};
+use crate::frame_cache::{
+    CachedFrame, FrameCacheReader, crc32_ieee, default_frame_cache_dir, frame_cache_key,
+    lz4_compress_block, lz4_decompress_block,
+};
+use crate::replay::{
+    MetaRecord, env_no_frame_cache, load_meta_jsonl, session_fps, sha256_file_hex,
+};
 use gh_app::app_main::{CliArgs, RunOverrides, run};
 use gh_app::capture_backend::FrameCapturer;
 use gh_app::state::AppState;
-use gh_core::frame::{FrameBuf, FrameView, PixelFormat};
+use gh_core::atomic_io::{create_dir_all_no_reparse, next_temp_nonce, replace_with_retry};
+use gh_core::frame::{FrameBuf, FrameView, PixelFormat, RectI32};
 use gh_core::traits::OcrProvider;
+use gh_cv::chat_ui::chat_ui_bottom_strip_roi;
+use gh_cv::map_state::MapState;
 use gh_hud::layered::OFFSCREEN_TEST_OFFSET;
 use gh_win32::game_settings::GenshinDisplayPrefs;
 use gh_win32::hotkey::send_virtual_key;
 use gh_win32::hotkey_conflicts::hotkey_to_vk_sequence;
 use gh_win32::tray::TrayCallbacks;
 use gh_win32::virtual_desktop::{self, DesktopEvent, Surface, VirtualDesktop, VirtualFocus};
+use gh_win32::wgc_hdr::{MonitorHdrInfo, WgcWindowCaptureOutcome};
 use gh_win32::win_ocr::WindowsOcrService;
 use serde_json::{Value, json};
-use std::io::{BufRead, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+    SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -38,6 +53,360 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const VK_LBUTTON: i32 = 0x01;
+const LATE_FRAME_THRESHOLD_MS: u64 = 150;
+const LATE_EVENT_STEP_MS: u64 = 50;
+
+const CHAT_CACHE_HEADER_MAGIC: &[u8; 8] = b"GHCHAT01";
+const CHAT_CACHE_TRAILER_MAGIC: &[u8; 8] = b"GHCHEND1";
+const CHAT_CACHE_VERSION: u32 = 1;
+const CHAT_CACHE_HEADER_LEN: u64 = 64;
+const CHAT_CACHE_TRAILER_LEN: i64 = 16;
+const CHAT_KEYFRAME_INTERVAL: usize = 32;
+const CHAT_ENC_RAW: u8 = 0;
+const CHAT_ENC_LZ4: u8 = 1;
+const CHAT_ENC_XOR_RAW: u8 = 2;
+const CHAT_ENC_XOR_LZ4: u8 = 3;
+
+/// Real-pixel sidecar storing the live-mode `chat_ui_bottom_strip_roi` crop from `video.mkv`.
+/// `gh-sim qa` skips the live chat-UI probe when writing `.ghfc`, so live `play-host` merges this
+/// verified bit-exact crop onto `.ghfc` `MultiRoi` frames while still catching any other ROI miss.
+struct ChatStripReader {
+    file: BufReader<File>,
+    rect: RectI32,
+    frame_count: usize,
+    next_idx: usize,
+    prev: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+struct LockFileGuard(PathBuf);
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct ChatBuildSpec {
+    cache_dir: PathBuf,
+    key_sha: [u8; 32],
+    key_hex: String,
+    rect: RectI32,
+    frame_count: usize,
+    video: PathBuf,
+    ffmpeg: PathBuf,
+}
+
+impl ChatStripReader {
+    fn cache_path(cache_dir: &Path, key_hex: &str) -> PathBuf {
+        cache_dir.join(format!("{key_hex}.play_chat_v1"))
+    }
+
+    fn open_existing(
+        path: &Path,
+        expected_sha: [u8; 32],
+        expected_rect: RectI32,
+        expected_frames: usize,
+    ) -> Option<Self> {
+        let mut f = File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len < CHAT_CACHE_HEADER_LEN + (CHAT_CACHE_TRAILER_LEN as u64) {
+            return None;
+        }
+        let mut hdr = [0u8; 64];
+        f.read_exact(&mut hdr).ok()?;
+        if &hdr[0..8] != CHAT_CACHE_HEADER_MAGIC {
+            return None;
+        }
+        let ver = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
+        let frames = u32::from_le_bytes(hdr[12..16].try_into().ok()?) as usize;
+        let rx = i32::from_le_bytes(hdr[16..20].try_into().ok()?);
+        let ry = i32::from_le_bytes(hdr[20..24].try_into().ok()?);
+        let rw = i32::from_le_bytes(hdr[24..28].try_into().ok()?);
+        let rh = i32::from_le_bytes(hdr[28..32].try_into().ok()?);
+        let sha: [u8; 32] = hdr[32..64].try_into().ok()?;
+        if ver != CHAT_CACHE_VERSION
+            || frames != expected_frames
+            || rx != expected_rect.x
+            || ry != expected_rect.y
+            || rw != expected_rect.width
+            || rh != expected_rect.height
+            || sha != expected_sha
+        {
+            return None;
+        }
+        f.seek(SeekFrom::End(-CHAT_CACHE_TRAILER_LEN)).ok()?;
+        let mut trl = [0u8; 16];
+        f.read_exact(&mut trl).ok()?;
+        if &trl[0..8] != CHAT_CACHE_TRAILER_MAGIC {
+            return None;
+        }
+        let trl_frames = u32::from_le_bytes(trl[8..12].try_into().ok()?) as usize;
+        if trl_frames != expected_frames {
+            return None;
+        }
+        f.seek(SeekFrom::Start(CHAT_CACHE_HEADER_LEN)).ok()?;
+        let raw_len = (expected_rect.width as usize) * (expected_rect.height as usize) * 3;
+        Some(Self {
+            file: BufReader::with_capacity(512 * 1024, f),
+            rect: expected_rect,
+            frame_count: expected_frames,
+            next_idx: 1,
+            prev: vec![0u8; raw_len],
+            scratch: Vec::with_capacity(raw_len),
+        })
+    }
+
+    fn open_for_recording(
+        cache_dir: &Path,
+        key_sha: [u8; 32],
+        key_hex: &str,
+        rect: RectI32,
+        frame_count: usize,
+    ) -> Option<Self> {
+        let path = Self::cache_path(cache_dir, key_hex);
+        Self::open_existing(&path, key_sha, rect, frame_count)
+    }
+
+    /// Starts building `.play_chat_v1` in a low-priority background thread if it does not exist
+    /// yet. Never blocks `play()` (which falls back to `ffmpeg` until the sidecar is ready).
+    fn spawn_background_build(
+        spec: ChatBuildSpec,
+        cancel: Arc<AtomicBool>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let path = Self::cache_path(&spec.cache_dir, &spec.key_hex);
+        if Self::open_existing(&path, spec.key_sha, spec.rect, spec.frame_count).is_some() {
+            return None;
+        }
+        create_dir_all_no_reparse(&spec.cache_dir).ok()?;
+        let lock_path = spec.cache_dir.join(format!("{}.play_chat_v1.lock", spec.key_hex));
+        if let Ok(meta) = std::fs::metadata(&lock_path)
+            && let Ok(age) = meta.modified().and_then(|m| m.elapsed().map_err(std::io::Error::other))
+            && age > Duration::from_secs(90)
+        {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        if OpenOptions::new().write(true).create_new(true).open(&lock_path).is_err() {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("play-chat-builder".to_owned())
+            .spawn(move || {
+                let _guard = LockFileGuard(lock_path);
+                // SAFETY: Lowers only this background cache-builder thread so live worlds stay smooth.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                if Self::open_existing(&path, spec.key_sha, spec.rect, spec.frame_count).is_some() {
+                    return;
+                }
+                let _ = Self::build_file(&spec, &path, &cancel);
+            })
+            .ok()
+    }
+
+    fn build_file(spec: &ChatBuildSpec, dst_path: &Path, cancel: &AtomicBool) -> Option<()> {
+        let frame_count = spec.frame_count;
+        let rect = spec.rect;
+        let crop = format!("crop={}:{}:{}:{}", rect.width, rect.height, rect.x, rect.y);
+        let mut child = Command::new(&spec.ffmpeg)
+            .current_dir(spec.ffmpeg.parent().unwrap_or(Path::new(".")))
+            .args(["-v", "error", "-threads", "2", "-i"])
+            .arg(&spec.video)
+            .args(["-vf", &crop, "-frames:v", &frame_count.to_string()])
+            .args(["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut pipe = child.stdout.take()?;
+        let tmp_path = spec.cache_dir.join(format!(
+            "{}.play_chat_v1.{}.{}.tmp",
+            spec.key_hex,
+            std::process::id(),
+            next_temp_nonce()
+        ));
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut out = BufWriter::with_capacity(512 * 1024, File::create(&tmp_path)?);
+            let mut hdr = [0u8; 64];
+            hdr[0..8].copy_from_slice(CHAT_CACHE_HEADER_MAGIC);
+            hdr[8..12].copy_from_slice(&CHAT_CACHE_VERSION.to_le_bytes());
+            hdr[12..16].copy_from_slice(&(frame_count as u32).to_le_bytes());
+            hdr[16..20].copy_from_slice(&rect.x.to_le_bytes());
+            hdr[20..24].copy_from_slice(&rect.y.to_le_bytes());
+            hdr[24..28].copy_from_slice(&rect.width.to_le_bytes());
+            hdr[28..32].copy_from_slice(&rect.height.to_le_bytes());
+            hdr[32..64].copy_from_slice(&spec.key_sha);
+            out.write_all(&hdr)?;
+
+            let raw_len = (rect.width as usize) * (rect.height as usize) * 3;
+            let mut batch: Vec<Vec<u8>> = (0..CHAT_KEYFRAME_INTERVAL)
+                .map(|_| vec![0u8; raw_len])
+                .collect();
+            let mut done = 0usize;
+            while done < frame_count {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+                }
+                let n = (frame_count - done).min(CHAT_KEYFRAME_INTERVAL);
+                for slot in &mut batch[..n] {
+                    pipe.read_exact(slot)?;
+                }
+                let slice = &batch[..n];
+                let workers = 2usize.min(n).max(1);
+                let chunk = n.div_ceil(workers);
+                let encoded: Vec<(u8, u32, Vec<u8>)> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for start in (0..n).step_by(chunk) {
+                        let end = (start + chunk).min(n);
+                        handles.push(s.spawn(move || {
+                            let mut xor_buf = vec![0u8; raw_len];
+                            let mut part = Vec::with_capacity(end - start);
+                            for j in start..end {
+                                let cur = &slice[j];
+                                let crc = crc32_ieee(cur);
+                                let (enc, payload) = if j == 0 {
+                                    let comp = lz4_compress_block(cur);
+                                    if comp.len() < raw_len {
+                                        (CHAT_ENC_LZ4, comp)
+                                    } else {
+                                        (CHAT_ENC_RAW, cur.clone())
+                                    }
+                                } else {
+                                    let prev = &slice[j - 1];
+                                    for ((d, &a), &b) in xor_buf.iter_mut().zip(cur).zip(prev) {
+                                        *d = a ^ b;
+                                    }
+                                    let comp = lz4_compress_block(&xor_buf);
+                                    if comp.len() < raw_len {
+                                        (CHAT_ENC_XOR_LZ4, comp)
+                                    } else {
+                                        (CHAT_ENC_XOR_RAW, xor_buf.clone())
+                                    }
+                                };
+                                part.push((enc, crc, payload));
+                            }
+                            part
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(n);
+                    for h in handles {
+                        all.extend(h.join().expect("chat strip encoder thread"));
+                    }
+                    all
+                });
+                for (enc, crc, payload) in encoded {
+                    out.write_all(&[enc])?;
+                    out.write_all(&crc.to_le_bytes())?;
+                    out.write_all(&(payload.len() as u32).to_le_bytes())?;
+                    out.write_all(&payload)?;
+                }
+                done += n;
+            }
+            let mut trl = [0u8; 16];
+            trl[0..8].copy_from_slice(CHAT_CACHE_TRAILER_MAGIC);
+            trl[8..12].copy_from_slice(&(frame_count as u32).to_le_bytes());
+            out.write_all(&trl)?;
+            out.flush()?;
+            Ok(())
+        })();
+        let _ = child.kill();
+        let _ = child.wait();
+        if write_ok.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        if replace_with_retry(&tmp_path, dst_path, 8, Duration::from_millis(50)).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        Some(())
+    }
+
+    fn read_next_into_prev(&mut self, decode: bool) -> Result<bool, String> {
+        if self.next_idx > self.frame_count {
+            return Ok(false);
+        }
+        let mut meta = [0u8; 9];
+        self.file
+            .read_exact(&mut meta)
+            .map_err(|e| format!("chat cache header read: {e}"))?;
+        let enc = meta[0];
+        let expected_crc = u32::from_le_bytes(meta[1..5].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(meta[5..9].try_into().unwrap()) as usize;
+        if !decode {
+            self.file
+                .seek(SeekFrom::Current(payload_len as i64))
+                .map_err(|e| format!("chat cache seek: {e}"))?;
+            self.next_idx += 1;
+            return Ok(true);
+        }
+        let raw_len = self.prev.len();
+        self.scratch.resize(payload_len, 0);
+        self.file
+            .read_exact(&mut self.scratch)
+            .map_err(|e| format!("chat cache payload read: {e}"))?;
+        match enc {
+            CHAT_ENC_RAW => {
+                if payload_len != raw_len {
+                    return Err("chat cache raw length mismatch".to_owned());
+                }
+                self.prev.copy_from_slice(&self.scratch);
+            }
+            CHAT_ENC_LZ4 => {
+                lz4_decompress_block(&self.scratch, &mut self.prev)?;
+            }
+            CHAT_ENC_XOR_RAW => {
+                if payload_len != raw_len {
+                    return Err("chat cache xor raw length mismatch".to_owned());
+                }
+                for (p, &x) in self.prev.iter_mut().zip(&self.scratch) {
+                    *p ^= x;
+                }
+            }
+            CHAT_ENC_XOR_LZ4 => {
+                let mut delta = vec![0u8; raw_len];
+                lz4_decompress_block(&self.scratch, &mut delta)?;
+                for (p, &x) in self.prev.iter_mut().zip(&delta) {
+                    *p ^= x;
+                }
+            }
+            other => return Err(format!("chat cache unknown encoding {other}")),
+        }
+        if crc32_ieee(&self.prev) != expected_crc {
+            return Err(format!("chat cache crc mismatch at frame {}", self.next_idx));
+        }
+        self.next_idx += 1;
+        Ok(true)
+    }
+
+    fn skip_to(&mut self, target_idx: usize) -> Result<(), String> {
+        let kf_start = ((target_idx.saturating_sub(1)) / CHAT_KEYFRAME_INTERVAL)
+            * CHAT_KEYFRAME_INTERVAL
+            + 1;
+        while self.next_idx < target_idx {
+            let need_decode = self.next_idx >= kf_start;
+            if !self.read_next_into_prev(need_decode)? {
+                return Err("chat cache unexpected EOF".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn next_frame(&mut self, materialize: bool) -> Result<Option<FrameBuf>, String> {
+        if !self.read_next_into_prev(true)? {
+            return Ok(None);
+        }
+        if !materialize {
+            return Ok(None);
+        }
+        Ok(Some(FrameBuf {
+            width: self.rect.width as u32,
+            height: self.rect.height as u32,
+            stride: (self.rect.width as usize) * 3,
+            format: PixelFormat::Bgr8,
+            data: self.prev.clone(),
+        }))
+    }
+}
 
 pub struct PlayHostOptions {
     pub session: PathBuf,
@@ -53,17 +422,194 @@ struct Recording {
     ffmpeg: PathBuf,
     fps: f64,
     records: Vec<MetaRecord>,
+    ghfc_key: Option<([u8; 32], String)>,
+    chat_build_cancel: Arc<AtomicBool>,
+    chat_build_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct CachedReader {
+    reader: FrameCacheReader,
+    chat: ChatStripReader,
+    next_idx: usize,
+}
+
+/// Wraps [`ReplayCapturer`] so any `.ghfc` ROI cache miss is reported immediately as an event and
+/// latched into playback results instead of silently returning `None`.
+struct PlayCapturer {
+    inner: Arc<ReplayCapturer>,
+    shown: Arc<AtomicUsize>,
+    using_ghfc: Arc<AtomicBool>,
+    started: Instant,
+    seed_roi_miss: AtomicBool,
+    miss_reported: AtomicBool,
+    miss_info: Mutex<Option<(usize, [i32; 4], bool)>>,
+}
+
+impl PlayCapturer {
+    fn new(
+        inner: Arc<ReplayCapturer>,
+        shown: Arc<AtomicUsize>,
+        using_ghfc: Arc<AtomicBool>,
+        started: Instant,
+    ) -> Self {
+        let seed_roi_miss = std::env::var_os("GH_PLAY_SEED_ROI_MISS").is_some_and(|v| {
+            let s = v.to_string_lossy();
+            s == "1" || s.eq_ignore_ascii_case("true")
+        });
+        Self {
+            inner,
+            shown,
+            using_ghfc,
+            started,
+            seed_roi_miss: AtomicBool::new(seed_roi_miss),
+            miss_reported: AtomicBool::new(false),
+            miss_info: Mutex::new(None),
+        }
+    }
+
+    fn maybe_trigger_seeded_miss(&self, left: i32, top: i32, width: i32, height: i32) -> bool {
+        if self.using_ghfc.load(Ordering::Acquire)
+            && self.shown.load(Ordering::Acquire) > 0
+            && self.seed_roi_miss.swap(false, Ordering::AcqRel)
+        {
+            self.record_miss(left, top, width, height, true);
+            return true;
+        }
+        false
+    }
+
+    fn record_miss(&self, left: i32, top: i32, width: i32, height: i32, seeded: bool) {
+        let frame = self.shown.load(Ordering::Acquire);
+        let rect = [left, top, width, height];
+        {
+            let mut slot = self.miss_info.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some((frame, rect, seeded));
+            }
+        }
+        if self
+            .miss_reported
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            emit(
+                json!({
+                    "ev": "roi_cache_miss",
+                    "frame": frame,
+                    "rect": rect,
+                    "seeded": seeded,
+                }),
+                self.started,
+            );
+        }
+    }
+
+    fn miss_snapshot(&self) -> Option<(usize, [i32; 4], bool)> {
+        *self.miss_info.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn has_miss(&self) -> bool {
+        self.miss_reported.load(Ordering::Acquire) || self.inner.had_roi_cache_miss()
+    }
+}
+
+impl FrameCapturer for PlayCapturer {
+    fn capture_region(&self, left: i32, top: i32, width: i32, height: i32) -> Option<FrameBuf> {
+        if self.maybe_trigger_seeded_miss(left, top, width, height) {
+            return None;
+        }
+        let res = self.inner.capture_region(left, top, width, height);
+        if res.is_none() && self.inner.had_roi_cache_miss() {
+            self.record_miss(left, top, width, height, false);
+        }
+        res
+    }
+
+    fn capture_region_bgra(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+    ) -> Option<FrameBuf> {
+        if self.maybe_trigger_seeded_miss(left, top, width, height) {
+            return None;
+        }
+        let res = self.inner.capture_region_bgra(left, top, width, height);
+        if res.is_none() && self.inner.had_roi_cache_miss() {
+            self.record_miss(left, top, width, height, false);
+        }
+        res
+    }
+
+    fn capture_window_client_outcome(
+        &self,
+        hwnd: isize,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+    ) -> WgcWindowCaptureOutcome {
+        self.inner
+            .capture_window_client_outcome(hwnd, left, top, width, height)
+    }
+
+    fn window_capture_status(&self) -> String {
+        self.inner.window_capture_status()
+    }
+
+    fn release_window_capture(&self) {
+        self.inner.release_window_capture();
+    }
+
+    fn release_idle_captures(&self) {
+        self.inner.release_idle_captures();
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn active_hdr_monitor_info(
+        &self,
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+    ) -> Option<MonitorHdrInfo> {
+        self.inner.active_hdr_monitor_info(left, top, width, height)
+    }
+
+    fn is_region_hdr(&self, left: i32, top: i32, width: i32, height: i32) -> bool {
+        self.inner.is_region_hdr(left, top, width, height)
+    }
+
+    fn top_left_hud_bounds(&self) -> Option<(i32, i32)> {
+        self.inner.top_left_hud_bounds()
+    }
 }
 
 struct Player {
     recording: Recording,
     capturer: Arc<ReplayCapturer>,
+    play_capturer: Arc<PlayCapturer>,
     desk: &'static VirtualDesktop,
-    /// Bumped by every new `play`/`hold`, so an older playback stops at its next frame.
+    app_state: OnceLock<Arc<AppState>>,
+    /// Bumped by every new `play`/`hold`, so an older playback stops immediately.
     generation: AtomicU64,
+    wake_lock: Mutex<u64>,
+    wake_cv: Condvar,
+    feed_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    ghfc: Mutex<Option<CachedReader>>,
     /// 1-based number of the frame on screen.
-    shown: AtomicUsize,
-    current: Mutex<Option<FrameBuf>>,
+    shown: Arc<AtomicUsize>,
+    shown_is_full: AtomicBool,
+    frames_shown: AtomicU64,
+    late_frames: AtomicU64,
+    max_late_ms: AtomicU64,
+    worst_late_frame: AtomicUsize,
+    used_ghfc: Arc<AtomicBool>,
+    used_ffmpeg: AtomicBool,
 }
 
 struct Host {
@@ -94,16 +640,107 @@ impl Recording {
         if records.is_empty() {
             return Err(format!("{} has no frames", session.display()));
         }
+        let video = session.join("video.mkv");
+        let ghfc_key = if env_no_frame_cache() {
+            None
+        } else {
+            let (w, h) = (records[0].frame_w as u32, records[0].frame_h as u32);
+            let ff_sha = std::env::var("GH_SIM_FFMPEG_SHA256")
+                .ok()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .or_else(|| sha256_file_hex(ffmpeg));
+            frame_cache_key(&video, ff_sha.as_deref(), w, h)
+        };
+        let chat_build_cancel = Arc::new(AtomicBool::new(false));
+        let mut chat_build_handle = None;
+        if let Some((key_sha, ref key_hex)) = ghfc_key {
+            let (w, h) = (records[0].frame_w, records[0].frame_h);
+            let cache_dir = default_frame_cache_dir();
+            if FrameCacheReader::open(&cache_dir, key_sha, key_hex, w as u32, h as u32, records.len()).is_some() {
+                let (cx, cy, cw_s, ch_s) = chat_ui_bottom_strip_roi(w as u32, h as u32);
+                if cw_s > 0 && ch_s > 0 {
+                    let chat_rect = RectI32 {
+                        x: cx as i32,
+                        y: cy as i32,
+                        width: cw_s as i32,
+                        height: ch_s as i32,
+                    };
+                    chat_build_handle = ChatStripReader::spawn_background_build(
+                        ChatBuildSpec {
+                            cache_dir,
+                            key_sha,
+                            key_hex: key_hex.clone(),
+                            rect: chat_rect,
+                            frame_count: records.len(),
+                            video: video.clone(),
+                            ffmpeg: ffmpeg.to_path_buf(),
+                        },
+                        Arc::clone(&chat_build_cancel),
+                    );
+                }
+            }
+        }
         Ok(Self {
-            video: session.join("video.mkv"),
+            video,
             ffmpeg: ffmpeg.to_path_buf(),
             fps: session_fps(session, &records),
             records,
+            ghfc_key,
+            chat_build_cancel,
+            chat_build_handle: Mutex::new(chat_build_handle),
         })
+    }
+
+    fn stop_chat_builder(&self) {
+        self.chat_build_cancel.store(true, Ordering::Release);
+        if let Some(h) = self
+            .chat_build_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = h.join();
+        }
     }
 
     fn size(&self) -> (i32, i32) {
         (self.records[0].frame_w, self.records[0].frame_h)
+    }
+
+    fn open_ghfc(&self) -> Option<CachedReader> {
+        let (key_sha, key_hex) = self.ghfc_key.as_ref()?;
+        let (w, h) = self.size();
+        let cache_dir = default_frame_cache_dir();
+        let reader = FrameCacheReader::open(
+            &cache_dir,
+            *key_sha,
+            key_hex,
+            w as u32,
+            h as u32,
+            self.records.len(),
+        )?;
+        let (cx, cy, cw_s, ch_s) = chat_ui_bottom_strip_roi(w as u32, h as u32);
+        if cw_s == 0 || ch_s == 0 {
+            return None;
+        }
+        let chat_rect = RectI32 {
+            x: cx as i32,
+            y: cy as i32,
+            width: cw_s as i32,
+            height: ch_s as i32,
+        };
+        let chat = ChatStripReader::open_for_recording(
+            &cache_dir,
+            *key_sha,
+            key_hex,
+            chat_rect,
+            self.records.len(),
+        )?;
+        Some(CachedReader {
+            reader,
+            chat,
+            next_idx: 1,
+        })
     }
 
     fn decode(&self, from: usize, count: usize) -> Result<Child, String> {
@@ -122,19 +759,148 @@ impl Recording {
             .spawn()
             .map_err(|e| format!("cannot start ffmpeg: {e}"))
     }
+
+    fn decode_one(&self, idx: usize) -> Result<FrameBuf, String> {
+        let (w, h) = self.size();
+        let mut child = self.decode(idx, 1)?;
+        let mut pipe = child.stdout.take().ok_or("ffmpeg has no output")?;
+        let mut frame = FrameBuf::new_zeroed(w as u32, h as u32, PixelFormat::Bgr8);
+        let read_res = pipe.read_exact(&mut frame.data);
+        let _ = child.kill();
+        let _ = child.wait();
+        read_res.map_err(|e| format!("cannot decode frame {idx}: {e}"))?;
+        Ok(frame)
+    }
+}
+
+struct ClipTiming {
+    frames: u64,
+    late_frames: u64,
+    max_late_ms: u64,
+    worst_late_frame: usize,
+    last_reported_late: u64,
+}
+
+impl ClipTiming {
+    fn new() -> Self {
+        Self {
+            frames: 0,
+            late_frames: 0,
+            max_late_ms: 0,
+            worst_late_frame: 0,
+            last_reported_late: 0,
+        }
+    }
 }
 
 impl Player {
-    fn show(&self, idx: usize, frame: FrameBuf) {
+    fn bump_generation(&self) -> u64 {
+        let mut g = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *g = turn;
+        self.wake_cv.notify_all();
+        turn
+    }
+
+    fn sleep_until_or_cancelled(&self, turn: u64, due: Instant) -> bool {
+        let mut g = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *g == turn {
+            let rem = due.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return true;
+            }
+            let (guard, res) = self
+                .wake_cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+        *g == turn
+    }
+
+    fn app_needs_full_frame(&self) -> bool {
+        self.app_state.get().is_some_and(|st| {
+            st.state_machine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .state()
+                != MapState::Closed
+        })
+    }
+
+    fn show_full(&self, idx: usize, frame: FrameBuf) {
         let (w, h) = (frame.width as i32, frame.height as i32);
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.clone());
         self.capturer.set_frame(Some(frame), 0, 0, w, h, false);
+        self.shown_is_full.store(true, Ordering::Release);
         self.desk.set_cursor(
             self.recording.records[idx - 1]
                 .cursor_client
                 .map(|(x, y)| (x as i32, y as i32)),
         );
         self.shown.store(idx, Ordering::Release);
+    }
+
+    fn show_multi_roi(&self, idx: usize, rois: Vec<(gh_core::frame::RectI32, FrameBuf)>) {
+        let (w, h) = self.recording.size();
+        self.capturer.set_multi_roi_frame(rois, w, h, false);
+        self.shown_is_full.store(false, Ordering::Release);
+        self.desk.set_cursor(
+            self.recording.records[idx - 1]
+                .cursor_client
+                .map(|(x, y)| (x as i32, y as i32)),
+        );
+        self.shown.store(idx, Ordering::Release);
+    }
+
+    fn record_timing(&self, idx: usize, late_ms: u64, clip: &mut ClipTiming, started: Instant) {
+        self.frames_shown.fetch_add(1, Ordering::Relaxed);
+        clip.frames += 1;
+        if late_ms > clip.max_late_ms {
+            clip.max_late_ms = late_ms;
+            clip.worst_late_frame = idx;
+        }
+        let prev_max = self.max_late_ms.fetch_max(late_ms, Ordering::Relaxed);
+        if late_ms > prev_max {
+            self.worst_late_frame.store(idx, Ordering::Relaxed);
+        }
+        if late_ms > LATE_FRAME_THRESHOLD_MS {
+            clip.late_frames += 1;
+            self.late_frames.fetch_add(1, Ordering::Relaxed);
+            if clip.last_reported_late == 0 || late_ms >= clip.last_reported_late + LATE_EVENT_STEP_MS {
+                clip.last_reported_late = late_ms;
+                emit(json!({"ev": "late", "frame": idx, "late_ms": late_ms}), started);
+            }
+        }
+    }
+
+    fn source_label(&self) -> &'static str {
+        match (
+            self.used_ghfc.load(Ordering::Relaxed),
+            self.used_ffmpeg.load(Ordering::Relaxed),
+        ) {
+            (true, false) => "ghfc",
+            (false, true) => "ffmpeg",
+            (true, true) => "mixed",
+            (false, false) => "none",
+        }
+    }
+
+    fn playback_json(&self) -> Value {
+        let miss = self.play_capturer.miss_snapshot();
+        json!({
+            "frames": self.frames_shown.load(Ordering::Relaxed),
+            "late_frames": self.late_frames.load(Ordering::Relaxed),
+            "max_late_ms": self.max_late_ms.load(Ordering::Relaxed),
+            "worst_late_frame": self.worst_late_frame.load(Ordering::Relaxed),
+            "source": self.source_label(),
+            "roi_cache_miss": self.play_capturer.has_miss(),
+            "roi_miss_frame": miss.map(|m| m.0).unwrap_or(0),
+            "roi_miss_rect": miss.map(|m| m.1),
+            "roi_miss_seeded": miss.is_some_and(|m| m.2),
+        })
     }
 
     /// Plays frames `from..=to` at recorded speed times `speed`, then keeps the last one on screen.
@@ -144,49 +910,219 @@ impl Player {
         if from == 0 || from > to || to > last {
             return Err(format!("frames {from}..{to} are outside 1..{last}"));
         }
-        let turn = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut child = self.recording.decode(from, to - from + 1)?;
-        let mut pipe = child.stdout.take().ok_or("ffmpeg has no output")?;
-        let (w, h) = self.recording.size();
+        let turn = self.bump_generation();
+        if let Some(prev) = self.feed_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = prev.join();
+        }
+        let cached = {
+            let mut slot = self.ghfc.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some(cr) if cr.next_idx <= from => Some(cr),
+                _ => self.recording.open_ghfc(),
+            }
+        };
         let (first_tx, first_rx) = mpsc::channel();
         let me = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("play-feed".to_owned())
-            .spawn(move || {
-                // Decode ahead of the clock on a second thread, so a slow frame never delays play.
-                let (tx, rx) = mpsc::sync_channel::<FrameBuf>(6);
-                let reader = std::thread::spawn(move || {
-                    loop {
-                        let mut buf = FrameBuf::new_zeroed(w as u32, h as u32, PixelFormat::Bgr8);
-                        if pipe.read_exact(&mut buf.data).is_err() || tx.send(buf).is_err() {
+        let handle = if let Some(mut cached) = cached {
+            self.used_ghfc.store(true, Ordering::Relaxed);
+            std::thread::Builder::new()
+                .name("play-feed".to_owned())
+                .spawn(move || {
+                    // Prefetch up to 10 frames strictly within `from..=to` on a dedicated reader
+                    // thread so disk I/O bursts from parallel builds never stall frame presentation.
+                    let (tx, rx) = mpsc::sync_channel::<(usize, CachedFrame)>(10);
+                    let pf_me = Arc::clone(&me);
+                    let reader_handle = std::thread::Builder::new()
+                        .name("play-ghfc-prefetch".to_owned())
+                        .spawn(move || {
+                            let mut stream_ok = true;
+                            while cached.next_idx < from {
+                                if pf_me.generation.load(Ordering::Acquire) != turn {
+                                    return (cached, stream_ok);
+                                }
+                                match cached.reader.read_next_frame() {
+                                    Ok(Some(cf)) => {
+                                        cached.reader.recycle_frame(cf);
+                                        cached.next_idx += 1;
+                                    }
+                                    _ => {
+                                        stream_ok = false;
+                                        return (cached, stream_ok);
+                                    }
+                                }
+                            }
+                            if cached.chat.skip_to(from).is_err() {
+                                stream_ok = false;
+                                return (cached, stream_ok);
+                            }
+                            for idx in from..=to {
+                                if pf_me.generation.load(Ordering::Acquire) != turn
+                                    || cached.next_idx != idx
+                                {
+                                    break;
+                                }
+                                match cached.reader.read_next_frame() {
+                                    Ok(Some(mut cf)) => {
+                                        let need_chat = matches!(cf, CachedFrame::MultiRoi(_));
+                                        match cached.chat.next_frame(need_chat) {
+                                            Ok(chat_buf_opt) => {
+                                                if let (CachedFrame::MultiRoi(rois), Some(chat_buf)) =
+                                                    (&mut cf, chat_buf_opt)
+                                                {
+                                                    rois.push((cached.chat.rect, chat_buf));
+                                                }
+                                            }
+                                            Err(_) => {
+                                                stream_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        cached.next_idx += 1;
+                                        if tx.send((idx, cf)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        stream_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            (cached, stream_ok)
+                        });
+                    let Ok(reader_handle) = reader_handle else {
+                        return;
+                    };
+                    let mut clock = None;
+                    let mut done = from - 1;
+                    let mut clip = ClipTiming::new();
+                    while let Ok((idx, cf)) = rx.recv() {
+                        // If a new clip begins on a MultiRoi frame while the app still has M-Map
+                        // open from an earlier clip, decode the real full frame before starting
+                        // the clip clock (never synthesize black pixels outside stored ROIs).
+                        let full_override = if idx == from
+                            && matches!(cf, CachedFrame::MultiRoi(_))
+                            && me.app_needs_full_frame()
+                        {
+                            me.recording.decode_one(idx).ok()
+                        } else {
+                            None
+                        };
+                        let ts = me.recording.records[idx - 1].ts;
+                        let (t0, ts0) = *clock.get_or_insert((Instant::now(), ts));
+                        let due = t0 + Duration::from_secs_f64(((ts - ts0) / speed).max(0.0));
+                        if !me.sleep_until_or_cancelled(turn, due) {
                             break;
                         }
+                        if let Some(frame) = full_override {
+                            me.show_full(idx, frame);
+                        } else {
+                            match cf {
+                                CachedFrame::Full(frame) => me.show_full(idx, frame),
+                                CachedFrame::MultiRoi(rois) => me.show_multi_roi(idx, rois),
+                            }
+                        }
+                        let late_ms = Instant::now().saturating_duration_since(due).as_millis() as u64;
+                        me.record_timing(idx, late_ms, &mut clip, started);
+                        done = idx;
+                        let _ = first_tx.send(());
                     }
-                });
-                let mut clock = None;
-                let mut done = from - 1;
-                for idx in from..=to {
-                    let Ok(frame) = rx.recv() else { break };
-                    let ts = me.recording.records[idx - 1].ts;
-                    let (t0, ts0) = *clock.get_or_insert((Instant::now(), ts));
-                    let due = t0 + Duration::from_secs_f64(((ts - ts0) / speed).max(0.0));
-                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
-                    if me.generation.load(Ordering::Acquire) != turn {
-                        break;
+                    drop(rx);
+                    if let Ok((cached, stream_ok)) = reader_handle.join()
+                        && stream_ok
+                    {
+                        *me.ghfc.lock().unwrap_or_else(|e| e.into_inner()) = Some(cached);
                     }
-                    me.show(idx, frame);
-                    done = idx;
-                    let _ = first_tx.send(());
-                }
-                drop(rx);
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                if me.generation.load(Ordering::Acquire) == turn {
-                    emit(json!({"ev": "play_done", "frame": done, "complete": done == to}), started);
-                }
-            })
-            .map_err(|e| e.to_string())?;
+                    if me.generation.load(Ordering::Acquire) == turn {
+                        emit(
+                            json!({
+                                "ev": "play_done",
+                                "frame": done,
+                                "complete": done == to,
+                                "frames": clip.frames,
+                                "late_frames": clip.late_frames,
+                                "max_late_ms": clip.max_late_ms,
+                                "worst_late_frame": clip.worst_late_frame,
+                                "source": "ghfc",
+                                "roi_cache_miss": me.play_capturer.has_miss(),
+                            }),
+                            started,
+                        );
+                    }
+                })
+                .map_err(|e| e.to_string())?
+        } else {
+            self.used_ffmpeg.store(true, Ordering::Relaxed);
+            let mut child = self.recording.decode(from, to - from + 1)?;
+            let mut pipe = child.stdout.take().ok_or("ffmpeg has no output")?;
+            let (w, h) = self.recording.size();
+            std::thread::Builder::new()
+                .name("play-feed".to_owned())
+                .spawn(move || {
+                    // Decode ahead of the clock on a second thread, so a slow frame never delays play.
+                    let (tx, rx) = mpsc::sync_channel::<FrameBuf>(6);
+                    let reader = std::thread::spawn(move || {
+                        let byte_len = (w as usize) * (h as usize) * 3;
+                        let stride = (w as usize) * 3;
+                        loop {
+                            let mut data = Vec::with_capacity(byte_len);
+                            let got = (&mut pipe).take(byte_len as u64).read_to_end(&mut data);
+                            if got.ok() != Some(byte_len) {
+                                break;
+                            }
+                            let buf = FrameBuf {
+                                width: w as u32,
+                                height: h as u32,
+                                stride,
+                                format: PixelFormat::Bgr8,
+                                data,
+                            };
+                            if tx.send(buf).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let mut clock = None;
+                    let mut done = from - 1;
+                    let mut clip = ClipTiming::new();
+                    for idx in from..=to {
+                        let Ok(frame) = rx.recv() else { break };
+                        let ts = me.recording.records[idx - 1].ts;
+                        let (t0, ts0) = *clock.get_or_insert((Instant::now(), ts));
+                        let due = t0 + Duration::from_secs_f64(((ts - ts0) / speed).max(0.0));
+                        if !me.sleep_until_or_cancelled(turn, due) {
+                            break;
+                        }
+                        me.show_full(idx, frame);
+                        let late_ms = Instant::now().saturating_duration_since(due).as_millis() as u64;
+                        me.record_timing(idx, late_ms, &mut clip, started);
+                        done = idx;
+                        let _ = first_tx.send(());
+                    }
+                    drop(rx);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    if me.generation.load(Ordering::Acquire) == turn {
+                        emit(
+                            json!({
+                                "ev": "play_done",
+                                "frame": done,
+                                "complete": done == to,
+                                "frames": clip.frames,
+                                "late_frames": clip.late_frames,
+                                "max_late_ms": clip.max_late_ms,
+                                "worst_late_frame": clip.worst_late_frame,
+                                "source": "ffmpeg",
+                                "roi_cache_miss": me.play_capturer.has_miss(),
+                            }),
+                            started,
+                        );
+                    }
+                })
+                .map_err(|e| e.to_string())?
+        };
+        *self.feed_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         first_rx
             .recv_timeout(Duration::from_secs(20))
             .map_err(|_| "the recording showed no frame within 20 s".to_owned())
@@ -221,6 +1157,8 @@ impl Host {
             .collect();
         json!({
             "frame": self.player.shown.load(Ordering::Acquire),
+            "playback": self.player.playback_json(),
+            "tracking_perf": st.diag_perf.snapshot(st.start_instant.elapsed().as_millis() as u64),
             "engine_active": st.engine_active.load(Ordering::Acquire),
             "nav": st.snapshot_nav_state(),
             "ui": st.snapshot_ui_state(),
@@ -253,13 +1191,27 @@ impl Host {
             on_top(&mut out, &s, 0, 0);
             return Ok(out);
         }
-        let mut out = self
-            .player
-            .current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or("the game shows nothing yet")?;
+        let (w, h) = self.player.recording.size();
+        // Never query a MultiRoi ReplayCapturer for a full frame from test screenshot code,
+        // because that would falsely latch `had_roi_cache_miss()`.
+        let mut out = if self.player.shown_is_full.load(Ordering::Acquire) {
+            match self.player.capturer.capture_region(0, 0, w, h) {
+                Some(frame) => frame,
+                None => {
+                    let idx = self.player.shown.load(Ordering::Acquire);
+                    if idx == 0 {
+                        return Err("the game shows nothing yet".to_owned());
+                    }
+                    self.player.recording.decode_one(idx)?
+                }
+            }
+        } else {
+            let idx = self.player.shown.load(Ordering::Acquire);
+            if idx == 0 {
+                return Err("the game shows nothing yet".to_owned());
+            }
+            self.player.recording.decode_one(idx)?
+        };
         for (_, s) in self.surfaces().iter().filter(|(_, s)| s.visible) {
             on_top(&mut out, s, s.x, s.y);
         }
@@ -412,7 +1364,7 @@ impl Host {
                 Ok(json!({"from": from, "to": to}))
             }
             "hold" => {
-                self.player.generation.fetch_add(1, Ordering::AcqRel);
+                self.player.bump_generation();
                 Ok(json!({"frame": self.player.shown.load(Ordering::Acquire)}))
             }
             "press" => self.press(text("keys").ok_or("press needs keys")?, int("hold_ms").unwrap_or(60) as u64),
@@ -530,8 +1482,15 @@ fn check_isolation() -> Result<(), String> {
     Ok(())
 }
 
+fn raise_process_priority() {
+    // SAFETY: Raises only to AboveNormal (never High or Realtime) so parallel builds do not
+    // starve real-time virtual-player playback.
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+}
+
 pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
     check_isolation()?;
+    raise_process_priority();
     let started = Instant::now();
     let recording = Recording::open(&opts.session, &opts.ffmpeg)?;
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -541,13 +1500,34 @@ pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
             emit(desktop_event_json(ev), started);
         }
     });
+    let capturer = Arc::new(ReplayCapturer::new());
+    let shown = Arc::new(AtomicUsize::new(0));
+    let used_ghfc = Arc::new(AtomicBool::new(false));
+    let play_capturer = Arc::new(PlayCapturer::new(
+        Arc::clone(&capturer),
+        Arc::clone(&shown),
+        Arc::clone(&used_ghfc),
+        started,
+    ));
     let player = Arc::new(Player {
         recording,
-        capturer: Arc::new(ReplayCapturer::new()),
+        capturer,
+        play_capturer,
         desk,
+        app_state: OnceLock::new(),
         generation: AtomicU64::new(0),
-        shown: AtomicUsize::new(0),
-        current: Mutex::new(None),
+        wake_lock: Mutex::new(0),
+        wake_cv: Condvar::new(),
+        feed_handle: Mutex::new(None),
+        ghfc: Mutex::new(None),
+        shown,
+        shown_is_full: AtomicBool::new(false),
+        frames_shown: AtomicU64::new(0),
+        late_frames: AtomicU64::new(0),
+        max_late_ms: AtomicU64::new(0),
+        worst_late_frame: AtomicUsize::new(0),
+        used_ghfc,
+        used_ffmpeg: AtomicBool::new(false),
     });
 
     let mut args = <CliArgs as clap::Parser>::parse_from(["GenshinHelper", "--no-tray", "--no-elevate"]);
@@ -558,7 +1538,7 @@ pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
     run(
         args,
         RunOverrides {
-            capturer: Some(Arc::clone(&player.capturer) as Arc<dyn FrameCapturer>),
+            capturer: Some(Arc::clone(&player.play_capturer) as Arc<dyn FrameCapturer>),
             // The recordings are Vietnamese clients with the minimap that turns with the camera.
             game_display_prefs: Some(GenshinDisplayPrefs {
                 device_language_type: Some(12),
@@ -567,6 +1547,7 @@ pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
                 map_open_vk: None,
             }),
             on_ready: Some(Box::new(move |state, tray| {
+                let _ = host_player.app_state.set(Arc::clone(&state));
                 let host = Host { started, player: host_player, state, tray, ocr: Mutex::new(None), caption_drag: Mutex::new(None) };
                 std::thread::spawn(move || {
                     emit(json!({"ev": "ready"}), started);
@@ -592,5 +1573,6 @@ pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
             })),
         },
     );
+    player.recording.stop_chat_builder();
     Ok(())
 }

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { waitUntil } from '../lib/cdp.mjs';
@@ -12,7 +12,7 @@ export const covers = ['hotkey:debug', 'popup:btn-diag-mm-refresh', 'popup:diag-
   'popup:toggle-diag-browser', 'popup:btn-trigger-diag', 'popup:btn-diag-open-folder',
   'popup:btn-diag-copy-template', 'route:POST /trigger_diagnostic', 'route:POST /save_diagnostic_note',
   'route:POST /open_diagnostics', 'route:GET /minimap_preview', 'event:DIAGNOSTIC_CAPTURED'];
-export const world = { session: 'sess_20261127_011306' };
+export const world = { session: 'sess_20261127_011306', frames: 'full' };
 
 /** Lists entry names inside a ZIP file by reading its central directory (no external tools). */
 function listZipEntries(zipPath) {
@@ -60,6 +60,18 @@ function findPersonalDataLeaks(dir, appHome) {
 
 const EXPECTED_FILES = ['01_game.png', '03_report.json', '04_cv_annotated.png', '05_user_note.txt', '06_app_log.txt'];
 
+/** Verifies a saved 01_game.png is a real full-resolution game frame (not missing or blank). */
+function inspectGamePng(pngPath) {
+  if (!existsSync(pngPath)) return { ok: false, reason: 'missing' };
+  const buf = readFileSync(pngPath);
+  const sigOk = buf.length > 24 && buf.readUInt32BE(0) === 0x89504e47 && buf.readUInt32BE(4) === 0x0d0a1a0a;
+  if (!sigOk) return { ok: false, reason: 'not png', bytes: buf.length };
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  // A solid-black 2560x1440 PNG compresses to ~15 KB; a real 1440p game frame is >1 MB.
+  return { ok: width === 2560 && height === 1440 && buf.length > 200000, width, height, bytes: buf.length };
+}
+
 export async function run(w, t) {
   const { app } = w;
   const diagRoot = join(app.roaming, 'diagnostics');
@@ -104,6 +116,9 @@ export async function run(w, t) {
     && (!existsSync(join(diagRoot, f12Folder, '07_pre_lost_frames', 'index.json'))
       || f12ZipEntries.some((z) => z.endsWith('/07_pre_lost_frames/index.json'))),
     { f12Files, f12ZipEntries });
+  const f12GamePng = inspectGamePng(join(diagRoot, f12Folder, '01_game.png'));
+  if (f12GamePng.ok) copyFileSync(join(diagRoot, f12Folder, '01_game.png'), join(t.dir, '01_game_f12.png'));
+  t.check('Alt+F12 01_game.png is a full-resolution non-blank game picture', f12GamePng.ok, f12GamePng);
   const f12Leaks = findPersonalDataLeaks(join(diagRoot, f12Folder), app.home);
   t.check('Alt+F12 bundle contains no personal data', !f12Leaks.length, f12Leaks);
   await click(w.page, '#gh-note-skip');
@@ -163,6 +178,9 @@ export async function run(w, t) {
     && (!existsSync(join(diagRoot, popFolder, '07_pre_lost_frames', 'index.json'))
       || popZipEntries.some((z) => z.endsWith('/07_pre_lost_frames/index.json'))),
     { popFiles, popZipEntries });
+  const popGamePng = inspectGamePng(join(diagRoot, popFolder, '01_game.png'));
+  if (popGamePng.ok) copyFileSync(join(diagRoot, popFolder, '01_game.png'), join(t.dir, '01_game_popup.png'));
+  t.check('popup 01_game.png is a full-resolution non-blank game picture', popGamePng.ok, popGamePng);
   const popLeaks = findPersonalDataLeaks(join(diagRoot, popFolder), app.home);
   t.check('popup bundle contains no personal data', !popLeaks.length, popLeaks);
 

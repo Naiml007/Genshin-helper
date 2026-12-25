@@ -8,9 +8,10 @@ const OPENED = 451;
 const HERE = { lat: -7144, lng: -5063 };
 
 export async function run(w, t) {
-  await w.app.play(400, 485);
+  await w.app.play(400, 430);
   const walking = await w.untilWeb((s) => s.player && s, 15000, 'the player arrow');
   t.check('the arrow is on Teyvat', walking.player.map_id === 2, walking.player);
+  await w.app.play(431, 485);
   await w.app.until((s) => s.frame >= OPENED - 2, 15000, 'the moment M is pressed');
   const since = w.app.mark();
   const pressed = Date.now();

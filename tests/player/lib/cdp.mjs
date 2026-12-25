@@ -3,8 +3,9 @@
 // launchChromium() starts a headless Chromium with a throwaway profile and the unpacked extension.
 // Everything runs over one browser WebSocket; pages and the extension worker are flattened sessions.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { constants as osConstants, setPriority, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 export const EXT_ID = 'nfkijdoblmphmdljfogooajhbldkeojh';
@@ -135,10 +136,10 @@ export function fulfillJson(session, requestId, body, { status = 200, headers = 
 // worker executes any code. Chromium stops idle MV3 workers at will, so interceptions of the worker's
 // requests belong there; worker() returns the session of the worker running now (or null).
 // close() kills only this browser and deletes its profile; it also runs when Node exits.
-export async function launchChromium({ extDir, lang = 'en-US', windowSize = [1920, 1080], extraArgs = [], onWorker = null }) {
+export async function launchChromium({ extDir, lang = 'en-US', windowSize = [1920, 1080], extraArgs = [], onWorker = null, reducedMotion = true }) {
   const chrome = findChrome();
   if (!chrome) throw new Error('no Chromium found (set GH_CHROME or install Playwright Chromium)');
-  const profile = mkdtempSync(join(tmpdir(), 'gh_player_'));
+  const profile = await mkdtemp(join(tmpdir(), 'gh_player_'));
   // Desktop-sized window: at the small headless default HoYoLAB lays the pin popup out with 0x0
   // buttons, which the extension (correctly) refuses to click.
   const proc = spawn(chrome, [
@@ -149,19 +150,31 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
     // Without Chromium's built-in Hangouts extension: its service worker would be paused by the
     // auto-attach below, and one that Chromium stops while it is paused never answers.
     '--disable-component-extensions-with-background-pages',
+    // Honored by the extension's own prefers-reduced-motion CSS so infinite marker pulses do not
+    // drive 165 Hz repaints on a headless browser; cap BeginMainFrame to 60 Hz on high-Hz monitors
+    // while keeping hardware ANGLE/D3D11, and keep background/occluded renderers responsive.
+    ...(reducedMotion ? ['--force-prefers-reduced-motion'] : []),
+    '--enable-features=ThrottleMainFrameTo60Hz',
+    '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows', '--disable-features=UseEcoQoSForBackgroundProcess',
     '--no-first-run', '--no-default-browser-check', `--lang=${lang}`, ...extraArgs, 'about:blank',
   ], { stdio: 'ignore', windowsHide: true });
 
   let browser = null;
   let closed = false;
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    process.removeListener('exit', close);
-    if (browser) browser.close();
+  let cleaned = false;
+  let closePromise = null;
+  const exited = new Promise((resolve) => proc.once('exit', resolve));
+  const killSync = () => {
     if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     else proc.kill('SIGKILL');
-    // The killed processes hold (and even write) files for a moment longer. No await: this also runs on exit.
+  };
+  const closeSync = () => {
+    if (cleaned) return;
+    closed = true;
+    cleaned = true;
+    if (browser) browser.close();
+    killSync();
     for (let i = 0; ; i += 1) {
       try { rmSync(profile, { recursive: true, force: true }); break; } catch (e) {
         if (i === 60) { console.log(`[warn] could not delete the temp profile ${profile}: ${e.message}`); break; }
@@ -169,12 +182,62 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
       }
     }
   };
-  process.once('exit', close);
+  const close = () => {
+    if (closePromise) return closePromise;
+    closed = true;
+    closePromise = (async () => {
+      // Snapshot this browser's own PIDs before closing so if a utility process (e.g. StorageService)
+      // outlives the main browser PID under heavy disk load, we can terminate it and unlock profile files.
+      let ownPids = [];
+      if (browser) {
+        const info = await browser.send('SystemInfo.getProcessInfo', {}, 500).catch(() => null);
+        if (info && Array.isArray(info.processInfo)) ownPids = info.processInfo.map((p) => p.id).filter(Boolean);
+        await browser.send('Browser.close', {}, 1500).catch(() => null);
+        browser.close();
+      }
+      const killRemaining = () => {
+        for (const pid of ownPids) {
+          try { process.kill(pid, 'SIGKILL'); } catch (err) {
+            if (err && err.code !== 'ESRCH' && err.code !== 'EPERM') {
+              console.log(`[warn] kill(${pid}): ${err.message}`);
+            }
+          }
+        }
+      };
+      const graceful = await Promise.race([exited.then(() => true), sleep(1500).then(() => false)]);
+      if (!graceful) {
+        if (process.platform === 'win32') {
+          await new Promise((resolve) => {
+            const k = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+            k.once('exit', resolve);
+            k.once('error', resolve);
+          });
+        } else {
+          proc.kill('SIGKILL');
+        }
+        killRemaining();
+      }
+      for (let i = 0; ; i += 1) {
+        try {
+          await rm(profile, { recursive: true, force: true });
+          break;
+        } catch (e) {
+          if (i === 4) killRemaining();
+          if (i === 60) { console.log(`[warn] could not delete the temp profile ${profile}: ${e.message}`); break; }
+          await sleep(250);
+        }
+      }
+      cleaned = true;
+      process.removeListener('exit', closeSync);
+    })();
+    return closePromise;
+  };
+  process.once('exit', closeSync);
 
   try {
     // Chromium may still be writing the file: wait for both lines (port, browser path).
-    const endpoint = await waitUntil(() => {
-      const [port, path] = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n');
+    const endpoint = await waitUntil(async () => {
+      const [port, path] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n');
       return port && path ? `ws://127.0.0.1:${port.trim()}${path.trim()}` : null;
     }, 30000, 50);
     if (!endpoint) throw new Error('Chromium did not expose a DevTools port');
@@ -219,15 +282,39 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
       filter: [{ type: 'service_worker', exclude: false }, { exclude: true }],
     });
 
-    const newPage = async () => {
-      const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
+    const boostPriority = async () => {
+      if (process.platform !== 'win32' || closed) return;
+      const res = await browser.send('SystemInfo.getProcessInfo').catch(() => null);
+      if (!res || !Array.isArray(res.processInfo)) return;
+      for (const p of res.processInfo) {
+        if (!p || !p.id || p.type === 'crashpad_handler') continue;
+        try {
+          setPriority(p.id, osConstants.priority.PRIORITY_ABOVE_NORMAL);
+        } catch (err) {
+          if (err && err.code !== 'ESRCH' && err.code !== 'EPERM' && err.code !== 'EACCES') {
+            console.log(`[warn] setPriority(${p.id}): ${err.message}`);
+          }
+        }
+      }
+    };
+
+    const attachPage = async (targetId) => {
       const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
       const session = browser.session(sessionId);
       await session.send('Page.enable');
       await session.send('Runtime.enable');
+      await boostPriority();
       return session;
     };
-    const page = await newPage();
+    const newPage = async () => {
+      const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
+      return attachPage(targetId);
+    };
+    // Reuse the initial about:blank tab instead of leaving an idle extra renderer running.
+    const { targetInfos: initialPages } = await browser.send('Target.getTargets', {
+      filter: [{ type: 'page', exclude: false }, { exclude: true }],
+    });
+    const page = initialPages.length ? await attachPage(initialPages[0].targetId) : await newPage();
     // Two ways to end up without the worker: on a busy machine Chromium leaves one without any page of
     // its extension hanging in the middle of its start, or stops it; and auto-attach misses one that
     // was just coming up. So keep a page of the extension open and, once a second until the worker is
@@ -248,9 +335,10 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
     }, 40000, 50);
     await browser.send('Target.closeTarget', { targetId });
     if (!worker) throw new Error('extension service worker not found (extension failed to load?)');
-    return { browser, page, worker: () => worker, newPage, profile, close };
+    await boostPriority();
+    return { browser, page, worker: () => worker, newPage, boostPriority, profile, close };
   } catch (e) {
-    close();
+    await close();
     throw e;
   }
 }

@@ -1,7 +1,7 @@
 // The whole setup a player has: the app with the game on screen, plus a browser with the extension
 // on the web map. One call starts it, one call takes it down.
 import http from 'node:http';
-import { writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { App, ROOT } from './app.mjs';
 import { EXT_ID, launchChromium, waitUntil } from './cdp.mjs';
@@ -63,21 +63,50 @@ export class World {
    * @param {string|null} [o.url]    page to open instead of the HoYoLAB map (null: none)
    * @param {object|false} [o.account] fake HoYoLAB account options, or false for a guest
    * @param {boolean} [o.offline]    no web site loads, only the app and the extension's own pages
+   * @param {'auto'|'full'} [o.frames] 'full' decodes full game frames via ffmpeg from the start
+   * @param {boolean} [o.reducedMotion] false lets the page play normal CSS animations (default true)
+   * @param {boolean} [o.fresh]      true runs with no cached indices/tiles/overlays and default config
    */
-  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false }) {
+  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false }) {
     const w = new World();
+    w.offline = Boolean(offline);
     try {
-      w.app = await App.start({ session, config, env });
+      w.app = await App.start({ session, config, env, frames, fresh });
       w.link = await startLink(w.app);
       w.chrome = await launchChromium({
-        extDir: join(ROOT, 'extension'), lang,
+        extDir: join(ROOT, 'extension'), lang, reducedMotion,
         extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${w.link.port}${offline ? ',MAP * ~NOTFOUND' : ''}`],
       });
       w.page = w.chrome.page;
       if (url !== null) {
+        if (!url) {
+          // HoYoLAB mounts a 0x0 opacity:0 .reflow-hacker div with an infinite CSS animation that
+          // drives 165 Hz Blink Layerize (~1 full CPU core per world) without drawing anything.
+          await w.page.send('Page.addScriptToEvaluateOnNewDocument', {
+            source: `(() => {
+              if (location.host !== 'act.hoyolab.com') return;
+              const stop = () => {
+                if (!document.head) return false;
+                if (!document.getElementById('__gh_player_no_reflow')) {
+                  const s = document.createElement('style');
+                  s.id = '__gh_player_no_reflow';
+                  s.textContent = '.reflow-hacker{animation:none!important}';
+                  document.head.appendChild(s);
+                }
+                return true;
+              };
+              if (!stop()) {
+                const mo = new MutationObserver(() => { if (stop()) mo.disconnect(); });
+                mo.observe(document, { childList: true, subtree: true });
+                document.addEventListener('DOMContentLoaded', () => { if (stop()) mo.disconnect(); }, { once: true });
+              }
+            })();`,
+          });
+        }
         if (account && !url) w.account = await installFakeAccount(w.page, account);
         await w.page.send('Page.navigate', { url: url || MAP_URL(mapId, lang === 'vi' ? 'vi-vn' : 'en-us') });
         if (!url) await w.mapReady();
+        else await w.chrome.boostPriority();
       }
       return w;
     } catch (e) {
@@ -86,10 +115,15 @@ export class World {
     }
   }
 
-  /** The HoYoLAB page has booted the extension and shows its map. */
+  /** The HoYoLAB page has booted the extension, shows its map, and is polling the app. */
   async mapReady(timeoutMs = 45000) {
-    const ok = await waitUntil(() => this.page.eval('!!(window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext() && window.__GH_BRIDGE__.getContext().map)'), timeoutMs);
+    const ok = await waitUntil(async () => {
+      const hasMap = await this.page.eval('!!(window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext() && window.__GH_BRIDGE__.getContext().map)');
+      if (!hasMap) return false;
+      return this.offline || !this.link || this.link.log.some((e) => e.path.startsWith('/poll'));
+    }, timeoutMs);
     if (!ok) throw new Error(`the HoYoLAB map did not load within ${timeoutMs} ms`);
+    if (this.chrome && this.chrome.boostPriority) await this.chrome.boostPriority();
   }
 
   /** What the web map shows: current map, view centre, and the player marker if there is one. */
@@ -107,10 +141,15 @@ export class World {
   }
 
   async untilWeb(pred, timeoutMs, what) {
+    const deadline = Date.now() + timeoutMs;
     let last = null;
-    const v = await waitUntil(async () => { last = await this.web(); return last && pred(last); }, timeoutMs, 60);
-    if (!v) throw new Error(`web map: no sign of ${what} within ${timeoutMs} ms; last ${JSON.stringify(last)}`);
-    return v;
+    for (;;) {
+      if (this.closed) throw new Error(`web map closed while waiting for ${what}`);
+      last = await this.web().catch(() => null);
+      if (last && pred(last)) return last;
+      if (Date.now() >= deadline) throw new Error(`web map: no sign of ${what} within ${timeoutMs} ms; last ${JSON.stringify(last)}`);
+      await new Promise((r) => setTimeout(r, 60));
+    }
   }
 
   /** Opens the extension's popup page (or another extension page) in its own tab. */
@@ -118,6 +157,7 @@ export class World {
     const tab = await this.chrome.newPage();
     await tab.send('Page.navigate', { url: `chrome-extension://${EXT_ID}/${name}` });
     if (!await waitUntil(() => tab.eval('document.readyState === "complete"'), 10000)) throw new Error(`${name} did not load`);
+    if (this.chrome && this.chrome.boostPriority) await this.chrome.boostPriority();
     return tab;
   }
 
@@ -126,12 +166,13 @@ export class World {
     await this.app.screenshot(join(dir, `${name}_game.png`)).catch(() => {});
     if (this.page) {
       const shot = await this.page.send('Page.captureScreenshot', { format: 'png' }).catch(() => null);
-      if (shot) writeFileSync(join(dir, `${name}_web.png`), Buffer.from(shot.data, 'base64'));
+      if (shot) await writeFile(join(dir, `${name}_web.png`), Buffer.from(shot.data, 'base64'));
     }
   }
 
   async close(opts) {
-    if (this.chrome) this.chrome.close();
+    this.closed = true;
+    if (this.chrome) await this.chrome.close();
     if (this.link) this.link.close();
     if (this.app) await this.app.close(opts);
   }

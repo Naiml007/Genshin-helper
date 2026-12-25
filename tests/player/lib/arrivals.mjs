@@ -6,9 +6,12 @@ import { PATHS } from './app.mjs';
 
 const lines = (session, file) => readFileSync(join(PATHS.sessions, session, file), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
 const far = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const arrivalsCache = new Map();
 
 /** Every teleport of a recording: when M was open, and the first frame the blessed replay knew the new place. */
 export function arrivalsOf(session) {
+  const cached = arrivalsCache.get(session);
+  if (cached) return cached;
   const meta = lines(session, 'meta.jsonl');
   const poses = lines(session, 'blessed_poses.jsonl');
   const at = (frame) => {
@@ -25,7 +28,9 @@ export function arrivalsOf(session) {
     if (before && (here.map !== before.map || far(here, before) > 150)) arrivals.push({ mapOpen, frame: f, from: before.map, to: here.map });
     before = here;
   }
-  return { at, arrivals, frames: poses.length, ts: (f) => meta[f - 1].ts };
+  const result = { at, arrivals, frames: poses.length, ts: (f) => meta[f - 1].ts };
+  arrivalsCache.set(session, result);
+  return result;
 }
 
 /** Plays the teleports of one recording that land on `frames` (all of them when omitted). */

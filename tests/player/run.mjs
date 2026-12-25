@@ -3,7 +3,7 @@
 //   node tests/player/run.mjs                 every journey
 //   node tests/player/run.mjs --only press-m,popup-settings
 //   node tests/player/run.mjs --list
-//   --jobs N (default 4)   --out DIR (pictures and logs of failed journeys)   --photos (keep all)
+//   --jobs N (default: cores/4, 6 on 24 threads)   --out DIR (pictures and logs of failed journeys)   --photos (keep all)
 //
 // Each file in journeys/ exports:
 //   id, title       short name; one line in Vietnamese saying what the player does
@@ -17,19 +17,41 @@
 // Never opens a window, plays a sound, touches the user's app, files, browser or keyboard.
 // Exit codes: 0 pass, 1 fail, 2 skipped (a tool is missing).
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { availableParallelism, tmpdir } from 'node:os';
+import { availableParallelism, constants as osConstants, cpus, setPriority, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PATHS, ROOT } from './lib/app.mjs';
 import { findChrome } from './lib/cdp.mjs';
 import { World } from './lib/world.mjs';
 
 const JOURNEY_TIMEOUT_MS = 180000;
+const LATE_FRAME_MS = 150;
+const STARVED_EL_LAG_MS = 150;
+const STARVED_CPU_PCT = 90;
 const argv = process.argv.slice(2);
 const has = (f) => argv.includes(f);
 const val = (f, d) => (has(f) ? argv[argv.indexOf(f) + 1] : d);
+
+function cpuSnapshot() {
+  let idle = 0;
+  let total = 0;
+  for (const c of cpus()) {
+    const t = c.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  return { idle, total };
+}
+
+function cpuBusyPct(a, b) {
+  const dt = b.total - a.total;
+  if (dt <= 0) return 0;
+  return Math.round(Math.max(0, Math.min(100, (1 - (b.idle - a.idle) / dt) * 100)));
+}
 
 function buildSim() {
   const manifest = ['--manifest-path', join(ROOT, 'rust', 'Cargo.toml')];
@@ -39,13 +61,17 @@ function buildSim() {
   return join(meta.target_directory, 'cv-bench', 'gh-sim.exe');
 }
 
+function defaultSlots() {
+  return Number(process.env.GH_PLAYER_SLOTS) || Math.max(2, Math.floor(availableParallelism() / 4));
+}
+
 /**
- * One world is an app, a browser and a video decoder. However many runs, agents and worktrees play at
- * once, this many worlds share the machine; more only makes every one of them late. A slot is a named
- * pipe, so Windows frees it even when a run is killed.
+ * One world is an app, a browser and a video decoder (~1.4 cores on average). However many runs,
+ * agents and worktrees play at once, this many worlds share the machine; more only makes every one
+ * of them late. A slot is a named pipe, so Windows frees it even when a run is killed.
  */
 async function takeSlot() {
-  const slots = Number(process.env.GH_PLAYER_SLOTS) || Math.max(2, Math.floor(availableParallelism() / 6));
+  const slots = defaultSlots();
   for (;;) {
     for (let i = 1; i <= slots; i++) {
       const server = createServer();
@@ -58,15 +84,33 @@ async function takeSlot() {
 
 async function playJourney(j, outDir) {
   const free = await takeSlot();
-  try { return await playInSlot(j, outDir); } finally { free(); }
+  try {
+    const r = await playInSlot(j, outDir);
+    if (r.timing && r.timing.roiCacheMiss && j.world?.frames !== 'full') {
+      const miss = {
+        frame: r.timing.roiMissFrame,
+        rect: r.timing.roiMissRect,
+        seeded: Boolean(r.timing.roiMissSeeded),
+      };
+      console.log(`[ROI MISS] ${j.id} missed .ghfc at frame ${miss.frame} rect ${JSON.stringify(miss.rect)}${miss.seeded ? ' (seeded)' : ''} — replaying from real frames (ffmpeg)`);
+      await rm(r.dir, { recursive: true, force: true }).catch(() => {});
+      const full = await playInSlot(j, outDir, { frames: 'full' });
+      full.roiMissReplay = miss;
+      return full;
+    }
+    return r;
+  } finally { free(); }
 }
 
-async function playInSlot(j, outDir) {
+async function playInSlot(j, outDir, worldOverrides = {}) {
   const started = Date.now();
+  const cpu0 = cpuSnapshot();
+  const el = monitorEventLoopDelay({ resolution: 20 });
+  el.enable();
   const checks = [];
   const notes = [];
   const dir = join(outDir, j.id);
-  mkdirSync(dir, { recursive: true });
+  await mkdir(dir, { recursive: true });
   let world = null;
   const t = {
     dir,
@@ -75,27 +119,61 @@ async function playInSlot(j, outDir) {
     note(name, value) { notes.push(`${name} ${value}`); },
     photo: (name) => world && world.photograph(dir, name),
   };
+  const abortOnRoiMiss = j.world?.frames !== 'full' && worldOverrides.frames !== 'full';
+  let roiMissAborted = false;
   let error = null;
   let timer;
+  let removeMissWaiter = null;
   try {
     await Promise.race([
       (async () => {
-        world = await World.start(j.world);
-        await j.run(world, t);
+        world = await World.start({ ...j.world, ...worldOverrides });
+        if (abortOnRoiMiss) {
+          let onMiss;
+          const missP = new Promise((resolve) => {
+            onMiss = () => {
+              if (world.app.events.some((e) => e.ev === 'roi_cache_miss')) {
+                roiMissAborted = true;
+                resolve();
+              }
+            };
+          });
+          world.app.waiters.add(onMiss);
+          removeMissWaiter = () => world.app.waiters.delete(onMiss);
+          onMiss();
+          const runP = j.run(world, t);
+          // Avoid unhandled rejection if the journey aborts mid-run after ROI cache miss.
+          runP.catch(() => {});
+          await Promise.race([runP, missP]);
+        } else {
+          await j.run(world, t);
+        }
       })(),
       new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`journey took longer than ${JOURNEY_TIMEOUT_MS / 1000} s`)), JOURNEY_TIMEOUT_MS); }),
     ]);
   } catch (e) { error = e; }
+  if (removeMissWaiter) removeMissWaiter();
   clearTimeout(timer);
-  const ok = !error && checks.length > 0 && checks.every((c) => c.ok);
-  if (world && !ok) {
+  el.disable();
+  const cpuPct = cpuBusyPct(cpu0, cpuSnapshot());
+  const rawElMaxMs = Number.isFinite(el.max) && el.max < 1e12 ? Math.round(el.max / 1e6) : 0;
+  let stateSnap = null;
+  if (world && world.app && world.app.exitCode === undefined) {
+    stateSnap = await world.app.send('state', {}, 3000).catch(() => null);
+  }
+  const playback = world && world.app
+    ? world.app.playbackHealth(stateSnap)
+    : { frames: 0, lateFrames: 0, maxLateMs: 0, worstLateFrame: 0, source: 'none', roiCacheMiss: false, roiMissFrame: 0, roiMissRect: null, roiMissSeeded: false };
+  const timing = { ...playback, cpuPct, eventLoopMaxMs: rawElMaxMs };
+  const ok = !roiMissAborted && !error && checks.length > 0 && checks.every((c) => c.ok);
+  if (world && !ok && !roiMissAborted) {
     await t.photo('at_failure');
-    writeFileSync(join(dir, 'app.log'), world.app ? world.app.log.join('\n') : '');
-    writeFileSync(join(dir, 'events.json'), JSON.stringify({ app: world.app && world.app.events, web: world.link && world.link.log }, null, 1));
+    await writeFile(join(dir, 'app.log'), world.app ? world.app.log.join('\n') : '');
+    await writeFile(join(dir, 'events.json'), JSON.stringify({ timing, app: world.app && world.app.events, web: world.link && world.link.log }, null, 1));
   }
   if (world) await world.close().catch((e) => { error ||= e; });
-  if (ok && !has('--photos')) rmSync(dir, { recursive: true, force: true });
-  return { id: j.id, title: j.title, ok: ok && !error, checks, notes, error, seconds: (Date.now() - started) / 1000, dir };
+  if (ok && !has('--photos')) await rm(dir, { recursive: true, force: true });
+  return { id: j.id, title: j.title, ok: ok && !error, checks, notes, timing, error, seconds: (Date.now() - started) / 1000, dir };
 }
 
 function report(r, note = '') {
@@ -103,12 +181,35 @@ function report(r, note = '') {
   for (const c of r.checks) if (!c.ok) lines.push(`    [FAIL] ${c.name}  -> ${JSON.stringify(c.detail)}`);
   for (const c of r.checks) if (c.known) lines.push(`    [${c.known.toUpperCase()}] ${c.name}  -> ${JSON.stringify(c.detail)}`);
   for (const n of r.notes) lines.push(`    ${n}`);
+  if (r.roiMissReplay) {
+    const m = r.roiMissReplay;
+    lines.push(`    [ROI MISS -> FULL FRAMES] .ghfc missed at frame ${m.frame} rect ${JSON.stringify(m.rect)}${m.seeded ? ' (seeded)' : ''}; replayed from real frames (ffmpeg) and counted only this result`);
+  }
+  const tm = r.timing;
+  if (tm) {
+    if (tm.lateFrames > 0) {
+      lines.push(`    [LATE] recording slipped: ${tm.lateFrames}/${tm.frames} frame(s) >${LATE_FRAME_MS} ms late (max ${tm.maxLateMs} ms at frame ${tm.worstLateFrame}, source ${tm.source}, host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms)`);
+    } else if (tm.eventLoopMaxMs > STARVED_EL_LAG_MS || (!r.ok && tm.cpuPct >= STARVED_CPU_PCT)) {
+      lines.push(`    [BUSY] host was busy/starved (host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms, max frame late ${tm.maxLateMs} ms, source ${tm.source})`);
+    } else if (!r.ok) {
+      lines.push(`    [TIMING OK] recording on time (max frame late ${tm.maxLateMs} ms, source ${tm.source}, host CPU ${tm.cpuPct}%, node lag ${tm.eventLoopMaxMs} ms)`);
+    }
+  }
   if (r.error) lines.push(`    [ERROR] ${r.error.message}`);
   if (!r.ok) lines.push(`    pictures and logs: ${r.dir}`);
   console.log(lines.join('\n'));
 }
 
 async function main() {
+  if (process.platform === 'win32') {
+    try {
+      setPriority(process.pid, osConstants.priority.PRIORITY_ABOVE_NORMAL);
+    } catch (err) {
+      if (err && err.code !== 'EPERM' && err.code !== 'EACCES') {
+        console.log(`[warn] setPriority(node): ${err.message}`);
+      }
+    }
+  }
   const dir = join(dirname(fileURLToPath(import.meta.url)), 'journeys');
   let journeys = await Promise.all(readdirSync(dir).filter((f) => f.endsWith('.mjs')).sort()
     .map((f) => import(pathToFileURL(join(dir, f)).href)));
@@ -128,7 +229,10 @@ async function main() {
   const started = Date.now();
   const queue = [...journeys];
   const results = [];
-  await Promise.all(Array.from({ length: Math.min(Number(val('--jobs', 4)), queue.length) }, async () => {
+  const jobs = Math.min(Number(val('--jobs', defaultSlots())), queue.length);
+  await Promise.all(Array.from({ length: jobs }, async (_, workerIdx) => {
+    // Spread out the initial Chromium + app startup burst so N worlds do not hit disk/CPU at t=0.
+    if (workerIdx > 0) await new Promise((r) => setTimeout(r, workerIdx * 500));
     while (queue.length) {
       const r = await playJourney(queue.shift(), outDir);
       results.push(r);
