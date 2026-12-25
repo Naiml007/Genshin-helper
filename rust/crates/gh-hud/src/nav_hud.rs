@@ -10496,7 +10496,8 @@ mod tests {
         use crate::layered::{PointerSample, TEST_POINTERS};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, WM_LBUTTONDOWN, WS_EX_TRANSPARENT,
+            GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+            WM_LBUTTONDOWN, WS_EX_TRANSPARENT,
         };
         let hud = NavMiniHud::new(NavHudConfig {
             screen_offset: (-20000, -20000),
@@ -10533,7 +10534,6 @@ mod tests {
         wait_render(&hud, || hud.last_render_meta().video_seek_track.is_some(), "seek bar");
         let track = hud.last_render_meta().video_seek_track.unwrap();
         let hwnd = hud.host.raw_hwnd().expect("window");
-        let foreground = unsafe { GetForegroundWindow() };
         let click_through = || {
             let st = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut std::ffi::c_void), GWL_EXSTYLE) };
             (st as u32 & WS_EX_TRANSPARENT.0) != 0
@@ -10601,7 +10601,10 @@ mod tests {
         assert!(hud.hide());
         wait_until(wait, click_through, "hidden HUD is click-through");
 
-        assert_eq!(unsafe { GetForegroundWindow() }, foreground, "focus never moves");
+        // Other programs may bring a window to the front meanwhile; only ours must not.
+        let mut front_pid = 0;
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut front_pid)) };
+        assert_ne!(front_pid, std::process::id(), "the HUD never takes the focus");
         TEST_POINTERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
