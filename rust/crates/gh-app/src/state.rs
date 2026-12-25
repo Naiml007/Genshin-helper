@@ -5281,8 +5281,8 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner())
                 .reset();
             self.pause_minimap_tracker("standby");
-            self.nav_hud.hide();
         }
+        self.sync_nav_hud_user_enabled();
         self.sync_edit_mode_escape_hotkey();
         self.refresh_tray_state();
         active
@@ -5850,9 +5850,7 @@ impl AppState {
             self.mmap_overlay.hide();
         }
         let edit_mode = self.nav_hud.is_edit_mode();
-        if !cfg_clone.nav_hud_enabled && !edit_mode {
-            self.nav_hud.hide();
-        }
+        self.sync_nav_hud_user_enabled();
         self.sync_edit_mode_escape_hotkey();
         self.sync_toast_top_clearance();
         self.refresh_tray_state();
@@ -5872,6 +5870,16 @@ impl AppState {
             "nav_hud_guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "mmap_overlay_mode": cfg_clone.mmap_overlay_mode,
         }))
+    }
+
+    /// Keeps `NavMiniHud`'s atomic user-enabled flag synchronized with config and engine state so
+    /// in-flight tracking ticks cannot resurrect the Mini-HUD after it is switched off.
+    pub fn sync_nav_hud_user_enabled(&self) {
+        let enabled = {
+            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
+            g.nav_hud_enabled
+        } && self.engine_active.load(Ordering::Acquire);
+        self.nav_hud.set_user_enabled(enabled);
     }
 
     /// Keeps top-center toast notifications clear of the Mini-HUD when positioned at `top_center`.
@@ -7073,6 +7081,48 @@ impl AppState {
         }
     }
 
+    /// `true` when live minimap tracking is on, M-Map is closed, and a finite player position is
+    /// already known (so a freshly toggled Radar will receive its first frame on the next tick).
+    fn has_known_player_position(&self) -> bool {
+        let minimap_on = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .minimap_tracking;
+        if !minimap_on {
+            return false;
+        }
+        let map_closed = self
+            .state_machine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state()
+            == MapState::Closed;
+        if !map_closed {
+            return false;
+        }
+        self.game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_pos
+            .as_ref()
+            .is_some_and(|lp| {
+                json_f64(lp.get("lat")).is_some_and(f64::is_finite)
+                    && json_f64(lp.get("lng")).is_some_and(f64::is_finite)
+            })
+    }
+
+    pub fn renew_radar_lease(&self) {
+        if !self.radar_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = self.radar_map.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.renew_lease();
+        }
+    }
+
     pub fn hide_radar(&self) {
         if !self.radar_active.load(Ordering::Acquire) {
             return;
@@ -7280,7 +7330,10 @@ impl AppState {
         } else {
             "toast.radar_hidden"
         };
-        let (sub, dur_ms) = if final_enabled && self.radar_waiting_for_position() {
+        let (sub, dur_ms) = if final_enabled
+            && self.radar_waiting_for_position()
+            && !self.has_known_player_position()
+        {
             (t("toast.radar_no_position.body", &[]), 3500u64)
         } else {
             (self.hotkey_mgr.get_display_name("radar_toggle"), 1500u64)
@@ -7781,7 +7834,7 @@ pub fn make_test_state_with_db(
     cli_lan_port: Option<u16>,
     custom_maps_db: Option<Arc<MultimapDb>>,
 ) -> Arc<AppState> {
-    make_test_state_full(root, cli_port, cli_lan_port, custom_maps_db, None, None)
+    make_test_state_full(root, cli_port, cli_lan_port, custom_maps_db, None, None, None)
 }
 
 #[cfg(test)]
@@ -7789,7 +7842,7 @@ pub fn make_test_state_with_capturer(
     root: &std::path::Path,
     capturer: Arc<dyn FrameCapturer>,
 ) -> Arc<AppState> {
-    make_test_state_full(root, None, None, None, Some(capturer), None)
+    make_test_state_full(root, None, None, None, Some(capturer), None, None)
 }
 
 /// Test state whose `guide_fetcher` is supplied by the test (e.g. with mocked `fetch_json` /
@@ -7799,7 +7852,15 @@ pub fn make_test_state_with_guide_fetcher(
     root: &std::path::Path,
     guide_fetcher: PinGuideFetcher,
 ) -> Arc<AppState> {
-    make_test_state_full(root, None, None, None, None, Some(guide_fetcher))
+    make_test_state_full(root, None, None, None, None, Some(guide_fetcher), None)
+}
+
+#[cfg(test)]
+pub fn make_test_state_with_audio(
+    root: &std::path::Path,
+    audio: Arc<AudioFeedback>,
+) -> Arc<AppState> {
+    make_test_state_full(root, None, None, None, None, None, Some(audio))
 }
 
 #[cfg(test)]
@@ -7810,6 +7871,7 @@ fn make_test_state_full(
     custom_maps_db: Option<Arc<MultimapDb>>,
     custom_capturer: Option<Arc<dyn FrameCapturer>>,
     custom_guide_fetcher: Option<PinGuideFetcher>,
+    custom_audio: Option<Arc<AudioFeedback>>,
 ) -> Arc<AppState> {
     use gh_core::paths::RuntimeMode;
     use gh_net::sync_server::SyncServerConfig;
@@ -7972,7 +8034,8 @@ fn make_test_state_full(
         hud_toast: Arc::new(HudToastOverlay::with_screen_offset(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
-        audio: Arc::new(AudioFeedback::with_sink(false, 50, Arc::new(|_| {}))),
+        audio: custom_audio
+            .unwrap_or_else(|| Arc::new(AudioFeedback::with_sink(false, 50, Arc::new(|_| {})))),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
         gamepad_mgr: GamepadManager::new(
@@ -9436,7 +9499,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// With minimap tracking off the Mini-HUD never shows, so Alt+X must say why, both ways.
+    #[test]
+    fn radar_toggle_hotkey_omits_no_position_hint_when_position_is_known() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_radar_toggle_pos_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+        let no_pos_body = t("toast.radar_no_position.body", &[]);
+        let shown_title = t("toast.radar_shown", &[]);
+
+        // 1. No known position yet: turning Radar ON explains it appears while playing.
+        state.handle_radar_toggle_hotkey();
+        let (_, title1) = state.hud_toast.last_request();
+        let sub1 = state.hud_toast.last_subtitle();
+        assert_eq!(title1.as_deref(), Some(shown_title.as_str()));
+        assert_eq!(sub1.as_deref(), Some(no_pos_body.as_str()));
+
+        // Toggle back OFF (tears down radar_map so no scene exists).
+        state.handle_radar_toggle_hotkey();
+        assert!(!state.is_radar_active());
+
+        // 2. Position is already known while playing: turning Radar ON must NOT show the
+        //    "appears when you are playing" hint before the first radar scene arrives.
+        {
+            let mut gs = state.game_state.lock().unwrap();
+            gs.last_pos = Some(json!({
+                "map_id": 2,
+                "lat": 100.0,
+                "lng": -200.0,
+                "world_x": -200.0,
+                "world_y": 100.0,
+            }));
+        }
+        state.handle_radar_toggle_hotkey();
+        let (_, title2) = state.hud_toast.last_request();
+        let sub2 = state.hud_toast.last_subtitle();
+        assert_eq!(title2.as_deref(), Some(shown_title.as_str()));
+        assert_ne!(
+            sub2.as_deref(),
+            Some(no_pos_body.as_str()),
+            "should show shortcut subtitle instead of no-position hint when position is known"
+        );
+        assert_eq!(
+            sub2.as_deref(),
+            Some(state.hotkey_mgr.get_display_name("radar_toggle").as_str())
+        );
+
+        // 3. Position known, but minimap tracking is disabled: still show no-position hint.
+        state.handle_radar_toggle_hotkey();
+        let _ = state.mutate_and_save_config(|cfg| cfg.minimap_tracking = false);
+        state.handle_radar_toggle_hotkey();
+        let (_, title3) = state.hud_toast.last_request();
+        let sub3 = state.hud_toast.last_subtitle();
+        assert_eq!(title3.as_deref(), Some(shown_title.as_str()));
+        assert_eq!(sub3.as_deref(), Some(no_pos_body.as_str()));
+
+        state.shutdown_radar();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn hud_toggle_hotkey_explains_tracking_off() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -11605,6 +11734,7 @@ mod tests {
             None,
             Some(db),
             Some(Arc::new(NoPixelsCapturer)),
+            None,
             None,
         );
 

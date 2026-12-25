@@ -1417,6 +1417,102 @@ async function main() {
       }
     });
 
+    await runExtraCheck('popup_gamepad_tab_520x580_no_clipping', async () => {
+      const localeBundles = {
+        vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
+        en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
+        ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
+        ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8')),
+        'zh-hans': JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'zh-hans.json'), 'utf8'))
+      };
+      await hubPage.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 580, deviceScaleFactor: 1, mobile: false });
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: pathToFileURL(join(ROOT, 'extension', 'popup.html')).href });
+      await lp;
+      await sleep(250);
+      const res = await hubPage.eval(`(async () => {
+        const bundles = ${JSON.stringify(localeBundles)};
+        if (window.GHI18n && typeof window.GHI18n.setBundles === 'function') {
+          window.GHI18n.setBundles(bundles);
+        }
+        document.getElementById('tab-btn-settings').click();
+        await new Promise((r) => setTimeout(r, 60));
+        document.getElementById('hk-mode-gp').click();
+        await new Promise((r) => setTimeout(r, 60));
+
+        const viewport = document.querySelector('.tab-viewport');
+        const perState = {};
+        for (const bound of [false, true]) {
+          // Simulate both unbound rows and Safe Preset bound rows (with x unbind button visible)
+          for (const grp of document.querySelectorAll('#gp-rec-grid [data-gp-group]')) {
+            const act = grp.getAttribute('data-gp-group');
+            const valEl = document.getElementById('gp-display-' + act);
+            const boxEl = document.getElementById('gp-box-' + act);
+            const unbindEl = grp.querySelector('.gp-unbind-btn');
+            if (bound) {
+              if (valEl) valEl.textContent = 'R3 + →';
+              if (boxEl) boxEl.classList.add('is-bound');
+              if (unbindEl) unbindEl.hidden = false;
+            } else {
+              if (valEl) valEl.textContent = '—';
+              if (boxEl) boxEl.classList.remove('is-bound');
+              if (unbindEl) unbindEl.hidden = true;
+            }
+          }
+          for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
+            if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
+              await window.GHI18n.setLang(lang, { persist: false });
+            }
+            if (window.GHI18n && typeof window.GHI18n.applyDom === 'function') {
+              window.GHI18n.applyDom(document);
+            }
+            await new Promise((r) => setTimeout(r, 40));
+            const clipped = [];
+            const tooSmall = [];
+            for (const titleEl of document.querySelectorAll('#gp-rec-grid .recorder-title')) {
+              const fs = parseFloat(getComputedStyle(titleEl).fontSize || '0');
+              if (fs < 10.9) tooSmall.push({ id: titleEl.id, fontSize: fs });
+              if (titleEl.scrollWidth > titleEl.clientWidth + 1) {
+                clipped.push({
+                  id: titleEl.id,
+                  text: titleEl.textContent,
+                  scrollWidth: titleEl.scrollWidth,
+                  clientWidth: titleEl.clientWidth
+                });
+              }
+            }
+            perState[(bound ? 'bound_' : 'unbound_') + lang] = {
+              clipped,
+              tooSmall,
+              scrollWidth: document.documentElement.scrollWidth,
+              scrollHeight: document.documentElement.scrollHeight,
+              vpScrollH: viewport ? viewport.scrollHeight : 0,
+              vpClientH: viewport ? viewport.clientHeight : 0
+            };
+          }
+        }
+        return { perState, errors: window.__ghMockErrors };
+      })()`);
+      if (res.errors.length > 0) throw new Error('Uncaught popup gamepad errors: ' + res.errors.join('; '));
+      const allClipped = {};
+      for (const [k, cur] of Object.entries(res.perState)) {
+        if (cur.tooSmall.length > 0) {
+          throw new Error(`Gamepad row font size below 11px floor in [${k}]: ` + JSON.stringify(cur.tooSmall));
+        }
+        if (cur.clipped.length > 0) {
+          allClipped[k] = cur.clipped;
+        }
+      }
+      if (Object.keys(allClipped).length > 0) {
+        throw new Error('Gamepad row title clipped: ' + JSON.stringify(allClipped));
+      }
+      for (const [k, cur] of Object.entries(res.perState)) {
+        if (cur.scrollHeight > 580 || cur.scrollWidth > 520) {
+          throw new Error(`Popup Controller tab overflowed 520x580 in [${k}]: ` + JSON.stringify(cur));
+        }
+      }
+    });
+
     await runExtraCheck('paimon_import_automator_safety', async () => {
       const bgSrc = readFileSync(join(ROOT, 'extension', 'background.js'), 'utf8');
       const fnSrc = extractFunctionSource(bgSrc, 'automatePaimonImportOnPage');

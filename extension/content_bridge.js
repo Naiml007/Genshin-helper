@@ -29,6 +29,7 @@
   window.__gh_bridge_alive = true;
 
   let port = null;
+  let pageReady = false;
   let keepaliveTimer = null;
   let reconnectTimer = null;
   let stableTimer = null;
@@ -68,6 +69,13 @@
     try {
       const nextPort = chrome.runtime.connect({ name: 'gh-map-tab' });
       port = nextPort;
+      if (pageReady) {
+        try {
+          nextPort.postMessage({ type: 'PAGE_READY' });
+        } catch (err) {
+          void err;
+        }
+      }
 
       stableTimer = setTimeout(() => {
         reconnectAttempt = 0;
@@ -198,9 +206,22 @@
       e.source !== window ||
       e.origin !== window.location.origin ||
       !e.data ||
-      e.data.__gh_ext !== true ||
-      e.data.dir !== 'to-bg'
+      e.data.__gh_ext !== true
     ) {
+      return;
+    }
+    if (e.data.dir === 'to-isolated' && e.data.kind === 'PAGE_READY') {
+      pageReady = true;
+      if (port) {
+        try {
+          port.postMessage({ type: 'PAGE_READY' });
+        } catch (err) {
+          void err;
+        }
+      }
+      return;
+    }
+    if (e.data.dir !== 'to-bg') {
       return;
     }
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {

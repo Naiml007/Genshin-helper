@@ -819,6 +819,7 @@
   "routes.err.invalid_json": "File {file} không phải JSON hợp lệ.",
   "routes.err.invalid_url": "URL phải là link tuyến HoYoLAB Interactive Map.",
   "routes.err.no_map_tab": "Chưa mở tab Web Map (HoYoLAB / Appsample / Kongying).",
+  "routes.err.no_matching_sections": "Không có chặng tuyến nào khớp với bản đồ đã chọn để gộp.",
   "popup.wish.title": "Paimon.moe — Cầu nguyện",
   "popup.wish.subtitle": "Đọc cache cục bộ · Không cần PowerShell",
   "popup.wish.refresh_title": "Kiểm tra lại cache Cầu nguyện",

@@ -582,6 +582,9 @@ const harnessSrc = [
   'let lastMinimapAreaSwitchTs = 0;',
   'let lastMinimapLayerSig = null;',
   'let lastMinimapLayerSyncTs = 0;',
+  'let pendingMinimapPos = null;',
+  'let pendingMinimapPosTimer = null;',
+  'let pendingMinimapPosTries = 0;',
   'const smoothAnim = { rafId: null, lastTs: 0, activeCtx: null, curLat: null, curLng: null, tgtLat: null, tgtLng: null, curDir: null, tgtDir: null, curRot: null, tgtRot: null, hasCam: false, wantPan: false, panZoom: null, panLat: null, panLng: null };',
   'function _cancelSmoothAnim() { smoothAnim.rafId = null; smoothAnim.lastTs = 0; }',
   extractFn('clearMinimapAuxTimers'),
@@ -590,6 +593,8 @@ const harnessSrc = [
   extractFn('getWebLayerState'),
   extractFn('buildLayerSyncSig'),
   extractFn('schedulePostAreaOrLayerRefresh'),
+  extractFn('clearPendingMinimapPos'),
+  extractFn('schedulePendingMinimapPos'),
   extractFn('handleContinuousMinimapUpdate'),
   'return { handleContinuousMinimapUpdate, setFlags: (f) => { if ("autoPanEnabled" in f) autoPanEnabled = f.autoPanEnabled; if ("routeInspecting" in f) routeInspecting = f.routeInspecting; }, getAuxCount: () => minimapAuxTimers.length };'
 ].join('\n');

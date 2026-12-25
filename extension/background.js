@@ -551,6 +551,7 @@ let connected = false;
 let engineActive = true;
 let lastStatus = null;
 let lastSync = null;
+let lastLivePosEvent = null;
 let lastUpdateState = null;
 let postUpdateReconnectTimer = null;
 let postUpdateReconnectUntil = 0;
@@ -1103,8 +1104,9 @@ function syncStatusCacheFromApi(path, ok, data) {
       lastSync = data.last_sync || null;
     }
     if (typeof data.latest_seq === 'number') {
-      if (lastEventSeq < 0 || data.latest_seq < lastEventSeq) {
-        lastEventSeq = data.latest_seq;
+      if (lastEventSeq >= 0 && data.latest_seq < lastEventSeq) {
+        lastEventSeq = -1;
+        lastLivePosEvent = null;
       }
     }
   } else if (path.startsWith('/set_engine_state') && typeof data.engine_active === 'boolean') {
@@ -1392,6 +1394,7 @@ async function handleHardShutdown(preferNative = false) {
   connected = false;
   engineActive = false;
   lastEventSeq = -1;
+  lastLivePosEvent = null;
   if (lastStatus && typeof lastStatus === 'object') {
     lastStatus = { ...lastStatus, engine_active: false };
   }
@@ -1418,6 +1421,8 @@ async function handleHardShutdown(preferNative = false) {
 
 function stopPolling() {
   pollGeneration += 1;
+  lastEventSeq = -1;
+  lastLivePosEvent = null;
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
@@ -1509,6 +1514,7 @@ function dispatchPollEvent(data) {
     setConnectionState(false);
     closeGuideVideoPlayerNow();
     lastEventSeq = -1;
+    lastLivePosEvent = null;
     return true;
   }
   consecutivePollErrors = 0;
@@ -1516,6 +1522,13 @@ function dispatchPollEvent(data) {
     engineActive = data.engine_active;
   }
   if (data.type && data.type !== 'HEARTBEAT') {
+    if (
+      (data.type === 'MINIMAP_POSITION' || data.type === 'LIVE_POSITION') &&
+      typeof data.lat === 'number' &&
+      typeof data.lng === 'number'
+    ) {
+      lastLivePosEvent = data;
+    }
     syncStatusCacheFromEvent(data);
     setConnectionState(true);
     if (data.type === 'GUIDE_VIDEO_CMD') {
@@ -1584,8 +1597,13 @@ async function pollLoop(gen) {
 
     if (data && typeof data._seq === 'number') {
       if (data.type === 'HEARTBEAT') {
-        if (lastEventSeq < 0 || data._seq < lastEventSeq) {
+        if (lastEventSeq < 0) {
           lastEventSeq = data._seq;
+        } else if (data._seq < lastEventSeq) {
+          // App restarted with a lower event counter: reset to -1 so the next poll
+          // immediately fetches the restarted app's current MINIMAP_POSITION.
+          lastEventSeq = -1;
+          lastLivePosEvent = null;
         }
       } else {
         lastEventSeq = data._seq > lastEventSeq ? data._seq : lastEventSeq;
@@ -1741,6 +1759,15 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onMessage.addListener((msg) => {
     if (msg && msg.type === 'PING') {
+      ensurePolling();
+    } else if (msg && msg.type === 'PAGE_READY') {
+      if (connected && lastLivePosEvent) {
+        try {
+          port.postMessage({ kind: 'SERVER_EVENT', data: lastLivePosEvent });
+        } catch (err) {
+          void err;
+        }
+      }
       ensurePolling();
     }
   });

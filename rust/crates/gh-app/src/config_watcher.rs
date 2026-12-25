@@ -285,6 +285,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     state
         .config_gen
         .fetch_add(1, std::sync::atomic::Ordering::Release);
+    state.sync_nav_hud_user_enabled();
     state.server.update_config(new_cfg);
 
     if gp_changed {

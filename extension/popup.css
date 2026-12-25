@@ -3505,6 +3505,18 @@ a:focus-visible,
   flex-shrink: 0;
 }
 
+.gp-rec-grid {
+  grid-template-columns: minmax(0, 1.07fr) minmax(0, 0.93fr);
+}
+
+.gp-rec-grid .recorder-group--compact {
+  padding: 3px 7px;
+}
+
+.gp-rec-grid .hk-nav-line {
+  gap: 4px;
+}
+
 .gp-rec-grid.is-paused {
   opacity: 0.68;
   transition: opacity 150ms ease;
@@ -3518,13 +3530,14 @@ a:focus-visible,
 .gp-slot-controls {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 
+.gp-rec-grid .recorder-group--compact .recorder-box.gp-box,
 .gp-box {
-  min-width: 58px;
-  padding: 0 7px;
+  min-width: 48px;
+  padding: 0 5px;
   color: var(--obs-ink-muted);
 }
 

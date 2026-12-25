@@ -819,6 +819,7 @@
   "routes.err.invalid_json": "Invalid JSON file: {file}",
   "routes.err.invalid_url": "URL must be a valid HoYoLAB Interactive Map link.",
   "routes.err.no_map_tab": "No open Web Map tab found (HoYoLAB / Appsample / Kongying).",
+  "routes.err.no_matching_sections": "No matching route sections to merge.",
   "popup.wish.title": "Paimon.moe — Wish Import",
   "popup.wish.subtitle": "Reads local game cache · No PowerShell",
   "popup.wish.refresh_title": "Re-check Wish cache",

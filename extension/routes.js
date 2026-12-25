@@ -150,6 +150,9 @@
     ) {
       return t('routes.err.github_rate_limit');
     }
+    if (low.includes('no matching route sections to merge')) {
+      return t('routes.err.no_matching_sections');
+    }
     return msg;
   }
 
@@ -253,6 +256,7 @@
   let communityLoadingMore = false;
   let communityFetchedOnce = false;
   let engineOnline = false;
+  let userPickedTab = false;
   let activeRouteStatus = null;
   let activePreviewPack = null;
   let activePreviewData = null;
@@ -363,7 +367,10 @@
   }
 
   for (const btn of tabButtons) {
-    btn.addEventListener('click', () => activateTab(btn.getAttribute('data-tab')));
+    btn.addEventListener('click', () => {
+      userPickedTab = true;
+      activateTab(btn.getAttribute('data-tab'));
+    });
   }
 
   // Active route header buttons
@@ -745,6 +752,15 @@
     importChipRow.replaceChildren(...chips);
   }
 
+  function extractRouteDocTitle(parsed) {
+    if (!parsed || typeof parsed !== 'object') return '';
+    if (typeof parsed.title === 'string' && parsed.title.trim()) return parsed.title.trim();
+    if (parsed.info && typeof parsed.info.name === 'string' && parsed.info.name.trim()) {
+      return parsed.info.name.trim();
+    }
+    return '';
+  }
+
   async function ingestSelectedFiles(fileList) {
     if (!fileList || fileList.length === 0) return;
     let added = 0;
@@ -760,7 +776,11 @@
     }
     if (added > 0 && importTitleInput && !importTitleInput.value.trim()) {
       const base = stagedImportFiles[0].filename.replace(/\.(ghroute\.)?json$/i, '');
-      importTitleInput.value = stagedImportFiles.length > 1 ? `${base} (+${stagedImportFiles.length - 1})` : base;
+      if (stagedImportFiles.length === 1) {
+        importTitleInput.value = extractRouteDocTitle(stagedImportFiles[0].parsed) || base;
+      } else {
+        importTitleInput.value = `${base} (+${stagedImportFiles.length - 1})`;
+      }
     }
     syncImportUi();
   }
@@ -1838,7 +1858,7 @@
     syncLangTogglePill();
     syncQuickChips();
     await Promise.all([refreshStatus(), loadSavedLibrary()]);
-    if (engineOnline && savedRoutes.length === 0) {
+    if (!userPickedTab && engineOnline && savedRoutes.length === 0) {
       activateTab('community');
     }
   }

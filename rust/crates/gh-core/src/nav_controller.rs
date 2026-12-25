@@ -1621,6 +1621,7 @@ pub struct NavigationController {
 
     pins_by_id: HashMap<String, NavPin>,
     pin_order: Vec<String>,
+    web_pins_by_id: HashMap<String, NavPin>,
     waypoints: Vec<Value>,
 
     pub collected_ids: HashSet<String>,
@@ -1728,6 +1729,7 @@ impl NavigationController {
             spot_card_distance_m: SPOT_CARD_DISTANCE_M,
             pins_by_id: HashMap::new(),
             pin_order: Vec::new(),
+            web_pins_by_id: HashMap::new(),
             waypoints: Vec::new(),
             collected_ids: HashSet::new(),
             skipped_ids: HashSet::new(),
@@ -1913,6 +1915,7 @@ impl NavigationController {
     pub fn restore_initial_state(&mut self, st: InitialNavControllerState) {
         self.pins_by_id.clear();
         self.pin_order.clear();
+        self.web_pins_by_id.clear();
         self.selected_by_space.clear();
         self.orders.clear();
         self.cycle_order = None;
@@ -2255,8 +2258,12 @@ impl NavigationController {
     ) {
         let mut new_by_id: HashMap<String, NavPin> = HashMap::new();
         let mut new_order: Vec<String> = Vec::new();
+        let mut incoming_web: HashMap<String, NavPin> = HashMap::new();
         for mut pin in pins {
             pin.normalize();
+            if pin.stop_kind.is_none() && pin.route_section_index.is_none() {
+                incoming_web.insert(pin.id.clone(), pin.clone());
+            }
             if !new_by_id.contains_key(&pin.id) {
                 new_order.push(pin.id.clone());
             }
@@ -2382,6 +2389,27 @@ impl NavigationController {
         self.pins_by_id = new_by_id;
         self.pin_order = new_order;
 
+        if reset_order || cov.is_none() {
+            self.web_pins_by_id = incoming_web;
+        } else {
+            if let Some((c_lat, c_lng, c_rad)) = cov {
+                let active_map = self.active_space.as_ref().map(|sk| sk.map_id);
+                self.web_pins_by_id.retain(|pid, old| {
+                    if incoming_web.contains_key(pid) {
+                        return true;
+                    }
+                    if !self.pins_by_id.contains_key(pid) {
+                        return false;
+                    }
+                    let am = active_map.unwrap_or(old.map_id);
+                    let inside = (old.lat - c_lat).hypot(old.lng - c_lng)
+                        <= c_rad * COVERAGE_INSIDE_FACTOR;
+                    !(inside && old.map_id == am)
+                });
+            }
+            self.web_pins_by_id.extend(incoming_web);
+        }
+
         if reset_order {
             self.orders.clear();
         }
@@ -2479,6 +2507,7 @@ impl NavigationController {
         let had_lock = self.target_lock_pin.is_some();
         self.pins_by_id.clear();
         self.pin_order.clear();
+        self.web_pins_by_id.clear();
         self.selected_by_space.clear();
         self.orders.clear();
         self.cycle_order = None;
@@ -2931,6 +2960,25 @@ impl NavigationController {
     }
 
     pub fn clear_route_document(&mut self) {
+        let mut route_stop_ids: HashSet<String> = HashSet::new();
+        if let Some(ref doc) = self.active_route {
+            for sec in &doc.sections {
+                for stop in &sec.stops {
+                    route_stop_ids.insert(stop.id.clone());
+                }
+            }
+        }
+        if let Some(ref rq) = self.route_queue {
+            for pid in rq {
+                route_stop_ids.insert(pid.clone());
+            }
+        }
+        for (pid, pin) in &self.pins_by_id {
+            if pin.route_section_index.is_some() || pin.stop_kind.is_some() {
+                route_stop_ids.insert(pid.clone());
+            }
+        }
+
         self.active_route = None;
         self.active_section_idx = 0;
         self.manual_section_anchor = None;
@@ -2943,6 +2991,63 @@ impl NavigationController {
         self.prev_section_completed_at_ms.clear();
         self.completed_sections_this_run.clear();
         self.clear_route_queue();
+
+        if !route_stop_ids.is_empty() {
+            let mut remove_ids: HashSet<String> = HashSet::new();
+            for pid in &route_stop_ids {
+                if let Some(web_pin) = self.web_pins_by_id.get(pid).cloned() {
+                    self.pins_by_id.insert(pid.clone(), web_pin);
+                } else {
+                    remove_ids.insert(pid.clone());
+                }
+            }
+            if !remove_ids.is_empty() {
+                self.pins_by_id.retain(|pid, _| !remove_ids.contains(pid));
+                self.pin_order.retain(|pid| !remove_ids.contains(pid));
+                self.selected_by_space
+                    .retain(|_, pid| !remove_ids.contains(pid));
+                for order in self.orders.values_mut() {
+                    order.retain(|pid| !remove_ids.contains(pid));
+                }
+                self.orders.retain(|_, order| !order.is_empty());
+                if let Some(ref mut cycle) = self.cycle_order {
+                    cycle.ids.retain(|pid| !remove_ids.contains(pid));
+                    if cycle.ids.is_empty() {
+                        self.cycle_order = None;
+                    }
+                }
+                if self
+                    .pinned_override_id
+                    .as_ref()
+                    .is_some_and(|pid| remove_ids.contains(pid))
+                {
+                    self.pinned_override_id = None;
+                }
+                if self
+                    .user_locked_id
+                    .as_ref()
+                    .is_some_and(|pid| remove_ids.contains(pid))
+                {
+                    self.user_locked_id = None;
+                }
+                if self
+                    .target_lock_pin
+                    .as_ref()
+                    .is_some_and(|p| remove_ids.contains(&p.id))
+                {
+                    self.target_lock_pin = None;
+                }
+                if self
+                    .closer_candidate
+                    .as_ref()
+                    .is_some_and(|pid| remove_ids.contains(pid))
+                {
+                    self.closer_candidate = None;
+                }
+            }
+            self.last_guidance = None;
+            self.bump_pins();
+        }
     }
 
     fn refresh_completed_sections_without_stamping(&mut self) {
@@ -9992,5 +10097,175 @@ mod tests {
         let mut takeover_nav = NavigationController::with_pins(vec![far.clone(), near]);
         let chosen = takeover_nav.proximity_takeover(&sk, far, (0.0, 0.0), Some(90.0));
         assert_eq!(chosen.id, "near");
+    }
+
+    #[test]
+    fn clear_route_document_removes_stopped_route_stops_from_pins_by_id() {
+        use crate::route_doc::{RouteDocument, RouteSection, RouteStop, RouteStopKind};
+
+        let make_stop = |id: &str, lat: f64, lng: f64, kind: RouteStopKind| RouteStop {
+            id: id.to_owned(),
+            kind,
+            lat,
+            lng,
+            name: id.to_owned(),
+            ..Default::default()
+        };
+        let doc = RouteDocument {
+            title: "Crystal Route".to_owned(),
+            map_id: 2,
+            sections: vec![
+                RouteSection {
+                    index: 0,
+                    name: "S1".to_owned(),
+                    color: "#38bdf8".to_owned(),
+                    stops: vec![
+                        make_stop("rt_s1_wp", 10.0, 0.0, RouteStopKind::Waypoint),
+                        make_stop("rt_s1_c1", 20.0, 0.0, RouteStopKind::Collectible),
+                    ],
+                    ..Default::default()
+                },
+                RouteSection {
+                    index: 1,
+                    name: "S2".to_owned(),
+                    color: "#4ade80".to_owned(),
+                    stops: vec![make_stop("rt_s2_c1", 30.0, 0.0, RouteStopKind::Collectible)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Case 1: route loaded with no filter pins -> after clear_route_document, Mini-HUD goes Idle
+        // and no stopped route stops remain in pins_by_id (even across sections visited earlier).
+        let mut nav = NavigationController::new();
+        nav.load_route_document(doc.clone(), Some(0), &[]);
+        assert!(nav.select_route_section(1));
+        assert!(nav.pins_by_id.contains_key("rt_s1_c1"));
+        assert!(nav.pins_by_id.contains_key("rt_s2_c1"));
+
+        nav.clear_route_document();
+        assert!(!nav.pins_by_id.contains_key("rt_s1_wp"));
+        assert!(!nav.pins_by_id.contains_key("rt_s1_c1"));
+        assert!(!nav.pins_by_id.contains_key("rt_s2_c1"));
+        let g = nav.compute_guidance(18.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert!(
+            g.target.is_none(),
+            "Mini-HUD must not lead to stopped route stops, got {:?}",
+            g.target.map(|p| p.id)
+        );
+        assert_eq!(g.state, NavState::Idle);
+
+        // Case 2: unrelated filter pin stays while stopped route stops are purged.
+        let mut nav2 = NavigationController::with_pins(vec![make_pin("filter_chest", "Chest", 80.0, 0.0)]);
+        nav2.load_route_document(doc, Some(0), &[]);
+        nav2.clear_route_document();
+        assert!(!nav2.pins_by_id.contains_key("rt_s1_c1"));
+        assert!(nav2.pins_by_id.contains_key("filter_chest"));
+        let g2 = nav2.compute_guidance(18.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g2.target.as_ref().map(|p| p.id.as_str()), Some("filter_chest"));
+    }
+
+    #[test]
+    fn follow_up_pin_refresh_after_alt_e_keeps_player_lock_and_order() {
+        let p1 = make_pin("p1", "Oculus 1", 10.0, 0.0);
+        let p2 = make_pin("p2", "Oculus 2", 30.0, 0.0);
+        let p3 = make_pin("p3", "Oculus 3", 5.0, 0.0);
+
+        let mut nav = NavigationController::new();
+        // Initial filter-click push at 220 ms (filter_changed = true).
+        nav.set_pins(vec![p1.clone(), p2.clone()], true, None);
+        let g0 = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(g0.target.as_ref().map(|p| p.id.as_str()), Some("p1"));
+
+        // Player returns to game and presses Alt+E twice: locks p1, then cycles to p2.
+        let _ = nav.lock_or_cycle_target();
+        let locked = nav.lock_or_cycle_target().expect("Alt+E cycles to p2");
+        assert_eq!(locked.id, "p2");
+        assert_eq!(nav.user_locked_id(), Some("p2"));
+
+        // Follow-up push at 750 ms brings a late-drawn closer pin p3 with filter_changed=false.
+        // It must add p3 WITHOUT resetting the player's Alt+E lock on p2.
+        nav.set_pins(
+            vec![p1, p2, p3],
+            false,
+            Some((0.0, 0.0, 260.0)),
+        );
+        assert!(nav.pins_by_id.contains_key("p3"));
+        assert_eq!(nav.user_locked_id(), Some("p2"));
+        let g1 = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert_eq!(
+            g1.target.as_ref().map(|p| p.id.as_str()),
+            Some("p2"),
+            "follow-up refresh must not override player's Alt+E choice"
+        );
+    }
+
+    #[test]
+    fn clear_route_document_keeps_normal_web_filter_pins_sharing_stop_id() {
+        use crate::route_doc::{RouteDocument, RouteSection, RouteStop, RouteStopKind};
+
+        let make_stop = |id: &str, name: &str, lat: f64, lng: f64, kind: RouteStopKind| RouteStop {
+            id: id.to_owned(),
+            kind,
+            lat,
+            lng,
+            name: name.to_owned(),
+            ..Default::default()
+        };
+
+        // Player's web filter shows HoYoLAB pin "1001" (Anemoculus) and "1002" (Chest).
+        let mut web_1001 = make_pin("1001", "Anemoculus", 20.0, 0.0);
+        web_1001.category = "Anemoculus".to_owned();
+        let mut web_1002 = make_pin("1002", "Exquisite Chest", 90.0, 0.0);
+        web_1002.category = "Exquisite Chest".to_owned();
+
+        let doc = RouteDocument {
+            title: "Shared Pin Route".to_owned(),
+            map_id: 2,
+            sections: vec![RouteSection {
+                index: 0,
+                name: "Sec 1".to_owned(),
+                color: "#38bdf8".to_owned(),
+                stops: vec![
+                    make_stop("bgi_tp_1", "Teleport", 10.0, 0.0, RouteStopKind::Teleport),
+                    make_stop("1001", "Route Stop #1", 20.0, 0.0, RouteStopKind::Collectible),
+                    make_stop("9999", "Route-only HoYoLAB pin", 15.0, 0.0, RouteStopKind::Collectible),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Case 1: web filter sent "1001" before the route loaded; player stands still and presses Alt+F7.
+        let mut nav = NavigationController::new();
+        nav.set_pins(vec![web_1001.clone(), web_1002.clone()], true, None);
+        nav.load_route_document(doc.clone(), Some(0), &[]);
+        nav.clear_route_document();
+
+        assert!(!nav.pins_by_id.contains_key("bgi_tp_1"), "synthetic teleport stop must be removed");
+        assert!(!nav.pins_by_id.contains_key("9999"), "route-only HoYoLAB stop not in web filter must be removed");
+        assert!(
+            nav.pins_by_id.contains_key("1001"),
+            "normal HoYoLAB pin still shown by web filter must stay after stopping route"
+        );
+        assert!(nav.pins_by_id.contains_key("1002"));
+        let kept = nav.pins_by_id.get("1001").unwrap();
+        assert_eq!(kept.stop_kind, None, "kept web pin must have route stop_kind stripped");
+        assert_eq!(kept.route_section_index, None);
+        assert_eq!(kept.name, "Anemoculus", "kept web pin must restore its normal web metadata");
+        let g = nav.compute_guidance(18.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "G");
+        assert!(!g.is_route_mode);
+        assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("1001"));
+
+        // Case 2: while the route is active, player turns OFF the filter for "1001" (only "1002" remains).
+        // Stopping the route must now drop "1001" too because the web filter no longer shows it.
+        let mut nav2 = NavigationController::new();
+        nav2.set_pins(vec![web_1001, web_1002.clone()], true, None);
+        nav2.load_route_document(doc, Some(0), &[]);
+        nav2.set_pins(vec![web_1002], true, None);
+        nav2.clear_route_document();
+        assert!(!nav2.pins_by_id.contains_key("1001"), "pin removed from web filter must not survive route stop");
+        assert!(nav2.pins_by_id.contains_key("1002"));
     }
 }

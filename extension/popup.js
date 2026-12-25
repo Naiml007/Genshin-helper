@@ -28,6 +28,10 @@ function t(key, params) {
   return key;
 }
 
+function isI18nReady() {
+  return !window.GHI18n || typeof window.GHI18n.isReady !== 'function' || window.GHI18n.isReady();
+}
+
 function getActiveLang() {
   if (window.GHI18n && typeof window.GHI18n.getLang === 'function') {
     return window.GHI18n.getLang();
@@ -569,6 +573,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function applyLanguageToPopup() {
+    if (!isI18nReady()) return;
     const lang = getActiveLang();
     renderLangToggleUI(lang);
     if (window.GHI18n && typeof window.GHI18n.applyDom === 'function') {
@@ -886,6 +891,12 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (tabCount === 0) {
       cachedActiveProvider = null;
     }
+    if (lastSync !== undefined) {
+      currentLastSync = lastSync || null;
+    }
+    if (!isI18nReady()) {
+      return;
+    }
 
     const baseTabText = t('popup.footer.map_tabs', { count: cachedTabCount });
     const distinctSources = cachedProviderCounts
@@ -1131,6 +1142,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function refreshFromBg() {
+    if (!isI18nReady()) {
+      return null;
+    }
     const bgState = await sendBg({ kind: 'GET_STATE' });
     if (bgState && typeof bgState === 'object') {
       if (bgState.lastUpdateState && typeof bgState.lastUpdateState === 'object') {
@@ -2955,7 +2969,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let lastSavedRoutesSig = '';
 
   function renderSavedRoutesSelect() {
-    if (!selectSavedRoute) return;
+    if (!selectSavedRoute || !isI18nReady()) return;
     if (document.activeElement === selectSavedRoute) return;
     const langNow = window.GHI18n ? String(window.GHI18n.getLang() || '') : '';
     const sig = JSON.stringify([
@@ -3020,6 +3034,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (statusObj && typeof statusObj === 'object') {
       cachedRouteStatus = statusObj;
     }
+    if (!isI18nReady()) return;
     const active = Boolean(cachedRouteStatus && cachedRouteStatus.active);
     if (routeStatusText) {
       if (active) {
@@ -4594,10 +4609,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  initPopup();
-  setInterval(() => {
-    if (!powerBusy) {
-      refreshFromBg();
-    }
-  }, 2000);
+  if (window.GHI18n && typeof window.GHI18n.onChange === 'function') {
+    window.GHI18n.onChange(() => {
+      if (isI18nReady()) {
+        applyLanguageToPopup();
+      }
+    });
+  }
+
+  initPopup().finally(() => {
+    setInterval(() => {
+      if (!powerBusy && isI18nReady()) {
+        refreshFromBg();
+      }
+    }, 2000);
+  });
 });

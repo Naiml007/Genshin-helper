@@ -552,6 +552,7 @@ async fn async_main() {
             catalog_for_hud.get_label(mid, lid, Some(lang))
         })),
     );
+    nav_hud.set_user_enabled(cfg.nav_hud_enabled);
     *label_hud_holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&nav_hud));
 
     let srv_for_diag = server.clone();
