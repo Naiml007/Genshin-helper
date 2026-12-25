@@ -1749,6 +1749,12 @@ chrome.runtime.onConnect.addListener((port) => {
   const tabId = (port.sender && port.sender.tab && typeof port.sender.tab.id === 'number')
     ? port.sender.tab.id
     : null;
+  const portProvider = (
+    port.sender &&
+    port.sender.tab &&
+    typeof port.sender.tab.url === 'string' &&
+    GHMapProviders.detectProviderFromUrl(port.sender.tab.url)
+  ) || 'hoyolab';
   if (tabId !== null && (primaryMapTabId === null || (port.sender.tab && port.sender.tab.active))) {
     primaryMapTabId = tabId;
   }
@@ -1774,20 +1780,49 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onDisconnect.addListener(() => {
     ports.delete(port);
-    if (tabId !== null && primaryMapTabId === tabId) {
+    const wasPrimary = tabId !== null && primaryMapTabId === tabId;
+    const stillConnected = tabId !== null && Boolean(getConnectedPortForTab(tabId));
+    if (wasPrimary) {
       primaryMapTabId = null;
+    }
+    const notifyNextPrimary = () => {
       const nextPrimary = resolvePrimaryMapTabId();
-      if (nextPrimary !== null) {
-        const nextPort = getConnectedPortForTab(nextPrimary);
-        if (nextPort) {
-          try {
-            nextPort.postMessage({
-              kind: 'SERVER_EVENT',
-              data: { type: 'GH_CMD_REFRESH_PINS', _local_cmd: true }
-            });
-          } catch (e) {}
-        }
+      if (nextPrimary === null) return;
+      const nextPort = getConnectedPortForTab(nextPrimary);
+      if (!nextPort) return;
+      try {
+        nextPort.postMessage({
+          kind: 'SERVER_EVENT',
+          data: { type: 'GH_CMD_REFRESH_PINS', _local_cmd: true }
+        });
+      } catch (err) {
+        void err;
       }
+    };
+    if (tabId !== null && !stillConnected) {
+      const closingAuthTabId = getAuthoritativeTabId(tabId);
+      if (closingAuthTabId) {
+        fetchApi(
+          '/tab_visibility',
+          'POST',
+          {
+            tab_id: closingAuthTabId,
+            provider_id: portProvider,
+            visible: false,
+            focused: false,
+            interacted: false,
+            closing: true
+          },
+          4000,
+          { 'X-GH-Caller-Tier': 'map-tab' }
+        ).finally(() => {
+          notifyNextPrimary();
+        });
+      } else if (wasPrimary) {
+        notifyNextPrimary();
+      }
+    } else if (wasPrimary) {
+      notifyNextPrimary();
     }
     if (ports.size === 0) {
       stopPolling();
@@ -2392,11 +2427,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       routeAction === 'import_multi'
     )
       ? 120000
-      : ((path.startsWith('/cross_map_export') || routeAction === 'build_from_pins')
-          ? 30000
-          : ((path.startsWith('/trigger_diagnostic') || path.startsWith('/attach_diagnostic_browser'))
-              ? 25000
-              : (path.startsWith('/app_update') || path.startsWith('/cross_map_import_history') || path.startsWith('/wish_url') ? 25000 : 12000)));
+      : (path.startsWith('/cross_map_export')
+          ? 60000
+          : (routeAction === 'build_from_pins'
+              ? 30000
+              : ((path.startsWith('/trigger_diagnostic') || path.startsWith('/attach_diagnostic_browser'))
+                  ? 25000
+                  : (path.startsWith('/app_update') || path.startsWith('/cross_map_import_history') || path.startsWith('/wish_url') ? 25000 : 12000))));
     const extraHeaders = trustedExt ? null : { 'X-GH-Caller-Tier': 'map-tab' };
     fetchApi(path, method, requestBody, timeoutMs, extraHeaders).then((result) => {
       sendResponse(result);

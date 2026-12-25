@@ -1195,7 +1195,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     if (selectExportFormat && typeof storedPrefs.gh_export_format === 'string') {
-      const valid = ['kongying', 'appsample', 'genshinmap', 'canonical'];
+      const valid = ['kongying', 'appsample', 'canonical'];
       if (valid.includes(storedPrefs.gh_export_format)) {
         selectExportFormat.value = storedPrefs.gh_export_format;
       }

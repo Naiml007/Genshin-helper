@@ -87,7 +87,7 @@
   let enabledMaps = new Set();
   let syncRunning = false;
   let cancelRequested = false;
-  let pendingTravelGuideFiles = null;
+  let pendingPermissionRetry = null;
   let startSyncConfirmTimer = null;
   let undoConfirmStates = new WeakMap();
 
@@ -132,8 +132,13 @@
     void onConfirm();
   }
 
-  function showPermissionRetryBanner(files) {
-    pendingTravelGuideFiles = files;
+  function showPermissionRetryBanner(files, onRetry = null) {
+    const queuedFiles = Array.isArray(files) ? files : (files ? [files] : []);
+    pendingPermissionRetry = typeof onRetry === 'function'
+      ? () => onRetry(queuedFiles)
+      : () => {
+          if (queuedFiles.length > 0) void handleTravelGuideFiles(queuedFiles);
+        };
     setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
     if (
       !sourceBanner ||
@@ -149,9 +154,9 @@
     retryBtn.textContent = t('importer.err.permission_retry_btn');
     if (typeof retryBtn.addEventListener === 'function') {
       retryBtn.addEventListener('click', () => {
-        const queued = pendingTravelGuideFiles;
-        pendingTravelGuideFiles = null;
-        if (queued && queued.length > 0) void handleTravelGuideFiles(queued);
+        const retryFn = pendingPermissionRetry;
+        pendingPermissionRetry = null;
+        if (typeof retryFn === 'function') void retryFn();
       });
     }
     sourceBanner.appendChild(retryBtn);
@@ -955,7 +960,7 @@
     try {
       const text = await file.text();
       if (!(await permPromise)) {
-        showPermissionRetryBanner(files);
+        showPermissionRetryBanner([file], () => handleAppsampleFile(file, opts));
         return;
       }
       const parsed = JSON.parse(text);
@@ -993,7 +998,7 @@
     try {
       const text = await file.text();
       if (!(await permPromise)) {
-        showPermissionRetryBanner(files);
+        showPermissionRetryBanner([file], () => handleKongyingFile(file));
         return;
       }
       const parsed = JSON.parse(text);

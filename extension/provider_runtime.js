@@ -4282,18 +4282,77 @@
   }
 
   function triggerClientFileDownload(filename, contentStr, mimeType) {
-    const blob = new Blob([contentStr], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    link.style.display = 'none';
-    (document.body || document.documentElement).appendChild(link);
-    link.click();
-    setTimeout(() => {
-      try { link.remove(); } catch (e) {}
-      try { URL.revokeObjectURL(url); } catch (e) {}
-    }, 4000);
+    if (!filename || typeof contentStr !== 'string' || contentStr.length === 0) {
+      return Promise.resolve({ ok: false, error: 'Empty download content' });
+    }
+    const safeMime = mimeType || 'application/json;charset=utf-8';
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.postMessage === 'function' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      const reqId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try { window.removeEventListener('message', onMsg); } catch (err) { void err; }
+          resolve(result);
+        };
+        const onMsg = (e) => {
+          if (
+            e.source !== window ||
+            e.origin !== window.location.origin ||
+            !e.data ||
+            e.data.__gh_ext !== true ||
+            e.data.dir !== 'to-page' ||
+            e.data.kind !== 'TRIGGER_DOWNLOAD_RESULT' ||
+            e.data.reqId !== reqId
+          ) {
+            return;
+          }
+          finish(e.data.ok
+            ? { ok: true, filename: e.data.filename || filename }
+            : { ok: false, error: e.data.error || 'Download failed' });
+        };
+        const timer = setTimeout(() => {
+          finish({ ok: false, error: 'Download bridge unavailable' });
+        }, 2500);
+        window.addEventListener('message', onMsg);
+        window.postMessage(
+          {
+            __gh_ext: true,
+            dir: 'to-isolated',
+            kind: 'TRIGGER_DOWNLOAD',
+            reqId,
+            filename,
+            content: contentStr,
+            mimeType: safeMime
+          },
+          window.location.origin
+        );
+      });
+    }
+    try {
+      const blob = new Blob([contentStr], { type: safeMime });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      const notCanceled = link.dispatchEvent(new MouseEvent('click', {
+        bubbles: false,
+        cancelable: true,
+        composed: false
+      }));
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch (err) { void err; }
+      }, 10000);
+      return Promise.resolve(notCanceled ? { ok: true, filename } : { ok: false, error: 'Download canceled' });
+    } catch (err) {
+      return Promise.resolve({ ok: false, error: (err && err.message) ? err.message : 'Download failed' });
+    }
   }
 
   let routeSecPickerOpen = false;
@@ -4466,7 +4525,10 @@
       const res = resp && resp.ok ? resp.data : null;
       if (res && res.doc) {
         const fname = String(res.filename || 'route.ghroute.json');
-        triggerClientFileDownload(fname, JSON.stringify(res.doc, null, 2), 'application/json');
+        const dl = await triggerClientFileDownload(fname, JSON.stringify(res.doc, null, 2), 'application/json');
+        if (!dl || !dl.ok) {
+          return { ok: false, error: (dl && dl.error) || 'Download failed' };
+        }
         return { ok: true, filename: fname };
       }
       return { ok: false, error: (res && res.error) || (resp && resp.error) || 'No active route' };
