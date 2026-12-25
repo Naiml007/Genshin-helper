@@ -1,12 +1,12 @@
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { inflateSync } from 'node:zlib';
 import { PATHS, ROOT } from '../lib/app.mjs';
 import { launchChromium, waitUntil } from '../lib/cdp.mjs';
 import { installFakeAccount } from '../lib/fake_hoyolab.mjs';
 import { click, untilPage } from '../lib/pages.mjs';
 import { CHESTS, overlay, startAtChests, untilReads } from '../lib/pins.mjs';
+import { decodePngRgb } from '../lib/png.mjs';
 import { closePopup, openConnected, waitReq } from '../lib/popup.mjs';
 import { MAP_URL } from '../lib/world.mjs';
 
@@ -125,44 +125,6 @@ function seedOfflineVideoCache(app) {
   writeFileSync(join(cacheDir, 'crossmap_kongying_ref_v1.json'), JSON.stringify({ anchor_markers: anchorMarkers }));
   writeFileSync(join(cacheDir, 'crossmap_kongying_catalog_map2_v1.json'), JSON.stringify({ markers: catalogMarkers }));
   writeFileSync(join(cacheDir, 'crossmap_kongying_video_extra_map2_v1.json'), JSON.stringify({ markers: [] }));
-}
-
-/** Fast pure-JS PNG decoder for 8-bit RGB/RGBA screenshots (no ffmpeg spawn overhead during 30 Hz sampling). */
-function decodePngRgb(pngBuf) {
-  const width = pngBuf.readUInt32BE(16);
-  const height = pngBuf.readUInt32BE(20);
-  const colorType = pngBuf[25];
-  const bpp = colorType === 6 ? 4 : 3;
-  const idats = [];
-  let off = 8;
-  while (off < pngBuf.length) {
-    const len = pngBuf.readUInt32BE(off);
-    const type = pngBuf.toString('ascii', off + 4, off + 8);
-    if (type === 'IDAT') idats.push(pngBuf.subarray(off + 8, off + 8 + len));
-    if (type === 'IEND') break;
-    off += 12 + len;
-  }
-  const raw = inflateSync(Buffer.concat(idats));
-  const stride = width * bpp;
-  const out = Buffer.alloc(height * stride);
-  const paeth = (a, b, c) => {
-    const p = a + b - c;
-    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
-    return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
-  };
-  for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)];
-    const src = y * (stride + 1) + 1;
-    const dst = y * stride;
-    for (let x = 0; x < stride; x++) {
-      const a = x >= bpp ? out[dst + x - bpp] : 0;
-      const b = y > 0 ? out[dst - stride + x] : 0;
-      const c = (x >= bpp && y > 0) ? out[dst - stride + x - bpp] : 0;
-      const v = raw[src + x];
-      out[dst + x] = (filter === 0 ? v : filter === 1 ? v + a : filter === 2 ? v + b : filter === 3 ? v + ((a + b) >> 1) : v + paeth(a, b, c)) & 0xff;
-    }
-  }
-  return { width, height, bpp, data: out };
 }
 
 /** Downsampled signature of the video box inside nav_hud (strictly above the bottom control bar). */

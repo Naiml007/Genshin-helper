@@ -1060,10 +1060,66 @@
                 cursor: pointer;
                 user-select: none;
             }
-            .gh-manual-lock-toggle input {
-                margin: 0;
-                accent-color: #D3BC8E;
+            /* Our own checkbox look: HoYoLAB's stylesheet strips native checkboxes to 0x0 or a bare box. */
+            #gh-manual-loc-banner .gh-manual-lock-chk,
+            #gh-route-drawer .gh-drawer-chk {
+                -webkit-appearance: none !important;
+                appearance: none !important;
+                display: inline-grid !important;
+                place-content: center;
+                box-sizing: border-box !important;
+                width: 14px !important;
+                height: 14px !important;
+                min-width: 14px !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                border: 1.5px solid rgba(211, 188, 142, 0.72) !important;
+                border-radius: 3px !important;
+                background: #151923 !important;
+                opacity: 1 !important;
+                visibility: visible !important;
+                flex-shrink: 0;
                 cursor: pointer;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk::before,
+            #gh-route-drawer .gh-drawer-chk::before {
+                content: '';
+                width: 7px;
+                height: 3px;
+                border-left: 2px solid #1A1E28;
+                border-bottom: 2px solid #1A1E28;
+                transform: translateY(-1px) rotate(-45deg);
+                visibility: hidden;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:checked,
+            #gh-route-drawer .gh-drawer-chk:checked {
+                background: #D3BC8E !important;
+                border-color: #E4CF9F !important;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:checked::before,
+            #gh-route-drawer .gh-drawer-chk:checked::before {
+                visibility: visible;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:hover:not(:disabled),
+            #gh-route-drawer .gh-drawer-chk:hover:not(:disabled) {
+                border-color: #E4CF9F !important;
+                box-shadow: 0 0 0 3px rgba(228, 207, 159, 0.22);
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:focus-visible,
+            #gh-route-drawer .gh-drawer-chk:focus-visible {
+                outline: 2px solid #E4CF9F !important;
+                outline-offset: 2px;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:disabled,
+            #gh-route-drawer .gh-drawer-chk:disabled {
+                border-style: dashed !important;
+                border-color: rgba(176, 168, 154, 0.5) !important;
+                background: transparent !important;
+                cursor: not-allowed;
+            }
+            #gh-manual-loc-banner .gh-manual-lock-chk:checked:disabled,
+            #gh-route-drawer .gh-drawer-chk:checked:disabled {
+                background: rgba(176, 168, 154, 0.5) !important;
             }
             .gh-manual-banner-cancel {
                 border: 1px solid rgba(248, 113, 113, 0.55);
@@ -1450,14 +1506,6 @@
             }
             #gh-route-drawer .gh-drawer-row.is-done {
                 opacity: 0.76;
-            }
-            #gh-route-drawer .gh-drawer-chk {
-                width: 14px;
-                height: 14px;
-                margin: 0;
-                accent-color: #D3BC8E;
-                flex-shrink: 0;
-                cursor: pointer;
             }
             #gh-route-drawer .gh-drawer-dot {
                 width: 8px;

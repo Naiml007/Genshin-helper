@@ -1,8 +1,11 @@
 // Shared helpers for journeys that interact directly with the web map UI (HoYoLAB and AppSample):
 // dragging the map, clicking pins on canvas, verifying HUD guidance, checking non-overlapping UI.
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { waitUntil } from './cdp.mjs';
 import { click, clickAt, untilPage } from './pages.mjs';
 import { bearing, compass, metresTo, turn } from './pins.mjs';
+import { decodePngRgb } from './png.mjs';
 import { openConnected, pick, popupIsOpen } from './popup.mjs';
 import { untilLeadsTo } from './routes.mjs';
 
@@ -166,4 +169,46 @@ export async function closeHoyolabPopup(tab) {
   await tab.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   await tab.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   await untilPage(tab, `!document.querySelector('#gh-popup-navigate-btn')`, 3000, 'popup closed').catch((err) => void err);
+}
+
+
+/**
+ * How a control looks on the page: a screenshot of its box plus `pad` px around it, taken with the
+ * mouse resting on `parkOn` so no hover look is mixed in. Kept as `<dir>/<name>.png` when `dir` is set.
+ */
+export async function controlPixels(tab, sel, { parkOn, dir = null, name = '', pad = 3, scale = 1 } = {}) {
+  const rect = (s) => tab.eval(`(() => {
+    const e = document.querySelector(${JSON.stringify(s)});
+    if (!e) return null;
+    const b = e.getBoundingClientRect();
+    return { x: b.x, y: b.y, w: b.width, h: b.height };
+  })()`);
+  if (parkOn) {
+    const p = await rect(parkOn);
+    if (!p) throw new Error(`no ${parkOn} to rest the mouse on`);
+    await tab.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x + p.w / 2, y: p.y + p.h / 2 });
+  }
+  await tab.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  const r = await rect(sel);
+  if (!r) throw new Error(`no ${sel} on the page`);
+  const clip = { x: Math.max(0, r.x - pad), y: Math.max(0, r.y - pad), width: r.w + 2 * pad, height: r.h + 2 * pad, scale };
+  const { data } = await tab.send('Page.captureScreenshot', { format: 'png', clip });
+  const png = Buffer.from(data, 'base64');
+  if (dir) writeFileSync(join(dir, `${name}.png`), png);
+  return { box: { w: Math.round(r.w), h: Math.round(r.h) }, img: decodePngRgb(png) };
+}
+
+/** Share (0..1) of pixels that clearly differ between two pictures, over the area they share. */
+export function pixelsDiffer(a, b) {
+  const w = Math.min(a.width, b.width);
+  const h = Math.min(a.height, b.height);
+  let n = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * a.width + x) * a.bpp;
+      const q = (y * b.width + x) * b.bpp;
+      if (Math.abs(a.data[p] - b.data[q]) + Math.abs(a.data[p + 1] - b.data[q + 1]) + Math.abs(a.data[p + 2] - b.data[q + 2]) > 60) n += 1;
+    }
+  }
+  return w * h ? n / (w * h) : 0;
 }

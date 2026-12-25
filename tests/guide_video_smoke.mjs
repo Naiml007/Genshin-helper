@@ -104,6 +104,7 @@ async function startMockApp() {
           paused: q.get('paused') === 'true',
           muted: q.get('muted') === 'true',
           end: Number(q.get('end')),
+          block: Number(q.get('block')),
           state: q.get('state'),
           jpeg: Buffer.concat(chunks).length,
           token: req.headers['x-gh-firefox-token'],
@@ -221,9 +222,18 @@ function makeFirefoxCopy(work, dir, appPort) {
 }
 
 // Part 60 is a made-up route video whose chest count goes from 41 to 42 at 5 s and to 43 at 9 s.
+// Part 61 is the same video on a page that blocks its main thread for 3.6 s once it passes 2.5 s.
 function fakePlayerHtml(url) {
   if (url.includes('BrokenVideo')) return '<!doctype html><body><video></video><div class="ytp-error">Video unavailable</div>';
-  const file = url.includes('&p=60&') ? 'tests/fixtures/guide_video/chest_count.mp4' : 'docs/media/guide/ingame-underground.mp4';
+  const counted = url.includes('&p=60&') || url.includes('&p=61&');
+  const file = counted ? 'tests/fixtures/guide_video/chest_count.mp4' : 'docs/media/guide/ingame-underground.mp4';
+  const stall = url.includes('&p=61&')
+    ? `const stall = setInterval(() => {
+        if (v.currentTime < 2.5 || v.paused) return;
+        clearInterval(stall);
+        for (const until = performance.now() + 3600; performance.now() < until;);
+      }, 5);`
+    : '';
   const clip = readFileSync(join(ROOT, file)).toString('base64');
   return `<!doctype html><body><script>
     const bytes = Uint8Array.from(atob('${clip}'), (c) => c.charCodeAt(0));
@@ -233,6 +243,7 @@ function fakePlayerHtml(url) {
     document.body.id = 'movie_player';
     document.body.seekTo = (t) => { v.currentTime = t; };
     document.body.appendChild(v);
+    ${stall}
   </script>`;
 }
 
@@ -388,6 +399,15 @@ async function runPinPart(name, { app }) {
   check('the part ends when the chest count goes up', counted && counted.end > 7.4 && counted.end < 8.6, counted || app.frames.at(-1));
   await sleep(3000);
   check('after that the pin part repeats', app.frames.some((f) => f.sid === 32 && f.at > counted.at && f.t < 3) && !app.frames.some((f) => f.sid === 32 && f.t > 8.7), app.frames.at(-1));
+
+  // The page blocks our timers for 3.6 s just before the part ends at 3 s: the video plays on
+  // meanwhile, but no picture from beyond the end may be sent, and the part repeats.
+  app.send({ action: 'open', session_id: 33, url: `${BILI}?p=61&t=1`, start_secs: 1, end_secs: 3, muted: true });
+  const stalled = await waitFor(() => app.frames.find((f) => f.sid === 33 && f.block >= 3000), 14000);
+  const repeated = stalled && await waitFor(() => app.frames.find((f) => f.sid === 33 && f.at > stalled.at && f.jpeg > 1500 && f.t < 2), 6000);
+  const beyond = app.frames.filter((f) => f.sid === 33 && f.jpeg > 1500 && f.t > 3.05).map((f) => f.t);
+  check('a page that stalls the timers does not make the video run past the pin part',
+    Boolean(stalled && repeated) && beyond.length === 0, { stalled, repeated, beyond: beyond.slice(0, 5) });
 }
 
 async function runPlayer(name, b) {
