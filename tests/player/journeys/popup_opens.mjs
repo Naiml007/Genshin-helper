@@ -76,10 +76,13 @@ export async function run(w, t) {
   t.check('it says the app is running', settledStatus === locale('vi')['popup.status.active'], { initialStatus, now: await textOf(popup, '#status-text') });
   const { version } = JSON.parse(readFileSync(join(ROOT, 'extension', 'manifest.json'), 'utf8'));
   const app = await w.app.http('GET', '/status');
-  const badge = await textOf(popup, '#version-badge');
+  const badge = await waitUntil(async () => {
+    const text = await textOf(popup, '#version-badge');
+    return text === `v${app.body.version}` && text;
+  }, 2000, 40);
   t.check('it shows the version of the app, which is the version of the extension', badge === `v${app.body.version}` && badge === `v${version}`, { badge, app: app.body.version, version });
   const tabs = locale('vi')['popup.footer.map_tabs'].replace('{count}', '1');
-  t.check('it knows the open web map', (await textOf(popup, '#map-tab-status')).includes(tabs), await textOf(popup, '#map-tab-status'));
+  t.check('it knows the open web map', await waitUntil(async () => (await textOf(popup, '#map-tab-status')).includes(tabs), 2000, 40), await textOf(popup, '#map-tab-status'));
 
   const views = [ // what is clicked, what it shows, what closes it
     ['#tab-btn-control', '#tab-panel-control'], ['#tab-btn-tools', '#tab-panel-tools'], ['#tab-btn-wish', '#tab-panel-wish'],
@@ -99,7 +102,7 @@ export async function run(w, t) {
       const foreign = (x) => lang !== 'vi' && VIETNAMESE.test(x.replaceAll('Tiếng Việt', ''));
       await waitUntil(async () => { see = await popup.eval(LOOK); return !see.texts.some(foreign); }, 3000);
       if (view === '#hk-gp-view') shortened.push(...see.cut.splice(0));
-      if (!await shown(popup, view)) problems.push({ view, 'does not appear': open });
+      if (!await waitUntil(() => shown(popup, view), 1000, 40)) problems.push({ view, 'does not appear': open });
       if (see.scrolls || see.size.join() !== '520,580') problems.push({ view, 'does not fit': see.size });
       for (const [what, list] of [['raw key', see.texts.filter((x) => RAW_KEY.test(x))], ['outside the frame', see.outside], ['cut off', see.cut],
         ['left in Vietnamese', see.texts.filter(foreign)]]) {
@@ -108,7 +111,7 @@ export async function run(w, t) {
       await photographPopup(popup, t.dir, `popup_${lang}_${view.slice(1)}`);
       if (!close) continue;
       await click(popup, close);
-      if (await shown(popup, view)) problems.push({ view, 'does not close': close });
+      if (!await waitUntil(async () => !await shown(popup, view), 1000, 40)) problems.push({ view, 'does not close': close });
     }
     t.check(`every page of the popup is readable in ${lang}`, !problems.length, problems);
   }

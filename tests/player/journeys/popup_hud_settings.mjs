@@ -121,7 +121,7 @@ export async function run(w, t) {
   for (let i = 0; i < 5; i++) await app.mouse(100, 360, 'wheel', 120);
   t.check('the wheel makes it bigger', await waitUntil(async () => /125%/.test(await app.read('nav_hud')), 3000), await app.read('nav_hud'));
   await visit(async () => {
-    t.check('the button shows that editing is on', await popup.eval(`document.querySelector('#btn-hud-edit').classList.contains('is-active')`));
+    t.check('the button shows that editing is on', await untilPage(popup, `document.querySelector('#btn-hud-edit').classList.contains('is-active')`, 1500, 'active HUD edit button'));
     await click(popup, '#btn-hud-edit');
     const said = await waitUntil(async () => (await textOf(popup, '#popup-feedback')).includes('Đã lưu vị trí'), 2000, 40);
     t.check('it says that the place is saved', said, { says: await textOf(popup, '#popup-feedback'), asked: w.link.requests('/set_nav_hud').slice(-2), ui: (await app.state()).ui });

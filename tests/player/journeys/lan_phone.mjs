@@ -122,8 +122,9 @@ export async function run(w, t) {
     const p = await readPhoneCoords(phone);
     return p && pos1 && Math.hypot(p.lat - pos1.lat, p.lng - pos1.lng) > 10 ? p : null;
   }, 8000, 80);
-  const afterCanvas = await phone.eval(`document.querySelector('#hdCanvas').toDataURL('image/png')`);
-  t.check('walking in game moves the player and redraws the phone map', Boolean(pos2 && beforeCanvas !== afterCanvas), { pos1, pos2 });
+  const redrawn = await waitUntil(async () =>
+    beforeCanvas !== await phone.eval(`document.querySelector('#hdCanvas').toDataURL('image/png')`), 1000, 80);
+  t.check('walking in game moves the player and redraws the phone map', Boolean(pos2 && redrawn), { pos1, pos2 });
 
   // 4. Tap a specific pin (containers chest, not the auto-nearest one) on the phone canvas.
   await phone.send('Page.bringToFront');

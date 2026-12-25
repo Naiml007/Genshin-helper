@@ -1,3 +1,4 @@
+import { waitUntil } from '../lib/cdp.mjs';
 import { picture } from '../lib/pins.mjs';
 import { backToGame, fixture, importRoute, openRoutePage, openTools, untilLeadsTo, untilRead, walk } from '../lib/routes.mjs';
 import { closePopup, pick } from './popup_opens.mjs';
@@ -64,8 +65,8 @@ export async function run(w, t) {
   // Switched off in the popup, the map stays clean.
   const popup = await openTools(w);
   await pick(popup, '#select-mmap-overlay-mode', 'off');
+  t.check('the off setting is saved', await waitUntil(() => app.config().mmap_overlay_mode === 'off', 3000, 40));
   await closePopup(w);
-  for (const end = Date.now() + 3000; app.config().mmap_overlay_mode !== 'off' && Date.now() < end;) await app.state();
   since = app.mark();
   await walk(app, 403, 424);
   await app.waitEvent((e) => e.ev === 'sound', 4000, 'the beep of the opened map', since);

@@ -27,10 +27,14 @@ export async function run(w, t) {
   const beep = await app.waitEvent((e) => e.ev === 'sound', 2000, 'the radar-on beep', since);
   t.check('turning Radar on beeps', beep.kind === 'info', beep);
   await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 2000, 'the radar-on toast', since);
-  const toastText = await app.read('toast').catch((e) => e.message);
-  t.check('the toast says Radar is on', await untilReads(app, 'toast', 'Đã bật Bản đồ nổi Live'), toastText);
+  let toastText;
+  const on = await waitUntil(async () => {
+    toastText = await app.read('toast');
+    return likeness(toastText, 'Đã bật Bản đồ nổi Live') >= 0.7;
+  }, 2500, 40);
+  t.check('the toast says Radar is on', on, toastText);
   t.check('the radar-on toast does not claim it waits for a position when the position is already known',
-    likeness(toastText, 'Vẫn kéo và đổi cỡ') < 0.6, toastText);
+    on && likeness(toastText, 'Vẫn kéo và đổi cỡ') < 0.6, toastText);
 
   const initial = await waitUntil(radar, 4000, 40);
   t.check('the Radar appears at the 1440p default rect (1933, 1010, 614x425)',
@@ -75,7 +79,7 @@ export async function run(w, t) {
 
   // Verify RADAR_UPDATED reached the extension popup live.
   const popup = await openConnected(w);
-  const popupOn = await popup.eval(`document.querySelector('#toggle-radar-enabled').checked`);
+  const popupOn = await waitUntil(() => popup.eval(`document.querySelector('#toggle-radar-enabled').checked`), 1500, 40);
   t.check('the extension reflects Radar enabled via RADAR_UPDATED', popupOn);
   await closePopup(w);
   await waitUntil(radar, 3000, 40);
@@ -135,7 +139,7 @@ export async function run(w, t) {
   await press('alt+`');
   t.check('Alt+` hides the Radar', await waitUntil(async () => !await radar(), 2000, 40));
   t.check('hiding Radar shows a toast', await untilReads(app, 'toast', 'Đã tắt Bản đồ nổi Live'), await app.read('toast').catch((e) => e.message));
-  t.check('hiding Radar saves radar_enabled = false', app.config().radar_enabled === false, app.config().radar_enabled);
+  t.check('hiding Radar saves radar_enabled = false', await waitUntil(() => app.config().radar_enabled === false, 1500, 40), app.config().radar_enabled);
   const markWalk = app.mark();
   await walk(app, 111, 130);
   t.check('the Radar stays off while walking', !app.events.slice(markWalk).some((e) => e.ev === 'shown' && e.surface === 'radar'));

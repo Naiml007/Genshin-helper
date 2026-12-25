@@ -166,28 +166,28 @@ export async function run(w, t) {
     // Tray Radar toggle.
     await app.tray('toggle_radar');
     t.check('tray toggle_radar shows Radar and saves true',
-      Boolean(await until('radar', (o) => o, 4000, 'Radar shown by tray')) && app.config().radar_enabled === true);
+      Boolean(await until('radar', (o) => o, 4000, 'Radar shown by tray')) && await waitUntil(() => app.config().radar_enabled === true, 1500, 40));
     await app.tray('toggle_radar');
     t.check('tray toggle_radar hides Radar and saves false',
-      Boolean(await until('radar', (o) => !o, 2000, 'Radar hidden by tray')) && app.config().radar_enabled === false);
+      Boolean(await until('radar', (o) => !o, 2000, 'Radar hidden by tray')) && await waitUntil(() => app.config().radar_enabled === false, 1500, 40));
 
     // Tray Engine toggle (Standby / Resume).
     await app.tray('toggle_engine');
     t.check('tray toggle_engine pauses engine and hides Mini-HUD',
-      Boolean(await until('nav_hud', (o) => !o, 2000, 'Mini-HUD hidden by tray standby')) && !(await app.state()).engine_active);
+      Boolean(await until('nav_hud', (o) => !o, 2000, 'Mini-HUD hidden by tray standby')) && await app.until((s) => !s.engine_active, 1500, 'engine paused'));
     await app.tray('toggle_engine');
     const resumePlay = app.mark();
     await app.play(215, 225);
     t.check('tray toggle_engine resumes engine and restores Mini-HUD',
-      (await app.state()).engine_active && Boolean(await until('nav_hud', (o) => o, 4000, 'Mini-HUD back after tray resume')));
+      await app.until((s) => s.engine_active, 1500, 'engine resumed') && Boolean(await until('nav_hud', (o) => o, 4000, 'Mini-HUD back after tray resume')));
     await app.waitEvent((e) => e.ev === 'play_done', 8000, 'resume walk', resumePlay);
 
     // Tray Mini-HUD toggle.
     await app.tray('toggle_mini_hud');
     t.check('tray toggle_mini_hud hides Mini-HUD and saves false',
-      Boolean(await until('nav_hud', (o) => !o, 2000, 'Mini-HUD hidden by tray')) && app.config().nav_hud_enabled === false);
+      Boolean(await until('nav_hud', (o) => !o, 2000, 'Mini-HUD hidden by tray')) && await waitUntil(() => app.config().nav_hud_enabled === false, 1500, 40));
     await app.tray('toggle_mini_hud');
-    t.check('tray toggle_mini_hud saves true when switched back on', app.config().nav_hud_enabled === true, app.config().nav_hud_enabled);
+    t.check('tray toggle_mini_hud saves true when switched back on', await waitUntil(() => app.config().nav_hud_enabled === true, 1500, 40), app.config().nav_hud_enabled);
     const trayHudBack = await waitUntil(async () => (await app.state()).surfaces.find((s) => s.name === 'nav_hud' && s.visible), 2500, 50);
     t.check('tray toggle_mini_hud restores the Mini-HUD immediately after hiding it', Boolean(trayHudBack), { nav_hud_enabled: app.config().nav_hud_enabled, visible: Boolean(trayHudBack) });
 
