@@ -100,8 +100,7 @@ export async function run(w, t) {
       && document.querySelector('#status-text').textContent.trim() === ${JSON.stringify(vi['popup.status.offline'])}
       && document.querySelector('#btn-power-standby').disabled`,
     4000, 'popup showing Offline');
-  // Known fault: extension/background.js:1260-1265,1375 flips connected=true/ON if a periodic page request hits the 750 ms shutdown drain.
-  t.known('after quit, popup and badge show disconnected', offPopup && await waitUntil(async () => await badgeText(w) === 'OFF', 3000, 40),
+  t.check('after quit, popup and badge show disconnected', offPopup && await waitUntil(async () => await badgeText(w) === 'OFF', 3000, 40),
     { status: await textOf(popup, '#status-text'), badge: await badgeText(w) });
   await photographPopup(popup, t.dir, 'offline');
   await closePopup(w);
@@ -142,8 +141,7 @@ export async function run(w, t) {
   }
   const followMs = followedAt ? followedAt - restartedAt : Date.now() - restartedAt;
   t.note('reconnectFollowMs', `${followMs} ms`);
-  // Known fault: extension/background.js:1260-1265,1404-1410 skips ensurePolling() when HTTP 200 flips connected=true before the 2 s timer, stalling /poll up to 20 s.
-  t.known('after a hard quit and restart, the web map resumes following within 5 s', Boolean(followedAt) && followMs < 5000, { followMs });
+  t.check('after a hard quit and restart, the web map resumes following within 5 s', Boolean(followedAt) && followMs < 5000, { followMs });
   t.check('the extension reconnects by itself and the web map follows again', Boolean(followedAt) && await badgeText(w) === 'ON',
     { followMs, badge: await badgeText(w), before: beforeRestart, after: (await w.web()).player });
 

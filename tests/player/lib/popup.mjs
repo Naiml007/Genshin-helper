@@ -55,7 +55,7 @@ export async function closePopup(w) {
 export async function openConnected(w) {
   const since = w.link.log.length;
   const tab = await openPopup(w);
-  await untilPage(tab, '!document.querySelector("#status-pill.is-offline")', 6000, 'the popup saying the app is connected');
+  await untilPage(tab, '!document.querySelector("#status-pill.is-offline")', 3000, 'the popup saying the app is connected');
   // Its last question to the app. Before that it still redraws its lists, which shuts an open one.
   if (!await waitUntil(() => w.link.requests('/route', since).some((e) => e.method === 'GET' && e.status), 5000, 20)) {
     throw new Error('the popup did not finish loading');
