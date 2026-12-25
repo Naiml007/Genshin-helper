@@ -2,7 +2,7 @@ import { waitUntil } from '../lib/cdp.mjs';
 import { click, clickAt, untilPage } from '../lib/pages.mjs';
 import { metresTo, showPins, startAtChests, zoomIn } from '../lib/pins.mjs';
 import { standsAt, walk } from '../lib/routes.mjs';
-import { checkHoyolabRectOverlaps, checkHudLeadsTo, dragMap, hoyolabPinScreen } from '../lib/webmap.mjs';
+import { checkHoyolabRectOverlaps, checkHudLeadsTo, controlPixels, dragMap, hoyolabPinScreen, pixelsDiffer } from '../lib/webmap.mjs';
 
 export const id = 'web-place';
 export const title = 'Kéo bản đồ hiện nút Về nhân vật và đưa về theo dõi; Đặt vị trí thủ công + khóa tầng cập nhật mũi tên & HUD rồi mở lại; lọc sao, ngôn ngữ/giao diện trang nguyên vẹn, không che nút HoYoLAB';
@@ -99,17 +99,23 @@ export async function run(w, t) {
     const st = getComputedStyle(c);
     return { w: Math.round(r.width), h: Math.round(r.height), display: st.display, appearance: st.appearance, checked: c.checked };
   })()`);
-  // Product fault check: HoYoLAB's stylesheet collapses unstyled checkboxes (0x0 / appearance:none) so the
-  // user cannot see whether .gh-manual-lock-chk inside .gh-manual-lock-toggle is checked.
-  t.known('floor-lock checkbox inside manual pick banner has a visible box (not collapsed by HoYoLAB CSS)',
+  // HoYoLAB's stylesheet collapses native checkboxes (0x0 / appearance:none), so the extension draws its
+  // own: the player must see whether "lock floor" is on.
+  t.check('floor-lock checkbox inside manual pick banner has a visible box (not collapsed by HoYoLAB CSS)',
     Boolean(chkInfo && chkInfo.w >= 10 && chkInfo.h >= 10), chkInfo);
+  const lockLooks = (on) => controlPixels(w.page, '.gh-manual-lock-chk', { parkOn: '.gh-manual-banner-text', dir: t.dir, name: `lock_chk_${on ? 'on' : 'off'}` });
   const lockBefore = chkInfo.checked;
+  const lookBefore = await lockLooks(lockBefore);
   const lockSel = chkInfo.w >= 10 && chkInfo.h >= 10 ? '.gh-manual-lock-chk' : '.gh-manual-lock-toggle';
   await click(w.page, lockSel);
   const lockMid = await w.page.eval(`document.querySelector('.gh-manual-lock-chk').checked`);
+  const lookMid = await lockLooks(lockMid);
   if (!lockMid) await click(w.page, lockSel);
   const lockOn = await w.page.eval(`document.querySelector('.gh-manual-lock-chk').checked`);
   t.check('floor-lock checkbox toggles and can be set ON', lockMid !== lockBefore && lockOn, { lockBefore, lockMid, lockOn });
+  const lockDiffer = pixelsDiffer(lookBefore.img, lookMid.img);
+  t.check('floor-lock checkbox looks clearly different checked and unchecked', lockMid !== lockBefore && lockDiffer >= 0.15,
+    { differ: Number(lockDiffer.toFixed(3)) });
 
   const pickPt = await hoyolabPinScreen(w.page, pickTarget);
   const manReq = w.link.log.length;

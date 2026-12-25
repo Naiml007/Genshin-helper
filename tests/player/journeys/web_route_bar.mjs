@@ -2,6 +2,7 @@ import { waitUntil } from '../lib/cdp.mjs';
 import { catchDownloads, click, type, untilPage } from '../lib/pages.mjs';
 import { walkIntoView } from '../lib/pins.mjs';
 import { backToGame, fixture, importRoute, openRoutePage, untilBar, untilLeadsTo, untilNoRoute, untilRead, walk } from '../lib/routes.mjs';
+import { controlPixels, pixelsDiffer } from '../lib/webmap.mjs';
 
 export const id = 'web-route-bar';
 export const title = 'Mọi nút trên thanh tuyến bản đồ (trước, sau, xem tuyến, về nhân vật, xuất, đặt lại chặng/toàn tuyến, dừng) và ngăn chặng (tìm, tick bật/tắt, chip, đặt lại chặng, xuất, đóng) đều đồng bộ HUD, app và bản đồ';
@@ -107,27 +108,27 @@ async function runRouteBar(w, t, downloads, hijacks) {
   await untilPage(w.page, `document.querySelectorAll('#gh-route-drawer .gh-drawer-row').length === 2`, 3000, 'all rows restored after clearing search');
   t.check('drawer search filters section rows and shows empty state on miss', Boolean(s2Only && emptyShown));
 
-  // Check whether .gh-drawer-chk renders a native checkbox box (HoYoLAB sets appearance:none on inputs).
-  const drawerChkStyle = await w.page.eval(`(() => {
-    const c = document.querySelector('#gh-route-drawer .gh-drawer-chk');
-    if (!c) return null;
-    const r = c.getBoundingClientRect();
-    const st = getComputedStyle(c);
-    return { w: Math.round(r.width), h: Math.round(r.height), appearance: st.appearance };
-  })()`);
-  t.known('route drawer section checkbox renders a visible checkmark (not hidden by HoYoLAB appearance:none)',
-    Boolean(drawerChkStyle && drawerChkStyle.appearance !== 'none'), drawerChkStyle);
+  // HoYoLAB's stylesheet strips native checkboxes, so the extension draws its own: the player must
+  // see at a glance whether a section is on.
+  const drawerChk = '#gh-route-drawer .gh-drawer-row[data-sec-idx="1"] .gh-drawer-chk';
+  const drawerLooks = (name) => controlPixels(w.page, drawerChk, { parkOn: '#gh-route-drawer .gh-drawer-search', dir: t.dir, name });
+  const chkOn = await drawerLooks('drawer_chk_on');
 
   const isSecEnabled = (state, idx) => Boolean(state && Array.isArray(state.sections_summary) && state.sections_summary[idx] && state.sections_summary[idx].enabled);
 
   // Uncheck S2 checkbox -> app disables S2 in sections_summary and drawer shows hint; re-check restores it.
-  await click(w.page, '#gh-route-drawer .gh-drawer-row[data-sec-idx="1"] .gh-drawer-chk');
+  await click(w.page, drawerChk);
   const disabledHint = await untilPage(w.page, `!document.querySelector('#gh-route-drawer .gh-drawer-hint').hidden`, 4000, 'disabled section hint');
   t.check('S2 disabled', await waitUntil(async () => !isSecEnabled(await getRouteState(app), 1), 4000, 60));
   st = await getRouteState(app);
   t.check('unchecking a section disables it in app and shows drawer hint',
     Boolean(disabledHint) && !isSecEnabled(st, 1),
     { summary: st.sections_summary });
+  await untilPage(w.page, `document.querySelector(${JSON.stringify(drawerChk)}).checked === false`, 2000, 'S2 box unchecked');
+  const chkOff = await drawerLooks('drawer_chk_off');
+  const drawerDiffer = pixelsDiffer(chkOn.img, chkOff.img);
+  t.check('route drawer section checkbox looks clearly different checked and unchecked',
+    chkOn.box.w >= 10 && chkOn.box.h >= 10 && drawerDiffer >= 0.15, { box: chkOn.box, differ: Number(drawerDiffer.toFixed(3)) });
 
   // Drawer chips: All chip re-enables S2; Active Only disables S2; All re-enables again; Fit All & Hide Done work.
   const chipsCount = await w.page.eval(`document.querySelectorAll('#gh-route-drawer .gh-drawer-chip').length`);

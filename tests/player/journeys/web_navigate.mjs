@@ -101,6 +101,38 @@ async function clickAppSamplePin(asTab, pin, timeoutMs = 10000) {
   throw new Error(`clicking AppSample pin ${pin.rawId} did not open its info-window with #gh-popup-navigate-btn`);
 }
 
+/**
+ * When each step of a lock from the web became visible, in ms after the click: the extension's
+ * request, the app's lock, the extension's next poll (it carries the lock event) and the page.
+ */
+async function lockTimeline(w, tab, since, clickedAt, pinId, timeoutMs) {
+  const at = {};
+  await waitUntil(async () => {
+    if (at.request === undefined) {
+      const r = w.link.requests('/nav_command', since).find((e) => e.body && e.body.action === 'lock_target');
+      if (r) at.request = r.t - clickedAt;
+    }
+    if (at.app === undefined) {
+      const nav = (await w.app.state()).nav;
+      if (nav && (nav.locked_target_id === pinId || nav.user_locked_id === pinId)) at.app = Date.now() - clickedAt;
+    }
+    if (at.app !== undefined && at.poll === undefined) {
+      const p = w.link.log.slice(since).find((e) => e.path.startsWith('/poll') && e.t - clickedAt >= at.app);
+      if (p) at.poll = p.t - clickedAt;
+    }
+    if (!at.page) {
+      const seen = await tab.eval(`(() => {
+        const e = document.querySelector('.gh-target-reticle-wrap');
+        const pill = document.querySelector('#gh-target-lock-pill.is-visible');
+        return e && e.classList.contains('is-locked') && pill ? { id: e.dataset.targetId, pill: pill.textContent.trim() } : null;
+      })()`);
+      if (seen) at.page = { ...seen, ms: Date.now() - clickedAt };
+    }
+    return at.page;
+  }, timeoutMs, 30);
+  return at;
+}
+
 export async function run(w, t) {
   const { app } = w;
   await startAtChests(w);
@@ -204,16 +236,15 @@ export async function run(w, t) {
     }
     await clickAppSamplePin(asTab, pair[0]);
     const asLock1 = w.link.log.length;
+    const clickedAt = Date.now();
     await click(asTab, '#gh-popup-navigate-btn');
     await waitUntil(() => w.link.requests('/nav_command', asLock1).some((r) => r.status === 200 && r.body && r.body.action === 'lock_target'), 5000, 40);
     await app.desktop({ focus: 'game' });
 
-    const asRet1 = await untilPage(asTab, `(() => {
-      const e = document.querySelector('.gh-target-reticle-wrap');
-      const pill = document.querySelector('#gh-target-lock-pill.is-visible');
-      return e && e.classList.contains('is-locked') && pill ? { id: e.dataset.targetId, pill: pill.textContent.trim() } : null;
-    })()`, 5000, 'AppSample locked reticle and pill');
-    t.check('AppSample: clicking Navigate locks reticle and shows lock pill', asRet1.id === pair[0].id, { asRet1, want: pair[0].id });
+    const lock1 = await lockTimeline(w, asTab, asLock1, clickedAt, pair[0].id, 5000);
+    t.note('AppSample lock after the click, ms (request, app locked, next poll, page shows it)',
+      [lock1.request, lock1.app, lock1.poll, lock1.page && lock1.page.ms].join(', '));
+    t.check('AppSample: clicking Navigate locks reticle and shows lock pill', Boolean(lock1.page) && lock1.page.id === pair[0].id, { lock1, want: pair[0].id });
     const hudLocked1 = await app.until((s) => s.nav && (s.nav.locked_target_id === pair[0].id || s.nav.user_locked_id === pair[0].id) && s.nav, 6000, 'HUD locked on AppSample pin 1');
     t.check('AppSample: HUD locks onto the chosen AppSample pin', hudLocked1.target_id === pair[0].id && (hudLocked1.locked_target_id === pair[0].id || hudLocked1.user_locked_id === pair[0].id), hudLocked1);
     await checkHudLeadsTo(w, t, pair[0], 'AppSample first pin', asPlayer);
@@ -244,6 +275,14 @@ export async function run(w, t) {
     t.check('AppSample guest sees a sign-in prompt when marking', await untilPage(asTab,
       "document.body.innerText.includes('Please sign in first') || document.body.innerText.includes('Sign in with Google')",
       3000, 'guest sign-in required'));
+    // The "Please sign in first" toast comes at once; AppSample loads its sign-in dialog afterwards and
+    // its backdrop then covers the whole page. A guest closes it with its X.
+    const dialog = `[...document.querySelectorAll('[role="dialog"]')].find((d) => d.checkVisibility() && d.textContent.includes('Sign in with Google'))`;
+    if (await waitUntil(() => asTab.eval(`Boolean(${dialog})`), 8000, 50)) {
+      await click(asTab, '[role="dialog"] button[aria-label="Close"]');
+      t.check('AppSample: the guest closes the sign-in dialog with its X and the page is usable again', await untilPage(asTab,
+        `!(${dialog}) && ![...document.querySelectorAll('div.fixed.inset-0')].some((e) => e.checkVisibility())`, 3000, 'sign-in dialog closed'));
+    }
 
     // Switch to second AppSample pin -> HUD & reticle switch.
     await app.desktop({ focus: 'browser', browser_open: true });
