@@ -2,7 +2,7 @@
 // the game show it, and pictures of the overlays compared by pixels.
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { App, PATHS, plain } from './app.mjs';
 import { waitUntil } from './cdp.mjs';
 import { click, untilPage } from './pages.mjs';
@@ -35,8 +35,29 @@ export function untilReads(app, surface, expected, timeoutMs = 2500) {
 
 /** Switches a pin type on in the filter panel of the web map, as the player does with the mouse. */
 export async function showPins(w, name) {
-  await click(w.page, '.filter-item', { text: name });
-  await untilPage(w.page, `[...document.querySelectorAll('.filter-item--selected')].some((e) => e.textContent.includes(${JSON.stringify(name)}))`, 3000, `the ${name} filter switched on`);
+  const findItem = `[...document.querySelectorAll('.filter-item')].find((e) => e.textContent.includes(${JSON.stringify(name)}))`;
+  // HoYoLAB's mist overlay fades over ~1.5 s and async sections shift the filter sidebar by ~400 px
+  // during boot; wait until the mist is gone and the target item sits still before clicking it.
+  let prev = '';
+  await waitUntil(async () => {
+    const now = await w.page.eval(`(() => {
+      const mist = document.querySelector('.map-loading');
+      if (mist && getComputedStyle(mist).display !== 'none') return null;
+      const e = ${findItem};
+      if (!e) return null;
+      const r0 = e.getBoundingClientRect();
+      if (r0.top < 140 || r0.bottom > innerHeight - 100) e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const r = e.getBoundingClientRect();
+      const sc = document.querySelector('.filter-panel__body-right');
+      return [sc ? sc.scrollHeight : 0, Math.round(r.x), Math.round(r.y)].join();
+    })()`);
+    const settled = Boolean(now && now === prev);
+    prev = now || '';
+    return settled;
+  }, 15000, 80);
+  await click(w.page, '.filter-item', { text: name, timeoutMs: 8000 });
+  // Toggling 1,400+ chests blocks HoYoLAB's main thread (~0.4 s idle, several seconds under load).
+  await untilPage(w.page, `[...document.querySelectorAll('.filter-item--selected')].some((e) => e.textContent.includes(${JSON.stringify(name)}))`, 8000, `the ${name} filter switched on`);
 }
 
 /** Zooms the web map with the wheel over a free spot of the map until one metre is at least 2 px. */
@@ -77,7 +98,7 @@ export async function untilTargeted(w, pin, locked, timeoutMs = 5000) {
 
 /** Picture of one overlay (or of the whole game screen) as RGB bytes. */
 export async function picture(w, dir, surface) {
-  const path = join(dir, `${surface || 'game'}_pixels.png`);
+  const path = resolve(dir, `${surface || 'game'}_pixels.png`);
   await w.app.screenshot(path, surface);
   return decode(path);
 }
@@ -107,21 +128,33 @@ export function difference(a, b) {
   return n / (a.width * a.height);
 }
 
-// Middle and radius of the compass at the left of the Mini-HUD, at size 100 % on a 1440p game.
-const COMPASS = { x: 37, y: 32, r: 22 };
+// Horizontal centre and radius of the compass at the left of the Mini-HUD, at size 100 % on 1440p.
+// Its vertical centre moves down when a second header line (hint or flash) makes the pill taller.
+const COMPASS = { x: 37, r: 22 };
 
 /**
  * Where the compass of the Mini-HUD points, in degrees clockwise from straight ahead, read from its
  * pixels: near a pin it is a white-rimmed dot around the player, farther away a dart.
  */
 export async function compass(w, dir) {
-  const { width, data } = await picture(w, dir, 'nav_hud');
+  const { width, height, data } = await picture(w, dir, 'nav_hud');
+  // Find the header pill height: the first all-black transparent gap row below the pill, else full height.
+  let pillH = height;
+  for (let y = 48; y < Math.min(height, 140); y++) {
+    let dark = true;
+    for (let x = 20; x < width - 20; x += 4) {
+      const i = (y * width + x) * 3;
+      if (data[i] > 10 || data[i + 1] > 10 || data[i + 2] > 10) { dark = false; break; }
+    }
+    if (dark) { pillH = y; break; }
+  }
+  const cy = Math.round(pillH / 2);
   const bright = [];
   const white = [];
   for (let y = -COMPASS.r; y <= COMPASS.r; y++) {
     for (let x = -COMPASS.r; x <= COMPASS.r; x++) {
       if (Math.hypot(x, y) > COMPASS.r) continue;
-      const i = ((COMPASS.y + y) * width + COMPASS.x + x) * 3;
+      const i = ((cy + y) * width + COMPASS.x + x) * 3;
       const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
       if (r > 160 && g > 130 && Math.hypot(x, y) < 18) bright.push([x, y]);
       if (r > 245 && g > 245 && b > 245) white.push([x, y]);
@@ -154,6 +187,7 @@ export const turn = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
  * leaves the map without an arrow (reported fault: it only comes with the next move), so walk again.
  */
 export async function walkIntoView(w, from, to) {
+  await waitUntil(() => w.link.requests('/poll').some((e) => e.status === 200), 15000, 50);
   for (let i = 0; i < 6; i++) {
     await walk(w.app, from, to);
     if (await waitUntil(async () => (await w.web()).player, 2500, 60)) return;
@@ -169,10 +203,10 @@ export async function walkIntoView(w, from, to) {
 export async function startAtChests(w) {
   await walkIntoView(w, 97, 110);
   await showPins(w, 'Rương Thường');
-  const leads = () => untilLeadsTo(w.app, '', 3000).then(() => true, () => false);
-  if (await leads()) return true;
+  const leads = (ms = 3000) => untilLeadsTo(w.app, '', ms).then(() => true, () => false);
+  if (await leads(3000)) return true;
   await walk(w.app, 97, 110);
-  if (!await leads()) throw new Error('the HUD shows no chest though the filter is on');
+  if (!await leads(6000)) throw new Error('the HUD shows no chest though the filter is on');
   return false;
 }
 
@@ -208,6 +242,71 @@ export async function altDrag(app, from, to) {
   await app.mouse(from.x, from.y, 'down');
   for (let i = 1; i <= 12; i++) await app.mouse(Math.round(from.x + (to.x - from.x) * i / 12), Math.round(from.y + (to.y - from.y) * i / 12), 'move');
   await app.mouse(to.x, to.y, 'up');
+  await app.send('key', { vk: ALT, down: false });
+}
+
+/**
+ * Alt-drags a resizable overlay (`radar`) by its interior from `from` to `to`, keeping every move
+ * inside the live overlay rect so `play-host` routes mouse messages to it rather than `nav_hud`.
+ */
+export async function altDragSurface(app, name, from, to, maxStepPx = 45) {
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  const steps = Math.max(1, Math.ceil(dist / maxStepPx));
+  await app.send('key', { vk: ALT, down: true });
+  await app.mouse(from.x, from.y, 'move');
+  await app.mouse(from.x, from.y, 'down');
+  for (let i = 1; i <= steps; i++) {
+    const x = Math.round(from.x + (to.x - from.x) * i / steps);
+    const y = Math.round(from.y + (to.y - from.y) * i / steps);
+    const before = await overlay(app, name);
+    await app.mouse(x, y, 'move');
+    await waitUntil(async () => {
+      const now = await overlay(app, name);
+      return now && before && (now.x !== before.x || now.y !== before.y);
+    }, 300, 15);
+  }
+  await app.mouse(to.x, to.y, 'up');
+  await app.send('key', { vk: ALT, down: false });
+}
+
+/**
+ * Alt-drags the bottom-right resize border of a resizable overlay outward by `(dw, dh)`.
+ * Always moves to `now.right - 3, now.bottom - 3` so every step stays strictly inside the live
+ * overlay rect for `play-host` hit-routing even if `WM_LBUTTONDOWN` processes slightly late.
+ */
+export async function altGrowSurface(app, name, dw, dh) {
+  const start = await overlay(app, name);
+  if (!start) throw new Error(`${name} is hidden before resize`);
+  const targetW = start.w + dw;
+  const targetH = start.h + dh;
+  const grab = { x: start.x + start.w - 9, y: start.y + start.h - 9 };
+  await app.send('key', { vk: ALT, down: true });
+  await app.mouse(grab.x, grab.y, 'move');
+  await app.mouse(grab.x, grab.y, 'down');
+  // Small initial nudges ensure WM_LBUTTONDOWN locks start_cursor well inside the 10 px border.
+  for (let n = 1; n <= 3; n++) {
+    const now = await overlay(app, name);
+    if (now && (now.w > start.w || now.h > start.h)) break;
+    await app.mouse(grab.x + n * 2, grab.y + n * 2, 'move');
+    await waitUntil(async () => {
+      const r = await overlay(app, name);
+      return r && (r.w > start.w || r.h > start.h);
+    }, 150, 15);
+  }
+  for (let i = 0; i < 60; i++) {
+    const now = await overlay(app, name);
+    if (!now || (now.w >= targetW && now.h >= targetH)) break;
+    const x = now.w < targetW ? Math.min(now.x + targetW - 3, now.x + now.w - 3) : now.x + now.w - 6;
+    const y = now.h < targetH ? Math.min(now.y + targetH - 3, now.y + now.h - 3) : now.y + now.h - 6;
+    await app.mouse(x, y, 'move');
+    const grew = await waitUntil(async () => {
+      const r = await overlay(app, name);
+      return r && (r.w > now.w || r.h > now.h);
+    }, 250, 15);
+    if (!grew) break;
+  }
+  const end = await overlay(app, name);
+  if (end) await app.mouse(end.x + end.w - 4, end.y + end.h - 4, 'up');
   await app.send('key', { vk: ALT, down: false });
 }
 
