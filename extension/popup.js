@@ -565,15 +565,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderLangToggleUI(lang) {
-    if (!btnLangToggle) return;
-    const active = ['vi', 'en', 'ja', 'ru', 'zh-hans'].includes(lang) ? lang : 'en';
-    btnLangToggle.setAttribute('data-lang', active);
-    const opts = btnLangToggle.querySelectorAll('.lang-opt');
-    for (const opt of opts) {
-      const isActive = opt.getAttribute('data-lang-opt') === active;
-      opt.classList.toggle('is-active', isActive);
-      opt.setAttribute('aria-checked', isActive ? 'true' : 'false');
-    }
+    if (btnLangToggle) btnLangToggle.value = lang;
   }
 
   function applyLanguageToPopup() {
@@ -2383,17 +2375,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Event Listeners
   if (btnLangToggle) {
-    btnLangToggle.addEventListener('click', async (e) => {
-      const clickedOpt = e.target && typeof e.target.closest === 'function'
-        ? e.target.closest('.lang-opt')
-        : null;
-      const curLang = getActiveLang();
-      const order = ['vi', 'en', 'ja', 'ru', 'zh-hans'];
-      const candidate = clickedOpt ? clickedOpt.getAttribute('data-lang-opt') : null;
-      const targetLang = order.includes(candidate)
-        ? candidate
-        : order[(order.indexOf(curLang) + 1) % order.length];
-      if (!targetLang || targetLang === curLang) return;
+    btnLangToggle.addEventListener('change', async () => {
+      const targetLang = btnLangToggle.value;
+      if (!targetLang || targetLang === getActiveLang()) return;
 
       if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
         await window.GHI18n.setLang(targetLang);

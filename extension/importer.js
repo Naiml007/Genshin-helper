@@ -194,16 +194,7 @@
   }
 
   function updateLangToggleUi() {
-    if (!btnLangToggle || !window.GHI18n) return;
-    const lang = window.GHI18n.getLang();
-    btnLangToggle.dataset.lang = lang;
-    for (const opt of btnLangToggle.querySelectorAll('.lang-opt')) {
-      const act = opt.dataset.langOpt === lang;
-      opt.classList.toggle('is-active', act);
-      if (typeof opt.setAttribute === 'function') {
-        opt.setAttribute('aria-checked', String(act));
-      }
-    }
+    if (btnLangToggle && window.GHI18n) btnLangToggle.value = window.GHI18n.getLang();
   }
 
   function setBtnLabel(btn, text) {
@@ -1695,13 +1686,10 @@
   });
 
   if (btnLangToggle) {
-    btnLangToggle.addEventListener('click', async (evt) => {
+    btnLangToggle.addEventListener('change', async () => {
       if (!window.GHI18n) return;
-      const clickedOpt = evt && evt.target && evt.target.closest ? evt.target.closest('.lang-opt') : null;
-      const order = ['vi', 'en', 'ja', 'ru', 'zh-hans'];
-      const cur = window.GHI18n.getLang();
-      const candidate = clickedOpt ? clickedOpt.getAttribute('data-lang-opt') : null;
-      const next = order.includes(candidate) ? candidate : order[(order.indexOf(cur) + 1) % order.length];
+      const next = btnLangToggle.value;
+      if (!next || next === window.GHI18n.getLang()) return;
       await window.GHI18n.setLang(next);
       window.GHI18n.applyDom(document);
       updateLangToggleUi();

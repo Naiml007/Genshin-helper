@@ -376,43 +376,29 @@ a:focus-visible,
 
 .lang-toggle {
   appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--obs-border-strong);
-  background: var(--obs-surface-inset);
-  cursor: pointer;
+  color-scheme: dark;
   flex-shrink: 0;
-  transition: border-color 140ms ease;
+  height: 24px;
+  padding: 0 23px 0 27px;
+  border: 1px solid var(--obs-border-strong);
+  border-radius: 999px;
+  color: var(--obs-ink);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23D3BC8E' stroke-width='1.25'%3E%3Ccircle cx='8' cy='8' r='6.5'/%3E%3Cellipse cx='8' cy='8' rx='3' ry='6.5'/%3E%3Cpath d='M1.5 8h13'/%3E%3C/svg%3E") left 8px center / 14px no-repeat,
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23D3BC8E' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E") right 7px center / 12px no-repeat var(--obs-surface-inset);
 }
 
-.lang-toggle:hover {
+.lang-toggle:hover, .lang-toggle:focus-visible {
   border-color: var(--obs-brass);
 }
 
-.lang-opt {
-  appearance: none;
-  border: none;
-  background: transparent;
-  padding: 2px 5px;
-  border-radius: var(--radius-pill);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--obs-ink-secondary);
-  cursor: pointer;
-  transition: color 140ms ease, background-color 140ms ease;
-}
-
-.lang-opt:hover {
-  color: var(--obs-ink);
-}
-
-.lang-opt.is-active {
-  background: var(--obs-brass);
-  color: #1A1E28;
-  font-weight: 600;
+.lang-toggle:focus-visible {
+  outline: 2px solid var(--obs-brass);
+  outline-offset: 2px;
 }
 
 /* Tab Bar (32px Flush Architectural Tabs) */

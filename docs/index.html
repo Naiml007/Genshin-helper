@@ -278,30 +278,30 @@
     }
 
     .lang-toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 2px;
-      padding: 2px;
-      border-radius: var(--radius-pill);
-      border: 1px solid var(--border-strong);
-      background: var(--surface-inset);
-    }
-
-    .lang-opt {
       appearance: none;
-      border: none;
-      background: transparent;
-      color: var(--ink-2);
-      padding: 4px 10px;
-      border-radius: var(--radius-pill);
-      font-size: 11.5px;
-      font-weight: 700;
+      color-scheme: dark;
+      flex-shrink: 0;
+      height: 32px;
+      padding: 0 23px 0 27px;
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      color: var(--ink);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
       cursor: pointer;
+      background:
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23D3BC8E' stroke-width='1.25'%3E%3Ccircle cx='8' cy='8' r='6.5'/%3E%3Cellipse cx='8' cy='8' rx='3' ry='6.5'/%3E%3Cpath d='M1.5 8h13'/%3E%3C/svg%3E") left 8px center / 14px no-repeat,
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23D3BC8E' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E") right 7px center / 12px no-repeat var(--surface-inset);
     }
 
-    .lang-opt.is-active {
-      background: var(--gold);
-      color: #1A1E28;
+    .lang-toggle:hover, .lang-toggle:focus-visible {
+      border-color: var(--gold);
+    }
+
+    .lang-toggle:focus-visible {
+      outline: 2px solid var(--gold);
+      outline-offset: 2px;
     }
 
     /* Two-column Workspace */
@@ -1098,7 +1098,7 @@
       .chapter { padding: 18px 16px; }
       .copy-link-txt { display: none; }
       .copy-link-btn { padding: 0 8px; }
-      .lang-opt { padding: 4px 8px; font-size: 11px; }
+      .lang-toggle { font-size: 11px; }
     }
 
     @media (max-width: 460px) {
@@ -1144,13 +1144,13 @@
           </svg>
           <span data-i18n="support.btn">Ủng hộ</span>
         </button>
-        <div class="lang-toggle" role="group" aria-label="Language">
-          <button id="lang-vi" type="button" class="lang-opt is-active">VI</button>
-          <button id="lang-en" type="button" class="lang-opt">EN</button>
-          <button id="lang-ja" type="button" class="lang-opt">JA</button>
-          <button id="lang-ru" type="button" class="lang-opt">RU</button>
-          <button id="lang-zh-hans" type="button" class="lang-opt" lang="zh-Hans">简</button>
-        </div>
+        <select id="language" class="lang-toggle" aria-label="Language">
+          <option id="lang-vi" value="vi" lang="vi">Tiếng Việt</option>
+          <option id="lang-en" value="en" lang="en">English</option>
+          <option id="lang-ja" value="ja" lang="ja">日本語</option>
+          <option id="lang-ru" value="ru" lang="ru">Русский</option>
+          <option id="lang-zh-hans" value="zh-hans" lang="zh-Hans">简体中文</option>
+        </select>
       </div>
     </div>
   </header>
@@ -1263,7 +1263,7 @@
       <!-- 2. POPUP -->
       <section id="sec-popup" class="chapter" data-search="popup điều khiển công cụ bật nghỉ tắt hẳn 0% cpu borderless hoyolab gọn dropdown mở map discord paimon moe wish route center vi en ja ru âm thanh âm báo audio chime tắt tiếng map m đánh dấu điều hướng cảnh báo cập nhật update sha256 khay hệ thống tối dark tray chuột trái попап панель управления язык звуки тихий режим обновление трей 弹窗 控制中心 电源 待机 提示音 音量 语言 更新 简体中文">
         <div class="chapter-head"><span class="chapter-badge">2</span><h2 data-i18n="s2.title">Trung tâm điều khiển (Control Center Popup)</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-popup" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
-        <p class="chapter-lead" data-i18n="s2.lead">Popup 520×580px không cuộn là bảng điều khiển hằng ngày cho mọi tính năng (5 nút ngôn ngữ VI / EN / JA / RU / 简, Trung tâm Route, Xuất Cầu Nguyện Paimon.moe 1 chạm, Đồng bộ liên Map) cùng menu chuột trái Khay hệ thống tối (Dark Tray).</p>
+        <p class="chapter-lead" data-i18n="s2.lead">Popup 520×580px không cuộn là bảng điều khiển hằng ngày cho mọi tính năng (menu chọn ngôn ngữ, Trung tâm Route, Xuất Cầu Nguyện Paimon.moe 1 chạm, Đồng bộ liên Map) cùng menu chuột trái Khay hệ thống tối (Dark Tray).</p>
         <figure class="figure">
           <div class="media-player">
             <video class="guide-video" data-video-base="popup-deck" loop muted playsinline preload="metadata" poster="media/guide/popup-deck.webp">
@@ -1280,7 +1280,7 @@
         <div class="grid-3">
           <div class="info-box"><h3 data-i18n="s2.c1_t">Nguồn 3 chế độ (0% CPU)</h3><p data-i18n="s2.c1_p"><b>Bật</b> chạy theo dõi thời gian thực (nổi bật rõ khi Offline); <b>Nghỉ 0%</b> đưa app về chế độ ngủ tiêu tốn 0% CPU/GPU để bật lại tức thì; <b>Tắt hẳn</b> tách riêng kèm xác nhận 2 bước để tránh bấm nhầm.</p></div>
           <div class="info-box"><h3 data-i18n="s2.c2_t">Dropdown chọn &amp; mở nhanh Map</h3><p data-i18n="s2.c2_p">Chọn trực tiếp <b>HoYoLAB</b>, <b>Kongying (OS)</b> hoặc <b>AppSample</b> ở ô Dropdown góc trên-phải rồi bấm nút <b>Mở Map</b> để bật hoặc nhảy thẳng sang tab map tương ứng; mỗi tab được cô lập độc lập.</p></div>
-          <div class="info-box"><h3 data-i18n="s2.c3_t">Ngôn ngữ 5 nút &amp; Khay hệ thống tối</h3><p data-i18n="s2.c3_p">Chọn nhanh <b>VI / EN / JA / RU / 简</b> bằng 5 nút riêng biệt (tên ghim tự đổi theo), bật <b>Giao diện HoYoLAB gọn</b>; bấm chuột trái biểu tượng ở khay hệ thống Windows để mở menu tối đầy đủ (trạng thái, bật/tắt Mini-HUD &amp; Radar, đổi ngôn ngữ, mở đúng Map và tiến độ cập nhật).</p></div>
+          <div class="info-box"><h3 data-i18n="s2.c3_t">Ngôn ngữ và khay hệ thống tối</h3><p data-i18n="s2.c3_p">Chọn ngôn ngữ trong <b>menu thả xuống</b> ở góc trên bên phải (tên ghim tự đổi theo), bật <b>Giao diện HoYoLAB gọn</b>; bấm chuột trái biểu tượng ở khay hệ thống Windows để mở menu tối đầy đủ (trạng thái, bật/tắt Mini-HUD &amp; Radar, đổi ngôn ngữ, mở đúng Map và tiến độ cập nhật).</p></div>
         </div>
         <div class="grid-2" style="margin-top:14px;">
           <div id="sec-audio-cues" data-anchor-box class="info-box">
@@ -1788,14 +1788,14 @@
         's1.tip': '<b>Routine every session:</b> launch <code>GenshinHelper.exe</code> and make sure the Popup power toggle is <b>ON / Active</b> → open your Web Map (press <code>F5</code> if already open) → press <b>M</b> once in-game for your initial fix. Whenever you install a newer Setup over Chrome/Edge/Brave, click <b>Reload (↻)</b> in <code>chrome://extensions</code> once; Firefox 140+ auto-updates or installs directly via <code>.xpi</code>.',
         's1.nudge': 'Setup all done? Enjoy smoother farming! Consider buying the dev a coffee if it saves you time.',
         's2.title': 'Control Center Popup Overview',
-        's2.lead': 'The zero-scroll 520×580px Extension Popup puts daily tools in one place (5-button VI/EN/JA/RU/简 switcher, Route Center, Paimon.moe Wish Export, Cross-Map Sync) alongside the Full Dark System Tray left-click menu.',
+        's2.lead': 'The zero-scroll 520×580px Extension Popup puts daily tools in one place (language dropdown, Route Center, Paimon.moe Wish Export, Cross-Map Sync) alongside the Full Dark System Tray left-click menu.',
         's2.fig_cap': 'Interactive tour: Pick a map in the Provider Dropdown + click Open Map → Power modes → Radar, Video guide, Compact UI & Per-Event Audio Chimes → Tools & Wish Tabs → Discord & Coral Support triggers.',
         's2.c1_t': '3-State Power (0% CPU)',
         's2.c1_p': '<b>ON</b> tracks live gameplay (prominent prompt when Offline); <b>Idle 0%</b> pauses everything at 0% CPU/GPU for instant resume; <b>Quit</b> sits separately with 2-click confirmation to avoid accidental exits.',
         's2.c2_t': 'Quick Map Dropdown & Launch',
         's2.c2_p': 'Choose <b>HoYoLAB</b>, <b>Kongying (OS)</b>, or <b>AppSample</b> directly from the top-right dropdown and click <b>Open Map</b> to launch or focus that tab instantly — each tab stays strictly isolated.',
-        's2.c3_t': '5-Button Languages & Dark System Tray',
-        's2.c3_p': 'Switch <b>VI / EN / JA / RU / 简</b> via 5 dedicated buttons (pin names update live) and toggle <b>Compact HoYoLAB UI</b>; left-click the Windows tray icon for a full dark menu (status, Mini-HUD &amp; Radar checkmarks, language switch, provider-aware Open Map &amp; live update progress).',
+        's2.c3_t': 'Language Menu & Dark System Tray',
+        's2.c3_p': 'Choose a language from the <b>dropdown</b> at the top right (pin names update live) and toggle <b>Compact HoYoLAB UI</b>; left-click the Windows tray icon for a full dark menu (status, Mini-HUD &amp; Radar checkmarks, language switch, provider-aware Open Map &amp; live update progress).',
         's2.c4_t': 'Volume & Per-Event Audio Chime Toggles',
         's2.c4_p': 'In the <b>Audio Chime</b> card (Control Tab), adjust volume (0–100% + <b>Test</b> button) and toggle 4 sound categories independently: <b>Map (M)</b> (map-open sync / manual anchor), <b>Pin mark</b> (<code>Alt+F</code> / <code>Alt+T</code>), <b>Nav &amp; HUD</b> (route steps, target lock, HUD &amp; Radar toggles), and <b>Alerts</b> (warnings, errors, <code>Alt+F12</code>) — easily mute Map <code>M</code> chimes while keeping pin-mark feedback on.',
         's2.c5_t': 'Verified 1-Click Updater (Version Badge)',
@@ -1991,14 +1991,14 @@
         's1.tip': '<b>毎回プレイ時の手順:</b> <code>GenshinHelper.exe</code> を起動して Popup が <b>ON / Active</b> であることを確認 → Webマップを開く（開済なら <code>F5</code>）→ 原神内で一度 <b>M</b> を押して初期位置を合わせます。Chrome/Edge/Brave で新しい Setup を上書き更新した後は <code>chrome://extensions</code> で一度 <b>再読み込み (↻)</b> を押してください（Firefox 140+ は自動更新または <code>.xpi</code> 上書きに対応）。',
         's1.nudge': '設定が完了しましたか？探索が快適になったと感じたらぜひコーヒー1杯分のご支援をご検討ください。',
         's2.title': 'コントロールセンター Popup の見方',
-        's2.lead': 'スクロール不要の 520×580px Popup から 5ボタン VI/EN/JA/RU/简 切替・ルートセンター・Paimon.moe 祈願履歴・マップ間同期を操作でき、タスクトレイ左クリックでダークメニューも開けます。',
+        's2.lead': 'スクロール不要の 520×580px Popup から言語選択メニュー・ルートセンター・Paimon.moe 祈願履歴・マップ間同期を操作でき、タスクトレイ左クリックでダークメニューも開けます。',
         's2.fig_cap': '操作ツアー: マップ切替ドロップダウン＋開く → 電源モード切替 → レーダー＆動画ガイド＆簡易UI＆種類別効果音 → ツール＆祈願タブ → Discord ＆ 支援ボタン。',
         's2.c1_t': '3状態電源コントロール (CPU 0%)',
         's2.c1_p': '<b>ON</b> でリアルタイム追跡（未起動時は分かりやすく表示）、<b>待機 0%</b> で負荷ゼロ待機し即再開、<b>終了</b> は誤操作防止の2クリック確認付きで別配置です。',
         's2.c2_t': 'マップ選択ドロップダウン＆即起動',
         's2.c2_p': '右上メニューから <b>HoYoLAB</b>・<b>Kongying (OS)</b>・<b>AppSample</b> を選び、ボタン1つで該当タブを開くかフォーカス移動できます（他タブへ干渉しません）。',
-        's2.c3_t': '4ボタン言語切替＆ダークタスクトレイ',
-        's2.c3_p': '<b>VI / EN / JA / RU / 简</b> を5つの専用ボタンで切替（ピン名も連動）、<b>HoYoLAB簡易UI</b> も利用可能。Windows トレイ左クリックでダークメニュー（状態・ミニHUD/レーダー切替・言語・マップ起動・更新進捗）が開きます。',
+        's2.c3_t': '言語メニュー＆ダークタスクトレイ',
+        's2.c3_p': '右上の<b>ドロップダウン</b>で言語を切替（ピン名も連動）、<b>HoYoLAB簡易UI</b> も利用可能。Windows トレイ左クリックでダークメニュー（状態・ミニHUD/レーダー切替・言語・マップ起動・更新進捗）が開きます。',
         's2.c4_t': '音量調整＆種類別効果音の個別ON/OFF',
         's2.c4_p': '操作タブの<b>効果音</b>カードで音量調整（0〜100%＋<b>試聴</b>ボタン）と4種類の効果音を個別に切り替え可能: <b>マップ(M)</b>（全体マップ同期／手動位置指定）、<b>ピン完了</b>（<code>Alt+F</code> / <code>Alt+T</code>）、<b>ナビ・HUD</b>（ルート・固定・HUD/レーダー切替）、<b>警告・通知</b>（警告・エラー・<code>Alt+F12</code>）。<code>M</code>同期音だけ消してピン標記音を残せます。',
         's2.c5_t': '検証済み1クリック自動アップデート',
@@ -2194,14 +2194,14 @@
         's1.tip': '<b>Перед каждой игрой:</b> запустите <code>GenshinHelper.exe</code> и проверьте, что в Popup горит <b>ON / Active</b> → откройте вкладку карты (<code>F5</code> при необходимости) → нажмите <b>M</b> в игре один раз. После обновления поверх в Chrome/Edge/Brave нажмите <b>Обновить (↻)</b> на <code>chrome://extensions</code>; Firefox 140+ обновляется сам или переустановкой <code>.xpi</code>.',
         's1.nudge': 'Всё настроено и работает гладко? Угостите разработчика кофе, если инструмент экономит вам время!',
         's2.title': 'Панель управления (Popup Control Center)',
-        's2.lead': 'Окно 520×580px без прокрутки объединяет 5 кнопок языка VI/EN/JA/RU/简, Центр маршрутов, импорт Молитв Paimon.moe и перенос меток — вместе с тёмным меню трея по левому клику.',
+        's2.lead': 'Окно 520×580px без прокрутки объединяет меню выбора языка, Центр маршрутов, импорт Молитв Paimon.moe и перенос меток — вместе с тёмным меню трея по левому клику.',
         's2.fig_cap': 'Обзор панели: выбор карты и кнопка Открыть → режимы питания (0% ЦП) → радар, видео-гайд, компактный HoYoLAB и звуковые сигналы → Инструменты, Молитвы, Discord и Поддержка.',
         's2.c1_t': '3 режима питания (0% нагрузки)',
         's2.c1_p': '<b>ВКЛ</b> ведёт отслеживание (заметная кнопка, когда приложение выключено); <b>Ожидание 0%</b> усыпляет движок; <b>Выход</b> вынесен отдельно с подтверждением в 2 клика.',
         's2.c2_t': 'Быстрый выбор и открытие карты',
         's2.c2_p': 'Выберите <b>HoYoLAB</b>, <b>Kongying (OS)</b> или <b>AppSample</b> в списке сверху справа и нажмите <b>Открыть карту</b> — вкладки изолированы и не мешают друг другу.',
-        's2.c3_t': '5 кнопок языка и тёмный трей',
-        's2.c3_p': 'Переключайте <b>VI / EN / JA / RU / 简</b> отдельными кнопками (метки переводятся на лету) и включайте <b>Компактный HoYoLAB</b>. ЛКМ по значку в трее открывает тёмное меню (статус, Мини-HUD и Радар, язык, открытие нужной карты, прогресс обновления).',
+        's2.c3_t': 'Выбор языка и тёмный трей',
+        's2.c3_p': 'Выбирайте язык в <b>раскрывающемся меню</b> справа вверху (метки переводятся на лету) и включайте <b>Компактный HoYoLAB</b>. ЛКМ по значку в трее открывает тёмное меню (статус, Мини-HUD и Радар, язык, открытие нужной карты, прогресс обновления).',
         's2.c4_t': 'Громкость и раздельное отключение звуков',
         's2.c4_p': 'В блоке <b>Звуковые сигналы</b> (вкладка Управление) задайте громкость (0–100% + <b>Тест</b>) и отдельно включайте 4 группы: <b>Карта (M)</b> (синхронизация M / ручная привязка), <b>Отметка</b> (<code>Alt+F</code> / <code>Alt+T</code>), <b>Навигация</b> (маршруты, захват, HUD и радар) и <b>Оповещения</b> (предупреждения, <code>Alt+F12</code>).',
         's2.c5_t': 'Проверенное автообновление (значок версии)',
@@ -2397,14 +2397,14 @@
         's1.tip': '<b>每次游玩的流程：</b>启动 <code>GenshinHelper.exe</code> 并确认弹窗电源为<b>开启/运行中</b> → 打开网页地图（已打开则按 <code>F5</code>）→ 在游戏内按一次 <b>M</b> 完成首次定位。在 Chrome/Edge/Brave 上覆盖安装新版本后，请在 <code>chrome://extensions</code> 点击一次<b>重新加载 (↻)</b>；Firefox 140+ 会自动更新，或直接通过 <code>.xpi</code> 安装。',
         's1.nudge': '安装完成了？祝你采集顺利！如果它帮你节省了时间，欢迎请开发者喝杯咖啡。',
         's2.title': '控制中心弹窗总览',
-        's2.lead': '无需滚动的 520×580px 扩展弹窗把日常工具集中在一处（VI/EN/JA/RU/简 五键语言切换、路线中心、Paimon.moe 祈愿导入、跨地图同步），并配有全深色系统托盘左键菜单。',
+        's2.lead': '无需滚动的 520×580px 扩展弹窗把日常工具集中在一处（语言下拉菜单、路线中心、Paimon.moe 祈愿导入、跨地图同步），并配有全深色系统托盘左键菜单。',
         's2.fig_cap': '互动导览：在下拉框选择地图 + 点击「打开地图」→ 电源模式 → 雷达、视频攻略、精简界面与分类提示音 → 工具与祈愿标签 → Discord 与支持按钮。',
         's2.c1_t': '三种电源状态（0% CPU）',
         's2.c1_p': '<b>开启</b>：追踪实时游戏画面（离线时有醒目提示）；<b>待机 0%</b>：以 0% CPU/GPU 暂停一切，可立即恢复；<b>退出</b>：独立放置，需点击两次确认，避免误退。',
         's2.c2_t': '快速选择并打开地图',
         's2.c2_p': '直接在右上角下拉框选择 <b>HoYoLAB</b>、<b>空荧酒馆</b>或 <b>AppSample</b>，点击<b>打开地图</b>即可立即打开或切换到该标签页 — 各标签页严格隔离。',
-        's2.c3_t': '五键语言切换与深色系统托盘',
-        's2.c3_p': '通过 5 个独立按钮切换 <b>VI / EN / JA / RU / 简</b>（点位名称实时更新），并可开启 <b>HoYoLAB 精简界面</b>；左键点击 Windows 托盘图标可打开完整的深色菜单（状态、迷你 HUD 与雷达勾选、语言切换、打开当前所选地图以及实时更新进度）。',
+        's2.c3_t': '语言菜单与深色系统托盘',
+        's2.c3_p': '在右上角的<b>下拉菜单</b>中选择语言（点位名称实时更新），并可开启 <b>HoYoLAB 精简界面</b>；左键点击 Windows 托盘图标可打开完整的深色菜单（状态、迷你 HUD 与雷达勾选、语言切换、打开当前所选地图以及实时更新进度）。',
         's2.c4_t': '音量与分类提示音开关',
         's2.c4_p': '在<b>提示音</b>卡片（控制标签）中调整音量（0–100% + <b>试听</b>按钮），并分别开关 4 类声音：<b>地图 (M)</b>（打开地图同步/手动定位）、<b>点位标记</b>（<code>Alt+F</code> / <code>Alt+T</code>）、<b>导航与 HUD</b>（路线推进、目标锁定、HUD 与雷达开关）和<b>警告</b>（警告、错误、<code>Alt+F12</code>）— 可以关闭地图 <code>M</code> 提示音，同时保留标记反馈音。',
         's2.c5_t': '经校验的一键更新（版本徽标）',
@@ -2814,14 +2814,7 @@
       } else {
         document.title = viTitleDefault;
       }
-      document.getElementById('lang-vi').classList.toggle('is-active', curLang === 'vi');
-      document.getElementById('lang-en').classList.toggle('is-active', curLang === 'en');
-      const langJaBtn = document.getElementById('lang-ja');
-      if (langJaBtn) langJaBtn.classList.toggle('is-active', curLang === 'ja');
-      const langRuBtn = document.getElementById('lang-ru');
-      if (langRuBtn) langRuBtn.classList.toggle('is-active', curLang === 'ru');
-      const langZhHansBtn = document.getElementById('lang-zh-hans');
-      if (langZhHansBtn) langZhHansBtn.classList.toggle('is-active', curLang === 'zh-hans');
+      document.getElementById('language').value = curLang;
 
       const dict = I18N[curLang] || {};
       document.querySelectorAll('[data-i18n]').forEach((el) => {
@@ -2847,11 +2840,7 @@
       }
     }
 
-    document.getElementById('lang-vi').addEventListener('click', () => setLang('vi'));
-    document.getElementById('lang-en').addEventListener('click', () => setLang('en'));
-    document.getElementById('lang-ja').addEventListener('click', () => setLang('ja'));
-    document.getElementById('lang-ru').addEventListener('click', () => setLang('ru'));
-    document.getElementById('lang-zh-hans').addEventListener('click', () => setLang('zh-hans'));
+    document.getElementById('language').addEventListener('change', (event) => setLang(event.target.value));
 
     // 1-Click Copy Chips & Section Deep-Link Copy
     let toastTimer = null;
