@@ -396,9 +396,11 @@ async function runPinPart(name, { app }) {
   // The next pin of this video is far away, but its chest is opened at 5 s: 3 s later it is over.
   app.send({ action: 'open', session_id: 32, url: `${BILI}?p=60&t=3`, start_secs: 1, pin_secs: 3, end_secs: 11, muted: true });
   const counted = await waitFor(() => app.frames.find((f) => f.sid === 32 && f.end > 0 && f.end < 10.9), 14000);
-  check('the part ends when the chest count goes up', counted && counted.end > 7.4 && counted.end < 8.6, counted || app.frames.at(-1));
-  await sleep(3000);
-  check('after that the pin part repeats', app.frames.some((f) => f.sid === 32 && f.at > counted.at && f.t < 3) && !app.frames.some((f) => f.sid === 32 && f.t > 8.7), app.frames.at(-1));
+  check('the part ends when the chest count goes up', Boolean(counted && counted.end > 7.4 && counted.end < 8.6), counted || app.frames.at(-1));
+  if (counted) await sleep(3000);
+  check('after that the pin part repeats',
+    Boolean(counted) && app.frames.some((f) => f.sid === 32 && f.at > counted.at && f.t < 3) && !app.frames.some((f) => f.sid === 32 && f.t > 8.7),
+    counted ? app.frames.at(-1) : { counted, last: app.frames.at(-1) });
 
   // The page blocks our timers for 3.6 s just before the part ends at 3 s: the video plays on
   // meanwhile, but no picture from beyond the end may be sent, and the part repeats.
@@ -436,14 +438,14 @@ async function runPlayer(name, b) {
 
   app.send({ action: 'toggle_mute', session_id: 2 });
   check('sound can be switched on without pausing the video',
-    await waitFor(() => { const f = app.frames.at(-1); return f.muted === false && !f.paused; }), app.frames.at(-1));
+    await waitFor(() => { const f = app.frames.at(-1); return Boolean(f && f.muted === false && !f.paused); }), app.frames.at(-1));
 
   app.send({ action: 'play_pause', session_id: 2 });
-  await waitFor(() => app.frames.at(-1).paused);
+  await waitFor(() => Boolean(app.frames.at(-1)?.paused));
   await sleep(100);
   const nPaused = app.frames.length;
   await sleep(500);
-  check('a paused video sends nothing', app.frames.at(-1).paused && app.frames.length - nPaused <= 1, app.frames.length - nPaused);
+  check('a paused video sends nothing', Boolean(app.frames.at(-1)?.paused) && app.frames.length - nPaused <= 1, app.frames.length - nPaused);
 
   // Dragging: many positions in quick succession, then the release position wins. Up to 3 tries: a
   // busy machine may be too slow once, a player that only shows the last position always is.
@@ -459,8 +461,9 @@ async function runPlayer(name, b) {
     nScrub = app.frames.slice(from).filter((f) => f.jpeg > 1500).length;
   }
   check('dragging shows pictures on the way', nScrub >= 3, nScrub);
+  const endFrame = app.frames.at(-1);
   check('the release position wins and stays paused',
-    Math.abs(app.frames.at(-1).t - 3.25) < 0.1 && app.frames.at(-1).paused, app.frames.at(-1));
+    Boolean(endFrame && Math.abs(endFrame.t - 3.25) < 0.1 && endFrame.paused), endFrame);
 
   const n1 = app.frames.length;
   open(3, `${BILI}?p=72&t=5`, 5);
@@ -488,7 +491,7 @@ async function runPlayer(name, b) {
     ms = ready && embeds.length === loaded ? ready.at - app.sentAt : Infinity;
     if (!(ms < 300)) app.send({ action: 'close' });
   }
-  check('a preloaded video shows within 0.3 s at the pin position', ms < 300 && Math.abs(ready.t - 4) < 0.5, { ms, t: ready && ready.t });
+  check('a preloaded video shows within 0.3 s at the pin position', Boolean(ready) && ms < 300 && Math.abs(ready.t - 4) < 0.5, { ms, t: ready && ready.t });
 
   // Fast target switching: only the last video may end up in the player.
   open(4, 'https://www.bilibili.com/video/av170001?t=2', 2);
@@ -558,7 +561,7 @@ async function runLive({ app }) {
       app.send({ action: 'toggle_mute', session_id: sid });
       await sleep(1500);
       const now = app.frames.at(-1);
-      report(`the video plays on after the sound button (${now.muted ? 'the browser kept it muted' : 'sound on'})`,
+      report(`the video plays on after the sound button (${now ? (now.muted ? 'the browser kept it muted' : 'sound on') : 'no frame'})`,
         app.frames.filter((x) => x.at > app.sentAt + 500 && x.jpeg > 1500).length > 20, now);
     }
     app.send({ action: 'seek_abs', session_id: sid, time_secs: start + 35, final: true });
