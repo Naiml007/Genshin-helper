@@ -35,7 +35,17 @@ function startLink(app) {
       const out = http.request({
         host: '127.0.0.1', port: target, method: req.method, path: req.url,
         headers: { ...req.headers, host: `127.0.0.1:${target}` },
-      }, (r) => { entry.status = r.statusCode; res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+      }, (r) => {
+        entry.status = r.statusCode;
+        res.writeHead(r.statusCode, r.headers);
+        // What the app told the page and when, to tell a slow app from a slow page.
+        if (req.url.startsWith('/poll')) {
+          entry.reply = '';
+          r.on('data', (c) => { if (entry.reply.length < 20000) entry.reply += c.toString('utf8'); });
+          r.on('end', () => { entry.done = Date.now(); });
+        }
+        r.pipe(res);
+      });
       out.on('error', () => { entry.status = -1; res.destroy(); }); // app closed: same as a refused connection
       res.on('close', () => out.destroy());
       out.end(body);
@@ -140,12 +150,15 @@ export class World {
     })()`);
   }
 
-  async untilWeb(pred, timeoutMs, what) {
+  /** `onRead(ms)`, when given, hears how long each read of the page took. */
+  async untilWeb(pred, timeoutMs, what, onRead = null) {
     const deadline = Date.now() + timeoutMs;
     let last = null;
     for (;;) {
       if (this.closed) throw new Error(`web map closed while waiting for ${what}`);
+      const t0 = Date.now();
       last = await this.web().catch(() => null);
+      if (onRead) onRead(Date.now() - t0);
       if (last && pred(last)) return last;
       if (Date.now() >= deadline) throw new Error(`web map: no sign of ${what} within ${timeoutMs} ms; last ${JSON.stringify(last)}`);
       await new Promise((r) => setTimeout(r, 60));

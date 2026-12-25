@@ -1910,7 +1910,8 @@ function Invoke-CheckRunner {
                     }
 
                     if ($exitCode -eq 0) {
-                        $resultsByName[$name] = @{ Status = 'PASS'; DurationSeconds = $dur; ExitCode = 0; Output = $buf }
+                        $status = if ($outcome.ContainsKey('Skipped') -and $outcome.Skipped) { 'SKIPPED' } else { 'PASS' }
+                        $resultsByName[$name] = @{ Status = $status; DurationSeconds = $dur; ExitCode = 0; Output = $buf }
                     } else {
                         $failedCheck = $name
                         $firstFailureCode = if ($exitCode -ne 0) { $exitCode } else { 1 }
@@ -2111,7 +2112,8 @@ function Invoke-CheckRunner {
                         }
 
                         if ($exitCode -eq 0) {
-                            $resultsByName[$job.Name] = @{ Status = 'PASS'; DurationSeconds = $dur; ExitCode = 0; Output = $buf }
+                            $status = if ($job.Outcome.ContainsKey('Skipped') -and $job.Outcome.Skipped) { 'SKIPPED' } else { 'PASS' }
+                            $resultsByName[$job.Name] = @{ Status = $status; DurationSeconds = $dur; ExitCode = 0; Output = $buf }
                             $tracksToAdvance.Add($job.Track)
                         } else {
                             $code = if ($exitCode -ne 0) { $exitCode } else { 1 }
@@ -2280,7 +2282,9 @@ function Invoke-CheckRunner {
         [PSCustomObject]@{ Text = $null; Hits = $null; Total = $null }
     }
 
-    $resultLine = if ($null -eq $failedCheck) { 'RESULT: PASS' } else { "RESULT: FAIL ($failedCheck)" }
+    # A check that could not run (a tool is missing) must not read as a plain PASS.
+    $skippedNames = @($rows | Where-Object { $_.Status -eq 'SKIPPED' } | ForEach-Object { $_.Name })
+    $resultLine = if ($null -ne $failedCheck) { "RESULT: FAIL ($failedCheck)" } elseif ($skippedNames.Count -gt 0) { "RESULT: PASS (skipped: $($skippedNames -join ', '))" } else { 'RESULT: PASS' }
 
     $summaryLines = New-Object System.Collections.Generic.List[string]
     $summaryLines.Add('')
@@ -2748,6 +2752,18 @@ function Build-RealExecutors {
                 $outcome.ExitCode = 1
                 return
             }
+            $playerScript = Join-Path $repoRoot 'tests\player\run.mjs'
+            # run.mjs exits 2 when a tool or the recordings are missing: nothing can be played, so
+            # say SKIPPED (not PASS, not FAIL), and do it before building gh-sim for nothing.
+            $markSkipped = {
+                [Console]::Out.WriteLine('[player] SKIPPED: a tool or the recordings are missing (see [SKIP] above); nothing was played.')
+                $outcome.Skipped = $true
+                $outcome.ExitCode = 0
+            }
+            if ((Invoke-NativeStream -FilePath 'node' -ArgumentList @($playerScript, '--check-tools')) -eq 2) {
+                & $markSkipped
+                return
+            }
             $bin = & $getSharedSimExe 'player'
             if ($bin.ExitCode -ne 0) {
                 $outcome.ExitCode = $bin.ExitCode
@@ -2755,9 +2771,12 @@ function Build-RealExecutors {
             }
             $env:GH_PLAYER_SIM = $bin.Exes[0]
             try {
-                $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\player\run.mjs'))
+                $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @($playerScript)
             } finally {
                 Remove-Item Env:\GH_PLAYER_SIM -ErrorAction SilentlyContinue
+            }
+            if ($outcome.ExitCode -eq 2) {
+                & $markSkipped
             }
         }.GetNewClosure()
 
@@ -3303,6 +3322,23 @@ function Invoke-SelfTest {
     Assert-True ($statusByCheck['frames'] -eq 'NOT RUN') 'runner serial seeded-fault: frames=NOT RUN'
     Assert-True ($statusByCheck['qa'] -eq 'NOT RUN') 'runner serial seeded-fault: qa=NOT RUN'
     Assert-True ($passRun.ResultLine -ne $failRun.ResultLine -and $passRun.ExitCode -ne $failRun.ExitCode) 'runner seeded-fault: flipping fake step flips RESULT and exit code'
+
+    # A check that could not run (player without its recordings) reads SKIPPED, in both runners.
+    $skipExecs = @{}
+    foreach ($name in $script:CheckOrder) {
+        $n = $name
+        $skipExecs[$n] = {
+            param($outcome)
+            $outcome.ExitCode = 0
+            if ($n -eq 'player') { $outcome.Skipped = $true }
+        }.GetNewClosure()
+    }
+    foreach ($serialMode in @($true, $false)) {
+        $skipRun = Invoke-CheckRunner -Plan $runnerPlan -Executors $skipExecs -Quiet -Serial:$serialMode
+        $skipStatus = @($skipRun.Rows | Where-Object { $_.Name -eq 'player' })[0].Status
+        Assert-True ($skipRun.ExitCode -eq 0 -and $skipRun.ResultLine -eq 'RESULT: PASS (skipped: player)') "runner skip (serial=$serialMode): got $($skipRun.ResultLine) code=$($skipRun.ExitCode)"
+        Assert-True ($skipStatus -eq 'SKIPPED') "runner skip (serial=$serialMode): player status=$skipStatus"
+    }
 
     # 3b. Parallel order & track rules (nextest never overlaps any other check)
     $fullSelPlan = (Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full' -WebBench -ProviderLive).Plan

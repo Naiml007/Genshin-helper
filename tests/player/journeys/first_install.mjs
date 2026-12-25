@@ -5,7 +5,7 @@ import { arrivalsOf } from '../lib/arrivals.mjs';
 export const id = 'first-install';
 export const title = 'Cài mới (chưa có cache index/tile, cấu hình mặc định): đi bộ, dịch chuyển vào hang và sang bản đồ phụ mượt, phím tắt <300 ms, không tick nào >1 s';
 export const covers = ['play:walk', 'play:teleport', 'play:submap', 'play:cave'];
-export const world = { session: 'sess_20261127_011306', mapId: 2, fresh: true };
+export const world = { session: 'sess_20261127_011306', mapId: 2, fresh: true, frames: 'full' };
 
 const HOTKEY_MAX_MS = 300;
 const TICK_MAX_MS = 1000;
