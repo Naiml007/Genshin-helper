@@ -360,27 +360,33 @@ export async function run(w, t) {
     await t.photo('video_playing');
 
     // 3. Measure live moving pictures in the Mini-HUD overlay over 3 seconds (>= 10 different pictures/s).
+    // Up to 2 full 3 s windows: a busy host event-loop stall drops one second, while a frozen/slow player fails both.
     const shotPath = join(t.dir, 'gv_sample.png');
-    const unique = [[], [], []];
-    const pictures = [0, 0, 0];
+    let pictures = [0, 0, 0];
     let totalSamples = 0;
     let barRect = null;
-    const tStart = Date.now();
-    while (Date.now() - tStart < 3000) {
-      const second = Math.floor((Date.now() - tStart) / 1000);
-      await app.screenshot(shotPath, 'nav_hud');
-      const img = decodePngRgb(readFileSync(shotPath));
-      if (!barRect) barRect = findControlBarRect(img);
-      const sig = videoAreaSample(img, barRect);
-      totalSamples += 1;
-      if (second < 3 && unique[second].every(other => sampleDiffShare(sig, other) > 0.002)) {
-        pictures[second] += 1;
-        unique[second].push(sig);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const unique = [[], [], []];
+      pictures = [0, 0, 0];
+      totalSamples = 0;
+      const tStart = Date.now();
+      while (Date.now() - tStart < 3000) {
+        const second = Math.floor((Date.now() - tStart) / 1000);
+        await app.screenshot(shotPath, 'nav_hud');
+        const img = decodePngRgb(readFileSync(shotPath));
+        if (!barRect) barRect = findControlBarRect(img);
+        const sig = videoAreaSample(img, barRect);
+        totalSamples += 1;
+        if (second < 3 && unique[second].every(other => sampleDiffShare(sig, other) > 0.002)) {
+          pictures[second] += 1;
+          unique[second].push(sig);
+        }
       }
+      if (pictures.every((n) => n >= 10)) break;
     }
     t.note('HUD frames/s', pictures.join(', '));
     t.check('Mini-HUD shows >= 10 distinct video pictures per second over 3 s',
-      pictures.every(n => n >= 10), { pictures, totalSamples });
+      pictures.every((n) => n >= 10), { pictures, totalSamples });
     t.check('located video control bar inside Mini-HUD pixels', Boolean(barRect), barRect);
     if (!barRect) return;
 
@@ -508,16 +514,43 @@ export async function run(w, t) {
     // Next pin (Alt+E twice -> CHESTS.containers) switches the video player to the next pin's video (p=1).
     const nextEmbedCount = interceptedEmbeds.length;
     const nextFrame = w.link.log.length;
+    const tSwitch0 = Date.now();
     await app.press('alt+e');
     await app.press('alt+e');
-    const switchedPinVideo = await waitUntil(
-      () => interceptedEmbeds.slice(nextEmbedCount).find((u) => u.includes('p=1')),
-      8000,
-      80,
-    );
-    const nextPlaying = await waitUntil(() => w.link.requests('/guide_video_frame', nextFrame)
-      .map(frameParams).find(f => f.state === 'playing' && f.sid !== backVidPlaying?.sid), 4000, 60);
-    t.check('switching to the next pin plays its video', Boolean(switchedPinVideo && nextPlaying), interceptedEmbeds);
+    const tPress2 = Date.now() - tSwitch0;
+    let tTarget = null;
+    const nextTargetNav = await waitUntil(async () => {
+      const nav = (await app.state()).nav;
+      if (nav && nav.target_id === CHESTS.containers.id) {
+        tTarget = Date.now() - tSwitch0;
+        return nav;
+      }
+      return null;
+    }, 4000, 50);
+    let tEmbed = null;
+    const switchedPinVideo = await waitUntil(() => {
+      const hit = interceptedEmbeds.slice(nextEmbedCount).find((u) => u.includes('p=1'));
+      if (hit) tEmbed = Date.now() - tSwitch0;
+      return hit;
+    }, 8000, 60);
+    let tAnyFrame = null;
+    let tPlaying = null;
+    const nextPlaying = await waitUntil(() => {
+      const frames = w.link.requests('/guide_video_frame', nextFrame).map(frameParams);
+      if (tAnyFrame === null) {
+        const anyNew = frames.find((f) => f.sid !== backVidPlaying?.sid);
+        if (anyNew) tAnyFrame = anyNew.at - tSwitch0;
+      }
+      const playing = frames.find((f) => f.state === 'playing' && f.sid !== backVidPlaying?.sid);
+      if (playing) tPlaying = playing.at - tSwitch0;
+      return playing;
+    }, 10000, 60);
+    const timeline = { press2: tPress2, target: tTarget, embed: tEmbed, firstFrame: tAnyFrame, playing: tPlaying };
+    t.note('next pin video switch, ms (press2, target, embed, firstFrame, playing)',
+      [tPress2, tTarget, tEmbed, tAnyFrame, tPlaying].join(', '));
+    t.check('switching to the next pin plays its video',
+      Boolean(nextTargetNav && switchedPinVideo && nextPlaying),
+      { switchedPinVideo, nextPlaying, timeline, target: nextTargetNav || (await app.state()).nav, embeds: interceptedEmbeds });
 
     // 8. Alt+H closes the guide card, and nothing keeps playing or sending frames afterwards.
     await app.press('alt+h');

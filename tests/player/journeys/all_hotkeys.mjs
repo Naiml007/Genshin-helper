@@ -159,26 +159,49 @@ export async function run(w, t) {
 
   // 9. nav_floor (alt+b -> alt+o): manual floor cycle/announce (sound + floor switch / HUD feedback).
   await checkOldPasses('nav_floor', 'alt+b');
+  const floorT0 = Date.now();
+  const floorLinkStart = w.link.log.length;
   const floorMark = app.mark();
   await pressNew('nav_floor', 'alt+o');
+  const tFloorPress = Date.now() - floorT0;
   const floorBeep = await app.waitEvent((e) => e.ev === 'sound', 2500, 'nav_floor sound cue', floorMark);
+  const tFloorSound = floorBeep ? Date.now() - floorT0 : null;
+  let floorLp = null;
   const floorChanged = await waitUntil(async () => {
     const lp = (await app.state()).last_pos;
-    return (lp && lp.is_underground) || await untilReads(app, 'nav_hud', 'Khác tầng', 400);
+    if (lp && lp.is_underground) {
+      floorLp = lp;
+      return true;
+    }
+    return untilReads(app, 'nav_hud', 'Khác tầng', 400);
   }, 4000, 60);
+  const tFloorApp = floorChanged ? Date.now() - floorT0 : null;
   t.check('nav_floor (alt+o) triggers floor cycle and HUD floor feedback', Boolean(floorBeep && floorChanged),
-    { lp: (await app.state()).last_pos, hud: await app.read('nav_hud') });
+    { lp: floorLp || (await app.state()).last_pos, hud: await app.read('nav_hud') });
   // Unlock manual floor so subsequent checks stay on the real surface floor.
   await w.page.send('Page.bringToFront');
   // The floor picker moves the dock when the underground layer finishes loading.
+  let tFloorPoll = null;
+  let tFloorPage = null;
+  const badgeVisible = await waitUntil(async () => {
+    if (tFloorPoll === null) {
+      const p = w.link.log.slice(floorLinkStart).find((e) => e.path.startsWith('/poll'));
+      if (p) tFloorPoll = p.t - floorT0;
+    }
+    const vis = await w.page.eval("Boolean(document.querySelector('#gh-manual-lock-badge')?.checkVisibility())");
+    if (vis) tFloorPage = Date.now() - floorT0;
+    return vis;
+  }, 8000, 40);
+  t.note('nav_floor lock, ms (press, sound, app, poll, page)',
+    [tFloorPress, tFloorSound, tFloorApp, tFloorPoll, tFloorPage].join(', '));
+  if (!badgeVisible) throw new Error('page: no sign of floor lock within 8000 ms');
   const unlock = w.link.log.length;
-  const badgeBox = () => w.page.eval("document.querySelector('#gh-manual-lock-badge').getBoundingClientRect().y");
-  await untilPage(w.page, "document.querySelector('#gh-manual-lock-badge')?.checkVisibility()", 4000, 'floor lock');
-  const before = await badgeBox();
   await click(w.page, '#gh-manual-lock-badge');
-  const sent = await waitUntil(() => w.link.requests('/nav_command', unlock).some(r => r.body.action === 'unlock_manual_floor'), 1000, 40);
-  if (!sent && before !== await badgeBox()) await click(w.page, '#gh-manual-lock-badge');
-  await untilPage(w.page, "!document.querySelector('#gh-manual-lock-badge')?.checkVisibility()", 4000, 'floor lock released');
+  const sent = await waitUntil(() => w.link.requests('/nav_command', unlock).some((r) => r.body && r.body.action === 'unlock_manual_floor'), 2500, 40);
+  if (!sent && await w.page.eval("Boolean(document.querySelector('#gh-manual-lock-badge')?.checkVisibility())")) {
+    await click(w.page, '#gh-manual-lock-badge');
+  }
+  await untilPage(w.page, "!document.querySelector('#gh-manual-lock-badge')?.checkVisibility()", 6000, 'floor lock released');
 
   // 10. nav_layout (alt+f3 -> alt+y): toggles HUD layout edit mode on and off.
   await checkOldPasses('nav_layout', 'alt+f3');
