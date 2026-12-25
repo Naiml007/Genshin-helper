@@ -314,6 +314,10 @@ function buildMockBridgeAndMapScript() {
           window.__ghMockRouteState = { ...window.__ghMockRouteState, active_section: Number(rec.body.section_index || 0) };
           data = window.__ghMockRouteState;
         } else if (act === 'set_sections_enabled' && window.__ghMockRouteState && window.__ghMockRouteState.active) {
+          if (typeof window.__ghRouteEnabledHook === 'function') {
+            window.__ghRouteEnabledHook(e.data.reqId, rec.body, window.__ghMockRouteState);
+            return;
+          }
           const dis = new Set(Array.isArray(rec.body.disabled_indices) ? rec.body.disabled_indices.map(Number) : []);
           const sums = (window.__ghMockRouteState.sections_summary || []).map((s) => ({
             ...s,
@@ -2176,6 +2180,143 @@ async function main() {
       };
     })()`);
     record('appsample_route_overview_and_drawer', asDrawerRes.ok, JSON.stringify(asDrawerRes));
+
+    // (h4a-rapid) Rapid drawer toggles coalesce so the last choice always wins and failures revert to app state.
+    const asRapidRes = await page.eval(`(async () => {
+      const makeState = (disabled) => {
+        const dis = new Set(disabled);
+        const sums = [
+          { index: 0, name: 'Chenyu Vale', color: '#52C4A0', done: 0, total: 2, enabled: !dis.has(0), points: [[-2000, 1500]] },
+          { index: 1, name: 'Liyue Chasm', color: '#D3BC8E', done: 0, total: 3, enabled: !dis.has(1), points: [[-1850, 1400]] },
+          { index: 2, name: 'Fontaine North', color: '#60A5FA', done: 0, total: 2, enabled: !dis.has(2), points: [[-1700, 1600]] }
+        ];
+        return {
+          ok: true,
+          active: true,
+          title: 'Rapid Provider Route',
+          map_id: 2,
+          active_section: 0,
+          section_count: 3,
+          enabled_section_count: sums.filter((s) => s.enabled).length,
+          section_done: 0,
+          section_total: 2,
+          section_color: '#52C4A0',
+          active_edges: [],
+          active_stops: [{ id: 'appsample:401', kind: 'collectible', lat: -2000, lng: 1500, collected: false }],
+          sections_summary: sums
+        };
+      };
+      const pending = [];
+      const sent = [];
+      window.__ghRouteEnabledHook = (reqId, body) => {
+        const dis = Array.isArray(body && body.disabled_indices)
+          ? [...body.disabled_indices].map(Number).sort((a, b) => a - b)
+          : [];
+        sent.push(dis);
+        pending.push({ reqId, dis });
+      };
+      const replyOk = (item) => {
+        window.__ghMockRouteState = makeState(item.dis);
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'API_RESPONSE',
+          reqId: item.reqId,
+          response: { ok: true, status: 200, data: window.__ghMockRouteState }
+        }, window.location.origin);
+      };
+      const replyFail = (item) => {
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'API_RESPONSE',
+          reqId: item.reqId,
+          response: { ok: false, status: 500, data: { error: 'boom' } }
+        }, window.location.origin);
+      };
+      const flush = () => new Promise((r) => setTimeout(r, 25));
+      const toggleChk = (i, checked) => {
+        const chk = document.querySelector('#gh-route-drawer .gh-drawer-row[data-sec-idx="' + i + '"] .gh-drawer-chk');
+        chk.checked = checked;
+        chk.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const chkState = () => [0, 1, 2].map((i) => {
+        const row = document.querySelector('#gh-route-drawer .gh-drawer-row[data-sec-idx="' + i + '"]');
+        return {
+          checked: Boolean(row && row.querySelector('.gh-drawer-chk')?.checked),
+          disabled: Boolean(row && row.classList.contains('is-disabled'))
+        };
+      });
+      try {
+        window.__ghMockRouteState = makeState([]);
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_IMPORT', fit: 'all', openDrawer: true });
+        await waitUntil(() => document.querySelectorAll('#gh-route-drawer .gh-drawer-row').length === 3, { label: 'Rapid drawer ready' });
+
+        // Case 1: two quick checkbox clicks while req 1 is pending -> [1] then [1, 2].
+        toggleChk(1, false);
+        toggleChk(2, false);
+        await waitUntil(() => pending.length === 1, { label: 'Req 1 sent for rapid checkbox toggles' });
+        await flush();
+        const c1PendingSent = sent.slice();
+        replyOk(pending.shift());
+        await waitUntil(() => pending.length === 1, { label: 'Req 2 sent after Req 1 resolves' });
+        const c1AfterFirstSent = sent.slice();
+        replyOk(pending.shift());
+        await flush();
+        const c1FinalDom = chkState();
+
+        // Case 2: three quick clicks while req 1 is pending: All([]) -> Active only([1,2]) -> check S2([2]).
+        sent.length = 0;
+        const chips = document.querySelectorAll('#gh-route-drawer .gh-drawer-chip');
+        chips[1].click();
+        chips[2].click();
+        toggleChk(1, true);
+        await waitUntil(() => pending.length === 1, { label: 'Req 1 sent for 3 rapid clicks' });
+        replyOk(pending.shift());
+        await waitUntil(() => pending.length === 1, { label: 'Coalesced Req 2 sent for 3 rapid clicks' });
+        await flush();
+        const c2Sent = sent.slice();
+        replyOk(pending.shift());
+        await flush();
+        const c2FinalDom = chkState();
+
+        // Case 3: failed request reverts checkbox back to app state ([2]).
+        sent.length = 0;
+        toggleChk(1, false);
+        await waitUntil(() => pending.length === 1, { label: 'Req sent for failing toggle' });
+        replyFail(pending.shift());
+        await flush();
+        const c3AfterFailDom = chkState();
+
+        const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const ok =
+          eq(c1PendingSent, [[1]]) &&
+          eq(c1AfterFirstSent, [[1], [1, 2]]) &&
+          eq(c1FinalDom, [
+            { checked: true, disabled: false },
+            { checked: false, disabled: true },
+            { checked: false, disabled: true }
+          ]) &&
+          eq(c2Sent, [[], [2]]) &&
+          eq(c2FinalDom, [
+            { checked: true, disabled: false },
+            { checked: true, disabled: false },
+            { checked: false, disabled: true }
+          ]) &&
+          eq(c3AfterFailDom, [
+            { checked: true, disabled: false },
+            { checked: true, disabled: false },
+            { checked: false, disabled: true }
+          ]);
+        return { ok, c1PendingSent, c1AfterFirstSent, c1FinalDom, c2Sent, c2FinalDom, c3AfterFailDom };
+      } finally {
+        window.__ghRouteEnabledHook = null;
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_CLEAR' });
+        await waitUntil(() => !document.getElementById('gh-route-drawer'), { label: 'Cleanup after rapid toggles' });
+        window.__ghMockRouteState = { ok: true, active: false };
+      }
+    })()`);
+    record('appsample_route_drawer_rapid_section_toggles', asRapidRes.ok, JSON.stringify(asRapidRes));
 
     // (h4a-bis) Waypoint and teleport stops stay in polyline legs but do not render .gh-tsp-stop number badges
     const asWpFilterRes = await page.eval(`(async () => {

@@ -2076,6 +2076,161 @@ async function main() {
         throw new Error('Set location button covers HoYoLAB controls: ' + JSON.stringify(res));
       }
     });
+
+    await runExtraCheck('hoyolab_route_drawer_rapid_section_toggles', async () => {
+      const pmSrc = readFileSync(PAGE_MAIN_PATH, 'utf8');
+      const needed = [
+        'sendRouteSectionsEnabled',
+        '_renderRouteDrawerBody',
+        'renderRouteDrawer',
+      ];
+      const optional = [
+        '_normalizeDisabledSections',
+        '_currentDisabledSections',
+        '_syncRouteDrawerDisabledUi',
+        '_flushRouteSectionsEnabled',
+      ];
+      const extracted = [
+        ...optional.filter((n) => new RegExp(`\\bfunction\\s+${n}\\s*\\(`).test(pmSrc)),
+        ...needed,
+      ].map((n) => extractFunctionSource(pmSrc, n)).join('\n');
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      const res = await hubPage.eval(`(async () => {
+        document.body.innerHTML = '';
+        const makeState = (disabled) => {
+          const dis = new Set(disabled);
+          const sums = [0, 1, 2].map((i) => ({
+            index: i,
+            name: 'Section ' + (i + 1),
+            color: '#52C4A0',
+            done: 0,
+            total: 2,
+            enabled: !dis.has(i),
+            points: [[i, i]],
+          }));
+          return {
+            active: true,
+            title: 'Rapid Route',
+            active_section: 0,
+            section_count: 3,
+            enabled_section_count: sums.filter((s) => s.enabled).length,
+            sections_summary: sums,
+          };
+        };
+        let activeWebRoute = makeState([]);
+        let routeSecPickerOpen = true;
+        let routeDrawerEl = null;
+        let routeDrawerQuery = '';
+        let routeDrawerHideDone = false;
+        let hoveredRouteSectionIdx = -1;
+        let routeSecToggleBusy = false;
+        let routeSecWantedDisabled = null;
+        let routeSecToggleQueued = false;
+        let routeSecToggleGen = 0;
+        const injectThemeStyles = () => {};
+        const _syncRouteDrawerKeyListener = () => {};
+        const setHoveredRouteSection = () => {};
+        const focusAllRouteSectionsOnMap = () => {};
+        const sendRouteSectionSelect = () => {};
+        const sendRouteReset = () => {};
+        const handleRouteExportCommand = () => {};
+        const renderRouteBar = () => {};
+        const tr = (k, p) => (p ? k + ':' + JSON.stringify(p) : k);
+        const queue = [];
+        const sent = [];
+        const extRequest = (_path, opts) => {
+          const disabled = (opts && opts.body && Array.isArray(opts.body.disabled_indices))
+            ? [...opts.body.disabled_indices].sort((a, b) => a - b)
+            : [];
+          sent.push(disabled);
+          return new Promise((resolve, reject) => {
+            queue.push({ disabled, resolve, reject });
+          });
+        };
+        const handleRouteUpdatedEvent = (res) => {
+          activeWebRoute = res;
+          _renderRouteDrawerBody(activeWebRoute);
+        };
+        const flushMicro = () => new Promise((r) => setTimeout(r, 15));
+        const chkState = () => [0, 1, 2].map((i) => {
+          const row = document.querySelector('#gh-route-drawer .gh-drawer-row[data-sec-idx="' + i + '"]');
+          return {
+            checked: Boolean(row && row.querySelector('.gh-drawer-chk')?.checked),
+            disabled: Boolean(row && row.classList.contains('is-disabled')),
+          };
+        });
+        const toggleChk = (i, checked) => {
+          const chk = document.querySelector('#gh-route-drawer .gh-drawer-row[data-sec-idx="' + i + '"] .gh-drawer-chk');
+          chk.checked = checked;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+
+        ${extracted}
+
+        renderRouteDrawer(activeWebRoute);
+
+        // Case 1: two quick checkbox clicks while req 1 is slow -> [1] then [1, 2].
+        toggleChk(1, false);
+        toggleChk(2, false);
+        const c1PendingSent = sent.slice();
+        const c1PendingDom = chkState();
+        queue.shift().resolve(makeState([1]));
+        await flushMicro();
+        const c1AfterFirstSent = sent.slice();
+        if (queue.length > 0) queue.shift().resolve(makeState([1, 2]));
+        await flushMicro();
+        const c1FinalDom = chkState();
+
+        // Case 2: three quick clicks while req 1 is slow: All([]) -> Active only([1,2]) -> check S2([2]).
+        sent.length = 0;
+        const chips = document.querySelectorAll('#gh-route-drawer .gh-drawer-chip');
+        chips[1].click(); // All -> []
+        chips[2].click(); // Active only -> [1, 2]
+        toggleChk(1, true); // Re-check S2 -> [2]
+        const c2PendingDom = chkState();
+        if (queue.length > 0) queue.shift().resolve(makeState([]));
+        await flushMicro();
+        const c2Sent = sent.slice();
+        if (queue.length > 0) queue.shift().resolve(makeState([2]));
+        await flushMicro();
+        const c2FinalDom = chkState();
+
+        // Case 3: failed request reverts checkbox back to app's real state ([2]).
+        sent.length = 0;
+        toggleChk(1, false); // optimistic [1, 2]
+        const c3Optimistic = chkState();
+        if (queue.length > 0) queue.shift().reject(new Error('offline'));
+        await flushMicro();
+        const c3AfterFailDom = chkState();
+
+        return { c1PendingSent, c1PendingDom, c1AfterFirstSent, c1FinalDom, c2PendingDom, c2Sent, c2FinalDom, c3Optimistic, c3AfterFailDom };
+      })()`);
+      const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      const ok =
+        eq(res.c1PendingSent, [[1]]) &&
+        eq(res.c1AfterFirstSent, [[1], [1, 2]]) &&
+        eq(res.c1FinalDom, [
+          { checked: true, disabled: false },
+          { checked: false, disabled: true },
+          { checked: false, disabled: true },
+        ]) &&
+        eq(res.c2Sent, [[], [2]]) &&
+        eq(res.c2FinalDom, [
+          { checked: true, disabled: false },
+          { checked: true, disabled: false },
+          { checked: false, disabled: true },
+        ]) &&
+        eq(res.c3AfterFailDom, [
+          { checked: true, disabled: false },
+          { checked: true, disabled: false },
+          { checked: false, disabled: true },
+        ]);
+      if (!ok) {
+        throw new Error('HoYoLAB rapid section toggles failed: ' + JSON.stringify(res));
+      }
+    });
   } finally {
     for (const c of sessions) c.close();
     // Chromium's renderer/crashpad children can outlive the browser process on Windows and keep the

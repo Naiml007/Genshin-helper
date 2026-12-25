@@ -1624,7 +1624,7 @@
             .gh-route-overview-leg.is-hovered {
                 opacity: 1;
             }
-            .gh-route-overview-hit {
+            #gh-tsp-route-svg .gh-route-overview-hit {
                 fill: none;
                 stroke: transparent;
                 stroke-width: 14;
@@ -1633,7 +1633,8 @@
                 pointer-events: stroke;
                 cursor: pointer;
             }
-            .gh-route-sec-badge {
+            #gh-tsp-route-svg .gh-route-sec-badge,
+            #gh-tsp-route-svg .gh-route-sec-badge * {
                 pointer-events: all;
                 cursor: pointer;
             }
@@ -2950,6 +2951,26 @@
             '<circle cx="8" cy="10.1" r="1.15" fill="#141822"/>' +
             '<path d="M8 10.6v1.9" stroke="#141822" stroke-width="1.15" stroke-linecap="round"/>' +
         '</svg>';
+
+    const ROUTE_PANE_NAME = 'ghRoutePane';
+    const ROUTE_PANE_Z = 670;
+
+    function _ensureRoutePane(map) {
+        try {
+            if (!map || typeof map.getPane !== 'function') return null;
+            let pane = map.getPane(ROUTE_PANE_NAME);
+            if (!pane && typeof map.createPane === 'function') {
+                pane = map.createPane(ROUTE_PANE_NAME);
+            }
+            if (pane) {
+                pane.style.zIndex = String(ROUTE_PANE_Z);
+                pane.style.pointerEvents = 'none';
+            }
+            return pane || null;
+        } catch (e) {
+            return null;
+        }
+    }
 
     function _ensureTargetPane(map) {
         try {
@@ -8546,10 +8567,10 @@
             injectThemeStyles();
             const map = ctx.map;
             const panes = (typeof map.getPanes === 'function') ? map.getPanes() : null;
-            const overlayPane = (panes && panes.overlayPane)
-                ? panes.overlayPane
-                : (typeof map.getContainer === 'function' ? map.getContainer() : null);
-            if (!overlayPane) return false;
+            const routeHostPane = _ensureRoutePane(map)
+                || ((panes && panes.overlayPane) ? panes.overlayPane : null)
+                || (typeof map.getContainer === 'function' ? map.getContainer() : null);
+            if (!routeHostPane) return false;
 
             const legs = Array.isArray(activeTspRoute.legs) ? activeTspRoute.legs : [];
             const stops = Array.isArray(activeTspRoute.ordered_pins) ? activeTspRoute.ordered_pins : [];
@@ -8562,7 +8583,7 @@
             const SVG_NS = 'http://www.w3.org/2000/svg';
             const XLINK_NS = 'http://www.w3.org/1999/xlink';
 
-            if (!tspSvgEl || !tspSvgEl.isConnected || tspSvgEl.parentNode !== overlayPane) {
+            if (!tspSvgEl || !tspSvgEl.isConnected || tspSvgEl.parentNode !== routeHostPane) {
                 if (tspSvgEl) tspSvgEl.remove();
                 const old = document.getElementById('gh-tsp-route-svg');
                 if (old) old.remove();
@@ -8570,7 +8591,7 @@
                 tspSvgEl.setAttribute('id', 'gh-tsp-route-svg');
                 tspSvgEl.setAttribute('class', 'gh-tsp-route-svg');
                 tspSvgEl.setAttribute('aria-hidden', 'true');
-                overlayPane.appendChild(tspSvgEl);
+                routeHostPane.appendChild(tspSvgEl);
             }
             tspSvgEl.style.display = '';
 
@@ -9306,6 +9327,9 @@
     let pendingRouteFitTimer = null;
     let pendingRouteFitTries = 0;
     let routeSecToggleBusy = false;
+    let routeSecWantedDisabled = null;
+    let routeSecToggleQueued = false;
+    let routeSecToggleGen = 0;
     let routeDrawerKeyHandler = null;
     let routeResetMenuKeyHandler = null;
     let routeResetMenuClickHandler = null;
@@ -9437,25 +9461,123 @@
             .catch(() => {});
     }
 
-    function sendRouteSectionsEnabled(disabledIndices) {
-        if (!activeWebRoute || !activeWebRoute.active || routeSecToggleBusy) return;
-        const cleaned = Array.isArray(disabledIndices)
-            ? Array.from(new Set(disabledIndices.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v >= 0)))
-            : [];
+    function _normalizeDisabledSections(list) {
+        if (!Array.isArray(list)) return [];
+        return Array.from(new Set(list.map((v) => Number(v)).filter((v) => Number.isInteger(v) && v >= 0)))
+            .sort((a, b) => a - b);
+    }
+
+    function _currentDisabledSections(routeStatus) {
+        if (routeSecWantedDisabled !== null) return routeSecWantedDisabled.slice();
+        const sums = (routeStatus && Array.isArray(routeStatus.sections_summary)) ? routeStatus.sections_summary : [];
+        return _normalizeDisabledSections(
+            sums.filter((sec) => sec && sec.enabled === false).map((sec) => sec.index)
+        );
+    }
+
+    function _syncRouteDrawerDisabledUi(disabledArr) {
+        if (!routeDrawerEl || !routeDrawerEl._refs || !activeWebRoute || !activeWebRoute.active) return;
+        const refs = routeDrawerEl._refs;
+        const summaries = Array.isArray(activeWebRoute.sections_summary) ? activeWebRoute.sections_summary : [];
+        const totalSec = Math.max(summaries.length, Number(activeWebRoute.section_count || 1));
+        const disabledSet = new Set(disabledArr);
+        const enabledCount = summaries.length > 0
+            ? Math.max(0, summaries.length - disabledSet.size)
+            : Number(activeWebRoute.enabled_section_count !== undefined ? activeWebRoute.enabled_section_count : totalSec);
+        const secByIdx = new Map();
+        summaries.forEach((sec, idx) => {
+            const sIdx = Number(sec && sec.index !== undefined ? sec.index : idx);
+            secByIdx.set(sIdx, sec);
+        });
+        refs.listEl.querySelectorAll('.gh-drawer-row').forEach((row) => {
+            const sIdx = Number(row.getAttribute('data-sec-idx'));
+            const sec = secByIdx.get(sIdx);
+            const sDone = Number((sec && sec.done) || 0);
+            const sTotal = Number((sec && sec.total) || 0);
+            const isDone = sTotal > 0 && sDone >= sTotal;
+            const isEnabled = !disabledSet.has(sIdx);
+            row.classList.toggle('is-disabled', !isEnabled);
+            const chk = row.querySelector('.gh-drawer-chk');
+            if (chk) chk.checked = isEnabled;
+            const progEl = row.querySelector('.gh-drawer-prog');
+            if (progEl) {
+                progEl.textContent = !isEnabled
+                    ? tr('page.route.drawer_disabled_tag')
+                    : (isDone ? `${sDone}/${sTotal} ✓` : `${sDone}/${sTotal}`);
+            }
+        });
+        refs.countEl.textContent = tr('page.route.drawer_count', { enabled: enabledCount, total: totalSec });
+        const disabledCount = disabledSet.size;
+        refs.hintEl.hidden = disabledCount === 0;
+        if (disabledCount > 0) {
+            refs.hintEl.textContent = tr('page.route.drawer_disabled_hint', { count: disabledCount });
+        }
+        refs.exportBtn.textContent = tr('page.route.drawer_export_enabled', { count: enabledCount });
+        refs.exportBtn.disabled = enabledCount === 0;
+    }
+
+    function _flushRouteSectionsEnabled() {
+        if (!activeWebRoute || !activeWebRoute.active || routeSecWantedDisabled === null) {
+            routeSecToggleBusy = false;
+            routeSecToggleQueued = false;
+            routeSecWantedDisabled = null;
+            return;
+        }
         routeSecToggleBusy = true;
+        routeSecToggleQueued = false;
+        const gen = routeSecToggleGen;
+        const payload = routeSecWantedDisabled.slice();
         extRequest('/route', {
             method: 'POST',
-            body: { action: 'set_sections_enabled', disabled_indices: cleaned }
+            body: { action: 'set_sections_enabled', disabled_indices: payload }
         })
             .then((res) => {
-                if (res && res.active) {
+                if (gen !== routeSecToggleGen || !activeWebRoute || !activeWebRoute.active) {
+                    routeSecToggleBusy = false;
+                    routeSecToggleQueued = false;
+                    routeSecWantedDisabled = null;
+                    return;
+                }
+                const ok = Boolean(res && res.active);
+                if (ok) activeWebRoute = res;
+                if (routeSecToggleQueued) {
+                    _flushRouteSectionsEnabled();
+                    return;
+                }
+                routeSecToggleBusy = false;
+                routeSecWantedDisabled = null;
+                if (ok) {
                     handleRouteUpdatedEvent(res, { fit: false });
+                } else {
+                    _renderRouteDrawerBody(activeWebRoute);
                 }
             })
-            .catch(() => {})
-            .finally(() => {
+            .catch(() => {
+                if (gen !== routeSecToggleGen || !activeWebRoute || !activeWebRoute.active) {
+                    routeSecToggleBusy = false;
+                    routeSecToggleQueued = false;
+                    routeSecWantedDisabled = null;
+                    return;
+                }
+                if (routeSecToggleQueued) {
+                    _flushRouteSectionsEnabled();
+                    return;
+                }
                 routeSecToggleBusy = false;
+                routeSecWantedDisabled = null;
+                _renderRouteDrawerBody(activeWebRoute);
             });
+    }
+
+    function sendRouteSectionsEnabled(disabledIndices) {
+        if (!activeWebRoute || !activeWebRoute.active) return;
+        routeSecWantedDisabled = _normalizeDisabledSections(disabledIndices);
+        _syncRouteDrawerDisabledUi(routeSecWantedDisabled);
+        if (routeSecToggleBusy) {
+            routeSecToggleQueued = true;
+            return;
+        }
+        _flushRouteSectionsEnabled();
     }
 
     async function handleRouteExportCommand(opts = {}) {
@@ -9546,9 +9668,7 @@
         const summaries = Array.isArray(routeStatus.sections_summary) ? routeStatus.sections_summary : [];
         const totalSec = Math.max(summaries.length, Number(routeStatus.section_count || 1));
         const activeIdx = Number(routeStatus.active_section || 0);
-        const disabledList = summaries
-            .filter((sec) => sec && sec.enabled === false)
-            .map((sec) => Number(sec.index));
+        const disabledList = _currentDisabledSections(routeStatus);
         const disabledSet = new Set(disabledList);
         const enabledCount = summaries.length > 0
             ? Math.max(0, summaries.length - disabledSet.size)
@@ -9573,7 +9693,7 @@
             const sDone = Number((sec && sec.done) || 0);
             const sTotal = Number((sec && sec.total) || 0);
             const isDone = sTotal > 0 && sDone >= sTotal;
-            const isEnabled = !sec || sec.enabled !== false;
+            const isEnabled = !disabledSet.has(sIdx);
             const secTitle = sec && sec.name ? String(sec.name) : `Section ${sIdx + 1}`;
             if (routeDrawerHideDone && isDone && sIdx !== activeIdx) return;
             if (q && !secTitle.toLowerCase().includes(q) && !`s${sIdx + 1}`.includes(q)) return;
@@ -9596,7 +9716,7 @@
             chk.addEventListener('click', (ev) => { ev.stopPropagation(); });
             chk.addEventListener('change', (ev) => {
                 ev.stopPropagation();
-                const nextDisabled = new Set(disabledList);
+                const nextDisabled = new Set(_currentDisabledSections(activeWebRoute));
                 if (chk.checked) nextDisabled.delete(sIdx);
                 else nextDisabled.add(sIdx);
                 sendRouteSectionsEnabled(Array.from(nextDisabled));
@@ -10370,6 +10490,10 @@
         );
         activeWebRoute = (statusData && statusData.active) ? statusData : null;
         if (!activeWebRoute) {
+            routeSecToggleGen += 1;
+            routeSecToggleBusy = false;
+            routeSecToggleQueued = false;
+            routeSecWantedDisabled = null;
             _clearPendingRouteFit();
             routeInspecting = false;
             renderRouteBar(null);
