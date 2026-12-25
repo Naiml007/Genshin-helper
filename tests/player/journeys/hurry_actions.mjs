@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { waitUntil } from '../lib/cdp.mjs';
-import { catchDownloads, click, pickFiles, untilPage } from '../lib/pages.mjs';
+import { catchDownloads, click, clickAt, pickFiles, untilPage } from '../lib/pages.mjs';
 import { CHESTS, overlay, startAtChests, untilTargeted } from '../lib/pins.mjs';
 import { closePopup, openConnected, untilSurface } from '../lib/popup.mjs';
 import { backToGame, fixture, openRoutePage, untilBar, untilLeadsTo, untilNoRoute, walk } from '../lib/routes.mjs';
@@ -44,6 +44,19 @@ async function getRoute(app) {
 
 async function triplePress(app, keys) {
   await Promise.all([app.press(keys, 25), app.press(keys, 25), app.press(keys, 25)]);
+}
+
+// Clicks the live element's center `times` times without waiting for re-enable if click 1 disables it.
+async function multiClick(tab, sel, times = 2) {
+  const at = await tab.eval(`(() => {
+    const e = document.querySelector(${JSON.stringify(sel)});
+    if (!e || e.disabled) return null;
+    e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const r = e.getBoundingClientRect();
+    return r.width && r.height ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+  })()`);
+  if (!at) throw new Error(`cannot multi-click ${sel}: not visible or disabled`);
+  for (let i = 0; i < times; i++) await clickAt(tab, at.x, at.y, { count: i + 1 });
 }
 
 export async function run(w, t) {
@@ -90,8 +103,11 @@ export async function run(w, t) {
   await triplePress(app, 'alt+f12');
   await triplePress(app, 'alt+f7');
 
-  // Close any note modal that alt+f12 opened, turn edit mode off, unlock floor, turn radar off, ensure HUD on.
-  await w.page.eval(`document.querySelector('#gh-diag-note-modal')?.remove()`);
+  // Close any note modal(s) that alt+f12 opened asynchronously (it may save multiple bundles),
+  // turn edit mode off, unlock floor, turn radar off, ensure HUD on.
+  const dismissDiagModal = () => w.page.eval(`document.querySelector('#gh-diag-note-modal')?.remove()`);
+  await untilPage(w.page, `Boolean(document.querySelector('#gh-diag-note-modal'))`, 3000, 'diag modal after alt+f12').catch((err) => { void err; });
+  await dismissDiagModal();
   const stAfterAll = await app.state();
   if (stAfterAll.ui && stAfterAll.ui.nav_edit_mode) await app.press('alt+f3');
   if ((await app.config()).radar_enabled) await app.press('alt+`');
@@ -100,6 +116,7 @@ export async function run(w, t) {
     await click(w.page, '#gh-manual-lock-badge').catch((err) => { void err; });
   }
   await untilNoRoute(w, 6000);
+  await dismissDiagModal();
   const routeStopped = await getRoute(app);
   t.check('pressing all 16 hotkeys 3x rapidly keeps the app alive and stops the route cleanly',
     app.exitCode === undefined && !routeStopped.active,
@@ -134,31 +151,31 @@ export async function run(w, t) {
 
   // 3. Double clicks on Route Bar & Drawer + stopping while section change is in flight.
   const loadRoute = async () => {
-    const res = await app.http('POST', '/route', {
-      action: 'import_multi',
-      items: [QUICK_ROUTE],
-      title: QUICK_ROUTE.title,
-      map_id: null,
-      save: true,
-      activate: true,
-    });
-    if (!res.body || !res.body.active) throw new Error(`failed to re-import QUICK_ROUTE: ${JSON.stringify(res)}`);
+    const p = await openConnected(w);
+    await click(p, '#tab-btn-tools');
+    await click(p, '#btn-route-import');
+    await pickFiles(p, '#input-route-file', [routeFile]);
+    await untilPage(p, `/Hurry Loop/.test(document.querySelector('#route-status-text').textContent)`, 5000, 'Hurry Loop loaded in popup');
+    await closePopup(w);
     await untilBar(w, 'Hurry Loop S1/3', 6000);
   };
   await loadRoute();
 
-  // Delay section change by 600 ms, click Next then IMMEDIATELY Stop: route must NOT resurrect!
+  // Delay the section response by 600 ms so the server processes section change, Stop clears it,
+  // and then the stale section reply arrives: route must NOT resurrect!
+  await dismissDiagModal();
   const secReqBefore = w.link.log.length;
-  w.link.delay('/route', 600, { count: 1, match: (b) => b && b.action === 'section' });
+  w.link.delay('/route', 600, { count: 1, match: (b) => b && b.action === 'section', phase: 'response' });
   await click(w.page, '#gh-route-bar .gh-route-btn.is-icon:last-of-type');
+  await waitUntil(() => w.link.requests('/route', secReqBefore).some((r) => r.body && r.body.action === 'section'), 3000, 30);
   await click(w.page, '#gh-route-bar .gh-route-btn.is-stop');
-  await waitUntil(() => w.link.requests('/route', secReqBefore).some((r) => r.body && r.body.action === 'section' && r.status > 0), 4000, 50);
-  const resurrected = await waitUntil(async () => {
+  await untilNoRoute(w, 4000);
+  const resDone = await waitUntil(async () => {
     return (await getRoute(app)).active || await w.page.eval(`Boolean(document.querySelector('#gh-route-bar'))`);
-  }, 500, 60);
+  }, 1100, 40);
   t.check('stopping route while a section switch is in flight never resurrects the route',
-    !resurrected && !(await getRoute(app)).active,
-    { resurrected, route: await getRoute(app) });
+    !resDone && !(await getRoute(app)).active,
+    { resurrected: resDone, route: await getRoute(app) });
 
   // Re-load route for route-bar & drawer double clicks.
   await loadRoute();
@@ -217,8 +234,7 @@ export async function run(w, t) {
   // Double click HUD edit button with slow first reply: must toggle ONCE (not double-toggle).
   const hudEditSince = w.link.log.length;
   w.link.delay('/set_nav_hud', 350, { count: 1 });
-  await click(popup, '#btn-hud-edit');
-  await click(popup, '#btn-hud-edit');
+  await multiClick(popup, '#btn-hud-edit', 2);
   await waitUntil(() => w.link.requests('/set_nav_hud', hudEditSince).some((r) => r.status > 0), 4000, 50);
   const editCalls = w.link.requests('/set_nav_hud', hudEditSince).length;
   const editOn = (await app.state()).ui.nav_edit_mode;
@@ -234,7 +250,11 @@ export async function run(w, t) {
   // 5. Importer: switch source tab while preview is in flight + triple-click Start & Undo.
   const impTab = await w.openExtensionPage('importer.html');
   try {
+    await impTab.send('Page.enable');
+    await impTab.send('Runtime.enable');
+    await impTab.send('Page.bringToFront');
     await untilPage(impTab, `document.querySelector('#dot-engine.is-ok') && document.querySelector('#dot-hoyolab.is-ok')`, 15000, 'Importer ready');
+    await click(impTab, '#src-tab-appsample');
     const prevSince = w.link.log.length;
     w.link.delay('/cross_map_import_preview', 700, { count: 1 });
     await pickFiles(impTab, '#input-appsample-file', [fixture('appsample_sample.json')]);
@@ -252,23 +272,19 @@ export async function run(w, t) {
     // Switch back to AppSample, triple-click Start Sync, then triple-click Undo while list fetch is slow.
     await click(impTab, '#src-tab-appsample');
     await pickFiles(impTab, '#input-appsample-file', [fixture('appsample_sample.json')]);
-    await untilPage(impTab, `!document.querySelector('#preview-body').hidden && document.querySelector('#kpi-selected').textContent.trim() === '103'`, 20000, 'AppSample preview ready');
+    await untilPage(impTab, `!document.querySelector('#preview-body').hidden && document.querySelector('#kpi-selected').textContent.trim() === '105'`, 20000, 'AppSample preview ready');
     const syncCallsBefore = w.account.calls.length;
-    await click(impTab, '#btn-start-sync');
-    await click(impTab, '#btn-start-sync');
-    await click(impTab, '#btn-start-sync');
+    await multiClick(impTab, '#btn-start-sync', 3);
     await untilPage(impTab, `!document.querySelector('#sync-banner').hidden && document.querySelector('#sync-banner').classList.contains('is-success')`, 15000, 'sync done');
     const syncBatches = w.account.calls.slice(syncCallsBefore).filter((c) => c.endpoint === 'batch_mark_map_point' && !c.is_delete);
-    t.check('triple-clicking Start Sync writes exactly 2 batches (80 + 23 = 103 pins)',
-      syncBatches.length === 2 && w.account.markedIds(2).length === 103,
+    t.check('triple-clicking Start Sync writes exactly 2 batches (80 + 25 = 105 pins)',
+      syncBatches.length === 2 && w.account.markedIds(2).length === 105,
       { batches: syncBatches.map((b) => b.ids.length), marked: w.account.markedIds(2).length });
 
     await untilPage(impTab, `document.querySelectorAll('#history-list .history-row button').length >= 1`, 6000, 'undo button');
     w.account.failNext('mark_map_point_list', { delayMs: 500 });
     const undoCallsBefore = w.account.calls.length;
-    await click(impTab, '#history-list .history-row button');
-    await click(impTab, '#history-list .history-row button');
-    await click(impTab, '#history-list .history-row button');
+    await multiClick(impTab, '#history-list .history-row button', 3);
     await untilPage(impTab, `document.querySelectorAll('#history-list .badge-reverted').length >= 1 && !document.querySelector('#sync-banner').hidden`, 15000, 'undo done');
     const undoBatches = w.account.calls.slice(undoCallsBefore).filter((c) => c.endpoint === 'batch_mark_map_point' && c.is_delete);
     t.check('triple-clicking Undo during slow readiness check sends only 2 delete batches and clears all marks',

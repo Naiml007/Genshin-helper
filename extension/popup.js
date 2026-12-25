@@ -166,9 +166,45 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnHudEdit = document.getElementById('btn-hud-edit');
   const toggleHudCapture = document.getElementById('toggle-hud-capture');
   const toggleHudGuideVideo = document.getElementById('toggle-hud-guide-video');
+  let hudEditBusy = false;
   let guideVideoToggleBusy = false;
   let guideVideoPermitted = true; // until the browser answers
   let guideVideoPermissionHinted = false;
+  const controlQueues = new Map();
+
+  function isControlBusy(key) {
+    const q = controlQueues.get(key);
+    return Boolean(q && q.busy);
+  }
+
+  function runControlSerialized(key, payload, runner) {
+    let q = controlQueues.get(key);
+    if (!q) {
+      q = { busy: false, hasNext: false, nextPayload: null };
+      controlQueues.set(key, q);
+    }
+    if (q.busy) {
+      q.hasNext = true;
+      q.nextPayload = payload;
+      return;
+    }
+    q.busy = true;
+    const drain = async (curPayload) => {
+      try {
+        await runner(curPayload, () => q.hasNext);
+      } finally {
+        if (q.hasNext) {
+          const next = q.nextPayload;
+          q.hasNext = false;
+          q.nextPayload = null;
+          await drain(next);
+        } else {
+          q.busy = false;
+        }
+      }
+    };
+    void drain(payload);
+  }
   const toggleAudioEnabled = document.getElementById('toggle-audio-enabled');
   const audioVolRow = document.getElementById('audio-vol-row');
   const rangeAudioVolume = document.getElementById('range-audio-volume');
@@ -563,7 +599,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (selectHudPosition) selectHudPosition.disabled = !enabled;
     if (selectHudGuideZoom) selectHudGuideZoom.disabled = !enabled;
-    if (btnHudEdit) btnHudEdit.disabled = !enabled;
+    if (btnHudEdit) btnHudEdit.disabled = !enabled || hudEditBusy;
     if (toggleHudCapture) toggleHudCapture.disabled = !enabled;
     if (toggleHudGuideVideo) toggleHudGuideVideo.disabled = !enabled;
   }
@@ -1049,42 +1085,42 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (currentLastStatus && typeof currentLastStatus === 'object') {
-      if (typeof currentLastStatus.auto_sync_m === 'boolean') {
+      if (typeof currentLastStatus.auto_sync_m === 'boolean' && !isControlBusy('auto_sync')) {
         toggleAutoSync.checked = currentLastStatus.auto_sync_m;
       }
-      if (toggleMinimapTracking && typeof currentLastStatus.minimap_tracking === 'boolean') {
+      if (toggleMinimapTracking && typeof currentLastStatus.minimap_tracking === 'boolean' && !isControlBusy('minimap_tracking')) {
         toggleMinimapTracking.checked = currentLastStatus.minimap_tracking;
       }
-      if (toggleNavHud && typeof currentLastStatus.nav_hud_enabled === 'boolean') {
+      if (toggleNavHud && typeof currentLastStatus.nav_hud_enabled === 'boolean' && !isControlBusy('nav_hud')) {
         toggleNavHud.checked = currentLastStatus.nav_hud_enabled;
       }
       syncHudSubGroupState();
-      if (selectHudPosition && typeof currentLastStatus.nav_hud_position === 'string' && document.activeElement !== selectHudPosition) {
+      if (selectHudPosition && typeof currentLastStatus.nav_hud_position === 'string' && document.activeElement !== selectHudPosition && !isControlBusy('hud_position')) {
         const pos = currentLastStatus.nav_hud_position;
         if (Array.from(selectHudPosition.options).some((o) => o.value === pos)) {
           selectHudPosition.value = pos;
         }
       }
-      if (btnHudEdit) {
+      if (btnHudEdit && !hudEditBusy) {
         btnHudEdit.classList.toggle('is-active', currentLastStatus.nav_hud_edit_mode === true);
       }
-      if (toggleHudCapture && typeof currentLastStatus.nav_hud_capture_visible === 'boolean') {
+      if (toggleHudCapture && typeof currentLastStatus.nav_hud_capture_visible === 'boolean' && !isControlBusy('hud_capture')) {
         toggleHudCapture.checked = currentLastStatus.nav_hud_capture_visible;
       }
       syncGuideVideoToggle();
-      if (selectHudGuideZoom && typeof currentLastStatus.nav_hud_guide_zoom_mode === 'string' && document.activeElement !== selectHudGuideZoom) {
+      if (selectHudGuideZoom && typeof currentLastStatus.nav_hud_guide_zoom_mode === 'string' && document.activeElement !== selectHudGuideZoom && !isControlBusy('hud_guide_zoom')) {
         const zmode = currentLastStatus.nav_hud_guide_zoom_mode;
         if (Array.from(selectHudGuideZoom.options).some((o) => o.value === zmode)) {
           selectHudGuideZoom.value = zmode;
         }
       }
-      if (selectMmapOverlayMode && typeof currentLastStatus.mmap_overlay_mode === 'string' && document.activeElement !== selectMmapOverlayMode) {
+      if (selectMmapOverlayMode && typeof currentLastStatus.mmap_overlay_mode === 'string' && document.activeElement !== selectMmapOverlayMode && !isControlBusy('mmap_overlay_mode')) {
         const ovMode = currentLastStatus.mmap_overlay_mode;
         if (Array.from(selectMmapOverlayMode.options).some((o) => o.value === ovMode)) {
           selectMmapOverlayMode.value = ovMode;
         }
       }
-      if (toggleAudioEnabled && typeof currentLastStatus.audio_enabled === 'boolean') {
+      if (toggleAudioEnabled && typeof currentLastStatus.audio_enabled === 'boolean' && !isControlBusy('audio_enabled')) {
         toggleAudioEnabled.checked = currentLastStatus.audio_enabled;
       }
       if (rangeAudioVolume && typeof currentLastStatus.audio_volume === 'number' && document.activeElement !== rangeAudioVolume) {
@@ -1106,7 +1142,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (audioCuesRow && toggleAudioEnabled) {
         audioCuesRow.classList.toggle('is-muted', !toggleAudioEnabled.checked);
       }
-      if (toggleRadarEnabled && typeof currentLastStatus.radar_enabled === 'boolean') {
+      if (toggleRadarEnabled && typeof currentLastStatus.radar_enabled === 'boolean' && !isControlBusy('radar')) {
         toggleRadarEnabled.checked = currentLastStatus.radar_enabled;
       }
       renderHotkeysFromStatus(currentLastStatus);
@@ -2392,56 +2428,64 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Event Listeners
   if (btnLangToggle) {
-    btnLangToggle.addEventListener('change', async () => {
+    btnLangToggle.addEventListener('change', () => {
       const targetLang = btnLangToggle.value;
       if (!targetLang || targetLang === getActiveLang()) return;
-
-      if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
-        await window.GHI18n.setLang(targetLang);
-      }
-      applyLanguageToPopup();
-      notifyMapTabs({ kind: 'GH_SET_LANG', lang: targetLang });
-      if (currentConnected) {
-        await apiRequest('/set_language', 'POST', { language: targetLang }).catch(() => null);
-        const st = await apiRequest('/status', 'GET').catch(() => null);
-        if (st && st.ok && st.data) {
-          const nextSync = Object.prototype.hasOwnProperty.call(st.data, 'last_sync')
-            ? st.data.last_sync
-            : currentLastSync;
-          applyState({
-            connected: true,
-            engineActive: typeof st.data.engine_active === 'boolean' ? st.data.engine_active : currentEngineActive,
-            statusData: st.data,
-            lastSync: nextSync,
-            tabCount: cachedTabCount
-          });
-          refreshRouteStatus();
+      runControlSerialized('lang', targetLang, async (lang, hasMore) => {
+        if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
+          await window.GHI18n.setLang(lang);
         }
-        checkHotkeyConflicts();
-      } else {
-        renderConflictAnalysis(buildLocalDuplicateResults(collectCurrentBindings()));
-      }
+        if (hasMore()) return;
+        applyLanguageToPopup();
+        notifyMapTabs({ kind: 'GH_SET_LANG', lang });
+        if (currentConnected) {
+          await apiRequest('/set_language', 'POST', { language: lang }).catch(() => null);
+          if (hasMore()) return;
+          const st = await apiRequest('/status', 'GET').catch(() => null);
+          if (hasMore()) return;
+          if (st && st.ok && st.data) {
+            const nextSync = Object.prototype.hasOwnProperty.call(st.data, 'last_sync')
+              ? st.data.last_sync
+              : currentLastSync;
+            applyState({
+              connected: true,
+              engineActive: typeof st.data.engine_active === 'boolean' ? st.data.engine_active : currentEngineActive,
+              statusData: st.data,
+              lastSync: nextSync,
+              tabCount: cachedTabCount
+            });
+            refreshRouteStatus();
+          }
+          checkHotkeyConflicts();
+        } else {
+          renderConflictAnalysis(buildLocalDuplicateResults(collectCurrentBindings()));
+        }
+      });
     });
   }
 
   if (toggleRadarEnabled) {
-    toggleRadarEnabled.addEventListener('change', async () => {
+    toggleRadarEnabled.addEventListener('change', () => {
       const want = Boolean(toggleRadarEnabled.checked);
       showFeedback('');
-      const res = await apiRequest('/set_radar', 'POST', {
-        enabled: want,
-        radar_enabled: want
-      });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.radar_enabled === 'boolean'
-          ? res.data.radar_enabled
-          : (typeof res.data.enabled === 'boolean' ? res.data.enabled : want);
-        toggleRadarEnabled.checked = nextVal;
-      } else {
-        toggleRadarEnabled.checked = !want;
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
       syncRadarResetVisibility();
+      runControlSerialized('radar', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_radar', 'POST', {
+          enabled: w,
+          radar_enabled: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.radar_enabled === 'boolean'
+            ? res.data.radar_enabled
+            : (typeof res.data.enabled === 'boolean' ? res.data.enabled : w);
+          toggleRadarEnabled.checked = nextVal;
+        } else {
+          toggleRadarEnabled.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+        syncRadarResetVisibility();
+      });
     });
   }
 
@@ -2622,87 +2666,107 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   );
 
-  toggleAutoSync.addEventListener('change', async () => {
+  toggleAutoSync.addEventListener('change', () => {
     const want = Boolean(toggleAutoSync.checked);
     showFeedback('');
-    const res = await apiRequest('/set_auto_sync', 'POST', { auto_sync_m: want });
-    if (res && res.ok && res.data) {
-      toggleAutoSync.checked = Boolean(res.data.auto_sync_m);
-    } else {
-      toggleAutoSync.checked = !want;
-      showFeedback(t('popup.modes.offline_error'), 'error');
-    }
+    runControlSerialized('auto_sync', want, async (w, hasMore) => {
+      const res = await apiRequest('/set_auto_sync', 'POST', { auto_sync_m: w });
+      if (hasMore()) return;
+      if (res && res.ok && res.data) {
+        toggleAutoSync.checked = Boolean(res.data.auto_sync_m);
+      } else {
+        toggleAutoSync.checked = !w;
+        showFeedback(t('popup.modes.offline_error'), 'error');
+      }
+    });
   });
 
   if (toggleMinimapTracking) {
-    toggleMinimapTracking.addEventListener('change', async () => {
+    toggleMinimapTracking.addEventListener('change', () => {
       const want = Boolean(toggleMinimapTracking.checked);
       showFeedback('');
-      const res = await apiRequest('/set_minimap_tracking', 'POST', {
-        enabled: want,
-        minimap_tracking: want
+      runControlSerialized('minimap_tracking', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_minimap_tracking', 'POST', {
+          enabled: w,
+          minimap_tracking: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.minimap_tracking === 'boolean'
+            ? res.data.minimap_tracking
+            : Boolean(res.data.enabled);
+          toggleMinimapTracking.checked = nextVal;
+        } else {
+          toggleMinimapTracking.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
       });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.minimap_tracking === 'boolean'
-          ? res.data.minimap_tracking
-          : Boolean(res.data.enabled);
-        toggleMinimapTracking.checked = nextVal;
-      } else {
-        toggleMinimapTracking.checked = !want;
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
     });
   }
 
   if (toggleNavHud) {
-    toggleNavHud.addEventListener('change', async () => {
+    toggleNavHud.addEventListener('change', () => {
       const want = Boolean(toggleNavHud.checked);
       syncHudSubGroupState();
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', {
-        enabled: want,
-        nav_hud_enabled: want
+      runControlSerialized('nav_hud', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          enabled: w,
+          nav_hud_enabled: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.nav_hud_enabled === 'boolean'
+            ? res.data.nav_hud_enabled
+            : Boolean(res.data.enabled);
+          toggleNavHud.checked = nextVal;
+        } else {
+          toggleNavHud.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+        syncHudSubGroupState();
       });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.nav_hud_enabled === 'boolean'
-          ? res.data.nav_hud_enabled
-          : Boolean(res.data.enabled);
-        toggleNavHud.checked = nextVal;
-      } else {
-        toggleNavHud.checked = !want;
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
-      syncHudSubGroupState();
     });
   }
 
   if (selectHudPosition) {
-    selectHudPosition.addEventListener('change', async () => {
+    selectHudPosition.addEventListener('change', () => {
       const want = selectHudPosition.value;
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', { position: want, nav_hud_position: want });
-      if (res && res.ok && res.data) {
-        if (res.data.edit_mode === true) {
-          showFeedback(t('popup.nav_hud.edit_started'), 'success', 4200);
-        } else if (typeof res.data.position === 'string') {
-          selectHudPosition.value = res.data.position;
+      runControlSerialized('hud_position', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', { position: w, nav_hud_position: w });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          if (res.data.edit_mode === true) {
+            showFeedback(t('popup.nav_hud.edit_started'), 'success', 4200);
+          } else if (typeof res.data.position === 'string') {
+            selectHudPosition.value = res.data.position;
+          }
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
         }
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
+      });
     });
   }
 
   if (btnHudEdit) {
     btnHudEdit.addEventListener('click', async () => {
+      if (hudEditBusy || !currentConnected) return;
+      hudEditBusy = true;
+      btnHudEdit.disabled = true;
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', { edit_mode: 'toggle' });
-      if (res && res.ok && res.data) {
-        const editing = res.data.edit_mode === true;
-        btnHudEdit.classList.toggle('is-active', editing);
-        showFeedback(t(editing ? 'popup.nav_hud.edit_started' : 'popup.nav_hud.edit_saved'), 'success', editing ? 4200 : 2200);
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
+      try {
+        const res = await apiRequest('/set_nav_hud', 'POST', { edit_mode: 'toggle' });
+        if (res && res.ok && res.data) {
+          const editing = res.data.edit_mode === true;
+          btnHudEdit.classList.toggle('is-active', editing);
+          showFeedback(t(editing ? 'popup.nav_hud.edit_started' : 'popup.nav_hud.edit_saved'), 'success', editing ? 4200 : 2200);
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      } finally {
+        hudEditBusy = false;
+        btnHudEdit.disabled = !currentConnected || (toggleNavHud && !toggleNavHud.checked);
       }
     });
   }
@@ -2811,41 +2875,47 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (toggleHudCapture) {
-    toggleHudCapture.addEventListener('change', async () => {
+    toggleHudCapture.addEventListener('change', () => {
       const want = Boolean(toggleHudCapture.checked);
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', {
-        capture_visible: want,
-        nav_hud_capture_visible: want
+      runControlSerialized('hud_capture', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          capture_visible: w,
+          nav_hud_capture_visible: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.nav_hud_capture_visible === 'boolean'
+            ? res.data.nav_hud_capture_visible
+            : (typeof res.data.capture_visible === 'boolean' ? res.data.capture_visible : w);
+          toggleHudCapture.checked = nextVal;
+        } else {
+          toggleHudCapture.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
       });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.nav_hud_capture_visible === 'boolean'
-          ? res.data.nav_hud_capture_visible
-          : (typeof res.data.capture_visible === 'boolean' ? res.data.capture_visible : want);
-        toggleHudCapture.checked = nextVal;
-      } else {
-        toggleHudCapture.checked = !want;
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
     });
   }
 
   if (selectHudGuideZoom) {
-    selectHudGuideZoom.addEventListener('change', async () => {
+    selectHudGuideZoom.addEventListener('change', () => {
       const want = selectHudGuideZoom.value;
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', {
-        guide_zoom_mode: want,
-        nav_hud_guide_zoom_mode: want
-      });
-      if (res && res.ok && res.data) {
-        const nextMode = res.data.nav_hud_guide_zoom_mode || res.data.guide_zoom_mode || want;
-        if (Array.from(selectHudGuideZoom.options).some((o) => o.value === nextMode)) {
-          selectHudGuideZoom.value = nextMode;
+      runControlSerialized('hud_guide_zoom', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          guide_zoom_mode: w,
+          nav_hud_guide_zoom_mode: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextMode = res.data.nav_hud_guide_zoom_mode || res.data.guide_zoom_mode || w;
+          if (Array.from(selectHudGuideZoom.options).some((o) => o.value === nextMode)) {
+            selectHudGuideZoom.value = nextMode;
+          }
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
         }
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
+      });
     });
   }
 
@@ -2853,6 +2923,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const src = cuesObj && typeof cuesObj === 'object' ? cuesObj : {};
     for (const btn of audioCueButtons) {
       const key = btn.dataset.audioCue;
+      if (key && isControlBusy(`audio_cue:${key}`)) continue;
       const on = src[key] !== false;
       btn.classList.toggle('is-active', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -2860,7 +2931,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (toggleAudioEnabled) {
-    toggleAudioEnabled.addEventListener('change', async () => {
+    toggleAudioEnabled.addEventListener('change', () => {
       const want = Boolean(toggleAudioEnabled.checked);
       showFeedback('');
       if (audioVolRow) {
@@ -2869,37 +2940,40 @@ document.addEventListener('DOMContentLoaded', () => {
       if (audioCuesRow) {
         audioCuesRow.classList.toggle('is-muted', !want);
       }
-      const res = await apiRequest('/set_audio', 'POST', {
-        audio_enabled: want,
-        enabled: want
+      runControlSerialized('audio_enabled', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_audio', 'POST', {
+          audio_enabled: w,
+          enabled: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.audio_enabled === 'boolean' ? res.data.audio_enabled : w;
+          toggleAudioEnabled.checked = nextVal;
+          if (audioVolRow) {
+            audioVolRow.classList.toggle('is-muted', !nextVal);
+          }
+          if (audioCuesRow) {
+            audioCuesRow.classList.toggle('is-muted', !nextVal);
+          }
+          if (res.data.audio_cues && typeof res.data.audio_cues === 'object') {
+            syncAudioCuesUi(res.data.audio_cues);
+          }
+        } else {
+          toggleAudioEnabled.checked = !w;
+          if (audioVolRow) {
+            audioVolRow.classList.toggle('is-muted', w);
+          }
+          if (audioCuesRow) {
+            audioCuesRow.classList.toggle('is-muted', w);
+          }
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
       });
-      if (res && res.ok && res.data) {
-        const nextVal = typeof res.data.audio_enabled === 'boolean' ? res.data.audio_enabled : want;
-        toggleAudioEnabled.checked = nextVal;
-        if (audioVolRow) {
-          audioVolRow.classList.toggle('is-muted', !nextVal);
-        }
-        if (audioCuesRow) {
-          audioCuesRow.classList.toggle('is-muted', !nextVal);
-        }
-        if (res.data.audio_cues && typeof res.data.audio_cues === 'object') {
-          syncAudioCuesUi(res.data.audio_cues);
-        }
-      } else {
-        toggleAudioEnabled.checked = !want;
-        if (audioVolRow) {
-          audioVolRow.classList.toggle('is-muted', want);
-        }
-        if (audioCuesRow) {
-          audioCuesRow.classList.toggle('is-muted', want);
-        }
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
     });
   }
 
   for (const btn of audioCueButtons) {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       const cueKey = btn.dataset.audioCue;
       if (!cueKey) return;
       const prevVal = btn.getAttribute('aria-pressed') !== 'false';
@@ -2907,18 +2981,21 @@ document.addEventListener('DOMContentLoaded', () => {
       btn.classList.toggle('is-active', wantVal);
       btn.setAttribute('aria-pressed', wantVal ? 'true' : 'false');
       showFeedback('');
-      const res = await apiRequest('/set_audio', 'POST', {
-        audio_cues: { [cueKey]: wantVal }
-      });
-      if (res && res.ok && res.data) {
-        if (res.data.audio_cues && typeof res.data.audio_cues === 'object') {
-          syncAudioCuesUi(res.data.audio_cues);
+      runControlSerialized(`audio_cue:${cueKey}`, wantVal, async (w, hasMore) => {
+        const res = await apiRequest('/set_audio', 'POST', {
+          audio_cues: { [cueKey]: w }
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          if (res.data.audio_cues && typeof res.data.audio_cues === 'object') {
+            syncAudioCuesUi(res.data.audio_cues);
+          }
+        } else {
+          btn.classList.toggle('is-active', !w);
+          btn.setAttribute('aria-pressed', !w ? 'true' : 'false');
+          showFeedback(t('popup.modes.offline_error'), 'error');
         }
-      } else {
-        btn.classList.toggle('is-active', prevVal);
-        btn.setAttribute('aria-pressed', prevVal ? 'true' : 'false');
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
+      });
     });
   }
 
@@ -3092,15 +3169,18 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (selectMmapOverlayMode) {
-    selectMmapOverlayMode.addEventListener('change', async () => {
+    selectMmapOverlayMode.addEventListener('change', () => {
       const want = selectMmapOverlayMode.value;
       showFeedback('');
-      const res = await apiRequest('/set_nav_hud', 'POST', { mmap_overlay_mode: want });
-      if (res && res.ok && res.data && typeof res.data.mmap_overlay_mode === 'string') {
-        selectMmapOverlayMode.value = res.data.mmap_overlay_mode;
-      } else {
-        showFeedback(t('popup.modes.offline_error'), 'error');
-      }
+      runControlSerialized('mmap_overlay_mode', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', { mmap_overlay_mode: w });
+        if (hasMore()) return;
+        if (res && res.ok && res.data && typeof res.data.mmap_overlay_mode === 'string') {
+          selectMmapOverlayMode.value = res.data.mmap_overlay_mode;
+        } else {
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      });
     });
   }
 

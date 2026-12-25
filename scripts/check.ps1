@@ -23,9 +23,13 @@ Canonical check order & default parallel schedule:
   Stage 5 (alone):    player
   Stage 6 (alone):    web-bench
   Stage 7 (alone):    provider-live
+  Stage 8 (alone):    player-long (opt-in pre-release soak via -LongSession or -Checks player-long)
 
 `player` runs tests/player: the whole app and the real extension, played against recorded games in
 real time. After the summary the script lists what this change still needs a person in the game for.
+`player-long` runs tests/player/long_session.mjs across all 18 recordings in one app and browser
+without restarting; it is excluded from `-Tier auto` and `-Tier full` so everyday and pre-merge gates
+stay fast.
 
 Additional parameters:
   -QaOnly <session>
@@ -58,6 +62,9 @@ Include `web-bench` (requires port 8765 to be free; close GenshinHelper first).
 
 .PARAMETER ProviderLive
 Include `provider-live` (runs `tests/provider_live_smoke.mjs` against live AppSample, Kongying v3, and HoYoLAB in headless Chromium; requires network).
+
+.PARAMETER LongSession
+Include `player-long` (runs `tests/player/long_session.mjs` pre-release soak across all 18 recordings in one app and browser without restarting).
 
 .PARAMETER DryRun
 Print the selection plan only (`<name>: selected (<reason>)` or
@@ -112,6 +119,7 @@ param(
     [switch]$AllowBaselineChange,
     [switch]$WebBench,
     [switch]$ProviderLive,
+    [switch]$LongSession,
     [switch]$DryRun,
     [switch]$SelfTest,
     [switch]$PruneWorktreeTargets,
@@ -140,6 +148,7 @@ $script:CheckOrder = @(
     'player'
     'web-bench'
     'provider-live'
+    'player-long'
 )
 
 $script:ProtectedBaselineFiles = @(
@@ -318,7 +327,8 @@ function Select-CheckPlan {
         [string]$Tier = 'auto',
         [string[]]$ExplicitChecks = @(),
         [switch]$WebBench,
-        [switch]$ProviderLive
+        [switch]$ProviderLive,
+        [switch]$LongSession
     )
 
     $normalizedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
@@ -478,6 +488,11 @@ function Select-CheckPlan {
                     $selected = $true
                     $reason = '-ProviderLive'
                 }
+            } elseif ($name -eq 'player-long') {
+                if ($LongSession) {
+                    $selected = $true
+                    $reason = '-LongSession'
+                }
             } else {
                 $selected = $true
                 $reason = 'tier full'
@@ -567,6 +582,12 @@ function Select-CheckPlan {
                     if ($ProviderLive) {
                         $selected = $true
                         $reason = '-ProviderLive'
+                    }
+                }
+                'player-long' {
+                    if ($LongSession) {
+                        $selected = $true
+                        $reason = '-LongSession'
                     }
                 }
             }
@@ -926,7 +947,7 @@ function Format-Duration {
 # CPU-heavy checks apply BelowNormal priority strictly to their child processes (their descendants
 # inherit it on Windows), keeping the coordinator and parallel browser track at Normal.
 $script:LowPriorityChecks = @('clippy', 'nextest', 'frames', 'qa')
-$script:BrowserTrackChecks = @('provider-fixtures', 'ext-smoke', 'player', 'provider-live', 'web-bench')
+$script:BrowserTrackChecks = @('provider-fixtures', 'ext-smoke', 'player', 'provider-live', 'web-bench', 'player-long')
 $script:RustTrackChecks = @('clippy', 'nextest', 'frames', 'blackbox', 'qa')
 $script:BrowserReservedCpus = 4
 $script:MinRustCpus = 2
@@ -1595,6 +1616,7 @@ function Get-CheckSchedule {
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('player') }) }
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('web-bench') }) }
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('provider-live') }) }
+        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('player-long') }) }
     )
 
     $placed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
@@ -2809,6 +2831,45 @@ function Build-RealExecutors {
             }
             $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\provider_live_smoke.mjs'))
         }.GetNewClosure()
+
+        'player-long' = {
+            param($outcome)
+            if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+                [Console]::Out.WriteLine('[player-long] FAIL: node not found on PATH.')
+                $outcome.ExitCode = 1
+                return
+            }
+            $longScript = Join-Path $repoRoot 'tests\player\long_session.mjs'
+            $markSkipped = {
+                [Console]::Out.WriteLine('[player-long] SKIPPED: a tool or the recordings are missing (see [SKIP] above); nothing was played.')
+                $outcome.Skipped = $true
+                $outcome.ExitCode = 0
+            }
+            if ((Invoke-NativeStream -FilePath 'node' -ArgumentList @($longScript, '--check-tools')) -eq 2) {
+                & $markSkipped
+                return
+            }
+            $bin = & $getSharedSimExe 'player-long'
+            if ($bin.ExitCode -ne 0) {
+                $outcome.ExitCode = $bin.ExitCode
+                return
+            }
+            $prevSessions = $env:GH_PLAYER_SESSIONS
+            $prevData = $env:GH_PLAYER_DATA
+            $env:GH_PLAYER_SIM = $bin.Exes[0]
+            if (-not [string]::IsNullOrWhiteSpace($EnvInfo.QaSessionsDir)) { $env:GH_PLAYER_SESSIONS = $EnvInfo.QaSessionsDir }
+            if (-not [string]::IsNullOrWhiteSpace($EnvInfo.DataDir)) { $env:GH_PLAYER_DATA = $EnvInfo.DataDir }
+            try {
+                $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @($longScript)
+            } finally {
+                Remove-Item Env:\GH_PLAYER_SIM -ErrorAction SilentlyContinue
+                if ($null -eq $prevSessions) { Remove-Item Env:\GH_PLAYER_SESSIONS -ErrorAction SilentlyContinue } else { $env:GH_PLAYER_SESSIONS = $prevSessions }
+                if ($null -eq $prevData) { Remove-Item Env:\GH_PLAYER_DATA -ErrorAction SilentlyContinue } else { $env:GH_PLAYER_DATA = $prevData }
+            }
+            if ($outcome.ExitCode -eq 2) {
+                & $markSkipped
+            }
+        }.GetNewClosure()
     }
 }
 
@@ -3152,6 +3213,19 @@ function Invoke-SelfTest {
     $fullBothExp = "$fullExp,web-bench,provider-live"
     Assert-True ($fullBothGot -eq $fullBothExp) "tier full with -WebBench and -ProviderLive: expected=[$fullBothExp] got=[$fullBothGot]"
 
+    $fullLongPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full' -LongSession
+    $fullLongGot = (@($fullLongPlan.Plan | Where-Object { $_.Selected } | ForEach-Object { $_.Name }) -join ',')
+    $fullLongExp = "$fullExp,player-long"
+    Assert-True ($fullLongGot -eq $fullLongExp) "tier full with -LongSession: expected=[$fullLongExp] got=[$fullLongGot]"
+
+    $autoLongPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'auto' -LongSession
+    $autoLongGot = (@($autoLongPlan.Plan | Where-Object { $_.Selected } | ForEach-Object { $_.Name }) -join ',')
+    Assert-True ($autoLongGot -eq 'guards,audit,player-long') "auto with -LongSession: got=[$autoLongGot]"
+
+    $explicitLongPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'auto' -ExplicitChecks @('player-long,guards')
+    $explicitLongGot = (@($explicitLongPlan.Plan | Where-Object { $_.Selected } | ForEach-Object { $_.Name }) -join ',')
+    Assert-True ($explicitLongGot -eq 'guards,player-long') "explicit -Checks player-long preserves order: got=[$explicitLongGot]"
+
     $autoWbPlan = Select-CheckPlan -ChangedPaths @('extension/popup.js') -Tier 'auto' -WebBench
     $autoWbGot = (@($autoWbPlan.Plan | Where-Object { $_.Selected } | ForEach-Object { $_.Name }) -join ',')
     Assert-True ($autoWbGot -eq 'guards,audit,ext-i18n,multimap-unit,provider-fixtures,ext-smoke,player,web-bench') "auto with -WebBench: got=[$autoWbGot]"
@@ -3341,14 +3415,14 @@ function Invoke-SelfTest {
     }
 
     # 3b. Parallel order & track rules (nextest never overlaps any other check)
-    $fullSelPlan = (Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full' -WebBench -ProviderLive).Plan
+    $fullSelPlan = (Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full' -WebBench -ProviderLive -LongSession).Plan
     $parTimings = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new()
     $parSleeps = @{
         'guards' = 70; 'audit' = 70; 'ext-i18n' = 70; 'multimap-unit' = 70
         'clippy' = 40; 'nextest' = 50
         'frames' = 50; 'blackbox' = 50; 'qa' = 50
         'provider-fixtures' = 75; 'ext-smoke' = 75
-        'player' = 35; 'web-bench' = 35; 'provider-live' = 35
+        'player' = 35; 'web-bench' = 35; 'provider-live' = 35; 'player-long' = 35
     }
     $parExecs = @{}
     foreach ($name in $script:CheckOrder) {
@@ -3394,6 +3468,7 @@ function Invoke-SelfTest {
     Assert-True $stage4CrossOverlap 'parallel Stage 4: Rust track overlapped Browser track'
     Assert-True ($parTimings['qa'].End -le $parTimings['player'].Start -and $parTimings['ext-smoke'].End -le $parTimings['player'].Start) 'parallel Stage 4->5: Stage 4 completed before player'
     Assert-True ($parTimings['player'].End -le $parTimings['web-bench'].Start) 'parallel Stage 5->6: player completed before web-bench'
+    Assert-True ($parTimings['provider-live'].End -le $parTimings['player-long'].Start) 'parallel Stage 7->8: provider-live completed before player-long'
     Assert-True ($parTimings['web-bench'].End -le $parTimings['provider-live'].Start) 'parallel Stage 6->7: web-bench completed before provider-live'
     $parRowNames = (@($parRun.Rows | ForEach-Object { $_.Name }) -join ',')
     Assert-True ($parRowNames -eq ($script:CheckOrder -join ',')) "parallel summary preserves canonical order: [$parRowNames]"
@@ -3626,8 +3701,8 @@ function Invoke-SelfTest {
         Remove-Item -LiteralPath $prioDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     Assert-True (@(@('clippy', 'nextest', 'frames', 'qa') | Where-Object { $script:LowPriorityChecks -notcontains $_ }).Count -eq 0) 'priority: clippy, nextest, frames, qa are low-priority checks'
-    Assert-True (@(@('ext-smoke', 'provider-fixtures', 'player', 'provider-live', 'blackbox', 'web-bench') | Where-Object { $script:LowPriorityChecks -contains $_ }).Count -eq 0) 'priority: browser/timing checks stay at normal priority'
-    Assert-True (@(@('provider-fixtures', 'ext-smoke', 'player', 'provider-live', 'web-bench') | Where-Object { $script:BrowserTrackChecks -notcontains $_ }).Count -eq 0) 'affinity: browser-track list covers all browser checks'
+    Assert-True (@(@('ext-smoke', 'provider-fixtures', 'player', 'provider-live', 'blackbox', 'web-bench', 'player-long') | Where-Object { $script:LowPriorityChecks -contains $_ }).Count -eq 0) 'priority: browser/timing checks stay at normal priority'
+    Assert-True (@(@('provider-fixtures', 'ext-smoke', 'player', 'provider-live', 'web-bench', 'player-long') | Where-Object { $script:BrowserTrackChecks -notcontains $_ }).Count -eq 0) 'affinity: browser-track list covers all browser checks'
     Assert-True ($script:RustTrackChecks -contains 'blackbox' -and $script:RustTrackChecks -contains 'frames' -and $script:RustTrackChecks -contains 'qa') 'affinity: rust-track list covers frames, blackbox, qa'
 
     # 3f. Non-interleaved buffered output across 4 concurrent Stage 1 checks
@@ -3892,7 +3967,7 @@ Push-Location -LiteralPath $RepoRoot
 try {
     $mergeBase = Get-MergeBase -RepoRoot $RepoRoot -BaseRef $Base
     $changedPaths = @(Get-ChangedFiles -RepoRoot $RepoRoot -MergeBase $mergeBase)
-    $selection = Select-CheckPlan -ChangedPaths $changedPaths -Tier $Tier -ExplicitChecks $explicitChecks -WebBench:$WebBench -ProviderLive:$ProviderLive
+    $selection = Select-CheckPlan -ChangedPaths $changedPaths -Tier $Tier -ExplicitChecks $explicitChecks -WebBench:$WebBench -ProviderLive:$ProviderLive -LongSession:$LongSession
 
     $recommendLine = if ($selection.RecommendWebBench) {
         "RECOMMEND: Run with -WebBench (close GenshinHelper first to free port 8765) -- changed: $(Format-MatchReason -MatchedPaths $selection.WebBenchMatches)"

@@ -37,6 +37,27 @@ const NO_REFLOW_SOURCE = `(() => {
 
 const { shipment, containers } = CHESTS;
 
+async function ensureFilterSelected(w, label) {
+  let prev = '';
+  const settled = await waitUntil(async () => {
+    const state = await w.page.eval(`(() => {
+      const mist = document.querySelector('.map-loading');
+      if (mist && getComputedStyle(mist).display !== 'none') return null;
+      const el = [...document.querySelectorAll('.filter-item')].find((e) => (e.textContent || '').includes(${JSON.stringify(label)}));
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const sc = document.querySelector('.filter-panel__body-right');
+      return [sc ? sc.scrollHeight : 0, Math.round(r.x), Math.round(r.y), el.classList.contains('filter-item--selected') ? 1 : 0].join(',');
+    })()`);
+    const ok = Boolean(state && state === prev);
+    prev = state || '';
+    return ok ? state : null;
+  }, 15000, 100);
+  if (!settled) throw new Error(`filter item ${label} did not settle within 15000 ms`);
+  if (settled.endsWith(',1')) return;
+  await showPins(w, label);
+}
+
 async function openMapTab(w, mapId = 2) {
   const tab = await w.chrome.newPage();
   await tab.send('Page.addScriptToEvaluateOnNewDocument', { source: NO_REFLOW_SOURCE });
@@ -101,9 +122,12 @@ export async function run(w, t) {
   t.check('after internet returns, marking succeeds once without restart',
     Boolean(onlineMarked) && markCallsFor(onlineSince, shipment.id, false).length === 1,
     { marked: marked(), calls: w.account.calls.slice(onlineSince) });
+  const undoFbSince = w.link.log.length;
   await app.press('alt+t');
-  t.check('after internet returns, undo succeeds cleanly',
-    await waitUntil(() => marked() === '', 6000, 60), { marked: marked() });
+  const undoOk = await waitUntil(() => marked() === '', 6000, 60);
+  t.check('after internet returns, undo succeeds cleanly', undoOk, { marked: marked() });
+  await waitUntil(() => w.link.requests('/action_feedback', undoFbSince).some((r) => r.body && r.body.action === 'unmark'), 4000, 50);
+  await untilTargeted(w, shipment, false, 5000);
 
   // 2. Reload in the middle of marking a pin against a slow server.
   w.account.failNext('add_mark_map_point', { delayMs: 1200 });
@@ -118,16 +142,20 @@ export async function run(w, t) {
   await walk(app, 97, 110, 2);
   const webAfterReload = await w.untilWeb((s) => Boolean(s.player), 6000, 'player arrow after mid-mark reload').catch(() => null);
   const addCallsReload = markCallsFor(reloadCallsBefore, shipment.id, false);
-  const distAfterReload = await untilLeadsTo(app, '', 4000).catch(() => NaN);
+  let lastDistAfterReload = NaN;
+  const distAfterReloadOk = await waitUntil(async () => {
+    const d = await untilLeadsTo(app, '', 2000).catch(() => NaN);
+    if (Number.isFinite(d)) lastDistAfterReload = d;
+    return Number.isFinite(d) && d > 30 ? d : null;
+  }, 6000, 80);
   t.check('reloading mid-mark commits the mark exactly once and resumes following',
     addCallsReload.length === 1 && marked() === shipment.id && Boolean(webAfterReload),
     { addCalls: addCallsReload, marked: marked(), webAfterReload: Boolean(webAfterReload) });
   t.check('after mid-mark reload, HUD does not lead back to the already-marked chest',
-    Number.isFinite(distAfterReload) && distAfterReload > 30,
-    { distAfterReload, hud: await app.read('nav_hud').catch(() => '') });
-  // Undo via Alt+T (first re-enable chests filter on the reloaded page so tab can find the pin cleanly).
-  await untilPage(w.page, `Boolean(document.querySelector('.filter-item'))`, 10000, 'filter items mounted after reload');
-  await showPins(w, 'Rương Thường');
+    Boolean(distAfterReloadOk),
+    { distAfterReload: lastDistAfterReload, hud: await app.read('nav_hud').catch(() => '') });
+  // Undo via Alt+T (first ensure chests filter is selected on the reloaded page so tab can find the pin cleanly).
+  await ensureFilterSelected(w, 'Rương Thường');
   await untilTargeted(w, containers, false, 6000).catch(() => null);
   await app.press('alt+t');
   t.check('undo after reload clears the mark once',
@@ -141,7 +169,7 @@ export async function run(w, t) {
   const savedPage = w.page;
   w.page = tab2;
   try {
-    await showPins(w, 'Rương Thường');
+    await ensureFilterSelected(w, 'Rương Thường');
   } finally {
     w.page = savedPage;
   }
@@ -218,7 +246,11 @@ export async function run(w, t) {
   // 6. Wrong-account protection in Importer: refuse writing when cookie changes after preview.
   const impTab = await w.openExtensionPage('importer.html');
   try {
+    await impTab.send('Page.enable');
+    await impTab.send('Runtime.enable');
+    await impTab.send('Page.bringToFront');
     await untilPage(impTab, `document.querySelector('#dot-engine.is-ok') && document.querySelector('#dot-hoyolab.is-ok')`, 15000, 'Importer ready');
+    await click(impTab, '#src-tab-appsample');
     await pickFiles(impTab, '#input-appsample-file', [fixture('appsample_sample.json')]);
     await untilPage(impTab, `!document.querySelector('#preview-body').hidden`, 20000, 'Importer preview ready');
     await w.account.setAccountCookie('gh-wrong-account');

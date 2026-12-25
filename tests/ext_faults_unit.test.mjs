@@ -1473,6 +1473,7 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       setTimeout: (fn) => { void fn; return 1; },
       clearTimeout: () => {},
       exportInProgress: false,
+      routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'en-us',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
@@ -1509,6 +1510,7 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       setTimeout: (fn) => { void fn; return 1; },
       clearTimeout: () => {},
       exportInProgress: false,
+      routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'en-us',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
@@ -1542,6 +1544,7 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
       setTimeout: (fn) => { void fn; return 1; },
       clearTimeout: () => {},
+      routeExportInFlight: false,
       extRequest: async () => ({ ok: true, data: { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } } }),
     };
     vm.createContext(ctxOk);
@@ -1564,6 +1567,7 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
       setTimeout: (fn) => { void fn; return 1; },
       clearTimeout: () => {},
+      routeExportInFlight: false,
       extRequest: async () => ({ ok: true, data: { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } } }),
     };
     vm.createContext(ctxBlocked);
@@ -1614,6 +1618,7 @@ await test('fault22_popup_omits_broken_genshinmap_and_localizes_export_errors', 
       setTimeout: () => 1,
       clearTimeout: () => {},
       exportInProgress: false,
+      routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'vi-vn',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),

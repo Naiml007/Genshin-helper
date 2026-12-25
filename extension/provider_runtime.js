@@ -4499,6 +4499,8 @@
   let routeSecWantedDisabled = null;
   let routeSecToggleQueued = false;
   let routeSecToggleGen = 0;
+  let routeActionSeq = 0;
+  let routeExportInFlight = false;
   let routeDrawerKeyHandler = null;
   let routeResetMenuKeyHandler = null;
   let routeResetMenuClickHandler = null;
@@ -4542,11 +4544,13 @@
     if (!activeWebRoute || !activeWebRoute.active) return;
     routeResetMenuOpen = false;
     syncRouteResetMenuListeners(false);
+    const seq = ++routeActionSeq;
     const body = scope === 'section'
       ? (Number.isInteger(sectionIndex) ? { action: 'reset_section', section_index: sectionIndex } : { action: 'reset_section' })
       : { action: 'reset' };
     extRequest('/route', { method: 'POST', body })
       .then((resp) => {
+        if (seq !== routeActionSeq) return;
         const res = resp && resp.ok ? resp.data : null;
         if (res && res.active) {
           handleRouteUpdatedEvent(res);
@@ -4618,6 +4622,7 @@
 
   function sendRouteSectionSelect(nextIdx, opts = {}) {
     if (!activeWebRoute || !activeWebRoute.active) return;
+    const seq = ++routeActionSeq;
     const count = Math.max(1, Number(activeWebRoute.section_count || 1));
     const targetIdx = ((Number(nextIdx) % count) + count) % count;
     const shouldFocus = Boolean((opts && opts.focus) || routeInspecting);
@@ -4625,6 +4630,7 @@
       method: 'POST',
       body: { action: 'section', section_index: targetIdx }
     }).then((resp) => {
+      if (seq !== routeActionSeq) return;
       const res = resp && resp.ok ? resp.data : null;
       if (res && res.active) handleRouteUpdatedEvent(res, { fit: shouldFocus });
     }).catch(() => {});
@@ -4776,6 +4782,8 @@
   }
 
   async function handleRouteExportCommand(opts = {}) {
+    if (routeExportInFlight) return { ok: false, busy: true };
+    routeExportInFlight = true;
     try {
       const body = { action: 'export' };
       if (opts && opts.onlyEnabled) {
@@ -4797,6 +4805,8 @@
       return { ok: false, error: (res && res.error) || (resp && resp.error) || 'No active route' };
     } catch (err) {
       return { ok: false, error: (err && err.message) ? err.message : 'Export failed' };
+    } finally {
+      routeExportInFlight = false;
     }
   }
 
@@ -5445,12 +5455,14 @@
     stopBtn.className = 'gh-route-btn is-stop';
     stopBtn.textContent = tr('page.route.stop_btn', null, 'Stop');
     stopBtn.addEventListener('click', () => {
+      const seq = ++routeActionSeq;
       if (lastObservedNativeRouteId) {
         userClearedNativeRouteId = lastObservedNativeRouteId;
       }
       closeProviderNativeRoute(getLiveContext());
       extRequest('/route', { method: 'POST', body: { action: 'clear' } })
         .then((resp) => {
+          if (seq !== routeActionSeq) return;
           const res = resp && resp.ok ? resp.data : null;
           handleRouteUpdatedEvent(res || { active: false }, { closeNative: true });
           showLocalizedToast('page.route.cleared', null, 'Web route stopped.');
@@ -5498,6 +5510,9 @@
     );
     activeWebRoute = (statusData && statusData.active) ? statusData : null;
     const nextRouteKey = routeIdentityKey(activeWebRoute);
+    if (!activeWebRoute || prevRouteKey !== nextRouteKey) {
+      routeActionSeq += 1;
+    }
     if (prevRouteKey !== nextRouteKey) {
       routeSecToggleGen += 1;
       routeSecToggleBusy = false;

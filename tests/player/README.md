@@ -31,6 +31,15 @@ anti-cheat, focus between real windows, controllers, speakers. `scripts/check_fe
   `openExtensionPage('popup.html')`, `account` (fake HoYoLAB), `link.requests(path)` (everything the
   extension sent to the app), `photograph(dir, name)`.
 - `journeys/*.mjs`: one file per story. See the header of `run.mjs` for the format.
+  - `bad-network-tabs`: HoYoLAB offline/recovery while walking, slow mid-mark reload, two map tabs
+    (single mark/undo handover), close & reopen both tabs, rapid map switch, and Importer wrong-account guard.
+  - `hurry-actions`: rapid `M` open/close, all 16 hotkeys pressed 3× quickly, double/triple clicks on
+    route bar, drawer, popup and importer controls, and switching/stopping while a reply is in flight.
+- `long_session.mjs`: pre-release soak playing all 18 recordings back-to-back in one app and one
+  headless browser without restart (sub-maps warm up in CP 01..09, Map 2 steady state in CP 09..19,
+  comparing memory, handles, threads, GDI/USER, disk, heap/DOM/listeners, tick time and delays).
+  Kept outside `journeys/` and `-Tier full` so everyday and pre-merge gates stay fast; run directly
+  with `node tests/player/long_session.mjs` or via `pwsh -NoProfile -File scripts/check.ps1 -LongSession`.
 
 ## Writing a journey
 

@@ -41,6 +41,7 @@ function startLink(app) {
         try { parsedBody = JSON.parse(rawBody); } catch (err) { void err; }
       }
       let waitMs = 0;
+      let delayPhase = 'request';
       if (req.method !== 'OPTIONS' && delays.length > 0) {
         const idx = delays.findIndex((d) =>
           d.remaining > 0
@@ -49,12 +50,14 @@ function startLink(app) {
           && (!d.match || Boolean(d.match(parsedBody, req))));
         if (idx >= 0) {
           waitMs = delays[idx].delayMs;
+          delayPhase = delays[idx].phase || 'request';
           delays[idx].remaining -= 1;
           if (delays[idx].remaining <= 0) delays.splice(idx, 1);
         }
       }
       let out = null;
       let closed = false;
+      let timer = null;
       const forward = () => {
         if (closed) return;
         out = http.request({
@@ -62,6 +65,27 @@ function startLink(app) {
           headers: { ...req.headers, host: `127.0.0.1:${target}` },
         }, (r) => {
           entry.status = r.statusCode;
+          if (waitMs > 0 && delayPhase === 'response') {
+            const respChunks = [];
+            r.on('data', (c) => respChunks.push(c));
+            r.on('end', () => {
+              if (closed) return;
+              const respBuf = Buffer.concat(respChunks);
+              if (req.url.startsWith('/poll')) {
+                entry.reply = respBuf.toString('utf8').slice(0, 20000);
+                entry.done = Date.now();
+              }
+              timer = setTimeout(() => {
+                delayTimers.delete(timer);
+                timer = null;
+                if (closed) return;
+                res.writeHead(r.statusCode, r.headers);
+                res.end(respBuf);
+              }, waitMs);
+              delayTimers.add(timer);
+            });
+            return;
+          }
           res.writeHead(r.statusCode, r.headers);
           // What the app told the page and when, to tell a slow app from a slow page.
           if (req.url.startsWith('/poll')) {
@@ -74,13 +98,12 @@ function startLink(app) {
         out.on('error', () => { entry.status = -1; res.destroy(); }); // app closed: same as a refused connection
         out.end(body);
       };
-      let timer = null;
       res.on('close', () => {
         closed = true;
         if (timer) { clearTimeout(timer); delayTimers.delete(timer); timer = null; }
         if (out) out.destroy();
       });
-      if (waitMs > 0) {
+      if (waitMs > 0 && delayPhase !== 'response') {
         timer = setTimeout(() => { delayTimers.delete(timer); timer = null; forward(); }, waitMs);
         delayTimers.add(timer);
       } else {
@@ -94,9 +117,9 @@ function startLink(app) {
     pointTo: (newApp) => { target = newApp.port; },
     /** Answers `path` here instead of passing it on, for requests that would act on the real desktop. */
     answer: (path, body) => { answers.set(path, body); },
-    /** Holds the next `count` non-OPTIONS requests matching `pathPrefix` for `delayMs` before forwarding. */
-    delay: (pathPrefix, delayMs, { count = 1, method = null, match = null } = {}) => {
-      delays.push({ prefix: pathPrefix, delayMs, remaining: count, method, match });
+    /** Holds the next `count` non-OPTIONS requests matching `pathPrefix` for `delayMs` before forwarding (or before replying when `phase === 'response'`). */
+    delay: (pathPrefix, delayMs, { count = 1, method = null, match = null, phase = 'request' } = {}) => {
+      delays.push({ prefix: pathPrefix, delayMs, remaining: count, method, match, phase });
     },
     clearDelays: () => { delays.length = 0; },
     /** Requests from the extension to `path`, parsed, from index `since` on. */
