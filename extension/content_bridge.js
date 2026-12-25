@@ -201,6 +201,65 @@
     return true;
   }
 
+  const MAX_CLIENT_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+  const ALLOWED_DOWNLOAD_MIMES = new Set([
+    'application/json',
+    'application/json;charset=utf-8',
+    'text/plain',
+    'text/plain;charset=utf-8'
+  ]);
+
+  function triggerIsolatedFileDownload(filename, content, mimeType) {
+    if (typeof filename !== 'string' || typeof content !== 'string' || content.length === 0) {
+      return { ok: false, error: 'Invalid download payload' };
+    }
+    if (content.length > MAX_CLIENT_DOWNLOAD_BYTES) {
+      return { ok: false, error: 'Download payload exceeds size limit' };
+    }
+    const rawBase = filename
+      .replace(/^.*[/\\]/, '')
+      .replace(/[\u0000-\u001f<>:"|?*]/g, '_')
+      .trim();
+    const safeName = /\.(json|txt)$/i.test(rawBase)
+      ? rawBase
+      : `${rawBase || 'genshin-helper-export'}.json`;
+    const normMime = String(mimeType || 'application/json;charset=utf-8')
+      .replace(/\s+/g, '')
+      .toLowerCase();
+    const safeMime = ALLOWED_DOWNLOAD_MIMES.has(normMime)
+      ? normMime
+      : 'application/json;charset=utf-8';
+    let url = null;
+    try {
+      const blob = new Blob([content], { type: safeMime });
+      url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = safeName;
+      link.rel = 'noopener';
+      // Dispatch on a detached anchor with bubbles:false/composed:false in the isolated world so
+      // map-page click listeners (capture or bubble on window/document/body) cannot intercept it.
+      const ev = new MouseEvent('click', {
+        bubbles: false,
+        cancelable: true,
+        composed: false,
+        view: window
+      });
+      const notCanceled = link.dispatchEvent(ev);
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch (err) { void err; }
+      }, 10000);
+      return notCanceled
+        ? { ok: true, filename: safeName }
+        : { ok: false, error: 'Download canceled' };
+    } catch (err) {
+      if (url) {
+        try { URL.revokeObjectURL(url); } catch (revokeErr) { void revokeErr; }
+      }
+      return { ok: false, error: (err && err.message) ? err.message : 'Download failed' };
+    }
+  }
+
   window.addEventListener('message', (e) => {
     if (
       e.source !== window ||
@@ -208,6 +267,22 @@
       !e.data ||
       e.data.__gh_ext !== true
     ) {
+      return;
+    }
+    if (e.data.dir === 'to-isolated' && e.data.kind === 'TRIGGER_DOWNLOAD') {
+      const dlRes = triggerIsolatedFileDownload(e.data.filename, e.data.content, e.data.mimeType);
+      window.postMessage(
+        {
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'TRIGGER_DOWNLOAD_RESULT',
+          reqId: e.data.reqId,
+          ok: Boolean(dlRes.ok),
+          filename: dlRes.filename || null,
+          error: dlRes.error || null
+        },
+        window.location.origin
+      );
       return;
     }
     if (e.data.dir === 'to-isolated' && e.data.kind === 'PAGE_READY') {

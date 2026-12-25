@@ -9,9 +9,14 @@ import vm from 'node:vm';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ROUTES_JS = readFileSync(join(ROOT, 'extension', 'routes.js'), 'utf8');
 const PAGE_MAIN_JS = readFileSync(join(ROOT, 'extension', 'page_main.js'), 'utf8');
+const PROVIDER_RUNTIME_JS = readFileSync(join(ROOT, 'extension', 'provider_runtime.js'), 'utf8');
+const CONTENT_BRIDGE_JS = readFileSync(join(ROOT, 'extension', 'content_bridge.js'), 'utf8');
+const IMPORTER_JS = readFileSync(join(ROOT, 'extension', 'importer.js'), 'utf8');
 const BACKGROUND_JS = readFileSync(join(ROOT, 'extension', 'background.js'), 'utf8');
 const PROVIDERS_REGISTRY_JS = readFileSync(join(ROOT, 'extension', 'providers_registry.js'), 'utf8');
+const POPUP_HTML = readFileSync(join(ROOT, 'extension', 'popup.html'), 'utf8');
 const POPUP_JS = readFileSync(join(ROOT, 'extension', 'popup.js'), 'utf8');
+const LAN_UI_HTML = readFileSync(join(ROOT, 'rust', 'crates', 'gh-net', 'src', 'lan_companion_ui.html'), 'utf8');
 const DOCS_HTML = readFileSync(join(ROOT, 'docs', 'index.html'), 'utf8');
 const EXT_VERSION = JSON.parse(readFileSync(join(ROOT, 'extension', 'manifest.json'), 'utf8')).version;
 
@@ -108,7 +113,11 @@ async function flushMicrotasks(rounds = 10) {
 function createRoutesHarness({ lang = 'en', bgHandler }) {
   const elements = new Map();
   const getEl = (id, tag = 'div') => {
-    if (!elements.has(id)) elements.set(id, new FakeElement(id, tag));
+    if (!elements.has(id)) {
+      const el = new FakeElement(id, tag);
+      el.closest = () => new FakeElement(`${id}-parent`, 'label');
+      elements.set(id, el);
+    }
     return elements.get(id);
   };
 
@@ -386,6 +395,10 @@ await test('fault1_and_5_background_resets_seq_on_reload_replays_pos_on_page_rea
   );
 
   // 3. Server restarted while Tab 1/2 stay open: release parked poll with HEARTBEAT {_seq: 1 < 10}
+  const waitDeadline = Date.now() + 500;
+  while (!pendingFetchResolve && Date.now() < waitDeadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
   assert.ok(pendingFetchResolve, 'second poll should be parked');
   const pollCountBeforeRestart = pollUrls.filter((u) => u.includes('/poll?')).length;
   pendingFetchResolve({
@@ -1333,6 +1346,595 @@ await test('fault18_popup_duplicate_hotkey_and_other_error_feedback_auto_hide_af
 
   await fb.click();
   assert.equal(fb.hidden, true, 'clicking the feedback bar must dismiss it immediately');
+});
+
+// Fault 20 (extension/page_main.js, extension/provider_runtime.js, extension/content_bridge.js):
+// Map-page file downloads (HoYoLAB quick export, HoYoLAB route export, AppSample/Kongying route export)
+// must never append+click an <a> inside document.body where a page listener can cancel and hijack it via
+// window.open(blob, '_blank'), and must never report success when nothing was downloaded.
+await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false_success', async () => {
+  const pmStart = PAGE_MAIN_JS.indexOf('function _triggerClientFileDownload(');
+  const pmEnd = PAGE_MAIN_JS.indexOf('async function _fetchHoyolabOriginJson(', pmStart);
+  assert.ok(pmStart >= 0 && pmEnd > pmStart, 'could not find _triggerClientFileDownload in page_main.js');
+  const pmExportStart = PAGE_MAIN_JS.indexOf('async function exportMarkedPins(', pmEnd);
+  const pmExportEnd = PAGE_MAIN_JS.indexOf('// 7.3 Web-Native Route Companion', pmExportStart);
+  assert.ok(pmExportStart >= 0 && pmExportEnd > pmExportStart, 'could not find exportMarkedPins in page_main.js');
+  const pmRouteExpStart = PAGE_MAIN_JS.indexOf('async function handleRouteExportCommand(');
+  const pmRouteExpEnd = PAGE_MAIN_JS.indexOf('function renderWebRouteOverlay(', pmRouteExpStart);
+  assert.ok(pmRouteExpStart >= 0 && pmRouteExpEnd > pmRouteExpStart, 'could not find handleRouteExportCommand in page_main.js');
+
+  const prStart = PROVIDER_RUNTIME_JS.indexOf('function triggerClientFileDownload(');
+  const prEnd = PROVIDER_RUNTIME_JS.indexOf('let routeSecPickerOpen =', prStart);
+  assert.ok(prStart >= 0 && prEnd > prStart, 'could not find triggerClientFileDownload in provider_runtime.js');
+  const prRouteExpStart = PROVIDER_RUNTIME_JS.indexOf('async function handleRouteExportCommand(');
+  const prRouteExpEnd = PROVIDER_RUNTIME_JS.indexOf('function maybeSmartReattach(', prRouteExpStart);
+  assert.ok(prRouteExpStart >= 0 && prRouteExpEnd > prRouteExpStart, 'could not find handleRouteExportCommand in provider_runtime.js');
+
+  function makeDownloadEnv({ allowDownload = true, bridgeReplies = true } = {}) {
+    let bodyClickHijacks = 0;
+    let bodyAnchorAppends = 0;
+    const savedDownloads = [];
+    const logs = [];
+    const winListeners = [];
+    const makeAnchor = () => {
+      const a = {
+        tagName: 'A',
+        href: '',
+        download: '',
+        style: {},
+        parentNode: null,
+        remove() { this.parentNode = null; },
+        click() {
+          if (this.parentNode === body) {
+            bodyClickHijacks += 1;
+            return;
+          }
+          if (allowDownload && this.download && this.href) {
+            savedDownloads.push({ filename: this.download, href: this.href });
+          }
+        },
+        dispatchEvent(ev) {
+          if (this.parentNode === body && ev && ev.bubbles !== false) {
+            bodyClickHijacks += 1;
+            return false;
+          }
+          if (!allowDownload) return false;
+          if (this.download && this.href) {
+            savedDownloads.push({ filename: this.download, href: this.href });
+          }
+          return true;
+        },
+      };
+      return a;
+    };
+    const body = {
+      appendChild(el) {
+        if (el && el.tagName === 'A') bodyAnchorAppends += 1;
+        el.parentNode = body;
+        return el;
+      },
+    };
+    const document = {
+      body,
+      documentElement: body,
+      createElement: (tag) => (String(tag).toLowerCase() === 'a' ? makeAnchor() : { style: {} }),
+    };
+    const windowObj = {
+      location: { origin: 'https://act.hoyolab.com' },
+      addEventListener: (type, fn) => { if (type === 'message') winListeners.push(fn); },
+      removeEventListener: (type, fn) => {
+        const idx = winListeners.indexOf(fn);
+        if (idx >= 0) winListeners.splice(idx, 1);
+      },
+      postMessage: (msg, origin) => {
+        if (bridgeReplies && msg && msg.__gh_ext === true && msg.dir === 'to-isolated' && msg.kind === 'TRIGGER_DOWNLOAD') {
+          const reply = allowDownload
+            ? { __gh_ext: true, dir: 'to-page', kind: 'TRIGGER_DOWNLOAD_RESULT', reqId: msg.reqId, ok: true }
+            : { __gh_ext: true, dir: 'to-page', kind: 'TRIGGER_DOWNLOAD_RESULT', reqId: msg.reqId, ok: false, error: 'Download blocked' };
+          if (allowDownload) {
+            savedDownloads.push({ filename: msg.filename, content: msg.content, mimeType: msg.mimeType, viaBridge: true });
+          }
+          queueMicrotask(() => {
+            for (const fn of [...winListeners]) {
+              fn({ source: windowObj, origin, data: reply });
+            }
+          });
+        }
+      },
+    };
+    return { bodyClickHijacks: () => bodyClickHijacks, bodyAnchorAppends: () => bodyAnchorAppends, savedDownloads, logs, document, windowObj };
+  }
+
+  // 1) HoYoLAB page_main.js: quick pin export + route export must not append/click inside document.body.
+  {
+    const env = makeDownloadEnv({ allowDownload: true, bridgeReplies: true });
+    const ctx = {
+      window: env.windowObj,
+      document: env.document,
+      Blob,
+      URL: { createObjectURL: () => 'blob:https://act.hoyolab.com/test-1', revokeObjectURL: () => {} },
+      MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+      setTimeout: (fn) => { void fn; return 1; },
+      clearTimeout: () => {},
+      exportInProgress: false,
+      getCurrentWebMapId: () => 2,
+      _ghHoyolabApiLang: () => 'en-us',
+      _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
+      extRequest: async (path) => (path === '/route'
+        ? { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } }
+        : { ok: true, payload: { schema: 'genshin-helper.canonical-pins.v1', pins: [{ hoyolab_id: 1 }] }, report: { matched_count: 1, unmatched_count: 0 } }),
+      tr: (k, p) => (p && p.error ? `${k}:${p.error}` : k),
+      setLog: (msg) => env.logs.push(msg),
+    };
+    vm.createContext(ctx);
+    vm.runInContext(
+      `${PAGE_MAIN_JS.slice(pmStart, pmEnd)}\n${PAGE_MAIN_JS.slice(pmExportStart, pmExportEnd)}\n${PAGE_MAIN_JS.slice(pmRouteExpStart, pmRouteExpEnd)}`,
+      ctx,
+      { filename: 'extension/page_main.js' }
+    );
+    const expRes = await ctx.exportMarkedPins('canonical');
+    assert.equal(expRes.ok, true, `expected canonical export ok, got ${JSON.stringify(expRes)}`);
+    const routeRes = await ctx.handleRouteExportCommand();
+    assert.equal(routeRes.ok, true, `expected route export ok, got ${JSON.stringify(routeRes)}`);
+    assert.equal(env.bodyClickHijacks(), 0, 'HoYoLAB body click listener hijacked the download');
+    assert.equal(env.bodyAnchorAppends(), 0, 'map-page download must not append <a> inside document.body');
+    assert.equal(env.savedDownloads.length, 2, 'both pin export and route export must trigger real downloads');
+  }
+
+  // 2) HoYoLAB page_main.js: when download fails/is blocked, neither exportMarkedPins nor handleRouteExportCommand may report success.
+  {
+    const env = makeDownloadEnv({ allowDownload: false, bridgeReplies: true });
+    const ctx = {
+      window: env.windowObj,
+      document: env.document,
+      Blob,
+      URL: { createObjectURL: () => 'blob:https://act.hoyolab.com/test-2', revokeObjectURL: () => {} },
+      MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+      setTimeout: (fn) => { void fn; return 1; },
+      clearTimeout: () => {},
+      exportInProgress: false,
+      getCurrentWebMapId: () => 2,
+      _ghHoyolabApiLang: () => 'en-us',
+      _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
+      extRequest: async (path) => (path === '/route'
+        ? { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } }
+        : { ok: true, payload: { schema: 'genshin-helper.canonical-pins.v1', pins: [{ hoyolab_id: 1 }] }, report: { matched_count: 1, unmatched_count: 0 } }),
+      tr: (k, p) => (p && p.error ? `${k}:${p.error}` : k),
+      setLog: (msg) => env.logs.push(msg),
+    };
+    vm.createContext(ctx);
+    vm.runInContext(
+      `${PAGE_MAIN_JS.slice(pmStart, pmEnd)}\n${PAGE_MAIN_JS.slice(pmExportStart, pmExportEnd)}\n${PAGE_MAIN_JS.slice(pmRouteExpStart, pmRouteExpEnd)}`,
+      ctx,
+      { filename: 'extension/page_main.js' }
+    );
+    const expRes = await ctx.exportMarkedPins('canonical');
+    assert.equal(expRes.ok, false, 'exportMarkedPins must return ok:false when nothing was saved');
+    assert.ok(!env.logs.some((l) => l.startsWith('page.export.done')), `must not log page.export.done when download failed: ${JSON.stringify(env.logs)}`);
+    const routeRes = await ctx.handleRouteExportCommand();
+    assert.equal(routeRes.ok, false, 'handleRouteExportCommand must return ok:false when nothing was saved');
+  }
+
+  // 3) AppSample/Kongying provider_runtime.js: route export must also avoid document.body hijack and report failure when blocked.
+  {
+    const envOk = makeDownloadEnv({ allowDownload: true, bridgeReplies: true });
+    const ctxOk = {
+      window: envOk.windowObj,
+      document: envOk.document,
+      Blob,
+      URL: { createObjectURL: () => 'blob:https://genshin-impact-map.appsample.com/r1', revokeObjectURL: () => {} },
+      MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+      setTimeout: (fn) => { void fn; return 1; },
+      clearTimeout: () => {},
+      extRequest: async () => ({ ok: true, data: { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } } }),
+    };
+    vm.createContext(ctxOk);
+    vm.runInContext(
+      `${PROVIDER_RUNTIME_JS.slice(prStart, prEnd)}\n${PROVIDER_RUNTIME_JS.slice(prRouteExpStart, prRouteExpEnd)}`,
+      ctxOk,
+      { filename: 'extension/provider_runtime.js' }
+    );
+    const rOk = await ctxOk.handleRouteExportCommand();
+    assert.equal(rOk.ok, true);
+    assert.equal(envOk.bodyClickHijacks(), 0, 'provider_runtime download must not trigger body click listener');
+    assert.equal(envOk.bodyAnchorAppends(), 0, 'provider_runtime download must not append <a> inside document.body');
+
+    const envBlocked = makeDownloadEnv({ allowDownload: false, bridgeReplies: true });
+    const ctxBlocked = {
+      window: envBlocked.windowObj,
+      document: envBlocked.document,
+      Blob,
+      URL: { createObjectURL: () => 'blob:https://genshin-impact-map.appsample.com/r2', revokeObjectURL: () => {} },
+      MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+      setTimeout: (fn) => { void fn; return 1; },
+      clearTimeout: () => {},
+      extRequest: async () => ({ ok: true, data: { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } } }),
+    };
+    vm.createContext(ctxBlocked);
+    vm.runInContext(
+      `${PROVIDER_RUNTIME_JS.slice(prStart, prEnd)}\n${PROVIDER_RUNTIME_JS.slice(prRouteExpStart, prRouteExpEnd)}`,
+      ctxBlocked,
+      { filename: 'extension/provider_runtime.js' }
+    );
+    const rFail = await ctxBlocked.handleRouteExportCommand();
+    assert.equal(rFail.ok, false, 'provider_runtime handleRouteExportCommand must report ok:false when blocked');
+  }
+
+  // 4) Isolated-world content_bridge.js must handle TRIGGER_DOWNLOAD without appending to document.body.
+  assert.ok(
+    CONTENT_BRIDGE_JS.includes("kind === 'TRIGGER_DOWNLOAD'") || CONTENT_BRIDGE_JS.includes("e.data.kind === 'TRIGGER_DOWNLOAD'"),
+    'content_bridge.js must handle isolated-world TRIGGER_DOWNLOAD requests'
+  );
+});
+
+// Fault 22 (extension/popup.html, extension/popup.js, extension/page_main.js, locales):
+// genshinmap.github.io (GM_007~) has no calibrated affine or target catalog and never worked in popup quick export.
+// It must not be offered in #select-export-format, and quick export must never surface raw English backend errors.
+await test('fault22_popup_omits_broken_genshinmap_and_localizes_export_errors', async () => {
+  const selMatch = POPUP_HTML.match(/<select[^>]*id="select-export-format"[\s\S]*?<\/select>/);
+  assert.ok(selMatch, 'select-export-format not found in popup.html');
+  assert.ok(!selMatch[0].includes('value="genshinmap"'), 'popup.html must not offer broken genshinmap quick-export format');
+  const opts = [...selMatch[0].matchAll(/value="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(opts, ['kongying', 'appsample', 'canonical'], `unexpected export options: ${JSON.stringify(opts)}`);
+
+  const pmStart = PAGE_MAIN_JS.indexOf('function _triggerClientFileDownload(');
+  const pmEnd = PAGE_MAIN_JS.indexOf('async function _fetchHoyolabOriginJson(', pmStart);
+  const pmExportStart = PAGE_MAIN_JS.indexOf('async function exportMarkedPins(', pmEnd);
+  const pmExportEnd = PAGE_MAIN_JS.indexOf('// 7.3 Web-Native Route Companion', pmExportStart);
+
+  for (const lang of LOCALES) {
+    const bundle = EXT_BUNDLES[lang];
+    assert.ok(bundle['page.export.err_kongying_offline'], `missing page.export.err_kongying_offline in ${lang}`);
+    assert.ok(bundle['page.export.err_format_unavailable'], `missing page.export.err_format_unavailable in ${lang}`);
+    assert.ok(bundle['page.export.err_download_blocked'], `missing page.export.err_download_blocked in ${lang}`);
+
+    const logs = [];
+    const ctx = {
+      window: { location: { origin: 'https://act.hoyolab.com' }, addEventListener: () => {}, removeEventListener: () => {}, postMessage: () => {} },
+      document: { body: { appendChild: () => {} }, createElement: () => ({ style: {}, dispatchEvent: () => true }) },
+      Blob,
+      URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
+      MouseEvent: class MouseEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      exportInProgress: false,
+      getCurrentWebMapId: () => 2,
+      _ghHoyolabApiLang: () => 'vi-vn',
+      _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
+      extRequest: async () => ({
+        ok: false,
+        error_code: 'no_calibrated_affine',
+        error: 'No calibrated affine transform available for target="genshinmap", map_id=2',
+      }),
+      tr: (k, params) => {
+        let s = bundle[k] || k;
+        if (params) {
+          for (const [pk, pv] of Object.entries(params)) s = s.replaceAll(`{${pk}}`, String(pv));
+        }
+        return s;
+      },
+      setLog: (msg) => logs.push(msg),
+    };
+    vm.createContext(ctx);
+    vm.runInContext(
+      `${PAGE_MAIN_JS.slice(pmStart, pmEnd)}\n${PAGE_MAIN_JS.slice(pmExportStart, pmExportEnd)}`,
+      ctx,
+      { filename: 'extension/page_main.js' }
+    );
+    const res = await ctx.exportMarkedPins('genshinmap');
+    assert.equal(res.ok, false);
+    const errLog = logs[logs.length - 1] || '';
+    assert.ok(
+      !/No calibrated affine transform available/i.test(errLog),
+      `[${lang}] leaked raw English backend error: ${errLog}`
+    );
+  }
+});
+
+// Fault 23 (rust/crates/gh-net/src/lan_companion_ui.html):
+// resolveActiveFloors must match exact floor_id first before falling back to floor_short/floor_name,
+// so a distant cave sharing short name "B2" never shadows the player's actual floor_id.
+await test('fault23_lan_resolve_active_floors_matches_floor_id_before_short_name', async () => {
+  const fnStart = LAN_UI_HTML.indexOf('function resolveActiveFloors()');
+  const fnEnd = LAN_UI_HTML.indexOf('function renderCategoryChips()', fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart, 'could not locate resolveActiveFloors in lan_companion_ui.html');
+
+  const ctx = {
+    currentMeta: {
+      floors: [
+        { group_id: 10, floor_id: 101, floor_short: 'B2', floor_name: 'Far Cave B2', bounds: [-5000, -4800, -5000, -4800] },
+        { group_id: 234, floor_id: 346, floor_short: 'B2', floor_name: 'Target Cave B2', bounds: [100, 300, 200, 400] },
+      ],
+    },
+    manualFloorOverride: null,
+    state: { is_underground: true, group_id: 234, floor_id: 346, floor_name: 'B2', lat: 300, lng: 200 },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(LAN_UI_HTML.slice(fnStart, fnEnd), ctx, { filename: 'lan_companion_ui.html' });
+
+  const exactRes = ctx.resolveActiveFloors();
+  assert.equal(exactRes.length, 1, 'should resolve one active floor');
+  assert.equal(exactRes[0].floor_id, 346, `must match exact floor_id 346 instead of distant B2 floor_id ${exactRes[0].floor_id}`);
+
+  // When floor_id is unavailable, name fallback should prefer the cave nearest to the player's position.
+  ctx.state = { is_underground: true, group_id: null, floor_id: null, floor_name: 'B2', lat: 300, lng: 200 };
+  const nearRes = ctx.resolveActiveFloors();
+  assert.equal(nearRes.length, 1);
+  assert.equal(nearRes[0].floor_id, 346, `name fallback must prefer nearby floor 346 over distant 101, got ${nearRes[0].floor_id}`);
+});
+
+// Fault 24 (extension/background.js):
+// When a third-party map tab closes, port.onDisconnect must send POST /tab_visibility { closing: true }
+// immediately so sync_server drops its pin ownership without waiting for the 22 s TTL, and then refresh
+// the remaining HoYoLAB tab's pins.
+await test('fault24_background_port_disconnect_sends_closing_tab_visibility_and_refreshes_remaining_tab', async () => {
+  const onConnectListeners = [];
+  const fetchCalls = [];
+  let resolveClosingFetch = null;
+
+  const sandbox = {
+    importScripts: () => {},
+    URL,
+    AbortController,
+    Headers: globalThis.Headers,
+    Response: globalThis.Response,
+    fetch: async (url, init = {}) => {
+      const parsedUrl = new URL(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      fetchCalls.push({ path: parsedUrl.pathname, method: init.method || 'GET', body });
+      if (parsedUrl.pathname === '/tab_visibility' && body && body.closing === true) {
+        await new Promise((r) => { resolveClosingFetch = r; });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true, visible: false, any_visible: false, is_owner: false }),
+        };
+      }
+      if (parsedUrl.pathname === '/poll') {
+        return new Promise(() => {});
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, version: EXT_VERSION, engine_active: true }),
+      };
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    Promise,
+    Error,
+    RegExp,
+    Number,
+    String,
+    Boolean,
+    crypto: globalThis.crypto,
+    chrome: {
+      runtime: {
+        id: 'test-ext-id',
+        lastError: null,
+        getManifest: () => ({ version: EXT_VERSION }),
+        getURL: (p) => `chrome-extension://test/${p}`,
+        onConnect: { addListener: (fn) => onConnectListeners.push(fn) },
+        onMessage: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+      },
+      storage: {
+        local: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() },
+        session: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() },
+      },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      tabs: {
+        query: (_q, cb) => cb([]),
+        onActivated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      windows: {
+        getLastFocused: (_o, cb) => cb({ id: 1, focused: true }),
+        onFocusChanged: { addListener: () => {} },
+      },
+      action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+      offscreen: null,
+    },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(PROVIDERS_REGISTRY_JS, sandbox, { filename: 'extension/providers_registry.js' });
+  vm.runInContext(BACKGROUND_JS, sandbox, { filename: 'extension/background.js' });
+
+  const makePort = (tabId, url, active) => {
+    const disconnectCbs = [];
+    const posted = [];
+    return {
+      name: 'gh-map-tab',
+      sender: { tab: { id: tabId, url, active, windowId: 1 } },
+      posted,
+      onMessage: { addListener: () => {} },
+      onDisconnect: { addListener: (fn) => disconnectCbs.push(fn) },
+      postMessage: (m) => posted.push(m),
+      disconnectNow: () => { for (const fn of disconnectCbs) fn(); },
+    };
+  };
+
+  assert.ok(onConnectListeners.length >= 1, 'background.js registered no onConnect listener');
+  const hoyoPort = makePort(11, 'https://act.hoyolab.com/ys/app/interactive-map/index.html', false);
+  const asPort = makePort(22, 'https://genshin-impact-map.appsample.com/', true);
+  onConnectListeners[0](hoyoPort);
+  onConnectListeners[0](asPort);
+  await flushMicrotasks(10);
+
+  const postedBefore = hoyoPort.posted.length;
+  asPort.disconnectNow();
+  await flushMicrotasks(8);
+
+  const closingCall = fetchCalls.find((c) => c.path === '/tab_visibility' && c.body && c.body.closing === true);
+  assert.ok(closingCall, `port.onDisconnect must POST /tab_visibility { closing: true }, saw: ${JSON.stringify(fetchCalls)}`);
+  assert.equal(closingCall.body.provider_id, 'appsample');
+  assert.equal(closingCall.body.visible, false);
+  assert.ok(String(closingCall.body.tab_id || '').endsWith(':22'), `expected authoritative tab_id ending with :22, got ${closingCall.body.tab_id}`);
+
+  // Refresh command to remaining HoYoLAB tab must wait until /tab_visibility { closing: true } finishes
+  // so HoYoLAB's /nearby_pins push never races ahead of pin_owner release.
+  const refreshedTooEarly = hoyoPort.posted.slice(postedBefore).some((m) => m && m.data && m.data.type === 'GH_CMD_REFRESH_PINS');
+  assert.equal(refreshedTooEarly, false, 'GH_CMD_REFRESH_PINS must not fire before closing /tab_visibility resolves');
+
+  resolveClosingFetch();
+  await flushMicrotasks(10);
+
+  const refreshedAfter = hoyoPort.posted.slice(postedBefore).some((m) => m && m.data && m.data.type === 'GH_CMD_REFRESH_PINS');
+  assert.equal(refreshedAfter, true, 'HoYoLAB tab must receive GH_CMD_REFRESH_PINS after closing /tab_visibility resolves');
+});
+
+// Fault 25 (extension/importer.js):
+// handleAppsampleFile and handleKongyingFile previously called showPermissionRetryBanner(files) with an
+// undefined `files` variable, throwing ReferenceError when optional host permission was denied.
+await test('fault25_importer_permission_denied_for_appsample_and_kongying_shows_retry_without_reference_error', async () => {
+  const elements = new Map();
+  const getEl = (id, tag = 'div') => {
+    if (!elements.has(id)) {
+      const el = new FakeElement(id, tag);
+      el.closest = () => new FakeElement(`${id}-parent`, 'label');
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+  const docListeners = new Map();
+  const document = {
+    title: 'Importer',
+    getElementById: (id) => getEl(id),
+    createElement: (tag) => new FakeElement('', tag),
+    querySelector: (sel) => (sel.startsWith('#') ? getEl(sel.slice(1)) : new FakeElement(sel, 'div')),
+    querySelectorAll: () => [],
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    body: new FakeElement('body', 'body'),
+    documentElement: new FakeElement('html', 'html'),
+  };
+
+  let allowPermission = false;
+  const previewRequests = [];
+  const windowObj = {
+    addEventListener: () => {},
+    GHI18n: {
+      init: async () => 'en',
+      isReady: () => true,
+      getLang: () => 'en',
+      setLang: async () => 'en',
+      applyDom: () => {},
+      onChange: () => () => {},
+      t: (k, params) => {
+        let s = EXT_BUNDLES.en[k] || k;
+        if (params) {
+          for (const [pk, pv] of Object.entries(params)) s = s.replaceAll(`{${pk}}`, String(pv));
+        }
+        return s;
+      },
+    },
+  };
+
+  const sandbox = {
+    window: windowObj,
+    document,
+    navigator: { clipboard: { writeText: async () => {} } },
+    HTMLElement: FakeElement,
+    URL,
+    Blob,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    Promise,
+    JSON,
+    RegExp,
+    Uint8Array,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    chrome: {
+      runtime: {
+        lastError: null,
+        getURL: (p) => `chrome-extension://test/${p}`,
+        sendMessage: (msg, cb) => {
+          if (msg && msg.kind === 'API_REQUEST' && msg.path === '/cross_map_import_preview') {
+            previewRequests.push(msg.body);
+            cb({ ok: true, data: { ok: true, maps: [], totals: { source_pins: 1, already_marked: 0, exact: 0, high: 0, medium: 0, ambiguous: 0, unmatched: 0, categories: {} } } });
+            return;
+          }
+          cb({ ok: true, data: { ok: true, engine_active: true, history: [] } });
+        },
+      },
+      storage: { local: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() } },
+      permissions: {
+        contains: (_p, cb) => cb(allowPermission),
+        request: (_p, cb) => cb(allowPermission),
+      },
+      tabs: { query: (_q, cb) => cb([]) },
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(IMPORTER_JS, sandbox, { filename: 'extension/importer.js' });
+
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+  await flushMicrotasks(15);
+
+  const sourceBanner = getEl('source-banner');
+
+  // 1. AppSample JSON file with denied permission -> shows permission_denied + Retry button, NEVER ReferenceError/invalid_json.
+  const asInput = getEl('input-appsample-file', 'input');
+  asInput.files = [{
+    name: 'appsample.json',
+    text: async () => JSON.stringify({ found_ids: [101], markers: [{ id: 101, type: 'o17', mapId: 2, position: { x: 1, y: 2 } }] }),
+  }];
+  await asInput.dispatch('change', { target: asInput });
+  await flushMicrotasks(12);
+  assert.equal(sourceBanner.textContent, EXT_BUNDLES.en['importer.err.permission_denied'],
+    `AppSample permission denial must show permission_denied banner, got: "${sourceBanner.textContent}"`);
+  assert.ok(sourceBanner.children.length >= 1, 'AppSample permission denial must append a Retry button');
+
+  // Clicking Retry after granting permission must run the AppSample preview (not Travel Guide).
+  allowPermission = true;
+  await sourceBanner.children[0].click();
+  await flushMicrotasks(15);
+  assert.ok(previewRequests.some((r) => r && r.source === 'appsample'),
+    `AppSample Retry button must re-run AppSample preview, saw: ${JSON.stringify(previewRequests)}`);
+
+  // 2. Kongying JSON file with denied permission -> shows permission_denied + Retry button, NEVER ReferenceError/invalid_json.
+  allowPermission = false;
+  previewRequests.length = 0;
+  const kyInput = getEl('input-kongying-file', 'input');
+  kyInput.files = [{
+    name: 'kongying.json',
+    text: async () => JSON.stringify({ Data_KYJG: [501, 502] }),
+  }];
+  await kyInput.dispatch('change', { target: kyInput });
+  await flushMicrotasks(12);
+  assert.equal(sourceBanner.textContent, EXT_BUNDLES.en['importer.err.permission_denied'],
+    `Kongying permission denial must show permission_denied banner, got: "${sourceBanner.textContent}"`);
+  assert.ok(sourceBanner.children.length >= 1, 'Kongying permission denial must append a Retry button');
+
+  // Clicking Retry after granting permission must run the Kongying preview.
+  allowPermission = true;
+  await sourceBanner.children[0].click();
+  await flushMicrotasks(15);
+  assert.ok(previewRequests.some((r) => r && r.source === 'kongying'),
+    `Kongying Retry button must re-run Kongying preview, saw: ${JSON.stringify(previewRequests)}`);
 });
 
 const failed = results.filter((r) => !r.ok);

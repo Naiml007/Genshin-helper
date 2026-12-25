@@ -194,7 +194,26 @@ function buildMockBridgeAndMapScript() {
     })();
 
     window.addEventListener('message', (e) => {
-      if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-bg') return;
+      if (e.source !== window || !e.data || e.data.__gh_ext !== true) return;
+      if (e.data.dir === 'to-isolated' && e.data.kind === 'TRIGGER_DOWNLOAD') {
+        const filename = String(e.data.filename || '');
+        const content = typeof e.data.content === 'string' ? e.data.content : '';
+        window.__ghDownloads.push({
+          filename,
+          href: 'blob:isolated-download',
+          content
+        });
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'TRIGGER_DOWNLOAD_RESULT',
+          reqId: e.data.reqId,
+          ok: true,
+          filename
+        }, window.location.origin);
+        return;
+      }
+      if (e.data.dir !== 'to-bg') return;
       if (e.data.kind !== 'API_REQUEST') return;
       const rec = { path: e.data.path, method: e.data.method || 'GET', body: e.data.body };
       window.__ghRequests.push(rec);

@@ -3290,7 +3290,11 @@ async fn handle_tab_visibility(
             .tab_visibility
             .lock()
             .expect("tab_visibility lock poisoned");
-        tabs.insert(tab_id, TabVisibility { visible, ts: now });
+        if closing {
+            tabs.remove(&tab_id);
+        } else {
+            tabs.insert(tab_id, TabVisibility { visible, ts: now });
+        }
         tabs.retain(|_, t| now.saturating_duration_since(t.ts).as_secs_f64() <= TAB_VISIBLE_TTL_SECS * 6.0);
         while tabs.len() > TAB_VISIBILITY_MAXLEN {
             let Some(oldest) = tabs
@@ -6502,6 +6506,9 @@ async fn handle_cross_map_export(
         tokio::task::spawn_blocking(move || cb.on_cross_map_export(&req_val))
             .await
             .unwrap_or_else(|e| Err(CoreError::Sync(e.to_string())))
+    } else if crate::cross_map_service::request_uses_cached_kongying_export(&req_val) {
+        let cache_dir = gh_core::paths::AppPaths::resolve().cache_dir;
+        crate::cross_map_service::export_hoyolab_to_kongying_cached(&req_val, &cache_dir).await
     } else {
         tokio::task::spawn_blocking(move || execute_cross_map_export(&req_val, None, None))
             .await

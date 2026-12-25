@@ -8991,18 +8991,77 @@
     // 7.2 1-Click HoYoLAB Cross-Map Pin Exporter (F8)
     // =========================================================================
     function _triggerClientFileDownload(filename, contentStr, mimeType) {
-        const blob = new Blob([contentStr], { type: mimeType });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = filename;
-        link.style.display = 'none';
-        (document.body || document.documentElement).appendChild(link);
-        link.click();
-        setTimeout(() => {
-            try { link.remove(); } catch (e) {}
-            try { URL.revokeObjectURL(url); } catch (e) {}
-        }, 4000);
+        if (!filename || typeof contentStr !== 'string' || contentStr.length === 0) {
+            return Promise.resolve({ ok: false, error: 'Empty download content' });
+        }
+        const safeMime = mimeType || 'application/json;charset=utf-8';
+        if (
+            typeof window !== 'undefined' &&
+            typeof window.postMessage === 'function' &&
+            typeof window.addEventListener === 'function'
+        ) {
+            const reqId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+            return new Promise((resolve) => {
+                let settled = false;
+                const finish = (result) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    try { window.removeEventListener('message', onMsg); } catch (err) { void err; }
+                    resolve(result);
+                };
+                const onMsg = (e) => {
+                    if (
+                        e.source !== window ||
+                        e.origin !== window.location.origin ||
+                        !e.data ||
+                        e.data.__gh_ext !== true ||
+                        e.data.dir !== 'to-page' ||
+                        e.data.kind !== 'TRIGGER_DOWNLOAD_RESULT' ||
+                        e.data.reqId !== reqId
+                    ) {
+                        return;
+                    }
+                    finish(e.data.ok
+                        ? { ok: true, filename: e.data.filename || filename }
+                        : { ok: false, error: e.data.error || 'Download failed' });
+                };
+                const timer = setTimeout(() => {
+                    finish({ ok: false, error: 'Download bridge unavailable' });
+                }, 2500);
+                window.addEventListener('message', onMsg);
+                window.postMessage(
+                    {
+                        __gh_ext: true,
+                        dir: 'to-isolated',
+                        kind: 'TRIGGER_DOWNLOAD',
+                        reqId,
+                        filename,
+                        content: contentStr,
+                        mimeType: safeMime
+                    },
+                    window.location.origin
+                );
+            });
+        }
+        try {
+            const blob = new Blob([contentStr], { type: safeMime });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = filename;
+            const notCanceled = link.dispatchEvent(new MouseEvent('click', {
+                bubbles: false,
+                cancelable: true,
+                composed: false
+            }));
+            setTimeout(() => {
+                try { URL.revokeObjectURL(url); } catch (err) { void err; }
+            }, 10000);
+            return Promise.resolve(notCanceled ? { ok: true, filename } : { ok: false, error: 'Download canceled' });
+        } catch (err) {
+            return Promise.resolve({ ok: false, error: (err && err.message) ? err.message : 'Download failed' });
+        }
     }
 
     async function _fetchHoyolabOriginJson(url) {
@@ -9023,9 +9082,14 @@
         if (exportInProgress) {
             return { ok: false, busy: true };
         }
-        const allowedFormats = ['kongying', 'appsample', 'genshinmap', 'canonical'];
+        const allowedFormats = ['kongying', 'appsample', 'canonical'];
         const normalizedFmt = String(targetFormat || 'canonical').trim().toLowerCase();
-        const fmt = allowedFormats.includes(normalizedFmt) ? normalizedFmt : 'canonical';
+        if (!allowedFormats.includes(normalizedFmt)) {
+            const msg = tr('page.export.err_format_unavailable', { format: normalizedFmt });
+            setLog(tr('page.export.error', { error: msg }), '#ef4444');
+            return { ok: false, error: msg };
+        }
+        const fmt = normalizedFmt;
         const mapId = getCurrentWebMapId();
         const apiLang = _ghHoyolabApiLang();
         const apiBase = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
@@ -9052,7 +9116,7 @@
 
             const res = await extRequest('/cross_map_export', {
                 method: 'POST',
-                timeoutMs: 30000,
+                timeoutMs: 60000,
                 body: {
                     point_list: pointListEnvelope,
                     marked_list: markedListEnvelope,
@@ -9062,7 +9126,18 @@
             });
 
             if (!res || res.ok === false) {
-                throw new Error((res && res.error) ? String(res.error) : 'Export failed');
+                const errCode = res && typeof res.error_code === 'string' ? res.error_code : '';
+                if (errCode === 'kongying_catalog_unavailable') {
+                    throw new Error(tr('page.export.err_kongying_offline'));
+                }
+                if (errCode === 'no_calibrated_affine') {
+                    throw new Error(tr('page.export.err_format_unavailable', { format: fmt }));
+                }
+                const rawErr = (res && res.error) ? String(res.error) : '';
+                if (/No calibrated affine transform available/i.test(rawErr)) {
+                    throw new Error(tr('page.export.err_format_unavailable', { format: fmt }));
+                }
+                throw new Error(rawErr || tr('page.export.err_format_unavailable', { format: fmt }));
             }
 
             const rawPayload = (res.content !== undefined)
@@ -9074,9 +9149,7 @@
                         : (res.output !== undefined ? res.output : res.data)));
 
             const isTextFormat = (
-                fmt === 'genshinmap' ||
-                (typeof rawPayload === 'string' && rawPayload.startsWith('GM_007~')) ||
-                (typeof res.filename === 'string' && res.filename.toLowerCase().endsWith('.txt'))
+                typeof res.filename === 'string' && res.filename.toLowerCase().endsWith('.txt')
             );
             const ext = isTextFormat ? 'txt' : 'json';
             const mimeType = isTextFormat ? 'text/plain;charset=utf-8' : 'application/json;charset=utf-8';
@@ -9088,7 +9161,10 @@
                 ? rawPayload
                 : JSON.stringify(rawPayload !== undefined ? rawPayload : res, null, 2);
 
-            _triggerClientFileDownload(filename, fileContent, mimeType);
+            const dl = await _triggerClientFileDownload(filename, fileContent, mimeType);
+            if (!dl || !dl.ok) {
+                throw new Error(tr('page.export.err_download_blocked'));
+            }
 
             const stats = (res.stats && typeof res.stats === 'object')
                 ? res.stats
@@ -9110,7 +9186,7 @@
             setLog(tr('page.export.done', { format: fmt, matched, unmatched, missing }), '#22c55e');
             return { ok: true, filename, matched, unmatched, missing };
         } catch (err) {
-            const errMsg = (err && err.message) ? err.message : 'Export failed';
+            const errMsg = (err && err.message) ? err.message : tr('page.export.err_download_blocked');
             setLog(tr('page.export.error', { error: errMsg }), '#ef4444');
             return { ok: false, error: errMsg };
         } finally {
@@ -9321,7 +9397,10 @@
             });
             if (res && res.doc) {
                 const fname = String(res.filename || 'route.ghroute.json');
-                _triggerClientFileDownload(fname, JSON.stringify(res.doc, null, 2), 'application/json');
+                const dl = await _triggerClientFileDownload(fname, JSON.stringify(res.doc, null, 2), 'application/json');
+                if (!dl || !dl.ok) {
+                    return { ok: false, error: (dl && dl.error) || 'Download failed' };
+                }
                 return { ok: true, filename: fname };
             }
             return { ok: false, error: (res && res.error) || 'No active route' };
