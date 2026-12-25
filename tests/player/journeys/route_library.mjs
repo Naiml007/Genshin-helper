@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { waitUntil } from '../lib/cdp.mjs';
 import { catchDownloads, choose, click, pickFiles, type, untilPage } from '../lib/pages.mjs';
 import { backToGame, banner, fixture, openRoutePage, openTools, popupSays, untilBar, untilLeadsTo, untilNoRoute, walk } from '../lib/routes.mjs';
 import { closePopup } from './popup_opens.mjs';
@@ -15,14 +16,33 @@ export const world = { session: 'sess_20261127_012040' };
 const card = (name) => `[...document.querySelectorAll('#lib-list .route-item-card')].find((c) => c.querySelector('.route-item-title').textContent === ${JSON.stringify(name)})`;
 const cards = (page) => page.eval(`[...document.querySelectorAll('#lib-list .route-item-title')].map((e) => e.textContent)`);
 const untilCards = (page, names) => untilPage(page, `JSON.stringify([...document.querySelectorAll('#lib-list .route-item-title')].map((e) => e.textContent)) === ${JSON.stringify(JSON.stringify(names))}`, 4000, `the library showing ${names.join(', ') || 'nothing'}`);
-const untilCardSays = (page, name, text) => untilPage(page, `${card(name)}.textContent.includes(${JSON.stringify(text)})`, 4000, `"${text}" on the card of ${name}`);
+const untilCardSays = (page, name, text) => untilPage(page, `(() => { const c = ${card(name)}; return Boolean(c && c.textContent.includes(${JSON.stringify(text)})); })()`, 4000, `"${text}" on the card of ${name}`);
 
-/** Presses a button on the card of one route. */
-async function onCard(page, name, button) {
-  await page.eval(`(() => {
+/** Waits for a `POST /route { action: 'list_saved' }` request sent after `since` to finish. */
+async function waitListSaved(w, since, timeoutMs = 5000) {
+  const hit = await waitUntil(() => w.link.requests('/route', since).find((r) => r.method === 'POST' && r.status > 0
+    && (r.body && (typeof r.body === 'object' ? r.body.action === 'list_saved' : String(r.body).includes('"action":"list_saved"')))), timeoutMs, 40);
+  if (!hit) throw new Error(`list_saved did not finish within ${timeoutMs} ms`);
+}
+
+/** Refreshes the saved library and waits for the app response before reading or clicking cards. */
+async function refreshLibrary(w, page) {
+  const since = w.link.log.length;
+  await click(page, '#btn-lib-refresh');
+  await waitListSaved(w, since);
+}
+
+/** Presses a button on the card of one route, waiting until a library refresh stops replacing it. */
+async function onCard(page, name, button, timeoutMs = 5000) {
+  await untilPage(page, `(() => {
+    const c = ${card(name)};
+    if (!c) return false;
+    const b = [...c.querySelectorAll('button')].find((x) => x.textContent === ${JSON.stringify(button)});
+    if (!b || b.disabled) return false;
     document.querySelectorAll('[data-gh-test]').forEach((e) => e.removeAttribute('data-gh-test'));
-    [...${card(name)}.querySelectorAll('button')].find((b) => b.textContent === ${JSON.stringify(button)}).setAttribute('data-gh-test', '');
-  })()`);
+    b.setAttribute('data-gh-test', '');
+    return true;
+  })()`, timeoutMs, `button "${button}" on the card of ${name}`);
   await click(page, '[data-gh-test]');
 }
 
@@ -76,7 +96,9 @@ export async function run(w, t) {
   await untilBar(w, 'Mora Line S1/2');
 
   // The library: the running route first; search ignores accents and case.
+  const libSince = w.link.log.length;
   await click(page, '.hub-tab[data-tab="library"]');
+  await waitListSaved(w, libSince);
   await untilCards(page, ['Mora Line', 'Lake Loop']);
   await untilCardSays(page, 'Mora Line', 'Đang chạy');
   await type(page, '#lib-search', 'LÀKE');
@@ -117,26 +139,30 @@ export async function run(w, t) {
 
   // Progress shows on the card and goes back to zero on the second click only.
   for (const [where, reset] of [
-    ['its card', async () => { await onCard(page, 'Lake Loop', 'Đặt lại 0%'); await untilCardSays(page, 'Lake Loop', '1/4 (25%)'); await onCard(page, 'Lake Loop', 'Bấm lại để về 0%'); }],
+    ['its card', async () => { await onCard(page, 'Lake Loop', 'Đặt lại 0%'); await untilCardSays(page, 'Lake Loop', 'Bấm lại để về 0%'); await untilCardSays(page, 'Lake Loop', '1/4 (25%)'); await onCard(page, 'Lake Loop', 'Bấm lại để về 0%'); }],
     ['the page header', async () => { await click(page, '#btn-reset-active-top'); await untilCardSays(page, 'Lake Loop', '1/4 (25%)'); await click(page, '#btn-reset-active-top'); }],
     ['the popup', async () => { const p = await openTools(w); await click(p, '#btn-route-reset'); await click(p, '#btn-route-reset', { text: 'Xác nhận' }); await popupSays(p, /0%/); await closePopup(w); }],
   ]) {
     await inGame(async () => { await walk(app, 250, 268, 2); await untilLeadsTo(app, 'Amber Chest'); await app.press('alt+f'); });
     await untilBar(w, 'S1/2 1/3');
-    await click(page, '#btn-lib-refresh');
+    await refreshLibrary(w, page);
     await untilCardSays(page, 'Lake Loop', '1/4 (25%)');
     await reset();
     await untilBar(w, 'S1/2 0/3');
-    await click(page, '#btn-lib-refresh');
+    await refreshLibrary(w, page);
     await untilCardSays(page, 'Lake Loop', '0/4 (0%)');
     t.check(`the route can be put back to 0% from ${where}`, true);
   }
 
   // Stop, then delete.
+  const clearSince = w.link.log.length;
   await click(page, '#btn-clear-active-top');
   await banner(page, /Đã dừng/);
   await untilNoRoute(w);
+  await waitListSaved(w, clearSince);
+  await untilPage(page, `!document.querySelector('#lib-list .route-item-card.is-active')`, 4000, 'active card cleared after stop');
   await onCard(page, 'Lake Loop', 'Xóa');
+  await untilCardSays(page, 'Lake Loop', 'Bấm lại để xóa');
   t.check('one click does not delete', (await cards(page)).includes('Lake Loop'));
   await onCard(page, 'Lake Loop', 'Bấm lại để xóa');
   await untilCards(page, ['Mora Line']);
