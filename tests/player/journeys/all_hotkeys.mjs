@@ -17,7 +17,8 @@ export const covers = [
   'popup:rec-box-nav_toggle', 'popup:rec-box-radar_toggle',
   'popup:rec-box-route_prev', 'popup:rec-box-route_next',
   'popup:rec-box-route_stop', 'popup:rec-box-nav_layout',
-  'popup:btn-save-hotkeys', 'route:POST /set_hotkeys', 'callback:on_set_hotkeys', 'event:HOTKEY_UPDATED',
+  'popup:btn-save-hotkeys',
+  'route:POST /set_hotkeys', 'callback:on_set_hotkeys', 'event:HOTKEY_UPDATED',
 ];
 export const world = { session: 'sess_20261127_011306', account: {}, frames: 'full' };
 
@@ -159,26 +160,76 @@ export async function run(w, t) {
 
   // 9. nav_floor (alt+b -> alt+o): manual floor cycle/announce (sound + floor switch / HUD feedback).
   await checkOldPasses('nav_floor', 'alt+b');
+  const floorT0 = Date.now();
   const floorMark = app.mark();
   await pressNew('nav_floor', 'alt+o');
+  const tFloorPress = Date.now() - floorT0;
   const floorBeep = await app.waitEvent((e) => e.ev === 'sound', 2500, 'nav_floor sound cue', floorMark);
+  const tFloorSound = floorBeep ? Date.now() - floorT0 : null;
+  let floorLp = null;
   const floorChanged = await waitUntil(async () => {
     const lp = (await app.state()).last_pos;
-    return (lp && lp.is_underground) || await untilReads(app, 'nav_hud', 'Khác tầng', 400);
+    if (lp && lp.is_underground) {
+      floorLp = lp;
+      return true;
+    }
+    return untilReads(app, 'nav_hud', 'Khác tầng', 400);
   }, 4000, 60);
+  const tFloorApp = floorChanged ? Date.now() - floorT0 : null;
   t.check('nav_floor (alt+o) triggers floor cycle and HUD floor feedback', Boolean(floorBeep && floorChanged),
-    { lp: (await app.state()).last_pos, hud: await app.read('nav_hud') });
+    { lp: floorLp || (await app.state()).last_pos, hud: await app.read('nav_hud') });
   // Unlock manual floor so subsequent checks stay on the real surface floor.
   await w.page.send('Page.bringToFront');
-  // The floor picker moves the dock when the underground layer finishes loading.
+  // Long-polls open before alt+o complete with the lock reply, so filter by reply time (`e.done`).
+  const lockPoll = await waitUntil(
+    () => w.link.log.find((e) =>
+      e.path.startsWith('/poll') && e.done && e.done >= floorT0 && e.reply
+      && (/"manual_floor_locked"\s*:\s*true/.test(e.reply)
+        || (e.reply.includes('MANUAL_FLOOR_LOCK_UPDATED') && /"locked"\s*:\s*true/.test(e.reply)))),
+    4000,
+    30,
+  );
+  const tFloorPollDone = lockPoll ? lockPoll.done - floorT0 : null;
+  // Count the 4000 ms page deadline from the moment the app's lock reply left the app.
+  const badgeBudget = lockPoll ? Math.max(200, 4000 - (Date.now() - lockPoll.done)) : 4000;
+  let tFloorPage = null;
+  const badgeVisible = await waitUntil(async () => {
+    const vis = await w.page.eval("Boolean(document.querySelector('#gh-manual-lock-badge')?.checkVisibility())");
+    if (vis) tFloorPage = Date.now() - floorT0;
+    return vis;
+  }, badgeBudget, 40);
+  const pageAfterPoll = (lockPoll && tFloorPage !== null) ? tFloorPage - tFloorPollDone : null;
+  t.note('nav_floor lock, ms (press, sound, app, pollDone, page, pageAfterPoll)',
+    [tFloorPress, tFloorSound, tFloorApp, tFloorPollDone, tFloorPage, pageAfterPoll].join(', '));
+  if (!badgeVisible) {
+    throw new Error(`page: no sign of floor lock within 4000 ms after poll reply (pollDone=${tFloorPollDone} ms)`);
+  }
   const unlock = w.link.log.length;
-  const badgeBox = () => w.page.eval("document.querySelector('#gh-manual-lock-badge').getBoundingClientRect().y");
-  await untilPage(w.page, "document.querySelector('#gh-manual-lock-badge')?.checkVisibility()", 4000, 'floor lock');
-  const before = await badgeBox();
+  const unlockT0 = Date.now();
   await click(w.page, '#gh-manual-lock-badge');
-  const sent = await waitUntil(() => w.link.requests('/nav_command', unlock).some(r => r.body.action === 'unlock_manual_floor'), 1000, 40);
-  if (!sent && before !== await badgeBox()) await click(w.page, '#gh-manual-lock-badge');
-  await untilPage(w.page, "!document.querySelector('#gh-manual-lock-badge')?.checkVisibility()", 4000, 'floor lock released');
+  let sent = await waitUntil(
+    () => w.link.requests('/nav_command', unlock).find((r) => r.status === 200 && r.body && r.body.action === 'unlock_manual_floor'),
+    2000,
+    40,
+  );
+  if (!sent && await w.page.eval("Boolean(document.querySelector('#gh-manual-lock-badge')?.checkVisibility())")) {
+    await click(w.page, '#gh-manual-lock-badge');
+    sent = await waitUntil(
+      () => w.link.requests('/nav_command', unlock).find((r) => r.status === 200 && r.body && r.body.action === 'unlock_manual_floor'),
+      2000,
+      40,
+    );
+  }
+  const unlockPoll = await waitUntil(
+    () => w.link.log.find((e) =>
+      e.path.startsWith('/poll') && e.done && e.done >= unlockT0 && e.reply
+      && e.reply.includes('MANUAL_FLOOR_LOCK_UPDATED') && /"locked"\s*:\s*false/.test(e.reply)),
+    2000,
+    30,
+  );
+  const unlockBase = (unlockPoll && unlockPoll.done) || (sent && sent.t) || Date.now();
+  const releaseBudget = Math.max(200, 4000 - (Date.now() - unlockBase));
+  await untilPage(w.page, "!document.querySelector('#gh-manual-lock-badge')?.checkVisibility()", releaseBudget, 'floor lock released');
 
   // 10. nav_layout (alt+f3 -> alt+y): toggles HUD layout edit mode on and off.
   await checkOldPasses('nav_layout', 'alt+f3');
@@ -188,7 +239,7 @@ export async function run(w, t) {
   await app.press('alt+y');
   await app.until((s) => s.ui && s.ui.nav_edit_mode === false, 3000, 'layout edit mode OFF');
 
-  // 11. radar_toggle (alt+` -> alt+r): toggles Radar overlay visible and hidden.
+  // 11. radar_toggle (alt+` -> alt+r): toggles Radar overlay visible then hidden.
   await checkOldPasses('radar_toggle', 'alt+`');
   await pressNew('radar_toggle', 'alt+r');
   const radarOn = await untilSurface(app, 'radar', (s) => Boolean(s), 4000, 'radar overlay shown by alt+r');
@@ -222,8 +273,8 @@ export async function run(w, t) {
   await checkOldPasses('debug', 'alt+f12');
   const diagBefore = diagFolders(app);
   await pressNew('debug', 'alt+c');
-  const diagCreated = await waitUntil(() => diagFolders(app).length > diagBefore.length, 6000, 80);
-  t.check('debug (alt+c) writes a new diagnostic snapshot folder', Boolean(diagCreated), diagFolders(app));
+  const newDiagFolder = await waitUntil(() => diagFolders(app).find((f) => !diagBefore.includes(f)), 6000, 80);
+  t.check('debug (alt+c) writes a new diagnostic snapshot folder', Boolean(newDiagFolder), diagFolders(app));
 
   // Route keys. route_next (alt+f6 -> alt+u), route_prev (alt+f5 -> alt+s), route_stop (alt+f7 -> alt+w).
   const routePage = await openRoutePage(w, 'import');

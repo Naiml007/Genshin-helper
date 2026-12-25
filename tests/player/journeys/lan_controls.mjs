@@ -65,9 +65,10 @@ export async function run(w, t) {
     const tileZooms = new Set();
     await phone.send('Network.enable');
     phone.on((event, p) => {
-      if (event !== 'Network.requestWillBeSent') return;
-      const tile = new URL(p.request.url).pathname.match(/^\/api\/tile\/2\/(-?\d+)\//);
-      if (tile) tileZooms.add(Number(tile[1]));
+      if (event === 'Network.requestWillBeSent') {
+        const tile = new URL(p.request.url).pathname.match(/^\/api\/tile\/2\/(-?\d+)\//);
+        if (tile) tileZooms.add(Number(tile[1]));
+      }
     });
     await phone.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await phone.send('Emulation.setTouchEmulationEnabled', { enabled: true });

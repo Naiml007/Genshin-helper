@@ -3,12 +3,13 @@ import { click, clickAt, untilPage } from '../lib/pages.mjs';
 import { CHESTS, startAtChests, untilReads, untilTargeted, zoomIn } from '../lib/pins.mjs';
 import { photographPopup } from '../lib/popup.mjs';
 import { walk } from '../lib/routes.mjs';
-import { checkHudLeadsTo, clickHoyolabPin, closeHoyolabPopup, openProviderMap } from '../lib/webmap.mjs';
+import { checkHudLeadsTo, clickHoyolabPin, closeHoyolabPopup, dragMap, openProviderMap } from '../lib/webmap.mjs';
 
 export const id = 'web-navigate';
 export const title = 'Bấm ghim trên HoYoLAB và AppSample rồi bấm nút Dẫn đường trong popup: HUD chỉ đúng tên/mét/hướng, khóa tâm ngắm, nút đánh dấu vẫn dùng được, đổi ghim và hủy khóa từ web';
 export const covers = [
   'web:gh-popup-navigate-btn', 'web:gh-lock-pill-cancel',
+  'web:gh-lock-pill-name', 'web:gh-lock-label',
   'route:POST /nav_command', 'callback:on_nav_command',
 ];
 export const world = { session: 'sess_20261127_011306', account: {} };
@@ -101,6 +102,47 @@ async function clickAppSamplePin(asTab, pin, timeoutMs = 10000) {
   throw new Error(`clicking AppSample pin ${pin.rawId} did not open its info-window with #gh-popup-navigate-btn`);
 }
 
+/** Waits until Leaflet's pan/zoom animation finishes and the map center/zoom stay still across two polls. */
+async function waitMapStopped(tab, timeoutMs = 4000) {
+  let prev = '';
+  return waitUntil(async () => {
+    const now = await tab.eval(`(() => {
+      const b = window.__GH_BRIDGE__;
+      const ctx = b && b.getContext && b.getContext();
+      const m = ctx && ctx.map;
+      if (!m || typeof m.getCenter !== 'function') return null;
+      if ((m._panAnim && m._panAnim._inProgress) || m._animatingZoom) return null;
+      const c = m.getCenter();
+      return [c.lat.toFixed(2), c.lng.toFixed(2), m.getZoom()].join(',');
+    })()`);
+    const same = Boolean(now && now === prev);
+    prev = now || '';
+    return same;
+  }, timeoutMs, 50);
+}
+
+/** Waits until any map pan/zoom animation has finished and `sel`'s bounding box and map center stop moving. */
+async function waitRectStopped(tab, sel, timeoutMs = 3000) {
+  let prev = '';
+  return waitUntil(async () => {
+    const now = await tab.eval(`(() => {
+      const b = window.__GH_BRIDGE__;
+      const ctx = b && b.getContext && b.getContext();
+      const m = ctx && ctx.map;
+      if (m && ((m._panAnim && m._panAnim._inProgress) || m._animatingZoom)) return null;
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el || !el.checkVisibility()) return null;
+      const r = el.getBoundingClientRect();
+      const c = m && typeof m.getCenter === 'function' ? m.getCenter() : null;
+      const cStr = c ? [c.lat.toFixed(2), c.lng.toFixed(2)].join(',') : '';
+      return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height), cStr].join(',');
+    })()`);
+    const same = Boolean(now && now === prev);
+    prev = now || '';
+    return same;
+  }, timeoutMs, 60);
+}
+
 /**
  * When each step of a lock from the web became visible, in ms after the click: the extension's
  * request, the app's lock, the extension's next poll (it carries the lock event) and the page.
@@ -175,12 +217,31 @@ export async function run(w, t) {
   const unmarkedOk = await waitUntil(() => !w.account.markedIds(2).includes(Number(CHESTS.containers.id)), 6000, 60);
   t.check('HoYoLAB: popup mark button unmarks it again', Boolean(unmarkedOk), w.account.markedIds(2));
 
-  // Choosing another pin on HoYoLAB switches the locked target.
+  // Clicking the lock pill name centers HoYoLAB back onto the locked pin.
   await closeHoyolabPopup(w.page);
+  await dragMap(w.page, 260, 140);
+  const movedAwayHoyo = await waitUntil(async () => {
+    const wb = await w.web();
+    return wb && Math.hypot(wb.center.lat - CHESTS.containers.lat, wb.center.lng - CHESTS.containers.lng) > 40;
+  }, 4000, 60);
+  t.check('HoYoLAB: map can be dragged away from the locked pin', Boolean(movedAwayHoyo));
+  await click(w.page, '#gh-target-lock-pill .gh-lock-pill-name');
+  const focusedHoyo = await w.untilWeb(
+    (wb) => Math.hypot(wb.center.lat - CHESTS.containers.lat, wb.center.lng - CHESTS.containers.lng) < 40,
+    5000,
+    'HoYoLAB map centered on locked pin',
+  );
+  t.check('HoYoLAB: clicking the lock pill pin name centers the map on the locked pin', Boolean(focusedHoyo), focusedHoyo && focusedHoyo.center);
+  await waitMapStopped(w.page);
+
+  // Choosing another pin on HoYoLAB switches the locked target.
   await clickHoyolabPin(w.page, CHESTS.shipment);
+  await waitMapStopped(w.page);
+  await waitRectStopped(w.page, '#gh-popup-navigate-btn');
   const navReq2 = w.link.log.length;
   await click(w.page, '#gh-popup-navigate-btn');
-  await waitUntil(() => w.link.requests('/nav_command', navReq2).some((r) => r.status === 200 && r.body && r.body.action === 'lock_target'), 5000, 40);
+  const navReq2Ok = await waitUntil(() => w.link.requests('/nav_command', navReq2).some((r) => r.status === 200 && r.body && r.body.action === 'lock_target'), 5000, 40);
+  t.check('HoYoLAB: clicking Navigate on second pin sends lock_target', Boolean(navReq2Ok), w.link.requests('/nav_command', navReq2));
   await app.desktop({ focus: 'game' });
   await untilTargeted(w, CHESTS.shipment, true, 6000);
   await checkHudLeadsTo(w, t, CHESTS.shipment, 'HoYoLAB switched pin (shipment)');
@@ -284,9 +345,31 @@ export async function run(w, t) {
         `!(${dialog}) && ![...document.querySelectorAll('div.fixed.inset-0')].some((e) => e.checkVisibility())`, 3000, 'sign-in dialog closed'));
     }
 
+    // Clicking the AppSample lock pill label centers the map back onto the locked pin.
+    const asPinOffsetPx = (pin) => asTab.eval(`(() => {
+      const b = window.__GH_BRIDGE__;
+      const ctx = b && b.getContext && b.getContext();
+      const tr = b && b.getTransform && b.getTransform();
+      if (!ctx || !ctx.map || !tr) return null;
+      const ll = window.GHCoordTransform.canonicalToLeaflet(tr, ${pin.lat}, ${pin.lng});
+      if (!ll) return null;
+      const box = ctx.map.getContainer().getBoundingClientRect();
+      const p = ctx.map.latLngToContainerPoint(ll);
+      return Math.hypot(p.x - box.width / 2, p.y - box.height / 2);
+    })()`);
+    await dragMap(asTab, 220, 120);
+    const awayAs = await waitUntil(async () => (await asPinOffsetPx(pair[0])) > 80, 4000, 60);
+    t.check('AppSample: map can be dragged away from the locked pin', Boolean(awayAs), await asPinOffsetPx(pair[0]));
+    await click(asTab, '#gh-target-lock-pill .gh-lock-label');
+    const focusedAs = await waitUntil(async () => (await asPinOffsetPx(pair[0])) < 45, 5000, 60);
+    t.check('AppSample: clicking the lock pill label centers the map on the locked pin', Boolean(focusedAs), await asPinOffsetPx(pair[0]));
+    await waitMapStopped(asTab);
+
     // Switch to second AppSample pin -> HUD & reticle switch.
     await app.desktop({ focus: 'browser', browser_open: true });
     await clickAppSamplePin(asTab, pair[1]);
+    await waitMapStopped(asTab);
+    await waitRectStopped(asTab, '#gh-popup-navigate-btn');
     const asLock2 = w.link.log.length;
     await click(asTab, '#gh-popup-navigate-btn');
     await waitUntil(() => w.link.requests('/nav_command', asLock2).some((r) => r.status === 200 && r.body && r.body.action === 'lock_target'), 5000, 40);

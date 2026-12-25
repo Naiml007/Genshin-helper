@@ -200,13 +200,17 @@ def web_controls(root: Path) -> list[str]:
             if not matches:
                 raise ExtractError(f"{rel}: missing SVG control for {bind[1]}")
             svg_targets.add(matches[-1].start())
+        has_overview_map_hit = bool(re.search(r"\brenderedOverviewHits\.push\(", text))
         elements = list(create.finditer(text))
         created = []
         for i, m in enumerate(elements):
             var = re.escape(m[1])
             end = elements[i + 1].start() if i + 1 < len(elements) else len(text)
             setup = text[m.end():end]
-            if not control.search(m[2]) and m.start() not in svg_targets:
+            is_map_svg_hit = has_overview_map_hit and bool(
+                re.search(r"""['"]gh-route-(?:overview-hit|sec-badge)""", setup)
+            )
+            if not control.search(m[2]) and m.start() not in svg_targets and not is_map_svg_hit:
                 click = rf"""\b{var}\.addEventListener\(['"]click['"]"""
                 # A section row has role=option and installs its click listener after its children.
                 if not re.search(click, setup) and not re.search(rf"""{var}\.setAttribute\(['"]role['"],\s*['"]option['"]""", setup):

@@ -1,5 +1,5 @@
 import { waitUntil } from '../lib/cdp.mjs';
-import { catchDownloads, click, type, untilPage } from '../lib/pages.mjs';
+import { catchDownloads, click, clickAt, type, untilPage } from '../lib/pages.mjs';
 import { walkIntoView } from '../lib/pins.mjs';
 import { backToGame, fixture, importRoute, openRoutePage, untilBar, untilLeadsTo, untilNoRoute, untilRead, walk } from '../lib/routes.mjs';
 import { controlPixels, pixelsDiffer } from '../lib/webmap.mjs';
@@ -8,6 +8,7 @@ export const id = 'web-route-bar';
 export const title = 'Mọi nút trên thanh tuyến bản đồ (trước, sau, xem tuyến, về nhân vật, xuất, đặt lại chặng/toàn tuyến, dừng) và ngăn chặng (tìm, tick bật/tắt, chip, đặt lại chặng, xuất, đóng) đều đồng bộ HUD, app và bản đồ';
 export const covers = [
   'web:gh-route-btn', 'web:gh-route-sec-btn', 'web:gh-reset-opt',
+  'web:gh-route-overview-hit', 'web:gh-route-sec-badge',
   'web:gh-drawer-row', 'web:gh-drawer-chk', 'web:gh-drawer-reset', 'web:gh-drawer-close',
   'web:gh-drawer-search', 'web:gh-drawer-chip', 'web:gh-drawer-export',
 ];
@@ -130,17 +131,126 @@ async function runRouteBar(w, t, downloads, hijacks) {
   t.check('route drawer section checkbox looks clearly different checked and unchecked',
     chkOn.box.w >= 10 && chkOn.box.h >= 10 && drawerDiffer >= 0.15, { box: chkOn.box, differ: Number(drawerDiffer.toFixed(3)) });
 
-  // Drawer chips: All chip re-enables S2; Active Only disables S2; All re-enables again; Fit All & Hide Done work.
+  // Drawer chips: rapid All -> Active only back-to-back exercises last-choice-wins coalescing; then All restores S2.
   const chipsCount = await w.page.eval(`document.querySelectorAll('#gh-route-drawer .gh-drawer-chip').length`);
   t.check('drawer shows all 4 quick-action chips', chipsCount === 4, chipsCount);
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(2)'); // All
-  t.check('All restores S2', await waitUntil(async () => isSecEnabled(await getRouteState(app), 1), 4000, 60));
-  await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(3)'); // Active only
-  t.check('S2 disabled', await waitUntil(async () => !isSecEnabled(await getRouteState(app), 1), 4000, 60));
+  await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(3)'); // Active only immediately (no wait between)
+  t.check('rapid All then Active only leaves S2 disabled in app and drawer',
+    await waitUntil(async () => !isSecEnabled(await getRouteState(app), 1), 4000, 60)
+      && await untilPage(w.page, `document.querySelector(${JSON.stringify(drawerChk)}).checked === false`, 2000, 'S2 unchecked after rapid chips'));
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(2)'); // All again
-  t.check('All restores S2', await waitUntil(async () => isSecEnabled(await getRouteState(app), 1), 4000, 60));
+  t.check('All restores S2', await waitUntil(async () => isSecEnabled(await getRouteState(app), 1), 4000, 60)
+    && await untilPage(w.page, `document.querySelector(${JSON.stringify(drawerChk)}).checked === true`, 2000, 'S2 checked after All'));
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(1)'); // Fit all
-  await untilPage(w.page, "document.querySelector('#gh-route-bar .gh-route-btn.is-follow') && document.querySelector('.gh-route-sec-badge[data-sec-idx=\"1\"]') && document.querySelector('.gh-tsp-stop')", 4000, 'both sections drawn in overview');
+  await untilPage(w.page, `(() => {
+    const m = window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext && window.__GH_BRIDGE__.getContext().map;
+    const settled = m && !(m._panAnim && m._panAnim._inProgress) && !m._animatingZoom;
+    return Boolean(settled && document.querySelector('#gh-route-bar .gh-route-btn.is-follow')
+      && document.querySelector('.gh-route-sec-badge[data-sec-idx="1"]')
+      && document.querySelector('.gh-route-overview-hit[data-sec-idx="1"]')
+      && document.querySelector('.gh-tsp-stop'));
+  })()`, 5000, 'both sections drawn and map settled in overview');
+  const findOverviewHit = (secIdx) => w.page.eval(`(() => {
+    const ctx = window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext && window.__GH_BRIDGE__.getContext();
+    const map = ctx && ctx.map;
+    const path = document.querySelector('#gh-tsp-route-svg .gh-route-overview-hit[data-sec-idx="${secIdx}"]');
+    if (!map || !path || typeof path.getTotalLength !== 'function') return { found: false, reason: 'missing' };
+    const ci = ctx.ciLayer;
+    const mapEl = map.getContainer();
+    const cr = mapEl.getBoundingClientRect();
+    const len = path.getTotalLength();
+    const ctm = path.getScreenCTM();
+    if (!ctm || len <= 0) return { found: false, reason: 'empty', len };
+    const uiBlock = '#gh-route-bar,#gh-route-drawer,#gh-route-reset-menu,.filter-panel,.mhy-map__control,.leaflet-popup,.gt-popup-root,#gh-manual-loc-dock,#gh-manual-loc-banner';
+    const fracs = [0.9, 0.85, 0.95, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2, 0.15, 0.1, 0.97];
+    const blockers = [];
+    for (const frac of fracs) {
+      const p = path.getPointAtLength(len * frac);
+      const sx = ctm.a * p.x + ctm.c * p.y + ctm.e;
+      const sy = ctm.b * p.x + ctm.d * p.y + ctm.f;
+      if (sx < 10 || sy < 10 || sx > innerWidth - 10 || sy > innerHeight - 10) continue;
+      const top = document.elementFromPoint(sx, sy);
+      const blockedByUi = !top || Boolean(top.closest(uiBlock)) || !(mapEl.contains(top) || top === mapEl);
+      const cx = sx - cr.left;
+      const cy = sy - cr.top;
+      const hasPin = Boolean(ci && ci._markers && typeof ci._markers.search === 'function'
+        && ci._markers.search({ minX: cx, minY: cy + 12, maxX: cx, maxY: cy + 22 })
+          .some((item) => item && item.data && (!item.data.options || item.data.options.opacity !== 0)));
+      if (!blockedByUi && !hasPin) return { found: true, x: sx, y: sy, frac };
+      if (blockers.length < 4) {
+        blockers.push({ frac, x: Math.round(sx), y: Math.round(sy), hasPin, top: top && (top.tagName + (top.id ? '#' + top.id : '') + '.' + String(top.className && top.className.baseVal !== undefined ? top.className.baseVal : top.className || '').slice(0, 40)) });
+      }
+    }
+    return { found: false, reason: 'covered', len: Math.round(len), blockers };
+  })()`);
+  const findBadgePt = (secIdx) => w.page.eval(`(() => {
+    const ctx = window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext && window.__GH_BRIDGE__.getContext();
+    const map = ctx && ctx.map;
+    const badge = document.querySelector('#gh-tsp-route-svg .gh-route-sec-badge[data-sec-idx="${secIdx}"]');
+    if (!map || !badge) return null;
+    const ci = ctx.ciLayer;
+    const mapEl = map.getContainer();
+    const cr = mapEl.getBoundingClientRect();
+    const r = badge.getBoundingClientRect();
+    const x = r.x + r.width / 2;
+    const y = r.y + r.height / 2;
+    const top = document.elementFromPoint(x, y);
+    const uiBlock = '#gh-route-bar,#gh-route-drawer,#gh-route-reset-menu,.filter-panel,.mhy-map__control,.leaflet-popup,.gt-popup-root,#gh-manual-loc-dock,#gh-manual-loc-banner';
+    if (!top || top.closest(uiBlock) || !(mapEl.contains(top) || top === mapEl)) return null;
+    const cx = x - cr.left;
+    const cy = y - cr.top;
+    const hasPin = Boolean(ci && ci._markers && typeof ci._markers.search === 'function'
+      && ci._markers.search({ minX: cx, minY: cy + 12, maxX: cx, maxY: cy + 22 })
+        .some((item) => item && item.data && (!item.data.options || item.data.options.opacity !== 0)));
+    return hasPin ? null : { x, y };
+  })()`);
+  let closedDrawerForOverview = false;
+  let hitRes = await findOverviewHit(1);
+  if (!hitRes || !hitRes.found) {
+    await click(w.page, '#gh-route-drawer .gh-drawer-close');
+    await untilPage(w.page, `!document.querySelector('#gh-route-drawer')`, 3000, 'drawer closed for overview click');
+    closedDrawerForOverview = true;
+    hitRes = await waitUntil(async () => {
+      const r = await findOverviewHit(1);
+      return r && r.found ? r : null;
+    }, 3000, 60) || await findOverviewHit(1);
+  }
+  if (!hitRes || !hitRes.found) throw new Error('no uncovered point found on .gh-route-overview-hit[data-sec-idx="1"]: ' + JSON.stringify(hitRes));
+  const hitPt = { x: hitRes.x, y: hitRes.y };
+  await clickAt(w.page, hitPt.x, hitPt.y);
+  await untilBar(w, 'S2/2 0/2');
+  t.check('clicking a route overview leg (.gh-route-overview-hit) switches to that section',
+    (await getRouteState(app)).active_section === 1, { hitPt, active: (await getRouteState(app)).active_section });
+  // Clicking the overview leg starts an animated fitBounds that redraws #gh-tsp-route-svg every
+  // frame; wait until the map stops moving and the badge stays still before clicking it.
+  let prevBadge = null;
+  const badgePt = await waitUntil(async () => {
+    const cur = await findBadgePt(0);
+    const settled = await w.page.eval(`(() => {
+      const m = window.__GH_BRIDGE__ && window.__GH_BRIDGE__.getContext && window.__GH_BRIDGE__.getContext().map;
+      if (!m || (m._panAnim && m._panAnim._inProgress) || m._animatingZoom) return null;
+      const c = m.getCenter();
+      return { lat: c.lat, lng: c.lng, z: m.getZoom() };
+    })()`);
+    if (!cur || !settled) { prevBadge = null; return null; }
+    const still = prevBadge
+      && Math.hypot(cur.x - prevBadge.x, cur.y - prevBadge.y) < 1
+      && Math.abs(settled.lat - prevBadge.lat) < 0.05
+      && Math.abs(settled.lng - prevBadge.lng) < 0.05
+      && settled.z === prevBadge.z;
+    prevBadge = { ...cur, ...settled };
+    return still ? cur : null;
+  }, 4000, 80);
+  if (!badgePt) throw new Error('no uncovered point found on .gh-route-sec-badge[data-sec-idx="0"]');
+  await clickAt(w.page, badgePt.x, badgePt.y);
+  await untilBar(w, 'S1/2 2/3');
+  t.check('clicking a section overview badge (.gh-route-sec-badge) switches back to S1',
+    (await getRouteState(app)).active_section === 0, { badgePt, active: (await getRouteState(app)).active_section });
+  if (closedDrawerForOverview) {
+    await click(w.page, '#gh-route-bar .gh-route-sec-btn');
+    await untilPage(w.page, `document.querySelectorAll('#gh-route-drawer .gh-drawer-row').length === 2`, 4000, 'route drawer reopened');
+  }
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(4)'); // Hide done toggle on
   await untilPage(w.page, "document.querySelector('.gh-drawer-chip:nth-child(4).is-on')", 2000, 'Hide done active');
   await click(w.page, '#gh-route-drawer .gh-drawer-chip:nth-child(4)'); // Hide done toggle off
