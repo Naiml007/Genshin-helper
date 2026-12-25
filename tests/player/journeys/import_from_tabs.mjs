@@ -1,0 +1,133 @@
+import { EXT_ID, waitUntil } from '../lib/cdp.mjs';
+import { click, untilPage } from '../lib/pages.mjs';
+import { openTools } from '../lib/routes.mjs';
+import { closePopup, popupIsOpen } from './popup_opens.mjs';
+
+export const id = 'import-from-tabs';
+export const title = 'Trình nhập đọc tiến độ trực tiếp từ tab HoYoLAB (tài khoản giả) và tab AppSample (khách) đang mở mà không dùng file, cùng nút Mở nguồn / Mở HoYoLAB và Đảo chiều';
+export const covers = [
+  'importer:btn-read-hoyolab', 'importer:btn-read-appsample',
+  'importer:btn-open-source', 'importer:btn-open-hoyolab',
+  'importer:src-tab-hoyolab', 'importer:btn-swap-direction', 'importer:tgt-tab-appsample',
+  'route:POST /cross_map_import_preview', 'route:POST /cross_map_import_history',
+];
+
+// 8 real Map 2 common chests pre-marked on the fake HoYoLAB account (zero files involved).
+const HOYO_MARKED = [106870, 106902, 96051, 96050, 96049, 96048, 96047, 96046];
+export const world = { session: 'sess_20261127_011306', account: { marked: { 2: HOYO_MARKED } } };
+
+async function openImporterPage(w) {
+  const popup = await openTools(w);
+  await click(popup, '#btn-open-importer');
+  const url = `chrome-extension://${EXT_ID}/importer.html`;
+  const target = await waitUntil(async () => (await w.chrome.browser.send('Target.getTargets')).targetInfos.find((x) => x.url === url), 5000, 30);
+  if (!target) throw new Error('the Importer page did not open');
+  await waitUntil(async () => !(await popupIsOpen(w)), 1500, 30);
+  if (await popupIsOpen(w)) {
+    await closePopup(w).catch((e) => {
+      if (!/No target with given id/i.test(String(e && e.message))) throw e;
+    });
+  }
+  const { sessionId } = await w.chrome.browser.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  const page = w.chrome.browser.session(sessionId);
+  await page.send('Page.enable');
+  await page.send('Runtime.enable');
+  await page.send('Page.bringToFront');
+  await untilPage(page, `document.readyState === 'complete' && document.querySelector('#dot-engine.is-ok') && document.querySelector('#dot-hoyolab.is-ok')`, 15000, 'Importer ready');
+  return page;
+}
+
+export async function run(w, t) {
+  const page = await openImporterPage(w);
+  let asTab = null;
+  try {
+    // 1. "Open HoYoLAB" button (#btn-open-hoyolab): focuses the existing HoYoLAB tab (no duplicate tab).
+    const tabsBeforeHoyo = (await w.chrome.browser.send('Target.getTargets')).targetInfos.filter((x) => x.type === 'page' && /act\.hoyolab\.com/i.test(x.url)).length;
+    await click(page, '#btn-open-hoyolab');
+    const hoyoFocused = await waitUntil(() => w.page.eval(`document.visibilityState === 'visible'`), 5000, 60);
+    const tabsAfterHoyo = (await w.chrome.browser.send('Target.getTargets')).targetInfos.filter((x) => x.type === 'page' && /act\.hoyolab\.com/i.test(x.url)).length;
+    t.check('#btn-open-hoyolab brings the open HoYoLAB tab forward without duplicating it',
+      Boolean(hoyoFocused) && tabsAfterHoyo === tabsBeforeHoyo, { tabsBeforeHoyo, tabsAfterHoyo });
+
+    // 2. "Open source" button (#btn-open-source) with active source = AppSample: opens a guest AppSample tab.
+    await page.send('Page.bringToFront');
+    await click(page, '#btn-open-source');
+    const asTarget = await waitUntil(
+      async () => (await w.chrome.browser.send('Target.getTargets')).targetInfos.find((x) => x.type === 'page' && /appsample\.com/i.test(x.url)),
+      10000,
+      80,
+    );
+    t.check('#btn-open-source opens an AppSample map tab', Boolean(asTarget), asTarget && asTarget.url);
+    if (!asTarget) return;
+
+    const { sessionId } = await w.chrome.browser.send('Target.attachToTarget', { targetId: asTarget.targetId, flatten: true });
+    asTab = w.chrome.browser.session(sessionId);
+    await asTab.send('Page.enable');
+    await asTab.send('Runtime.enable');
+    await asTab.send('Page.bringToFront');
+
+    const asReady = await waitUntil(() => asTab.eval(`(() => {
+      const b = window.__GH_BRIDGE__;
+      const ctx = b && b.getContext && b.getContext();
+      const st = ctx && ctx.store && ctx.store.getState && ctx.store.getState();
+      return Boolean(st && st.markersComplete && Array.isArray(st.markers) && st.markers.length > 500);
+    })()`), 30000, 200);
+    if (!asReady) {
+      t.note('SKIP_APPSAMPLE', 'live guest AppSample catalog did not finish loading within 30 s');
+      return;
+    }
+
+    // Seed 12 real Map 2 common chests into guest AppSample's localStorage ('gim-local-markers'), zero files.
+    const seededIds = await asTab.eval(`(() => {
+      const st = window.__GH_BRIDGE__.getContext().store.getState();
+      const ids = st.markers
+        .filter((m) => m && Number(m.mapId) === 2 && m.type === 'o17' && Number.isFinite(Number(m.id)))
+        .slice(0, 12)
+        .map((m) => Number(m.id));
+      localStorage.setItem('gim-local-markers', JSON.stringify({ found: ids }));
+      return ids;
+    })()`);
+    t.check('seeded 12 guest AppSample common chest IDs in localStorage', seededIds.length === 12, seededIds.length);
+
+    // 3. Read directly from the open guest AppSample tab (#btn-read-appsample) -> preview against HoYoLAB.
+    await page.send('Page.bringToFront');
+    const prevAsBefore = w.link.log.length;
+    await click(page, '#btn-read-appsample');
+    await untilPage(page, `!document.querySelector('#preview-body').hidden && Number(document.querySelector('#kpi-source').textContent.trim()) === 12`, 25000, 'AppSample tab read preview');
+    const asReq = w.link.requests('/cross_map_import_preview', prevAsBefore).find((r) => r.status === 200);
+    const asKpi = await page.eval(`({
+      src: Number(document.querySelector('#kpi-source').textContent.trim()),
+      sel: Number(document.querySelector('#kpi-selected').textContent.trim()),
+      already: Number(document.querySelector('#kpi-already').textContent.trim()),
+      banner: document.querySelector('#source-banner').textContent.trim(),
+    })`);
+    t.check('#btn-read-appsample reads progress from the open guest AppSample tab and matches pins to HoYoLAB',
+      Boolean(asReq) && asKpi.src === 12 && (asKpi.sel + asKpi.already) >= 8, asKpi);
+    await t.photo('from_appsample_tab');
+
+    // 4. Swap direction (#btn-swap-direction) -> HoYoLAB source -> AppSample target, and verify #src-tab-hoyolab.
+    await click(page, '#btn-swap-direction');
+    const swappedOk = await untilPage(page, `!document.querySelector('#panel-hoyolab').hidden && document.querySelector('#src-tab-hoyolab').classList.contains('is-active') && document.querySelector('#tgt-tab-appsample').classList.contains('is-active')`, 3000, 'swapped direction to HoYoLAB -> AppSample');
+    t.check('#btn-swap-direction flips source to HoYoLAB and target to AppSample', Boolean(swappedOk));
+    await click(page, '#src-tab-hoyolab');
+    await click(page, '#tgt-tab-appsample');
+
+    // 5. Read directly from the open fake-account HoYoLAB tab (#btn-read-hoyolab) -> preview against AppSample.
+    const prevHoyoBefore = w.link.log.length;
+    await click(page, '#btn-read-hoyolab');
+    await untilPage(page, `!document.querySelector('#preview-body').hidden && Number(document.querySelector('#kpi-source').textContent.trim()) === ${HOYO_MARKED.length}`, 25000, 'HoYoLAB tab read preview');
+    const hoyoReq = w.link.requests('/cross_map_import_preview', prevHoyoBefore).find((r) => r.status === 200);
+    const hoyoKpi = await page.eval(`({
+      src: Number(document.querySelector('#kpi-source').textContent.trim()),
+      sel: Number(document.querySelector('#kpi-selected').textContent.trim()),
+      already: Number(document.querySelector('#kpi-already').textContent.trim()),
+      banner: document.querySelector('#source-banner').textContent.trim(),
+    })`);
+    t.check('#btn-read-hoyolab reads all 8 marked pins from the open HoYoLAB tab and matches them to AppSample',
+      Boolean(hoyoReq) && hoyoKpi.src === HOYO_MARKED.length && (hoyoKpi.sel + hoyoKpi.already) >= 6, hoyoKpi);
+    await t.photo('from_hoyolab_tab');
+  } finally {
+    if (asTab) await asTab.send('Page.close').catch((err) => void err);
+    await page.send('Page.close').catch((err) => void err);
+  }
+}

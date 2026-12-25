@@ -1,0 +1,262 @@
+import { waitUntil } from '../lib/cdp.mjs';
+import { click, clickAt, untilPage } from '../lib/pages.mjs';
+import { CHESTS, startAtChests, untilReads, untilTargeted, zoomIn } from '../lib/pins.mjs';
+import { walk } from '../lib/routes.mjs';
+import { checkHudLeadsTo, clickHoyolabPin, closeHoyolabPopup, openProviderMap } from '../lib/webmap.mjs';
+
+export const id = 'web-navigate';
+export const title = 'Bấm ghim trên HoYoLAB và AppSample rồi bấm nút Dẫn đường trong popup: HUD chỉ đúng tên/mét/hướng, khóa tâm ngắm, nút đánh dấu vẫn dùng được, đổi ghim và hủy khóa từ web';
+export const covers = [
+  'web:gh-popup-navigate-btn', 'web:gh-lock-pill-cancel',
+  'route:POST /nav_command', 'callback:on_nav_command',
+];
+export const world = { session: 'sess_20261127_011306', account: {} };
+
+/** Clicks HoYoLAB's own single-pin mark/unmark button inside the open pin popup (never "Ghim Nhiều" or Navigate). */
+async function clickHoyolabPopupMark(tab) {
+  const clicked = await tab.eval(`(() => {
+    const pops = [...document.querySelectorAll('.map-popup, .expand-popup, .leaflet-popup:not(.leaflet-popup-pane)')]
+      .filter((el) => el.offsetWidth > 0 && el.offsetHeight > 0);
+    const pop = pops.find((el) => el.querySelector('#gh-popup-navigate-btn')) || pops[0];
+    if (!pop) return null;
+    const btns = [...pop.querySelectorAll('.map-popup__btn, button, [role="button"], .gt-button-ys')].filter((el) => {
+      if (el.id === 'gh-popup-navigate-btn' || el.disabled) return false;
+      if (el.classList && el.classList.contains('map-popup__btn--batch')) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 20 || r.height < 16) return false;
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (/nhiều|batch|multi/i.test(txt)) return false;
+      return /^(đánh dấu|đã đánh dấu|ghim|đã ghim|hủy ghim|huỷ ghim|bỏ ghim|bỏ đánh dấu|mark|marked|unmark|found|not found)$/i.test(txt)
+        || /đã đánh dấu|đã ghim|hủy ghim|huỷ ghim|bỏ ghim|marked|unmark/i.test(txt);
+    });
+    const b = btns[0];
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: b.textContent.trim() };
+  })()`);
+  if (!clicked) throw new Error('HoYoLAB pin popup mark button not found');
+  await clickAt(tab, clicked.x, clicked.y);
+  return clicked;
+}
+
+/** Picks two visible AppSample pins near the player so both sit inside the viewport and can be clicked by mouse. */
+async function pickTwoAppSamplePins(asTab, playerPos) {
+  return asTab.eval(`(() => {
+    const b = window.__GH_BRIDGE__;
+    const ctx = b && b.getContext && b.getContext();
+    const tr = b && b.getTransform && b.getTransform();
+    if (!ctx || !ctx.map || !tr || !window.GHCoordTransform) return null;
+    const pins = b.queryNearbyUncollectedPins ? b.queryNearbyUncollectedPins() : [];
+    const near = pins
+      .filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lng))
+      .map((p) => ({
+        id: String(p.id),
+        rawId: String(p.rawId || String(p.id).replace(/^appsample:/, '')),
+        name: String(p.name || p.category || ''),
+        lat: Number(p.lat),
+        lng: Number(p.lng),
+        dist: Math.hypot(p.lat - ${playerPos.lat}, p.lng - ${playerPos.lng}),
+      }))
+      .filter((p) => p.dist > 5 && p.dist < 600)
+      .sort((a, b) => a.dist - b.dist);
+    if (near.length < 2) return null;
+    const first = near[0];
+    const second = near.find((p) => Math.hypot(p.lat - first.lat, p.lng - first.lng) > 25) || near[1];
+    return [first, second];
+  })()`);
+}
+
+/** Clicks an AppSample marker on the map with the mouse until its info-window opens with #gh-popup-navigate-btn. */
+async function clickAppSamplePin(asTab, pin, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  const offsets = [0, -14, -8, -22, 8];
+  let attempt = 0;
+  while (Date.now() < deadline) {
+    const pt = await asTab.eval(`(() => {
+      const b = window.__GH_BRIDGE__;
+      const ctx = b && b.getContext && b.getContext();
+      const tr = b && b.getTransform && b.getTransform();
+      if (!ctx || !ctx.map || !tr) return null;
+      const ll = window.GHCoordTransform.canonicalToLeaflet(tr, ${pin.lat}, ${pin.lng});
+      if (!ll) return null;
+      const box = ctx.map.getContainer().getBoundingClientRect();
+      const p = ctx.map.latLngToContainerPoint(ll);
+      const inView = p.x > 100 && p.x < box.width - 100 && p.y > 100 && p.y < box.height - 100;
+      if (!inView || ctx.map.getZoom() < 15) {
+        ctx.map.setView(ll, Math.max(ctx.map.getZoom(), 15), { animate: false });
+        return { recentered: true };
+      }
+      return { x: box.x + p.x, y: box.y + p.y };
+    })()`);
+    if (!pt) throw new Error('AppSample map context unavailable');
+    if (pt.recentered) {
+      await asTab.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      continue;
+    }
+    const dy = offsets[attempt % offsets.length];
+    attempt += 1;
+    await clickAt(asTab, pt.x, pt.y + dy);
+    const opened = await waitUntil(() => asTab.eval(`(() => {
+      const win = document.querySelector('[data-testid="info-window"][data-marker-id]');
+      const btn = win && win.querySelector('#gh-popup-navigate-btn');
+      if (!win || !btn || !btn.checkVisibility()) return null;
+      return { rawId: win.getAttribute('data-marker-id'), pinId: btn.dataset.ghPinId || '', text: btn.textContent.trim() };
+    })()`), 1600, 50);
+    if (opened && opened.rawId === pin.rawId) return opened;
+  }
+  throw new Error(`clicking AppSample pin ${pin.rawId} did not open its info-window with #gh-popup-navigate-btn`);
+}
+
+export async function run(w, t) {
+  const { app } = w;
+  await startAtChests(w);
+  await zoomIn(w);
+  await untilTargeted(w, CHESTS.shipment, false);
+
+  // ---- Part 1: HoYoLAB map ----
+  // Dismiss HoYoLAB's cookie consent banner when present so it cannot cover pin popups near the bottom.
+  if (await w.page.eval(`Boolean(document.querySelector('.mihoyo-cookie-tips__button'))`)) {
+    await click(w.page, '.mihoyo-cookie-tips__button').catch((err) => void err);
+  }
+  await app.desktop({ focus: 'browser', browser_open: true });
+  await clickHoyolabPin(w.page, CHESTS.containers);
+  const navReq1 = w.link.log.length;
+  await click(w.page, '#gh-popup-navigate-btn');
+  await waitUntil(() => w.link.requests('/nav_command', navReq1).some((r) => r.status === 200 && r.body && r.body.action === 'lock_target'), 5000, 40);
+  // In headless Chromium `chrome.windows.onFocusChanged` reports WINDOW_ID_NONE, so background.js
+  // clears `auto_switch` for unfocused windows; switch focus back to the game to read the HUD.
+  await app.desktop({ focus: 'game' });
+
+  await untilTargeted(w, CHESTS.containers, true, 6000);
+  t.check('HoYoLAB: HUD names the locked chest', await untilReads(app, 'nav_hud', 'Rương Thường', 4000), await app.read('nav_hud'));
+  await checkHudLeadsTo(w, t, CHESTS.containers, 'HoYoLAB locked chest (containers)');
+  const pill1 = await untilPage(w.page, `(() => {
+    const p = document.querySelector('#gh-target-lock-pill');
+    const c = p && p.querySelector('.gh-lock-pill-cancel');
+    return p && c && c.checkVisibility() ? p.textContent.trim() : null;
+  })()`, 4000, 'HoYoLAB target lock pill');
+  t.check('HoYoLAB: lock pill appears with cancel button and popup button switches to locked state',
+    Boolean(pill1) && await w.page.eval(`document.querySelector('#gh-popup-navigate-btn').classList.contains('is-locked')`),
+    pill1);
+  await t.photo('hoyolab_locked');
+
+  // HoYoLAB's own mark button inside the popup still works (mark then unmark to keep chests intact).
+  await app.desktop({ focus: 'browser', browser_open: true });
+  const markClick = await clickHoyolabPopupMark(w.page);
+  const markedOk = await waitUntil(() => w.account.markedIds(2).includes(Number(CHESTS.containers.id)), 6000, 60);
+  t.check('HoYoLAB: popup mark button still marks the pin on the account', Boolean(markedOk), { markClick, marked: w.account.markedIds(2) });
+  await clickHoyolabPopupMark(w.page);
+  const unmarkedOk = await waitUntil(() => !w.account.markedIds(2).includes(Number(CHESTS.containers.id)), 6000, 60);
+  t.check('HoYoLAB: popup mark button unmarks it again', Boolean(unmarkedOk), w.account.markedIds(2));
+
+  // Choosing another pin on HoYoLAB switches the locked target.
+  await closeHoyolabPopup(w.page);
+  await clickHoyolabPin(w.page, CHESTS.shipment);
+  const navReq2 = w.link.log.length;
+  await click(w.page, '#gh-popup-navigate-btn');
+  await waitUntil(() => w.link.requests('/nav_command', navReq2).some((r) => r.status === 200 && r.body && r.body.action === 'lock_target'), 5000, 40);
+  await app.desktop({ focus: 'game' });
+  await untilTargeted(w, CHESTS.shipment, true, 6000);
+  await checkHudLeadsTo(w, t, CHESTS.shipment, 'HoYoLAB switched pin (shipment)');
+
+  // Cancel from the web lock pill unlocks the HUD and web reticle.
+  await closeHoyolabPopup(w.page);
+  const unlockReq = w.link.log.length;
+  await click(w.page, '.gh-lock-pill-cancel');
+  await waitUntil(() => w.link.requests('/nav_command', unlockReq).some((r) => r.status === 200 && r.body && r.body.action === 'unlock_target'), 5000, 40);
+  await untilPage(w.page, `!document.querySelector('#gh-target-lock-pill')`, 4000, 'lock pill hidden');
+  await untilTargeted(w, CHESTS.shipment, false, 6000);
+  const afterUnlock = await app.until((s) => s.nav && !s.nav.locked_target_id && !s.nav.user_locked_id && s.nav, 4000, 'HUD target unlocked');
+  t.check('HoYoLAB: cancel on web unlocks both web reticle and HUD', !afterUnlock.locked_target_id && !afterUnlock.user_locked_id, afterUnlock);
+
+  // ---- Part 2: AppSample map ----
+  const calBefore = w.link.log.length;
+  const asTab = await openProviderMap(w, 'appsample', /appsample\.com/i);
+  try {
+    const asReady = await waitUntil(() => asTab.eval(`(() => {
+      const b = window.__GH_BRIDGE__;
+      const ctx = b && b.getContext && b.getContext();
+      const st = ctx && ctx.store && ctx.store.getState && ctx.store.getState();
+      return Boolean(st && st.markersComplete && b.queryNearbyUncollectedPins && b.queryNearbyUncollectedPins().length > 0);
+    })()`), 30000, 200);
+    if (!asReady) {
+      t.note('SKIP_APPSAMPLE', 'live AppSample catalog did not finish loading within 30 s');
+      return;
+    }
+    await asTab.eval(`window.__GH_BRIDGE__.calibrateNow()`);
+    await waitUntil(() => w.link.requests('/calibrate_provider', calBefore).some((r) => r.status === 200), 10000, 100);
+    await asTab.send('Page.bringToFront');
+    await app.desktop({ focus: 'game' });
+    await walk(app, 111, 122, 2);
+
+    const asPlayer = async () => {
+      const p = (await app.state()).last_pos;
+      return p && Number.isFinite(p.world_x) ? { lat: p.world_y, lng: p.world_x, camera_heading: p.camera_heading } : null;
+    };
+    const pos = await asPlayer();
+    const pair = await pickTwoAppSamplePins(asTab, pos);
+    t.check('AppSample: found two clickable visible pins near player', Boolean(pair && pair.length === 2), pair);
+    if (!pair || pair.length < 2) return;
+
+    // Click first AppSample pin -> Navigate -> HUD leads to it + reticle locked.
+    await app.desktop({ focus: 'browser', browser_open: true });
+    await asTab.send('Page.bringToFront');
+    await clickAppSamplePin(asTab, pair[0]);
+    const asLock1 = w.link.log.length;
+    await click(asTab, '#gh-popup-navigate-btn');
+    await waitUntil(() => w.link.requests('/nav_command', asLock1).some((r) => r.status === 200 && r.body && r.body.action === 'lock_target'), 5000, 40);
+    await app.desktop({ focus: 'game' });
+
+    const asRet1 = await untilPage(asTab, `(() => {
+      const e = document.querySelector('.gh-target-reticle-wrap');
+      const pill = document.querySelector('#gh-target-lock-pill.is-visible');
+      return e && e.classList.contains('is-locked') && pill ? { id: e.dataset.targetId, pill: pill.textContent.trim() } : null;
+    })()`, 5000, 'AppSample locked reticle and pill');
+    t.check('AppSample: clicking Navigate locks reticle and shows lock pill', asRet1.id === pair[0].id, { asRet1, want: pair[0].id });
+    const hudLocked1 = await app.until((s) => s.nav && (s.nav.locked_target_id === pair[0].id || s.nav.user_locked_id === pair[0].id) && s.nav, 6000, 'HUD locked on AppSample pin 1');
+    t.check('AppSample: HUD locks onto the chosen AppSample pin', hudLocked1.target_id === pair[0].id && (hudLocked1.locked_target_id === pair[0].id || hudLocked1.user_locked_id === pair[0].id), hudLocked1);
+    await checkHudLeadsTo(w, t, pair[0], 'AppSample first pin', asPlayer);
+
+    // Check AppSample's own popup footer button (mark/sign-in) is uncovered and clickable alongside #gh-popup-navigate-btn.
+    const asNativeBtn = await asTab.eval(`(() => {
+      const win = document.querySelector('[data-testid="info-window"][data-marker-id]');
+      if (!win) return null;
+      const nav = win.querySelector('#gh-popup-navigate-btn');
+      const others = [...win.querySelectorAll('footer button, button')].filter((b) => b !== nav && b.checkVisibility());
+      const nr = nav.getBoundingClientRect();
+      const hit = others.find((b) => {
+        const r = b.getBoundingClientRect();
+        const ix = Math.max(0, Math.min(nr.right, r.right) - Math.max(nr.left, r.left));
+        const iy = Math.max(0, Math.min(nr.bottom, r.bottom) - Math.max(nr.top, r.top));
+        return r.width > 16 && r.height > 16 && (ix * iy === 0);
+      });
+      return hit ? { text: hit.textContent.trim().slice(0, 40) } : null;
+    })()`);
+    t.check('AppSample: native popup button remains unobstructed next to Navigate button', Boolean(asNativeBtn), asNativeBtn);
+
+    // Switch to second AppSample pin -> HUD & reticle switch.
+    await app.desktop({ focus: 'browser', browser_open: true });
+    await clickAppSamplePin(asTab, pair[1]);
+    const asLock2 = w.link.log.length;
+    await click(asTab, '#gh-popup-navigate-btn');
+    await waitUntil(() => w.link.requests('/nav_command', asLock2).some((r) => r.status === 200 && r.body && r.body.action === 'lock_target'), 5000, 40);
+    await app.desktop({ focus: 'game' });
+    const asRet2 = await untilPage(asTab, `(() => {
+      const e = document.querySelector('.gh-target-reticle-wrap');
+      return e && e.classList.contains('is-locked') && e.dataset.targetId === ${JSON.stringify(pair[1].id)} ? e.dataset.targetId : null;
+    })()`, 5000, 'AppSample reticle switched to pin 2');
+    const hudLocked2 = await app.until((s) => s.nav && (s.nav.locked_target_id === pair[1].id || s.nav.user_locked_id === pair[1].id) && s.nav, 6000, 'HUD switched to AppSample pin 2');
+    t.check('AppSample: choosing a second pin switches both reticle and HUD', asRet2 === pair[1].id && hudLocked2.target_id === pair[1].id, { asRet2, hudLocked2 });
+    await checkHudLeadsTo(w, t, pair[1], 'AppSample second pin', asPlayer);
+
+    // Cancel from AppSample's lock pill unlocks both AppSample and HUD.
+    const asUnlock = w.link.log.length;
+    await click(asTab, '#gh-target-lock-pill .gh-lock-pill-cancel');
+    await waitUntil(() => w.link.requests('/nav_command', asUnlock).some((r) => r.status === 200 && r.body && r.body.action === 'unlock_target'), 5000, 40);
+    await untilPage(asTab, `!document.querySelector('#gh-target-lock-pill.is-visible')`, 4000, 'AppSample lock pill hidden');
+    const asHudUnlocked = await app.until((s) => s.nav && !s.nav.locked_target_id && !s.nav.user_locked_id && s.nav, 4000, 'HUD unlocked from AppSample');
+    t.check('AppSample: cancel on web unlocks the HUD and hides the lock pill', !asHudUnlocked.locked_target_id && !asHudUnlocked.user_locked_id, asHudUnlocked);
+  } finally {
+    await asTab.send('Page.close').catch((err) => void err);
+  }
+}
