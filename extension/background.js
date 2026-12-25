@@ -3902,7 +3902,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // but its background script runs in a real page, which holds it as a frame. Either way
 // guide_video_player.js talks to us over one runtime port.
 
-const GUIDE_VIDEO_OFFSCREEN = Boolean(chrome.offscreen && typeof chrome.offscreen.createDocument === 'function');
+// Read once: it is undefined on Firefox, and Mozilla's linter reports every direct use of it.
+const OFFSCREEN_API = chrome.offscreen;
+const GUIDE_VIDEO_OFFSCREEN = Boolean(OFFSCREEN_API && typeof OFFSCREEN_API.createDocument === 'function');
 const GUIDE_VIDEO_BILIBILI_MATCH = 'https://player.bilibili.com/player.html*';
 const GUIDE_VIDEO_YOUTUBE_MATCH = 'https://www.youtube.com/embed/*';
 const GUIDE_VIDEO_SCRIPT_IDS = ['gh-guide-video-player', 'gh-guide-video-youtube'];
@@ -3963,7 +3965,7 @@ async function closeGuideVideoHost() {
   guideVideoPort = null;
   guideVideoUrl = '';
   if (GUIDE_VIDEO_OFFSCREEN) {
-    await chrome.offscreen.closeDocument().catch(() => {});
+    await OFFSCREEN_API.closeDocument().catch(() => {});
   } else if (guideVideoHostFrame) {
     guideVideoHostFrame.remove();
     guideVideoHostFrame = null;
@@ -4015,7 +4017,7 @@ async function openGuideVideoHost(video, startSecs) {
     document.body.appendChild(guideVideoHostFrame);
     return;
   }
-  await chrome.offscreen.createDocument({
+  await OFFSCREEN_API.createDocument({
     url: hostPage,
     reasons: ['IFRAME_SCRIPTING'],
     justification: 'Plays the pin video guide the user enabled and sends its frames to the local Genshin Helper app.'
