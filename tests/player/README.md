@@ -44,7 +44,32 @@ anti-cheat, focus between real windows, controllers, speakers. `scripts/check_fe
    the journey go red.
 6. A product fault is a finding, not a reason to soften the check.
 
-At most 4 worlds play at once on a 24-thread PC, over all runs and worktrees (`GH_PLAYER_SLOTS`).
+At most 6 worlds play at once on a 24-thread PC (`cores / 4`), over all runs and worktrees
+(`GH_PLAYER_SLOTS`). Each world runs its app, browser and driver at `AboveNormal` priority so
+parallel builds do not starve real time, reads decoded frames from `gh-sim qa`'s `.ghfc` cache
+paired with a real-pixel `.play_chat_v1` chat-strip sidecar when available (falling back to
+`ffmpeg`), and reports `[LATE]` / `[BUSY]` if a recording frame is shown more than 150 ms late or
+the host is starved (still failing the run whenever a check fails).
+
+If the live app ever asks a `.ghfc` `MultiRoi` frame for a region not stored in the cache (for
+example a full-frame diagnostic screenshot or a new CV probe), `play-host` emits `roi_cache_miss`
+and `run.mjs` aborts the cached run, replays the journey from real `ffmpeg` frames, and counts only
+the full-frame result. World options:
+- `frames: 'full'` — skip `.ghfc` and decode full frames with `ffmpeg` from the start (used by
+  `popup-diagnostics` so `01_game.png` captures the full game screen).
+- `reducedMotion: false` — launch Chromium without `--force-prefers-reduced-motion` (used by
+  `walk-follow` to exercise normal motion).
+- `fresh: true` — start with no pre-cached global/submap indices, tiles, underground overlays, or
+  Paimon template, and shipped default config (used by `first-install`).
+
+What is not animated by default in tests (for speed):
+- Chromium launches with `--force-prefers-reduced-motion` unless `reducedMotion: false` is set,
+  which stops the infinite `.gh-player-pulse-ring` and `.gh-target-reticle-svg` pulses on the map
+  page (`extension/page_main.js`, `extension/provider_runtime.js`) and collapses CSS
+  animations/transitions to `0.01ms` in `popup.html`, `importer.html`, and `paimon_bridge.js`.
+- On `act.hoyolab.com`, HoYoLAB's invisible 0×0 `opacity: 0` `.reflow-hacker` animation is stopped.
+- `--enable-features=ThrottleMainFrameTo60Hz` caps Chromium's `BeginMainFrame` cadence to 60 Hz on
+  high-refresh-rate monitors while keeping hardware ANGLE/D3D11 rendering active.
 
 Sessions worth using (frames are 1-based, about 10 per second of play): `sess_20261127_011306` Snezhnaya walk 97-350,
 menu 352-390, walk 391-444, `M` 451-487, teleport and arrival by 510; `011805` map 40 to Teyvat at 268;

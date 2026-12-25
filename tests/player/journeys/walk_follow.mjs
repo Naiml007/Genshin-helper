@@ -1,7 +1,7 @@
 export const id = 'walk-follow';
 export const title = 'Đi bộ trong game: mũi tên trên web map đi theo mượt, đúng chỗ, đúng hướng';
 export const covers = ['play:walk'];
-export const world = { session: 'sess_20261127_011306' };
+export const world = { session: 'sess_20261127_011306', reducedMotion: false };
 
 // World positions of the blessed replay of this recording (tests/qa_baseline.json guards those).
 const PATH = [[301, -7185, -5075], [338, -7168, -5067], [410, -7161, -5065], [440, -7146, -5063]];
