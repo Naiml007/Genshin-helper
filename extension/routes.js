@@ -416,9 +416,9 @@
         const res = await apiRequest('/route', 'POST', { action: 'reset' });
         btnResetActiveTop.disabled = false;
         if (res && res.ok) {
+          await Promise.all([refreshStatus(), loadSavedLibrary()]);
           showToast(t('routes.msg.reset_ok'), 'ok');
           showBanner(t('routes.msg.reset_ok'), 'ok');
-          await Promise.all([refreshStatus(), loadSavedLibrary()]);
         } else {
           const err = formatApiError(res && res.error);
           showBanner(err, 'err');
@@ -434,10 +434,10 @@
       const res = await apiRequest('/route', 'POST', { action: 'save' });
       btnSaveActiveTop.disabled = false;
       if (res && res.ok && res.data) {
+        await loadSavedLibrary();
         const msg = t('routes.msg.saved', { file: res.data.filename || 'route.ghroute.json' });
         showBanner(msg, 'ok');
         showToast(msg, 'ok');
-        loadSavedLibrary();
       } else {
         const err = formatApiError(res && res.error);
         showBanner(err, 'err');
@@ -465,11 +465,16 @@
 
   if (btnClearActiveTop) {
     btnClearActiveTop.addEventListener('click', async () => {
-      await apiRequest('/route', 'POST', { action: 'clear' });
-      await sendBg({ kind: 'GH_CMD_ROUTE_CLEAR' }).catch(() => {});
-      showBanner(t('routes.msg.cleared'), 'info');
-      showToast(t('routes.msg.cleared'), 'info', 2200);
-      await Promise.all([refreshStatus(), loadSavedLibrary()]);
+      btnClearActiveTop.disabled = true;
+      try {
+        await apiRequest('/route', 'POST', { action: 'clear' });
+        await sendBg({ kind: 'GH_CMD_ROUTE_CLEAR' }).catch((err) => void err);
+        await Promise.all([refreshStatus(), loadSavedLibrary()]);
+        showBanner(t('routes.msg.cleared'), 'info');
+        showToast(t('routes.msg.cleared'), 'info', 2200);
+      } finally {
+        btnClearActiveTop.disabled = !activeRouteStatus;
+      }
     });
   }
 
@@ -574,11 +579,11 @@
         const res = await apiRequest('/route', 'POST', { action: 'load_saved', filename: r.filename });
         btnLoad.disabled = false;
         if (res && res.ok) {
-          await sendBg({ kind: 'GH_CMD_ROUTE_IMPORT', payload: { fit: true } }).catch(() => {});
+          await sendBg({ kind: 'GH_CMD_ROUTE_IMPORT', payload: { fit: true } }).catch((err) => void err);
+          await Promise.all([refreshStatus(), loadSavedLibrary()]);
           const msg = t('routes.msg.loaded', { title: r.title || r.filename });
           showBanner(msg, 'ok');
           showToast(msg, 'ok');
-          await Promise.all([refreshStatus(), loadSavedLibrary()]);
         } else {
           const err = formatApiError(res && res.error);
           showBanner(err, 'err');
@@ -599,9 +604,9 @@
             const res = await apiRequest('/route', 'POST', { action: 'reset_saved', filename: r.filename });
             btnReset.disabled = false;
             if (res && res.ok) {
+              await Promise.all([refreshStatus(), loadSavedLibrary()]);
               showBanner(t('routes.msg.reset_ok'), 'ok');
               showToast(t('routes.msg.reset_ok'), 'ok');
-              await Promise.all([refreshStatus(), loadSavedLibrary()]);
             } else {
               const err = formatApiError(res && res.error);
               showBanner(err, 'err');
@@ -642,10 +647,10 @@
           const res = await apiRequest('/route', 'POST', { action: 'delete_saved', filename: r.filename });
           btnDel.disabled = false;
           if (res && res.ok) {
+            await Promise.all([refreshStatus(), loadSavedLibrary()]);
             const msg = t('routes.msg.deleted', { file: r.filename });
             showBanner(msg, 'info');
             showToast(msg, 'info', 2200);
-            await Promise.all([refreshStatus(), loadSavedLibrary()]);
           } else {
             const err = formatApiError(res && res.error);
             showBanner(err, 'err');
@@ -674,10 +679,10 @@
                 provider: r.provider || null
               }
             }).catch(() => {});
+            await Promise.all([refreshStatus(), loadSavedLibrary()]);
             const msg = t('routes.msg.loaded', { title: r.title || r.filename });
             showBanner(msg, 'ok');
             showToast(msg, 'ok');
-            await Promise.all([refreshStatus(), loadSavedLibrary()]);
           } else {
             const err = formatApiError(res && res.error);
             showBanner(err, 'err');
@@ -1313,6 +1318,10 @@
         }
       }
     }, 350);
+    const stopProgressPoll = () => {
+      pollActive = false;
+      clearInterval(pollTimer);
+    };
 
     try {
       let excludePinIds = [];
@@ -1340,6 +1349,7 @@
         save: !exportOnly,
         activate: !exportOnly
       });
+      stopProgressPoll();
       if (res && res.ok && res.data && res.data.document) {
         pack.cached = true;
         renderCommunityCatalog();
@@ -1373,9 +1383,9 @@
             : ((pack.source === 'hoyolab_oculi' && usedFullOculiFallback)
               ? t('routes.comm.oculi_ready_full_hint', { title: docTitle, secs: secCount })
               : t('routes.msg.downloaded_ready', { title: docTitle, secs: secCount }));
+          await Promise.all([refreshStatus(), loadSavedLibrary()]);
           showBanner(msg, 'ok');
           showToast(msg, 'ok');
-          await Promise.all([refreshStatus(), loadSavedLibrary()]);
         }
       } else {
         const rawErr = res && res.error ? String(res.error) : '';
@@ -1390,8 +1400,7 @@
         }
       }
     } finally {
-      pollActive = false;
-      clearInterval(pollTimer);
+      stopProgressPoll();
       for (const b of lockBtns) {
         if (b && b.isConnected) b.disabled = false;
       }
