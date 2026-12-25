@@ -1165,6 +1165,52 @@ async function main() {
       }
     });
 
+    await runExtraCheck('hoyolab_icon_sign_2_underwater_without_floor_stays_surface', async () => {
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      const extracted = extractFunctionSource(pageMainSrc, '_resolveRichPinItem');
+      const res = await hubPage.eval(`(() => {
+        const _markerLabelConfig = (m) => (m && m.attrs && m.attrs.config) || null;
+        const _resolveFloorNameFromId = (fid) => (fid ? 'F' + fid : '');
+        const _labelParentFor = () => null;
+        const _labelNameFor = () => '';
+        const _labelIconFor = () => '';
+        const tr = (k) => k;
+
+        ${extracted}
+
+        const resolveCase = (raw) => {
+          const out = _resolveRichPinItem(raw, { attrs: { marker: raw, config: { id: raw.label_id, name: 'Test' } } }, null);
+          return { id: out.id, floorId: out.floorId, iconSign: out.iconSign, zLevel: out.zLevel, isUnderground: out.isUnderground };
+        };
+
+        return {
+          openSea68764: resolveCase({ id: 68764, label_id: 194, icon_sign: 2, point_group: null, z_level: 0 }),
+          cave68802: resolveCase({ id: 68802, label_id: 18, icon_sign: 3, point_group: { group_id: 127, floor_id: 159 }, z_level: 0 }),
+          lakeFloor78: resolveCase({ id: 54086, label_id: 18, icon_sign: 2, point_group: { group_id: 90, floor_id: 78 }, z_level: 0 }),
+          deepWaterZ3: resolveCase({ id: 52932, label_id: 77, icon_sign: 2, point_group: null, z_level: 3 }),
+          layerlessUg1: resolveCase({ id: 90001, label_id: 17, icon_sign: 1, point_group: null, z_level: 0 }),
+          layerlessWh3: resolveCase({ id: 90002, label_id: 17, icon_sign: 3, point_group: null, z_level: 0 })
+        };
+      })()`);
+      if (res.openSea68764.isUnderground !== false || res.openSea68764.floorId !== null || res.openSea68764.iconSign !== 2) {
+        throw new Error('Map 34 open-sea icon_sign=2 pin without floor/z_level must stay surface: ' + JSON.stringify(res.openSea68764));
+      }
+      if (res.cave68802.isUnderground !== true || res.cave68802.floorId !== 159) {
+        throw new Error('Map 34 Capitolium cave pin must stay underground on floor 159: ' + JSON.stringify(res.cave68802));
+      }
+      if (res.lakeFloor78.isUnderground !== true || res.lakeFloor78.floorId !== 78) {
+        throw new Error('Map 2 Great Fontaine Lake floor 78 pin must stay underground: ' + JSON.stringify(res.lakeFloor78));
+      }
+      if (res.deepWaterZ3.isUnderground !== true) {
+        throw new Error('Map 2 deep-water z_level=3 pin must stay underground: ' + JSON.stringify(res.deepWaterZ3));
+      }
+      if (res.layerlessUg1.isUnderground !== true || res.layerlessWh3.isUnderground !== true) {
+        throw new Error('Layerless icon_sign 1/3 pins must stay underground: ' + JSON.stringify({ ug1: res.layerlessUg1, wh3: res.layerlessWh3 }));
+      }
+    });
+
     await runExtraCheck('popup_tools_tab_520x580_zero_scroll', async () => {
       const localeBundles = {
         vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),

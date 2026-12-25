@@ -1354,7 +1354,7 @@
           continue;
         }
         const wpFid = wp.point_group && wp.point_group.floor_id ? String(wp.point_group.floor_id) : null;
-        const wpIsUg = Boolean((wp.z_level && wp.z_level !== 0) || (wp.icon_sign && wp.icon_sign !== 0) || wpFid);
+        const wpIsUg = Boolean((wp.z_level && wp.z_level !== 0) || (Number(wp.icon_sign) === 1 || Number(wp.icon_sign) === 3) || wpFid);
         const sameFloor = (!playerUg && (!wpIsUg || !wpFid)) ||(playerUg && wpIsUg && (!wpFid || activeFloorIds.size === 0 || activeFloorIds.has(wpFid)));
         const effSign = wp.icon_sign ? Number(wp.icon_sign) : (wpIsUg && !wp.z_level ? 1 : 0);
         const wpIco = getIconImg(currentMapId, wp.label_id);
@@ -1368,7 +1368,7 @@
       }
       for (const { wp, wx, wy, hitTarget, hitAnchor } of deferredWps) {
         const wpFid = wp.point_group && wp.point_group.floor_id ? String(wp.point_group.floor_id) : null;
-        const wpIsUg = Boolean((wp.z_level && wp.z_level !== 0) || (wp.icon_sign && wp.icon_sign !== 0) || wpFid);
+        const wpIsUg = Boolean((wp.z_level && wp.z_level !== 0) || (Number(wp.icon_sign) === 1 || Number(wp.icon_sign) === 3) || wpFid);
         const effSign = wp.icon_sign ? Number(wp.icon_sign) : (wpIsUg && !wp.z_level ? 1 : 0);
         const wpIco = getIconImg(currentMapId, wp.label_id);
         const hiScale = wpScale * 1.24;
@@ -1993,7 +1993,13 @@
     for (let i = 0; i < rawPins.length; i++) {
       const row = rawPins[i];
       if (!Array.isArray(row) || row.length < 7) continue;
-      const isUg = Boolean(row[7]);
+      const floorId = row[4] != null && String(row[4]).trim() !== '' && String(row[4]).trim() !== '0'
+        ? String(row[4]).trim()
+        : null;
+      const rawIsUg = Boolean(row[7]);
+      const iconSign = row.length > 8 ? Number(row[8] || 0) : (rawIsUg ? 1 : 0);
+      const zLevel = row.length > 9 ? Number(row[9] || 0) : 0;
+      const isUg = (rawIsUg && !floorId && zLevel === 0 && iconSign === 2) ? false : rawIsUg;
       let iconUrl = '';
       if (row.length > 10) {
         if (typeof row[10] === 'number' && row[10] >= 0 && row[10] < iconUrls.length) {
@@ -2008,12 +2014,12 @@
         lng: Number(row[2]),
         labelId: Number(row[3] || 0),
         iconUrl,
-        floorId: row[4] != null && row[4] !== '' ? String(row[4]) : null,
+        floorId,
         marked: Boolean(row[5]),
         name: String(names[row[6]] || ''),
         isUg,
-        iconSign: row.length > 8 ? Number(row[8] || 0) : (isUg ? 1 : 0),
-        zLevel: row.length > 9 ? Number(row[9] || 0) : 0
+        iconSign,
+        zLevel
       };
       nextPins.push(p);
       nextById.set(p.id, p);

@@ -7098,6 +7098,99 @@ mod tests {
     }
 
     #[test]
+    fn sea_of_bygone_eras_open_sea_pin_above_palace_not_abducted_to_cave_floor() {
+        struct CapitoliumResolver;
+        impl FloorResolver for CapitoliumResolver {
+            fn infer_unique_underground_floor(
+                &self,
+                map_id: i32,
+                lat: f64,
+                lng: f64,
+            ) -> Option<(String, String)> {
+                if map_id == 34 && (100.0..=130.0).contains(&lat) && (330.0..=370.0).contains(&lng)
+                {
+                    Some(("159".to_owned(), "B1".to_owned()))
+                } else {
+                    None
+                }
+            }
+            fn resolve_floor_label(&self, map_id: i32, floor_id: &str) -> Option<String> {
+                if map_id == 34 && floor_id == "159" {
+                    Some("B1".to_owned())
+                } else {
+                    None
+                }
+            }
+        }
+
+        let p68764 = normalize_raw_nav_pin(
+            &json!({
+                "id": "68764",
+                "name": "Khiêu Chiến Hạn Giờ",
+                "lat": 113.25,
+                "lng": 349.75,
+                "map_id": 34,
+                "floor_id": null,
+                "is_underground": false
+            }),
+            34,
+            Some(&CapitoliumResolver),
+        )
+        .unwrap();
+        let p68802 = normalize_raw_nav_pin(
+            &json!({
+                "id": "68802",
+                "name": "Tiên Linh Chỉ Dẫn",
+                "lat": 63.25,
+                "lng": 376.0,
+                "map_id": 34,
+                "floor_id": "159",
+                "is_underground": true
+            }),
+            34,
+            Some(&CapitoliumResolver),
+        )
+        .unwrap();
+        let p68690 = normalize_raw_nav_pin(
+            &json!({
+                "id": "68690",
+                "name": "Rương Cao Cấp",
+                "lat": 67.00,
+                "lng": 303.625,
+                "map_id": 34,
+                "floor_id": null,
+                "is_underground": false
+            }),
+            34,
+            Some(&CapitoliumResolver),
+        )
+        .unwrap();
+
+        assert!(!p68764.is_underground);
+        assert_eq!(p68764.floor_id, None);
+        assert!(p68802.is_underground);
+        assert_eq!(p68802.floor_id.as_deref(), Some("159"));
+        assert!(!p68690.is_underground);
+        assert_eq!(p68690.floor_id, None);
+
+        let mut ctrl = NavigationController::with_pins(vec![p68764, p68802, p68690]);
+        let g = ctrl.compute_guidance(116.22, 350.09, Some(343.6), 34, None, false, "TRACKING", "G");
+        assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("68764"));
+        assert_eq!(g.state, NavState::Arrived);
+        assert!(!g.floor_mismatch);
+
+        ctrl.clear_user_locks();
+        let g_after_unlock =
+            ctrl.compute_guidance(116.22, 350.09, Some(343.6), 34, None, false, "TRACKING", "G");
+        assert_eq!(
+            g_after_unlock.target.as_ref().map(|p| p.id.as_str()),
+            Some("68764")
+        );
+        assert_eq!(g_after_unlock.state, NavState::Arrived);
+        assert!(!g_after_unlock.floor_mismatch);
+    }
+
+    #[test]
     fn is_floor_mismatch_treats_layerless_ug_pin_as_surface_same_floor() {
         let mut layerless_ug = make_pin("84128", "Layerless Cave Pin", 582.0, 224.0);
         layerless_ug.map_id = 36;

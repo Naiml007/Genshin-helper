@@ -1287,9 +1287,14 @@ fn parse_raw_point_node(
         .unwrap_or(default_map_id);
 
     let ext_attrs_map = parse_ext_attrs(obj.get("ext_attrs"));
+    let pg_floor_id = obj
+        .get("point_group")
+        .and_then(Value::as_object)
+        .and_then(|pg| pg.get("floor_id"));
     let mut floor_id = opt_str(
         obj.get("floor_id")
             .or_else(|| obj.get("floorId"))
+            .or(pg_floor_id)
             .or_else(|| ext_attrs_map.as_ref().and_then(|m| m.get("floor_id"))),
     )
     .filter(|f| f != "0");
@@ -1328,7 +1333,7 @@ fn parse_raw_point_node(
     }
 
     let is_underground = explicit_ug.unwrap_or_else(|| {
-        floor_id.is_some() || z_level != 0 || matches!(icon_sign, 1..=3)
+        floor_id.is_some() || z_level != 0 || matches!(icon_sign, 1 | 3)
     });
 
     let raw_name = opt_str(obj.get("name").or_else(|| obj.get("title")));
@@ -2933,6 +2938,76 @@ mod tests {
         let exported = doc.to_value().unwrap();
         let reimported = parse_route_auto(&exported, Some(&db)).unwrap();
         assert_eq!(reimported, doc);
+    }
+
+    #[test]
+    fn sea_of_bygone_eras_open_sea_stop_not_abducted_to_cave_floor() {
+        let mut maps = BTreeMap::new();
+        maps.insert(
+            34,
+            MapMeta {
+                id: 34,
+                name: "Sea of Bygone Eras".to_owned(),
+                priority: 1,
+                point_groups: vec![PointGroupEntry {
+                    id: 127,
+                    map_id: 34,
+                    name: "Capitolium".to_owned(),
+                    floors: vec![FloorEntry {
+                        id: 159,
+                        floor_name: "Old Palace".to_owned(),
+                        floor_name_en: None,
+                        floor_name_short: "B1".to_owned(),
+                        index: 0,
+                        overlay: Some(FloorOverlayMeta {
+                            url: "https://webstatic.hoyoverse.com/palace.png".to_owned(),
+                            l_x: 300.0,
+                            l_y: 80.0,
+                            r_x: 400.0,
+                            r_y: 150.0,
+                            reflect_y: Some(false),
+                            ..Default::default()
+                        }),
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let db = MultimapDb {
+            version: "4.0.0".to_owned(),
+            maps,
+        };
+        let raw = json!({
+            "title": "Sea of Bygone Eras Stops",
+            "map_id": 34,
+            "data": {
+                "path": {
+                    "sections": [{
+                        "color_id": 1,
+                        "relation": [
+                            { "start_id": 68764, "start_type": 1, "end_id": 68802, "end_type": 1 },
+                            { "start_id": 68802, "start_type": 1, "end_id": 54086, "end_type": 1 }
+                        ],
+                        "system_points": [
+                            { "id": 68764, "map_id": 34, "label_id": 194, "x_pos": 349.75, "y_pos": 113.25, "z_level": 0, "icon_sign": 2, "point_group": null },
+                            { "id": 68802, "map_id": 34, "label_id": 18, "x_pos": 376.0, "y_pos": 63.25, "z_level": 0, "icon_sign": 3, "point_group": { "group_id": 127, "floor_id": 159 } },
+                            { "id": 54086, "map_id": 34, "label_id": 18, "x_pos": 360.0, "y_pos": 100.0, "z_level": 0, "icon_sign": 2, "point_group": { "group_id": 90, "floor_id": 78 } }
+                        ]
+                    }]
+                }
+            }
+        });
+        let doc = parse_route_auto(&raw, Some(&db)).unwrap();
+        let stops = &doc.sections[0].stops;
+        let by_id: HashMap<&str, &RouteStop> =
+            stops.iter().map(|s| (s.id.as_str(), s)).collect();
+        assert!(!by_id["68764"].is_underground);
+        assert_eq!(by_id["68764"].floor_id, None);
+        assert!(by_id["68802"].is_underground);
+        assert_eq!(by_id["68802"].floor_id.as_deref(), Some("159"));
+        assert!(by_id["54086"].is_underground);
+        assert_eq!(by_id["54086"].floor_id.as_deref(), Some("78"));
     }
 
     #[test]

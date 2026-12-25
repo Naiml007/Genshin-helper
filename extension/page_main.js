@@ -7246,7 +7246,8 @@
                     (floorId !== null && floorId !== undefined && String(floorId).trim() !== '' && String(floorId) !== '0') ||
                     (pg && (pg.group_id || pg.floor_id)) ||
                     zLevel !== 0 ||
-                    [1, 2, 3].includes(iconSign)
+                    // icon_sign === 2 marks open-sea underwater pins without a sub-layer; layered underwater areas match via floorId/pg/zLevel above.
+                    [1, 3].includes(iconSign)
                 ));
         const infoObj = (raw.info && typeof raw.info === 'object') ? raw.info : null;
         const imageUrl = String(
