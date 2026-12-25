@@ -16,6 +16,18 @@ export const CHESTS = {
   containers: { id: '106902', lat: -7247, lng: -5110.8 }, // 13 m from frame 171; "Hiding behind containers"
 };
 
+/**
+ * Marks the pin the HUD leads to. A pin more than 25 m away needs a second press, which the app only
+ * takes once a person could have read the question (0.5 s).
+ */
+export async function pressMark(app, metres) {
+  const at = Date.now();
+  await app.press('alt+f');
+  if (metres <= 25 || !await untilReads(app, 'nav_hud', 'lần nữa để vẫn ghim', 1500)) return;
+  await waitUntil(() => Date.now() - at >= 550, 1000, 30);
+  await app.press('alt+f');
+}
+
 export const metresTo = (at, pin) => Math.hypot(at.lat - pin.lat, at.lng - pin.lng);
 
 /** Largest share (0..1) of `expected` found in one place of an OCR text: OCR swaps single letters of Vietnamese words. */

@@ -1,6 +1,6 @@
 import { waitUntil } from '../lib/cdp.mjs';
 import { click } from '../lib/pages.mjs';
-import { showPins, walkIntoView } from '../lib/pins.mjs';
+import { showPins, walkIntoView, pressMark } from '../lib/pins.mjs';
 import { untilLeadsTo, walk } from '../lib/routes.mjs';
 import { openConnected, pick, popupIsOpen } from './popup_opens.mjs';
 
@@ -184,8 +184,7 @@ export async function run(w, t) {
     const dist = await untilLeadsTo(app, '', 6000);
     const markedBefore = await kyTab.eval(`(() => { try { return JSON.parse(localStorage.getItem('marked_layers') || '[]').length; } catch (e) { return 0; } })()`);
     const fbBefore = w.link.log.length;
-    await app.press('alt+f');
-    if (dist > 30) await app.press('alt+f');
+    await pressMark(app, dist);
     const markedAfter = await waitUntil(async () => {
       const n = await kyTab.eval(`(() => { try { return JSON.parse(localStorage.getItem('marked_layers') || '[]').length; } catch (e) { return 0; } })()`);
       return n > markedBefore ? n : null;
@@ -214,8 +213,7 @@ export async function run(w, t) {
   t.check('switching back restores live player tracking on HoYoLAB', Boolean(backArrow), backArrow);
 
   const hlDist = await untilLeadsTo(app, '', 6000);
-  await app.press('alt+f');
-  if (hlDist > 30) await app.press('alt+f');
+  await pressMark(app, hlDist);
   const hlMarked = await waitUntil(() => w.account.markedIds(2).length >= 1, 8000, 80);
   t.check('Alt+F marks on HoYoLAB again after switching back', Boolean(hlMarked), w.account.markedIds(2));
 }

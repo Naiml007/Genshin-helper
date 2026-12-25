@@ -1,6 +1,6 @@
 import { waitUntil } from '../lib/cdp.mjs';
 import { click, untilPage } from '../lib/pages.mjs';
-import { CHESTS, untilReads, walkIntoView } from '../lib/pins.mjs';
+import { CHESTS, untilReads, walkIntoView, pressMark } from '../lib/pins.mjs';
 import { untilLeadsTo, walk } from '../lib/routes.mjs';
 import { openConnected, pick, popupIsOpen } from './popup_opens.mjs';
 
@@ -111,8 +111,7 @@ export async function run(w, t) {
     // Alt+F in guest AppSample triggers AppSample sign-in error feedback and never touches HoYoLAB.
     const dist = await untilLeadsTo(app, '', 6000);
     const fbBefore = w.link.log.length;
-    await app.press('alt+f');
-    if (dist > 30) await app.press('alt+f');
+    await pressMark(app, dist);
     const asFb = await waitUntil(
       () => w.link.requests('/action_feedback', fbBefore).find((r) => r.body && r.body.status === 'error'),
       8000,
@@ -151,8 +150,7 @@ export async function run(w, t) {
     immediateHud ? 'switched immediately' : await app.read('nav_hud'),
   );
   const hlDist = await untilLeadsTo(app, '', 4000);
-  await app.press('alt+f');
-  if (hlDist > 30) await app.press('alt+f');
+  await pressMark(app, hlDist);
   const hlMarked = await waitUntil(() => w.account.markedIds(2).includes(Number(CHESTS.shipment.id)), 8000, 80);
   t.check('Alt+F marks on HoYoLAB again after switching back', Boolean(hlMarked), w.account.markedIds(2));
 }
