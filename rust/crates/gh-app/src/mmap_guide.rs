@@ -428,7 +428,7 @@ fn find_nearest_single_pin_anchor(db: &MultimapDb, pin: &NavPin) -> Option<Route
             .as_ref()
             .and_then(|pg| pg.floor_id)
             .filter(|&f| f > 0);
-        let wp_ug = wp_fid.is_some() || wp.z_level != 0 || matches!(wp.icon_sign, 1..=3);
+        let wp_ug = wp_fid.is_some() || wp.z_level != 0 || matches!(wp.icon_sign, 1 | 3);
         let dist = (wp.y_pos - pin.lat).hypot(wp.x_pos - pin.lng);
         let penalty = match (want_fid, wp_fid) {
             (Some(wf), Some(pf)) if wf == pf => 0.0,
@@ -447,7 +447,7 @@ fn find_nearest_single_pin_anchor(db: &MultimapDb, pin: &NavPin) -> Option<Route
         .as_ref()
         .and_then(|pg| pg.floor_id)
         .filter(|&f| f > 0);
-    let wp_ug = wp_fid.is_some() || wp.z_level != 0 || matches!(wp.icon_sign, 1..=3);
+    let wp_ug = wp_fid.is_some() || wp.z_level != 0 || matches!(wp.icon_sign, 1 | 3);
     let floor_name = wp_fid
         .and_then(|fid| db.resolve_floor_label(pin.map_id, fid))
         .unwrap_or_default();
@@ -938,6 +938,77 @@ mod tests {
         // Bridge ends match the first section's tail point and second section's head point.
         assert_eq!(bridge.points[0], s_as.paths[0].points[1]);
         assert_eq!(bridge.points[1], s_as.paths[2].points[0]);
+    }
+
+    #[test]
+    fn single_pin_route_doc_prefers_open_sea_waypoint_over_closer_cave_waypoint() {
+        use gh_core::multimap::{FloorEntry, MapMeta, PointGroupEntry, WaypointEntry, WaypointPointGroupRef};
+
+        let mut db = MultimapDb::default();
+        db.maps.insert(
+            34,
+            MapMeta {
+                id: 34,
+                name: "Sea of Bygone Eras".into(),
+                waypoints: vec![
+                    WaypointEntry {
+                        id: 901,
+                        label_id: 3,
+                        is_primary: true,
+                        x_pos: 350.0,
+                        y_pos: 103.0,
+                        area_id: 9,
+                        map_id: 34,
+                        z_level: 0,
+                        icon_sign: 3,
+                        point_group: Some(WaypointPointGroupRef {
+                            group_id: 127,
+                            floor_id: Some(159),
+                        }),
+                    },
+                    WaypointEntry {
+                        id: 902,
+                        label_id: 3,
+                        is_primary: true,
+                        x_pos: 350.0,
+                        y_pos: 150.0,
+                        area_id: 9,
+                        map_id: 34,
+                        z_level: 0,
+                        icon_sign: 2,
+                        point_group: None,
+                    },
+                ],
+                point_groups: vec![PointGroupEntry {
+                    id: 127,
+                    map_id: 34,
+                    name: "Capitolium".into(),
+                    floors: vec![FloorEntry {
+                        id: 159,
+                        floor_name: "Old Palace".into(),
+                        floor_name_short: "B1".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let pin = NavPin {
+            id: "68764".into(),
+            name: "Time Trial Challenge".into(),
+            lat: 113.25,
+            lng: 349.75,
+            map_id: 34,
+            is_underground: false,
+            floor_id: None,
+            ..Default::default()
+        };
+        let route = build_single_pin_route_doc(&db, &pin, "Sea of Bygone Eras");
+        let anchor = route.sections[0].anchor_teleport.as_ref().expect("anchor");
+        assert_eq!(anchor.point_id.as_deref(), Some("902"));
+        assert!(!anchor.is_underground);
+        assert_eq!(anchor.floor_id, None);
     }
 
     #[test]

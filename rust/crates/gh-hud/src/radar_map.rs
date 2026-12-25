@@ -2136,7 +2136,7 @@ impl RadarUiState {
                 }
 
                 let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
-                let wp_is_ug = wp.z_level != 0 || wp.icon_sign != 0 || wp_fid.is_some();
+                let wp_is_ug = wp.z_level != 0 || matches!(wp.icon_sign, 1 | 3) || wp_fid.is_some();
                 // A layerless underground waypoint (cave badge, no floor) has no separate layer to
                 // be on, so a surface player sees it at full strength, like `is_pin_same_floor`.
                 let wp_same_floor = if !scene.is_underground && (!wp_is_ug || wp_fid.is_none()) {
@@ -2185,7 +2185,7 @@ impl RadarUiState {
             for dw in deferred_wps {
                 let wp = dw.wp;
                 let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
-                let wp_is_ug = wp.z_level != 0 || wp.icon_sign != 0 || wp_fid.is_some();
+                let wp_is_ug = wp.z_level != 0 || matches!(wp.icon_sign, 1 | 3) || wp_fid.is_some();
                 let wp_fid_str = wp_fid.map(|f| f.to_string());
                 let floor_rel = resolve_floor_vertical_rel(
                     scene.is_underground,
@@ -4797,18 +4797,24 @@ pub fn parse_radar_pins_payload(val: &serde_json::Value) -> (i32, Vec<RadarPin>)
             _ => None,
         };
         let marked = row[5].as_i64().unwrap_or(0) != 0 || row[5].as_bool().unwrap_or(false);
-        let is_underground =
+        let raw_is_underground =
             row[7].as_i64().unwrap_or(0) != 0 || row[7].as_bool().unwrap_or(false);
         let icon_sign = row
             .get(8)
             .and_then(serde_json::Value::as_i64)
             .map(|v| v as i32)
-            .unwrap_or(if is_underground { 1 } else { 0 });
+            .unwrap_or(if raw_is_underground { 1 } else { 0 });
         let z_level = row
             .get(9)
             .and_then(serde_json::Value::as_i64)
             .map(|v| v as i32)
             .unwrap_or(0);
+        let is_underground =
+            if raw_is_underground && floor_id.is_none() && z_level == 0 && icon_sign == 2 {
+                false
+            } else {
+                raw_is_underground
+            };
         let icon_url = match row.get(10) {
             Some(serde_json::Value::Number(n)) => n
                 .as_i64()
@@ -5037,6 +5043,29 @@ mod tests {
         assert!((dy - 70.0).abs() < 1e-4);
         assert!((dw - 200.0).abs() < 1e-4);
         assert!((dh - 160.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parse_radar_pins_payload_sanitizes_layerless_icon_sign_2_only() {
+        let payload = serde_json::json!({
+            "map_id": 34,
+            "names": ["Pin"],
+            "pins": [
+                ["68764", 113.25, 349.75, 194, null, 0, 0, 1, 2, 0],
+                ["54086", -2363.5, -4729.75, 18, "78", 0, 0, 1, 2, 0],
+                ["52932", -1026.47, -4544.98, 77, null, 0, 0, 1, 2, 2],
+                ["90001", 10.0, 20.0, 17, null, 0, 0, 1, 1, 0],
+                ["90002", 12.0, 22.0, 17, null, 0, 0, 1, 3, 0]
+            ]
+        });
+        let (mid, pins) = parse_radar_pins_payload(&payload);
+        assert_eq!(mid, 34);
+        assert_eq!(pins.len(), 5);
+        assert!(!pins[0].is_underground && pins[0].floor_id.is_none() && pins[0].icon_sign == 2);
+        assert!(pins[1].is_underground && pins[1].floor_id.as_deref() == Some("78"));
+        assert!(pins[2].is_underground && pins[2].z_level == 2);
+        assert!(pins[3].is_underground && pins[3].icon_sign == 1);
+        assert!(pins[4].is_underground && pins[4].icon_sign == 3);
     }
 
     #[test]

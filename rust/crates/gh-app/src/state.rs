@@ -22,7 +22,7 @@ use gh_core::map_bridge::PerMapAffineRegistry;
 use gh_core::multimap::MultimapDb;
 use gh_core::nav_controller::{
     FloorResolver, InitialNavControllerState, NavPin, NavigationController, RouteSectionStepResult,
-    resolve_localized_pin_name,
+    effective_localized_label_for_pin, resolve_localized_pin_name,
 };
 use gh_core::paths::AppPaths;
 use gh_core::protocol::format_hotkey_display_name;
@@ -3411,9 +3411,10 @@ impl AppState {
             .label_id
             .and_then(|v| i32::try_from(v).ok())
             .and_then(|lid| self.label_catalog.get_label(pin.map_id, Some(lid), Some(lang)));
+        let effective = effective_localized_label_for_pin(pin, localized.as_deref(), lang);
         let mut out = pin.clone();
         out.name = resolve_localized_pin_name(pin, localized.as_deref(), lang);
-        if let Some(cat) = localized
+        if let Some(cat) = effective
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
         {
@@ -10963,6 +10964,117 @@ mod tests {
 
         let lan = state.build_lan_state_payload();
         assert_eq!(lan["target_pin"]["name"], "精巧な宝箱");
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shrine_of_depths_wire_and_display_names_for_appsample_and_hoyolab() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_shrine_loc_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = make_test_state_with_db(&root, None, None, None);
+        let catalog = HoYoLABLabelCatalog::with_config(gh_net::pin_guide::LabelCatalogConfig {
+            fetch_json: Some(Arc::new(|url| {
+                let (n8, n9) = if url.contains("lang=ru-ru") {
+                    ("Мондштадт", "Ли Юэ")
+                } else {
+                    ("Mondstadt", "Liyue")
+                };
+                Ok(json!({
+                    "retcode": 0,
+                    "data": {
+                        "tree": [{
+                            "id": 186,
+                            "name": "Puzzle Chest",
+                            "children": [
+                                { "id": 8, "name": n8 },
+                                { "id": 9, "name": n9 }
+                            ]
+                        }]
+                    }
+                }))
+            })),
+            ..Default::default()
+        });
+        catalog.fetch_sync(2, Some("en")).expect("seed en labels");
+        catalog.fetch_sync(2, Some("ru")).expect("seed ru labels");
+        Arc::get_mut(&mut state).expect("unique Arc").label_catalog = catalog;
+
+        let as_shrine = NavPin {
+            id: "appsample:50001".to_owned(),
+            map_id: 2,
+            name: "Shrine of Depths".to_owned(),
+            category: "Shrine of Depths".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.resolve_pin_display_name(&as_shrine, "en"),
+            "Shrine of Depths"
+        );
+        let as_wire_en = state.localized_pin_for_wire(&as_shrine, "en");
+        assert_eq!(as_wire_en.name, "Shrine of Depths");
+        assert_eq!(as_wire_en.category, "Shrine of Depths");
+
+        assert_eq!(
+            state.resolve_pin_display_name(&as_shrine, "ru"),
+            "Усыпальница глубин"
+        );
+        let as_wire_ru = state.localized_pin_for_wire(&as_shrine, "ru");
+        assert_eq!(as_wire_ru.name, "Усыпальница глубин");
+        assert_eq!(as_wire_ru.category, "Усыпальница глубин");
+
+        let hoyo8 = NavPin {
+            id: "50001".to_owned(),
+            map_id: 2,
+            name: "Mondstadt".to_owned(),
+            category: "Mondstadt".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.resolve_pin_display_name(&hoyo8, "en"),
+            "Mondstadt Shrine of Depths"
+        );
+        assert_eq!(
+            state.localized_pin_for_wire(&hoyo8, "en").category,
+            "Mondstadt Shrine of Depths"
+        );
+        assert_eq!(
+            state.resolve_pin_display_name(&hoyo8, "ru"),
+            "Усыпальница глубин Мондштадта"
+        );
+        assert_eq!(
+            state.localized_pin_for_wire(&hoyo8, "ru").category,
+            "Усыпальница глубин Мондштадта"
+        );
+
+        let hoyo9 = NavPin {
+            id: "50002".to_owned(),
+            map_id: 2,
+            name: "Liyue".to_owned(),
+            category: "Liyue".to_owned(),
+            label_id: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.resolve_pin_display_name(&hoyo9, "en"),
+            "Liyue Shrine of Depths"
+        );
+        assert_eq!(
+            state.resolve_pin_display_name(&hoyo9, "ru"),
+            "Усыпальница глубин Ли Юэ"
+        );
 
         state.nav_hud.close();
         state.hud_toast.close();

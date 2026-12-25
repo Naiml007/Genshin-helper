@@ -2312,7 +2312,8 @@ pub(crate) fn walk_label_tree(nodes: &[Value], out: &mut BTreeMap<i32, String>) 
         if let Some(lid) = raw_id
             && !raw_name.is_empty()
         {
-            out.insert(lid, raw_name.to_owned());
+            let normalized = gh_core::nav_controller::normalize_hoyolab_label_name(lid, raw_name);
+            out.insert(lid, normalized.into_owned());
         }
         if let Some(children) = obj.get("children").and_then(Value::as_array)
             && !children.is_empty()
@@ -3848,6 +3849,68 @@ mod tests {
         assert!(catalog.get_icon_url(2, 3).is_none());
         assert!(catalog.get_icon_url(2, 4).is_none());
         assert!(catalog.get_icon_url(2, 5).is_none());
+    }
+
+    #[test]
+    fn label_catalog_normalizes_hoyolab_shrine_labels_8_and_9() {
+        let catalog = HoYoLABLabelCatalog::with_config(LabelCatalogConfig {
+            fetch_json: Some(Arc::new(|url| {
+                let (n8, n9) = if url.contains("lang=ru-ru") {
+                    ("Мондштадт", "Ли Юэ")
+                } else if url.contains("lang=vi-vn") {
+                    ("Hòm Địa Linh Mondstadt", "Hòm Địa Linh Liyue")
+                } else {
+                    ("Mondstadt", "Liyue")
+                };
+                Ok(json!({
+                    "retcode": 0,
+                    "data": {
+                        "tree": [{
+                            "id": 186,
+                            "name": "Puzzle Chest",
+                            "children": [
+                                { "id": 8, "name": n8 },
+                                { "id": 9, "name": n9 },
+                                { "id": 18, "name": "Seelie" }
+                            ]
+                        }]
+                    }
+                }))
+            })),
+            ..Default::default()
+        });
+
+        catalog.fetch_sync(2, Some("en")).unwrap();
+        catalog.fetch_sync(2, Some("ru")).unwrap();
+        catalog.fetch_sync(2, Some("vi")).unwrap();
+        assert_eq!(
+            catalog.get_label(2, Some(8), Some("en")).as_deref(),
+            Some("Mondstadt Shrine of Depths")
+        );
+        assert_eq!(
+            catalog.get_label(2, Some(9), Some("en")).as_deref(),
+            Some("Liyue Shrine of Depths")
+        );
+        assert_eq!(
+            catalog.get_label(2, Some(8), Some("ru")).as_deref(),
+            Some("Усыпальница глубин Мондштадта")
+        );
+        assert_eq!(
+            catalog.get_label(2, Some(9), Some("ru")).as_deref(),
+            Some("Усыпальница глубин Ли Юэ")
+        );
+        assert_eq!(
+            catalog.get_label(2, Some(8), Some("vi")).as_deref(),
+            Some("Hòm Địa Linh Mondstadt")
+        );
+        assert_eq!(
+            catalog.get_label(2, Some(9), Some("vi")).as_deref(),
+            Some("Hòm Địa Linh Liyue")
+        );
+        assert_eq!(
+            catalog.get_label(2, Some(18), Some("en")).as_deref(),
+            Some("Seelie")
+        );
     }
 
     #[test]

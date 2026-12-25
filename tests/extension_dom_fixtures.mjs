@@ -1165,6 +1165,123 @@ async function main() {
       }
     });
 
+    await runExtraCheck('hoyolab_icon_sign_2_underwater_without_floor_stays_surface', async () => {
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      const extracted = extractFunctionSource(pageMainSrc, '_resolveRichPinItem');
+      const res = await hubPage.eval(`(() => {
+        const _markerLabelConfig = (m) => (m && m.attrs && m.attrs.config) || null;
+        const _resolveFloorNameFromId = (fid) => (fid ? 'F' + fid : '');
+        const _labelParentFor = () => null;
+        const _labelNameFor = () => '';
+        const _labelIconFor = () => '';
+        const tr = (k) => k;
+
+        ${extracted}
+
+        const resolveCase = (raw) => {
+          const out = _resolveRichPinItem(raw, { attrs: { marker: raw, config: { id: raw.label_id, name: 'Test' } } }, null);
+          return { id: out.id, floorId: out.floorId, iconSign: out.iconSign, zLevel: out.zLevel, isUnderground: out.isUnderground };
+        };
+
+        return {
+          openSea68764: resolveCase({ id: 68764, label_id: 194, icon_sign: 2, point_group: null, z_level: 0 }),
+          cave68802: resolveCase({ id: 68802, label_id: 18, icon_sign: 3, point_group: { group_id: 127, floor_id: 159 }, z_level: 0 }),
+          lakeFloor78: resolveCase({ id: 54086, label_id: 18, icon_sign: 2, point_group: { group_id: 90, floor_id: 78 }, z_level: 0 }),
+          deepWaterZ3: resolveCase({ id: 52932, label_id: 77, icon_sign: 2, point_group: null, z_level: 3 }),
+          layerlessUg1: resolveCase({ id: 90001, label_id: 17, icon_sign: 1, point_group: null, z_level: 0 }),
+          layerlessWh3: resolveCase({ id: 90002, label_id: 17, icon_sign: 3, point_group: null, z_level: 0 })
+        };
+      })()`);
+      if (res.openSea68764.isUnderground !== false || res.openSea68764.floorId !== null || res.openSea68764.iconSign !== 2) {
+        throw new Error('Map 34 open-sea icon_sign=2 pin without floor/z_level must stay surface: ' + JSON.stringify(res.openSea68764));
+      }
+      if (res.cave68802.isUnderground !== true || res.cave68802.floorId !== 159) {
+        throw new Error('Map 34 Capitolium cave pin must stay underground on floor 159: ' + JSON.stringify(res.cave68802));
+      }
+      if (res.lakeFloor78.isUnderground !== true || res.lakeFloor78.floorId !== 78) {
+        throw new Error('Map 2 Great Fontaine Lake floor 78 pin must stay underground: ' + JSON.stringify(res.lakeFloor78));
+      }
+      if (res.deepWaterZ3.isUnderground !== true) {
+        throw new Error('Map 2 deep-water z_level=3 pin must stay underground: ' + JSON.stringify(res.deepWaterZ3));
+      }
+      if (res.layerlessUg1.isUnderground !== true || res.layerlessWh3.isUnderground !== true) {
+        throw new Error('Layerless icon_sign 1/3 pins must stay underground: ' + JSON.stringify({ ug1: res.layerlessUg1, wh3: res.layerlessWh3 }));
+      }
+    });
+
+    await runExtraCheck('hoyolab_shrine_of_depths_label_8_9_normalization', async () => {
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      const extracted = [
+        extractFunctionSource(pageMainSrc, '_normalizeHoyolabLabelName'),
+        extractFunctionSource(pageMainSrc, '_resolveRichPinItem')
+      ].join('\n');
+      const res = await hubPage.eval(`(() => {
+        let curLabels = {};
+        const _markerLabelConfig = (m) => (m && m.attrs && m.attrs.config) || null;
+        const _resolveFloorNameFromId = () => '';
+        const _labelParentFor = () => null;
+        const _labelNameFor = (lid) => curLabels[String(lid)] || '';
+        const _labelIconFor = () => '';
+        const tr = (k) => k;
+
+        ${extracted}
+
+        const resolvePin = (raw, cfgName, labelMap) => {
+          curLabels = labelMap || {};
+          return _resolveRichPinItem(raw, { attrs: { marker: raw, config: { id: raw.label_id, name: cfgName } } }, null);
+        };
+
+        return {
+          norm8En: _normalizeHoyolabLabelName(8, 'Mondstadt'),
+          norm8Ru: _normalizeHoyolabLabelName(8, 'Мондштадт'),
+          norm9En: _normalizeHoyolabLabelName(9, 'Liyue'),
+          norm9Ru: _normalizeHoyolabLabelName(9, 'Ли Юэ'),
+          norm8Vi: _normalizeHoyolabLabelName(8, 'Hòm Địa Linh Mondstadt'),
+          norm8Ja: _normalizeHoyolabLabelName(8, 'モンドの地霊壇'),
+          norm8Zh: _normalizeHoyolabLabelName(8, '蒙德地灵龛'),
+          norm1En: _normalizeHoyolabLabelName(1, 'Mondstadt'),
+          pin8En: resolvePin({ id: 801, label_id: 8, name: 'Mondstadt' }, 'Mondstadt', { '8': 'Mondstadt' }),
+          pin8Ru: resolvePin({ id: 802, label_id: 8, name: 'Мондштадт' }, 'Мондштадт', { '8': 'Мондштадт' }),
+          pin9En: resolvePin({ id: 901, label_id: 9, name: 'Liyue' }, 'Liyue', { '9': 'Liyue' }),
+          pin9Ru: resolvePin({ id: 902, label_id: 9, name: 'Ли Юэ' }, 'Ли Юэ', { '9': 'Ли Юэ' }),
+          pin8Vi: resolvePin({ id: 803, label_id: 8, name: 'Hòm Địa Linh Mondstadt' }, 'Hòm Địa Linh Mondstadt', { '8': 'Hòm Địa Linh Mondstadt' }),
+          pin8Custom: resolvePin({ id: 804, label_id: 8, name: 'My Favorite Shrine' }, 'Mondstadt', { '8': 'Mondstadt' })
+        };
+      })()`);
+      if (
+        res.norm8En !== 'Mondstadt Shrine of Depths' ||
+        res.norm8Ru !== 'Усыпальница глубин Мондштадта' ||
+        res.norm9En !== 'Liyue Shrine of Depths' ||
+        res.norm9Ru !== 'Усыпальница глубин Ли Юэ'
+      ) {
+        throw new Error('Unexpected _normalizeHoyolabLabelName output: ' + JSON.stringify(res));
+      }
+      if (
+        res.norm8Vi !== 'Hòm Địa Linh Mondstadt' ||
+        res.norm8Ja !== 'モンドの地霊壇' ||
+        res.norm8Zh !== '蒙德地灵龛' ||
+        res.norm1En !== 'Mondstadt'
+      ) {
+        throw new Error('_normalizeHoyolabLabelName altered localized or non-shrine labels: ' + JSON.stringify(res));
+      }
+      if (
+        res.pin8En.name !== 'Mondstadt Shrine of Depths' ||
+        res.pin8En.labelName !== 'Mondstadt Shrine of Depths' ||
+        res.pin8Ru.name !== 'Усыпальница глубин Мондштадта' ||
+        res.pin8Ru.labelName !== 'Усыпальница глубин Мондштадта' ||
+        res.pin9En.name !== 'Liyue Shrine of Depths' ||
+        res.pin9Ru.name !== 'Усыпальница глубин Ли Юэ' ||
+        res.pin8Vi.name !== 'Hòm Địa Linh Mondstadt' ||
+        res.pin8Custom.name !== 'My Favorite Shrine'
+      ) {
+        throw new Error('Unexpected _resolveRichPinItem shrine normalization: ' + JSON.stringify(res));
+      }
+    });
+
     await runExtraCheck('popup_tools_tab_520x580_zero_scroll', async () => {
       const localeBundles = {
         vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),

@@ -717,6 +717,84 @@ pub fn is_generic_waypoint_name(name: &str) -> bool {
     )
 }
 
+/// Normalizes upstream HoYoLAB `v1/map/label/tree` bare region names for Shrine of Depths
+/// labels `8` and `9` in `en-us` and `ru-ru`.
+pub fn normalize_hoyolab_label_name(label_id: i32, raw_name: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw_name.trim();
+    match label_id {
+        8 => {
+            if trimmed.eq_ignore_ascii_case("mondstadt") {
+                return std::borrow::Cow::Borrowed("Mondstadt Shrine of Depths");
+            }
+            if trimmed.to_lowercase() == "мондштадт" {
+                return std::borrow::Cow::Borrowed("Усыпальница глубин Мондштадта");
+            }
+        }
+        9 => {
+            if trimmed.eq_ignore_ascii_case("liyue") {
+                return std::borrow::Cow::Borrowed("Liyue Shrine of Depths");
+            }
+            if trimmed.to_lowercase() == "ли юэ" {
+                return std::borrow::Cow::Borrowed("Усыпальница глубин Ли Юэ");
+            }
+        }
+        _ => {}
+    }
+    std::borrow::Cow::Borrowed(trimmed)
+}
+
+/// Returns the effective localized category label for a pin:
+/// - AppSample `o8` (`appsample:*` with `label_id == Some(8)`) covers all regions, so use the
+///   region-agnostic Shrine of Depths label rather than HoYoLAB's Mondstadt-only label.
+/// - Otherwise normalize upstream HoYoLAB bare region names for labels `8`/`9`.
+/// - When `localized_label` is missing (offline / before prefetch), repair bare region names
+///   or generic/empty names on HoYoLAB Shrine labels `8`/`9`.
+pub fn effective_localized_label_for_pin<'a>(
+    pin: &NavPin,
+    localized_label: Option<&'a str>,
+    lang: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let short = crate::i18n::normalize_lang_code(Some(lang)).unwrap_or("en");
+    if pin.id.starts_with("appsample:") && pin.label_id == Some(8) {
+        return Some(std::borrow::Cow::Borrowed(match short {
+            "vi" => "Đền Địa Linh",
+            "ja" => "地霊壇",
+            "ru" => "Усыпальница глубин",
+            "zh-hans" => "地灵龛",
+            _ => "Shrine of Depths",
+        }));
+    }
+    if let Some(loc) = localized_label.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(lid) = pin.label_id.and_then(|v| i32::try_from(v).ok()) {
+            return Some(normalize_hoyolab_label_name(lid, loc));
+        }
+        return Some(std::borrow::Cow::Borrowed(loc));
+    }
+    let lid = pin.label_id.and_then(|v| i32::try_from(v).ok())?;
+    if lid == 8 || lid == 9 {
+        let trimmed_name = pin.name.trim();
+        let base_raw = split_numbered_suffix(trimmed_name).0.trim();
+        if base_raw.is_empty()
+            || is_generic_pin_name(trimmed_name)
+            || normalize_hoyolab_label_name(lid, base_raw).as_ref() != base_raw
+        {
+            return Some(std::borrow::Cow::Borrowed(match (lid, short) {
+                (8, "vi") => "Hòm Địa Linh Mondstadt",
+                (8, "ja") => "モンドの地霊壇",
+                (8, "ru") => "Усыпальница глубин Мондштадта",
+                (8, "zh-hans") => "蒙德地灵龛",
+                (8, _) => "Mondstadt Shrine of Depths",
+                (9, "vi") => "Hòm Địa Linh Liyue",
+                (9, "ja") => "璃月の地霊壇",
+                (9, "ru") => "Усыпальница глубин Ли Юэ",
+                (9, "zh-hans") => "璃月地灵龛",
+                (_, _) => "Liyue Shrine of Depths",
+            }));
+        }
+    }
+    None
+}
+
 /// Resolves the localized display name for a pin using `HoYoLABLabelCatalog` (`localized_label`)
 /// whenever the pin uses a generic/category/official-HoYoLAB/route-landmark label, while
 /// preserving bespoke custom user titles distinct from `category`.
@@ -757,9 +835,10 @@ pub fn resolve_localized_pin_name(
         || matches_category
         || is_generic_teleport
         || is_official_hoyolab_pin;
+    let effective = effective_localized_label_for_pin(pin, localized_label, lang);
 
     if should_localize
-        && let Some(loc) = localized_label.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(loc) = effective.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
         if let Some(suf) = suffix_opt
             && !loc.ends_with(suf)
@@ -7203,6 +7282,99 @@ mod tests {
     }
 
     #[test]
+    fn sea_of_bygone_eras_open_sea_pin_above_palace_not_abducted_to_cave_floor() {
+        struct CapitoliumResolver;
+        impl FloorResolver for CapitoliumResolver {
+            fn infer_unique_underground_floor(
+                &self,
+                map_id: i32,
+                lat: f64,
+                lng: f64,
+            ) -> Option<(String, String)> {
+                if map_id == 34 && (100.0..=130.0).contains(&lat) && (330.0..=370.0).contains(&lng)
+                {
+                    Some(("159".to_owned(), "B1".to_owned()))
+                } else {
+                    None
+                }
+            }
+            fn resolve_floor_label(&self, map_id: i32, floor_id: &str) -> Option<String> {
+                if map_id == 34 && floor_id == "159" {
+                    Some("B1".to_owned())
+                } else {
+                    None
+                }
+            }
+        }
+
+        let p68764 = normalize_raw_nav_pin(
+            &json!({
+                "id": "68764",
+                "name": "Khiêu Chiến Hạn Giờ",
+                "lat": 113.25,
+                "lng": 349.75,
+                "map_id": 34,
+                "floor_id": null,
+                "is_underground": false
+            }),
+            34,
+            Some(&CapitoliumResolver),
+        )
+        .unwrap();
+        let p68802 = normalize_raw_nav_pin(
+            &json!({
+                "id": "68802",
+                "name": "Tiên Linh Chỉ Dẫn",
+                "lat": 63.25,
+                "lng": 376.0,
+                "map_id": 34,
+                "floor_id": "159",
+                "is_underground": true
+            }),
+            34,
+            Some(&CapitoliumResolver),
+        )
+        .unwrap();
+        let p68690 = normalize_raw_nav_pin(
+            &json!({
+                "id": "68690",
+                "name": "Rương Cao Cấp",
+                "lat": 67.00,
+                "lng": 303.625,
+                "map_id": 34,
+                "floor_id": null,
+                "is_underground": false
+            }),
+            34,
+            Some(&CapitoliumResolver),
+        )
+        .unwrap();
+
+        assert!(!p68764.is_underground);
+        assert_eq!(p68764.floor_id, None);
+        assert!(p68802.is_underground);
+        assert_eq!(p68802.floor_id.as_deref(), Some("159"));
+        assert!(!p68690.is_underground);
+        assert_eq!(p68690.floor_id, None);
+
+        let mut ctrl = NavigationController::with_pins(vec![p68764, p68802, p68690]);
+        let g = ctrl.compute_guidance(116.22, 350.09, Some(343.6), 34, None, false, "TRACKING", "G");
+        assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("68764"));
+        assert_eq!(g.state, NavState::Arrived);
+        assert!(!g.floor_mismatch);
+
+        ctrl.clear_user_locks();
+        let g_after_unlock =
+            ctrl.compute_guidance(116.22, 350.09, Some(343.6), 34, None, false, "TRACKING", "G");
+        assert_eq!(
+            g_after_unlock.target.as_ref().map(|p| p.id.as_str()),
+            Some("68764")
+        );
+        assert_eq!(g_after_unlock.state, NavState::Arrived);
+        assert!(!g_after_unlock.floor_mismatch);
+    }
+
+    #[test]
     fn is_floor_mismatch_treats_layerless_ug_pin_as_surface_same_floor() {
         let mut layerless_ug = make_pin("84128", "Layerless Cave Pin", 582.0, 224.0);
         layerless_ug.map_id = 36;
@@ -8921,6 +9093,163 @@ mod tests {
         assert_eq!(
             resolve_localized_pin_name(&custom, Some("タイムトライアル"), "ja"),
             "Rương Phía Bắc"
+        );
+    }
+
+    #[test]
+    fn shrine_of_depths_label_8_9_normalization_and_appsample_o8() {
+        assert_eq!(
+            normalize_hoyolab_label_name(8, "Mondstadt").as_ref(),
+            "Mondstadt Shrine of Depths"
+        );
+        assert_eq!(
+            normalize_hoyolab_label_name(8, "Мондштадт").as_ref(),
+            "Усыпальница глубин Мондштадта"
+        );
+        assert_eq!(
+            normalize_hoyolab_label_name(9, "Liyue").as_ref(),
+            "Liyue Shrine of Depths"
+        );
+        assert_eq!(
+            normalize_hoyolab_label_name(9, "Ли Юэ").as_ref(),
+            "Усыпальница глубин Ли Юэ"
+        );
+        // Untouched localized names and unrelated IDs/labels
+        assert_eq!(
+            normalize_hoyolab_label_name(8, "Hòm Địa Linh Mondstadt").as_ref(),
+            "Hòm Địa Linh Mondstadt"
+        );
+        assert_eq!(
+            normalize_hoyolab_label_name(8, "モンドの地霊壇").as_ref(),
+            "モンドの地霊壇"
+        );
+        assert_eq!(
+            normalize_hoyolab_label_name(8, "蒙德地灵龛").as_ref(),
+            "蒙德地灵龛"
+        );
+        assert_eq!(
+            normalize_hoyolab_label_name(8, "UploadStaticNoDash").as_ref(),
+            "UploadStaticNoDash"
+        );
+        assert_eq!(
+            normalize_hoyolab_label_name(1, "Mondstadt").as_ref(),
+            "Mondstadt"
+        );
+
+        // AppSample o8 covers every nation, so never show Mondstadt even with HoYoLAB label 8.
+        let as_shrine = NavPin {
+            id: "appsample:12345".to_owned(),
+            name: "Shrine of Depths".to_owned(),
+            category: "Shrine of Depths".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        for (lang, expected) in [
+            ("en", "Shrine of Depths"),
+            ("ru", "Усыпальница глубин"),
+            ("vi", "Đền Địa Linh"),
+            ("ja", "地霊壇"),
+            ("zh-hans", "地灵龛"),
+        ] {
+            for raw_cat_lbl in [
+                Some("Mondstadt"),
+                Some("Mondstadt Shrine of Depths"),
+                Some("Мондштадт"),
+                Some("Hòm Địa Linh Mondstadt"),
+                None,
+            ] {
+                assert_eq!(
+                    resolve_localized_pin_name(&as_shrine, raw_cat_lbl, lang),
+                    expected,
+                    "lang={lang}, raw={raw_cat_lbl:?}"
+                );
+            }
+        }
+
+        // AppSample custom title is preserved, numbered stop suffix is preserved.
+        let as_custom = NavPin {
+            id: "appsample:12345".to_owned(),
+            name: "My Secret Shrine".to_owned(),
+            category: "Shrine of Depths".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_localized_pin_name(&as_custom, Some("Mondstadt"), "en"),
+            "My Secret Shrine"
+        );
+        let as_numbered = NavPin {
+            id: "appsample:12345".to_owned(),
+            name: "Shrine of Depths #2".to_owned(),
+            category: "Shrine of Depths".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_localized_pin_name(&as_numbered, Some("Мондштадт"), "ru"),
+            "Усыпальница глубин #2"
+        );
+
+        // Official HoYoLAB pins 8 and 9 normalize both with upstream bare name and offline None.
+        let hoyo8_en = NavPin {
+            id: "1008".to_owned(),
+            name: "Mondstadt".to_owned(),
+            category: "Mondstadt".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_localized_pin_name(&hoyo8_en, Some("Mondstadt"), "en"),
+            "Mondstadt Shrine of Depths"
+        );
+        assert_eq!(
+            resolve_localized_pin_name(&hoyo8_en, None, "en"),
+            "Mondstadt Shrine of Depths"
+        );
+        let hoyo8_ru = NavPin {
+            id: "1008".to_owned(),
+            name: "Мондштадт".to_owned(),
+            category: "Мондштадт".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_localized_pin_name(&hoyo8_ru, Some("Мондштадт"), "ru"),
+            "Усыпальница глубин Мондштадта"
+        );
+        assert_eq!(
+            resolve_localized_pin_name(&hoyo8_ru, None, "ru"),
+            "Усыпальница глубин Мондштадта"
+        );
+        let hoyo9_en = NavPin {
+            id: "1009".to_owned(),
+            name: "Liyue".to_owned(),
+            category: "Liyue".to_owned(),
+            label_id: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_localized_pin_name(&hoyo9_en, Some("Liyue"), "en"),
+            "Liyue Shrine of Depths"
+        );
+        assert_eq!(
+            resolve_localized_pin_name(&hoyo9_en, None, "en"),
+            "Liyue Shrine of Depths"
+        );
+        let hoyo9_ru = NavPin {
+            id: "1009".to_owned(),
+            name: "Ли Юэ".to_owned(),
+            category: "Ли Юэ".to_owned(),
+            label_id: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_localized_pin_name(&hoyo9_ru, Some("Ли Юэ"), "ru"),
+            "Усыпальница глубин Ли Юэ"
+        );
+        assert_eq!(
+            resolve_localized_pin_name(&hoyo9_ru, None, "ru"),
+            "Усыпальница глубин Ли Юэ"
         );
     }
 
