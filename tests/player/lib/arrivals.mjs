@@ -33,6 +33,35 @@ export function arrivalsOf(session) {
   return result;
 }
 
+/**
+ * Waits for the web map to show the arrow at `want` on map `a.to`, and notes where the time went:
+ * when the app first told the page about the new map, when the page switched maps, and the slowest
+ * read of the page (a starved browser answers late).
+ */
+export async function webArrival(w, t, name, a, want, started, timeoutMs = 8000) {
+  const seen = { page: null, readMax: 0 };
+  const atPlace = (ev) => ev && Number(ev.map_id) === a.to && Number.isFinite(Number(ev.lng ?? ev.world_x))
+    && far({ x: Number(ev.lng ?? ev.world_x), y: Number(ev.lat ?? ev.world_y) }, want) < 60;
+  const told = (e) => {
+    try {
+      const data = JSON.parse(e.reply);
+      return (data.type === 'BATCH' && Array.isArray(data.events) ? data.events : [data]).some(atPlace);
+    } catch { return false; }
+  };
+  const sent = () => {
+    const e = w.link.log.find((x) => x.done >= started - 2000 && x.reply && told(x));
+    return e ? e.done - started : null;
+  };
+  try {
+    await w.untilWeb((s) => {
+      if (s.mapId === a.to && seen.page === null) seen.page = Date.now() - started;
+      return s.mapId === a.to && s.player && s.player.map_id === a.to && far({ x: s.player.lng, y: s.player.lat }, want) < 60;
+    }, timeoutMs, 'the arrow at the new place', (ms) => { seen.readMax = Math.max(seen.readMax, ms); });
+  } finally {
+    t.note(`${name}: web timeline`, `app sent map ${a.to} at ${sent()} ms, page on map ${a.to} at ${seen.page} ms, arrow at ${Date.now() - started} ms, slowest page read ${seen.readMax} ms`);
+  }
+}
+
 /** Plays the teleports of one recording that land on `frames` (all of them when omitted). */
 export async function playArrivals(w, t, session, frames = null) {
   const rec = arrivalsOf(session);
@@ -54,8 +83,7 @@ export async function playArrivals(w, t, session, frames = null) {
     };
     await limit('knows the new place', 1500, () => w.app.until(right, 6000, 'the right place'));
     await limit('Mini-HUD is back', 2000, () => w.app.until((s) => s.surfaces.some((f) => f.name === 'nav_hud' && f.visible), 6000, 'the Mini-HUD'));
-    await limit('web map is there', 4000, () => w.untilWeb((s) => s.mapId === a.to && s.player && s.player.map_id === a.to
-      && far({ x: s.player.lng, y: s.player.lat }, rec.at(a.frame)) < 60, 8000, 'the arrow at the new place'));
+    await limit('web map is there', 4000, () => webArrival(w, t, name, a, rec.at(a.frame), started));
     await w.app.until((s) => s.frame >= end, 10000, 'the end of the clip');
     t.check(`${name}: the place stays right`, right(await w.app.state()), (await w.app.state()).last_pos);
   }
