@@ -12,7 +12,7 @@ export const covers = [
   'web:gh-filter-star-btn', 'web:gh-focus-clear-btn',
   'route:POST /nav_command', 'callback:on_nav_command',
 ];
-export const world = { session: 'sess_20261127_011306', account: {} };
+export const world = { session: 'sess_20261127_011306', account: {}, frames: 'full' };
 
 export async function run(w, t) {
   const { app } = w;
@@ -24,6 +24,7 @@ export async function run(w, t) {
     langParam: new URLSearchParams(location.search).get('lang'),
     bodyBg: getComputedStyle(document.body).backgroundColor,
     htmlClass: document.documentElement.className,
+    panel: getComputedStyle(document.querySelector('.filter-panel')).backgroundColor,
     hasViFilter: [...document.querySelectorAll('.filter-item')].some((e) => e.textContent.includes('Rương Thường')),
   }))()`);
   t.check('HoYoLAB opens in Vietnamese with its own filter panel intact',
@@ -46,7 +47,7 @@ export async function run(w, t) {
   // Check rectangle non-overlap while re-center + manual dock are visible.
   const overlapDragged = await checkHoyolabRectOverlaps(w.page);
   t.check('no extension control overlaps HoYoLAB controls while re-center is shown',
-    overlapDragged.gh.length >= 2 && overlapDragged.overlaps.length === 0, overlapDragged);
+    overlapDragged.native.length >= 6 && overlapDragged.gh.length >= 2 && overlapDragged.overlaps.length === 0, overlapDragged);
   await t.photo('recenter_shown');
 
   // Walk slightly while unpinned: map must stay unpinned until the player clicks re-center.
@@ -84,7 +85,8 @@ export async function run(w, t) {
   const pickTarget = { lat: eastChest.lat, lng: eastChest.lng + 26 };
   await dragMap(w.page, -140, 0);
   await untilPage(w.page, `Boolean(document.querySelector('#gh-recenter-btn.gh-recenter-visible'))`, 4000, 'auto-pan unpinned before manual pick');
-  await w.page.eval(`void window.__GH_BRIDGE__.getContext().map.setView([${pickTarget.lat}, ${pickTarget.lng}], Math.max(window.__GH_BRIDGE__.getContext().map.getZoom(), 1), { animate: false })`);
+  const pt = await hoyolabPinScreen(w.page, pickTarget);
+  if (!pt.inView) throw new Error('manual point outside the map after dragging');
   await w.page.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
   // Re-enter pick mode, toggle floor-lock checkbox ON, and click pickTarget.
@@ -139,7 +141,7 @@ export async function run(w, t) {
   // Check rectangle non-overlap again while manual lock badge is visible.
   const overlapLocked = await checkHoyolabRectOverlaps(w.page);
   t.check('no extension control overlaps HoYoLAB controls while floor lock badge is shown',
-    overlapLocked.overlaps.length === 0, overlapLocked);
+    overlapLocked.native.length >= 6 && overlapLocked.gh.length >= 2 && overlapLocked.overlaps.length === 0, overlapLocked);
   await t.photo('manual_placed');
 
   // Release floor lock by clicking #gh-manual-lock-badge -> badge hides and entering the cave resumes live tracking.
@@ -180,11 +182,14 @@ export async function run(w, t) {
   const pageThemeAfter = await w.page.eval(`(() => ({
     langParam: new URLSearchParams(location.search).get('lang'),
     bodyBg: getComputedStyle(document.body).backgroundColor,
+    htmlClass: document.documentElement.className,
+    panel: getComputedStyle(document.querySelector('.filter-panel')).backgroundColor,
     hasViFilter: [...document.querySelectorAll('.filter-item')].some((e) => e.textContent.includes('Rương Thường')),
   }))()`);
   t.check('HoYoLAB language and theme stay intact after all web controls',
     pageThemeAfter.langParam === pageThemeBefore.langParam
       && pageThemeAfter.bodyBg === pageThemeBefore.bodyBg
-      && pageThemeAfter.hasViFilter,
+      && pageThemeAfter.panel === pageThemeBefore.panel
+      && pageThemeAfter.htmlClass === pageThemeBefore.htmlClass && pageThemeAfter.hasViFilter,
     { before: pageThemeBefore, after: pageThemeAfter });
 }

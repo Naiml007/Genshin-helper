@@ -51,11 +51,7 @@ export async function clickHoyolabPin(tab, pin, timeoutMs = 8000) {
   while (Date.now() < deadline) {
     const pt = await hoyolabPinScreen(tab, pin);
     if (!pt) throw new Error('HoYoLAB map not ready');
-    if (!pt.inView) {
-      await tab.eval(`void window.__GH_BRIDGE__.getContext().map.setView([${pin.lat}, ${pin.lng}], Math.max(window.__GH_BRIDGE__.getContext().map.getZoom(), 1), { animate: false })`);
-      await tab.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
-      continue;
-    }
+    if (!pt.inView) throw new Error('pin outside HoYoLAB viewport');
     const dy = offsets[attempt % offsets.length];
     attempt += 1;
     await clickAt(tab, pt.x, pt.y + dy);
@@ -136,7 +132,8 @@ export function checkHoyolabRectOverlaps(tab) {
     const ghSel = '#gh-recenter-btn, #gh-manual-loc-btn, #gh-manual-lock-badge, #gh-focus-clear-btn, #gh-target-lock-pill, #gh-route-bar';
     const ghEls = [...document.querySelectorAll(ghSel)].map((el) => ({ name: labelOf(el), rect: visibleRect(el) })).filter((x) => x.rect);
     const nativeSel = [
-      '.altitude-switch',
+      '.altitude-switch', '.waypoint-switch', '.filter-panel__fold', '.map-locations__btn',
+      '.leaflet-control-zoomslider-in', '.leaflet-control-zoomslider-out', '.mhy-map__action-btn', '.bbs-qr',
       '.map-zoom', '.map-zoom-control', '[class*="zoom-control"]', '[class*="map-control"]',
       '.filter-panel__toggle', '.filter-panel__collapse', '[class*="filter-panel__switch"]',
       '.map-header', '.bbs-header', '#underground-elevator', '.underground-elevator',
