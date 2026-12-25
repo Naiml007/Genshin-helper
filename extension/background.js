@@ -560,6 +560,25 @@ let pollTimer = null;
 let pollAbortController = null;
 let pollGeneration = 0;
 let consecutivePollErrors = 0;
+const SHUTDOWN_GUARD_MS = 1600;
+let shutdownGuardUntil = 0;
+
+function isShutdownGuardActive() {
+  return shutdownGuardUntil > Date.now();
+}
+
+function beginShutdownGuard(durationMs = SHUTDOWN_GUARD_MS) {
+  shutdownGuardUntil = Math.max(shutdownGuardUntil, Date.now() + durationMs);
+}
+
+function clearShutdownGuard() {
+  shutdownGuardUntil = 0;
+}
+
+function isShutdownPayload(path, data) {
+  return String(path || '').startsWith('/shutdown')
+    || Boolean(data && typeof data === 'object' && (data.shutting_down === true || data.type === 'SHUTDOWN'));
+}
 let cachedI18nBundles = null;
 let firefoxAuthToken = null;
 let firefoxTokenInflight = null;
@@ -735,11 +754,18 @@ function broadcastToTabs(payload) {
   }
 }
 
-function setConnectionState(nextConnected) {
+function setConnectionState(nextConnected, opts = {}) {
   const normalized = Boolean(nextConnected);
   const changed = connected !== normalized;
   connected = normalized;
-  if (!connected) {
+  if (normalized) {
+    if (ports.size > 0) {
+      ensurePolling({ immediate: !pollInFlight });
+    }
+    if (changed && !engineActive && !(opts && opts.fromStatus)) {
+      refreshStatusQuietly();
+    }
+  } else {
     // One slow request also lands here: only a lost app may end the video.
     setTimeout(() => { if (!connected) closeGuideVideoPlayerNow(); }, 8000);
   }
@@ -1195,6 +1221,8 @@ async function ensureFirefoxAuthToken(forceRefresh = false) {
     const res = await sendNativeHostMessage({ cmd: 'ping' });
     if (res && typeof res.firefox_token === 'string' && res.firefox_token.trim()) {
       firefoxAuthToken = res.firefox_token.trim();
+    } else if (forceRefresh) {
+      firefoxAuthToken = null;
     }
     return firefoxAuthToken;
   })();
@@ -1255,11 +1283,15 @@ async function fetchApi(
       }
     }
 
-    syncStatusCacheFromApi(path, res.ok, parsed);
-    if (path.startsWith('/status')) {
-      setConnectionState(res.ok);
-    } else if (res.ok || res.status !== 403) {
-      setConnectionState(true);
+    if (isShutdownPayload(path, parsed) || isShutdownGuardActive()) {
+      // Ignore drain/shutdown replies so a quitting app never flips the badge back to ON.
+    } else {
+      syncStatusCacheFromApi(path, res.ok, parsed);
+      if (path.startsWith('/status')) {
+        setConnectionState(res.ok, { fromStatus: true });
+      } else if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 403)) {
+        setConnectionState(true);
+      }
     }
     return {
       ok: res.ok,
@@ -1268,6 +1300,9 @@ async function fetchApi(
       error: res.ok ? null : (parsed && parsed.error) || `HTTP ${res.status}`
     };
   } catch (err) {
+    if (!err || err.name !== 'AbortError') {
+      clearShutdownGuard();
+    }
     setConnectionState(false);
     return {
       ok: false,
@@ -1331,7 +1366,7 @@ async function handleSetEnginePower(active) {
   if (httpRes && httpRes.ok) {
     setEngineActiveState(Boolean(httpRes.data && typeof httpRes.data.engine_active === 'boolean' ? httpRes.data.engine_active : true));
     await refreshStatusQuietly();
-    ensurePolling();
+    ensurePolling({ immediate: true });
     return { ok: true, engine_active: engineActive, via: 'http' };
   }
 
@@ -1356,12 +1391,13 @@ async function handleSetEnginePower(active) {
   }
 
   if (statusRes && statusRes.ok) {
+    clearShutdownGuard();
     if (statusRes.data && statusRes.data.engine_active === false) {
       await fetchApi('/set_engine_state', 'POST', { active: true }, 2500);
     } else {
       setEngineActiveState(true);
     }
-    ensurePolling();
+    ensurePolling({ immediate: true });
     return { ok: true, engine_active: true, via: 'native_host' };
   }
 
@@ -1372,7 +1408,17 @@ async function handleSetEnginePower(active) {
 }
 
 async function handleHardShutdown(preferNative = false) {
+  beginShutdownGuard();
   stopPolling();
+  connected = false;
+  engineActive = false;
+  lastEventSeq = -1;
+  lastLivePosEvent = null;
+  if (lastStatus && typeof lastStatus === 'object') {
+    lastStatus = { ...lastStatus, engine_active: false };
+  }
+  updateBadge(false, false);
+  broadcastToTabs({ kind: 'CONNECTION_STATUS', connected: false, engineActive: false });
   let via = null;
   let httpRes = null;
   let nativeRes = null;
@@ -1391,6 +1437,7 @@ async function handleHardShutdown(preferNative = false) {
     }
   }
 
+  beginShutdownGuard();
   connected = false;
   engineActive = false;
   lastEventSeq = -1;
@@ -1402,11 +1449,8 @@ async function handleHardShutdown(preferNative = false) {
   broadcastToTabs({ kind: 'CONNECTION_STATUS', connected: false, engineActive: false });
 
   if (ports.size > 0) {
-    setTimeout(() => {
-      if (ports.size > 0 && !connected) {
-        ensurePolling();
-      }
-    }, 2000);
+    const gen = ++pollGeneration;
+    scheduleNextPoll(gen, 1000);
   }
 
   if (via) {
@@ -1510,6 +1554,7 @@ async function focusBestMapTab(targetProvider = null) {
 function dispatchPollEvent(data) {
   if (!data || typeof data !== 'object') return false;
   if (data.type === 'SHUTDOWN') {
+    beginShutdownGuard();
     engineActive = false;
     setConnectionState(false);
     closeGuideVideoPlayerNow();
@@ -1517,6 +1562,7 @@ function dispatchPollEvent(data) {
     lastLivePosEvent = null;
     return true;
   }
+  clearShutdownGuard();
   consecutivePollErrors = 0;
   if (typeof data.engine_active === 'boolean') {
     engineActive = data.engine_active;
@@ -1633,6 +1679,9 @@ async function pollLoop(gen) {
     }
   } catch (err) {
     if (gen !== pollGeneration) return;
+    if (!controller.signal.aborted) {
+      clearShutdownGuard();
+    }
     setConnectionState(false);
     consecutivePollErrors += 1;
     nextDelay = consecutivePollErrors <= 3 ? 1000 : (consecutivePollErrors <= 8 ? 2500 : 4000);
@@ -1649,9 +1698,13 @@ async function pollLoop(gen) {
   }
 }
 
-function ensurePolling() {
-  if (ports.size === 0) return;
-  if (pollInFlight || pollTimer) return;
+function ensurePolling({ immediate = false } = {}) {
+  if (ports.size === 0 || pollInFlight) return;
+  if (pollTimer) {
+    if (!immediate) return;
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
   consecutivePollErrors = 0;
   const gen = ++pollGeneration;
   pollLoop(gen);
@@ -1852,7 +1905,7 @@ async function tabHasLiveBridge(tabId) {
         );
         if (alive && typeof window.__gh_bridge_reconnect_now === 'function') {
           try {
-            window.__gh_bridge_reconnect_now();
+            window.__gh_bridge_reconnect_now(true);
           } catch (e) {}
         }
         return alive;
@@ -2342,6 +2395,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const senderActive = Boolean(senderTab && senderTab.active);
 
     if (!trustedExt) {
+      if (senderTabId !== null && !getConnectedPortForTab(senderTabId)) {
+        reinjectOpenMapTabs();
+      }
       if (
         path === '/plan_tsp_route' &&
         requestBody &&
@@ -4163,6 +4219,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     ensurePolling();
   } else {
     refreshStatusQuietly();
+    reinjectOpenMapTabs();
   }
 });
 

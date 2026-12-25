@@ -115,13 +115,9 @@ export async function run(w, t) {
     await pick(popup, '#select-mmap-overlay-mode', 'minimal');
     await waitReq(w, '/set_nav_hud', req);
   });
-  const minSince = app.mark();
-  await app.play(440, 470, 1.5);
-  const minGuide = await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'mmap_guide', 8000, 'arrow-only guide shown', minSince).catch(() => null);
-  const arrow = await until('mmap_guide', (o) => o && o.w < full.w / 2, 6000, 'arrow without a card');
-  seen = app.events.slice(minSince).map((e) => `${e.ev} ${e.surface || e.kind || ''}`.trim());
-  t.check('"arrow only" leaves the card out', Boolean(minGuide) && arrow.w < full.w / 2, { seen, full, arrow });
-  await app.send('hold');
+  seen = await play(440, 470, 1.5);
+  const arrow = await until('mmap_guide', (o) => o && o.w < full.w / 2, 1500, 'arrow without a card');
+  t.check('"arrow only" leaves the card out', seen.includes('shown mmap_guide') && arrow.w < full.w / 2, { seen, full, arrow });
 
   await visit(async () => {
     await click(popup, '#tab-btn-tools');
