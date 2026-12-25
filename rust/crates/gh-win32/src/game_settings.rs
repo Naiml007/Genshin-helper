@@ -463,6 +463,10 @@ fn try_relaunch_via_elevated_task(current_exe: &Path, existing_args: &[String]) 
 /// falls back to UAC (`ShellExecuteW("runas")`) preserving all CLI arguments and `extra_args`.
 /// Returns `true` if Windows accepted the elevation request.
 pub fn relaunch_current_exe_elevated(extra_args: &[&str]) -> bool {
+    if let Some(desk) = crate::virtual_desktop::active() {
+        desk.on_open("relaunch-elevated");
+        return false;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };

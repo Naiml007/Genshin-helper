@@ -2908,7 +2908,9 @@ impl AppState {
                 ensure_no_reparse_in_path(&dir)?;
                 let canon = std::fs::canonicalize(&dir)?;
                 #[cfg(windows)]
-                {
+                if let Some(desk) = gh_win32::virtual_desktop::active() {
+                    desk.on_open(&canon.to_string_lossy());
+                } else {
                     let _ = std::process::Command::new("explorer.exe").arg(&canon).spawn();
                 }
                 #[cfg(not(windows))]

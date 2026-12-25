@@ -824,7 +824,10 @@ impl NvidiaOverlayAdapter {
     }
 
     fn write_registry_vk(&self, reg_prefix: &str, vks: &[u32]) -> bool {
-        if !self.write_registry || reg_prefix.is_empty() {
+        if !self.write_registry
+            || reg_prefix.is_empty()
+            || crate::virtual_desktop::active().is_some()
+        {
             return false;
         }
         let subkey_w: Vec<u16> = NVSPCAPS_SUBKEY

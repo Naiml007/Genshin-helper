@@ -751,11 +751,10 @@ impl GuideHandler {
         let Some(pm) = render_guide_pixmap_into(&mut self.fonts, &scene, &layout, &mut self.pixmap) else {
             return;
         };
-        let (ox, oy) = ctx.screen_offset();
         let b = layout.bounds;
         let _ = ctx.present_premultiplied_rgba(
-            scene.game_rect.x + b[0] as i32 + ox,
-            scene.game_rect.y + b[1] as i32 + oy,
+            scene.game_rect.x + b[0] as i32,
+            scene.game_rect.y + b[1] as i32,
             pm.width() as i32,
             pm.height() as i32,
             pm.data(),

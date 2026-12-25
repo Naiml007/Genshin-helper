@@ -850,6 +850,11 @@ fn spawn_verified_installer_exe(
         }
     };
 
+    if let Some(desk) = gh_win32::virtual_desktop::active() {
+        desk.on_open(&verified.path.to_string_lossy());
+        return Ok(());
+    }
+
     let cwd = system32_dir();
     let args_list = build_inno_update_arg_list(lang, trigger);
     if gh_win32::game_settings::is_process_elevated() {
@@ -908,6 +913,10 @@ fn spawn_verified_installer_exe(
 fn open_https_url_in_browser(url: &str, repo: &str) -> Result<(), String> {
     if !is_allowed_release_page_url_for_repo(url, repo, false) {
         return Err(format!("refused to open untrusted GitHub release URL: {url}"));
+    }
+    if let Some(desk) = gh_win32::virtual_desktop::active() {
+        desk.on_open(url);
+        return Ok(());
     }
     let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is NUL-terminated for the duration of `ShellExecuteW`.

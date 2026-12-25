@@ -16,6 +16,7 @@ use gh_app::capture_backend::FrameCapturer;
 use gh_app::state::AppState;
 use gh_core::frame::{FrameBuf, FrameView, PixelFormat};
 use gh_core::traits::OcrProvider;
+use gh_hud::layered::OFFSCREEN_TEST_OFFSET;
 use gh_win32::game_settings::GenshinDisplayPrefs;
 use gh_win32::hotkey::send_virtual_key;
 use gh_win32::hotkey_conflicts::hotkey_to_vk_sequence;
@@ -31,7 +32,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    HTCAPTION, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST,
 };
 
 const VK_LBUTTON: i32 = 0x01;
@@ -69,7 +72,13 @@ struct Host {
     state: Arc<AppState>,
     tray: TrayCallbacks,
     ocr: Mutex<Option<(String, WindowsOcrService)>>,
+    /// Overlay being dragged by its caption: window and where on it the pointer holds it.
+    caption_drag: Mutex<Option<(HWND, i32, i32)>>,
 }
+
+// SAFETY: The window handle in `caption_drag` is only an identifier; every call made with it is
+// allowed from any thread of the process.
+unsafe impl Send for Host {}
 
 fn emit(mut msg: Value, started: Instant) {
     msg["t"] = json!(started.elapsed().as_millis() as u64);
@@ -301,6 +310,9 @@ impl Host {
             "up" => desk.set_key(VK_LBUTTON, false),
             _ => {}
         }
+        if let Some(done) = self.drag_by_caption(x, y, action, target.as_ref())? {
+            return Ok(done);
+        }
         let Some((hwnd, s)) = target.or_else(|| self.surface_named("nav_hud").ok()) else {
             return Ok(json!({"on": null}));
         };
@@ -316,6 +328,46 @@ impl Host {
         unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(wparam), LPARAM(packed as isize)) }
             .map_err(|e| e.to_string())?;
         Ok(json!({"on": short_name(&s.name)}))
+    }
+
+    /// Windows itself moves a window grabbed by its caption (the Mini-HUD in layout mode). No real
+    /// mouse is involved here, so this does the part of Windows.
+    fn drag_by_caption(
+        &self,
+        x: i32,
+        y: i32,
+        action: &str,
+        target: Option<&(isize, Surface)>,
+    ) -> Result<Option<Value>, String> {
+        let (ox, oy) = OFFSCREEN_TEST_OFFSET;
+        let mut drag = self.caption_drag.lock().unwrap_or_else(|e| e.into_inner());
+        if action == "down"
+            && let Some((raw, s)) = target
+        {
+            let hwnd = HWND(*raw as *mut _);
+            let at = (((y + oy) as u32 & 0xFFFF) << 16) | ((x + ox) as u32 & 0xFFFF);
+            // SAFETY: Synchronous query to one of our own overlay windows.
+            let hit = unsafe { SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(at as i32 as isize))) };
+            if hit.0 as u32 != HTCAPTION {
+                return Ok(None);
+            }
+            *drag = Some((hwnd, x - s.x, y - s.y));
+            // SAFETY: Same window as above.
+            unsafe { SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None) };
+            return Ok(Some(json!({"on": short_name(&s.name), "dragging": true})));
+        }
+        let Some((hwnd, gx, gy)) = *drag else { return Ok(None) };
+        // SAFETY: Moves our own overlay window; a closed window only makes the call fail.
+        unsafe {
+            SetWindowPos(hwnd, None, x - gx + ox, y - gy + oy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        }
+        .map_err(|e| e.to_string())?;
+        if action == "up" {
+            *drag = None;
+            // SAFETY: Same window as above.
+            unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None) };
+        }
+        Ok(Some(json!({"dragging": action != "up"})))
     }
 
     fn tray(&self, action: &str) -> Result<Value, String> {
@@ -515,7 +567,7 @@ pub fn run_play_host(opts: PlayHostOptions) -> Result<(), String> {
                 map_open_vk: None,
             }),
             on_ready: Some(Box::new(move |state, tray| {
-                let host = Host { started, player: host_player, state, tray, ocr: Mutex::new(None) };
+                let host = Host { started, player: host_player, state, tray, ocr: Mutex::new(None), caption_drag: Mutex::new(None) };
                 std::thread::spawn(move || {
                     emit(json!({"ev": "ready"}), started);
                     for line in std::io::stdin().lock().lines() {
