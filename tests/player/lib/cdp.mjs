@@ -182,18 +182,10 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
     await browser.ready;
 
     let worker = null;
-    // Lets a paused worker run. Repeated until it answers: the command can get lost while Chromium is
-    // still setting the worker up, and a worker left paused hangs its whole extension or site.
-    const resume = async (session) => {
-      for (let i = 0; ; i += 1) {
-        try { return await session.send('Runtime.runIfWaitingForDebugger', {}, 1000); } catch (e) {
-          if (i === 40 || !e.message.includes('timed out')) throw e;
-        }
-      }
-    };
+    let attached = false;
     const startWorker = async (session, paused) => {
       if (onWorker) await onWorker(session);
-      if (paused) await resume(session);
+      if (paused) await session.send('Runtime.runIfWaitingForDebugger');
       worker = session;
     };
     browser.on((method, p) => {
@@ -205,11 +197,12 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
         // The worker of a site: let it run, then leave it alone. In this order, because a session that
         // is detached first never answers.
         (async () => {
-          if (p.waitingForDebugger) await resume(session);
+          if (p.waitingForDebugger) await session.send('Runtime.runIfWaitingForDebugger');
           await browser.send('Target.detachFromTarget', { sessionId: p.sessionId });
         })().catch(warn);
         return;
       }
+      attached = true;
       // A worker that Chromium stopped keeps its session and comes back in it as a "reloaded" target,
       // with every interception gone: forget the old handlers and set it up again.
       const lifecycle = (event) => {
@@ -235,17 +228,22 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
       return session;
     };
     const page = await newPage();
-    // On a busy machine Chromium leaves a worker without any page of its extension hanging in the middle
-    // of its start, or stops it: an open extension page and a message get it running every time.
+    // Two ways to end up without the worker: on a busy machine Chromium leaves one without any page of
+    // its extension hanging in the middle of its start, or stops it; and auto-attach misses one that
+    // was just coming up. So keep a page of the extension open and, once a second until the worker is
+    // ours, send it a message and attach to it by hand.
     const { targetId } = await browser.send('Target.createTarget', { url: `chrome-extension://${EXT_ID}/manifest.json` });
     const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
-    let messages = 0;
+    const nudge = async () => {
+      browser.session(sessionId).eval(`chrome.runtime.sendMessage({ kind: 'GET_STATE' })`).catch(() => {});
+      const { targetInfos } = await browser.send('Target.getTargets', { filter: [{ type: 'service_worker', exclude: false }, { exclude: true }] });
+      const missed = targetInfos.find((t) => t.url.includes(EXT_ID));
+      if (missed && !attached) await browser.send('Target.attachToTarget', { targetId: missed.targetId, flatten: true });
+    };
     const t0 = Date.now();
-    await waitUntil(() => {
-      if (!worker && Date.now() - t0 >= messages * 1000) {
-        messages += 1; // one a second: the first can come before the page is ready or get lost in the start
-        browser.session(sessionId).eval(`chrome.runtime.sendMessage({ kind: 'GET_STATE' })`).catch(() => {});
-      }
+    let nudges = 0;
+    await waitUntil(async () => {
+      if (!worker && Date.now() - t0 >= nudges * 1000) { nudges += 1; await nudge(); }
       return worker;
     }, 40000, 50);
     await browser.send('Target.closeTarget', { targetId });

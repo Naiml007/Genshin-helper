@@ -44,7 +44,9 @@ anti-cheat, focus between real windows, controllers, speakers. `scripts/check_fe
    the journey go red.
 6. A product fault is a finding, not a reason to soften the check.
 
-Sessions worth using (frames are 1-based, 20 per second): `sess_20261127_011306` Snezhnaya walk 97-350,
+At most 4 worlds play at once on a 24-thread PC, over all runs and worktrees (`GH_PLAYER_SLOTS`).
+
+Sessions worth using (frames are 1-based, about 10 per second of play): `sess_20261127_011306` Snezhnaya walk 97-350,
 menu 352-390, walk 391-444, `M` 451-487, teleport and arrival by 510; `011805` map 40 to Teyvat at 268;
 `011544`/`081807` map 40; `081956` maps 34, 36, 9; `082307` map 7 to Teyvat at 463; `082854` long
 Teyvat walks. `meta.jsonl` (`mode`, `state`) and `blessed_poses.jsonl` (`world_x` = lng, `world_y` = lat)

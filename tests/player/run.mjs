@@ -18,7 +18,8 @@
 // Exit codes: 0 pass, 1 fail, 2 skipped (a tool is missing).
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PATHS, ROOT } from './lib/app.mjs';
@@ -38,7 +39,29 @@ function buildSim() {
   return join(meta.target_directory, 'cv-bench', 'gh-sim.exe');
 }
 
+/**
+ * One world is an app, a browser and a video decoder. However many runs, agents and worktrees play at
+ * once, this many worlds share the machine; more only makes every one of them late. A slot is a named
+ * pipe, so Windows frees it even when a run is killed.
+ */
+async function takeSlot() {
+  const slots = Number(process.env.GH_PLAYER_SLOTS) || Math.max(2, Math.floor(availableParallelism() / 6));
+  for (;;) {
+    for (let i = 1; i <= slots; i++) {
+      const server = createServer();
+      const mine = await new Promise((r) => { server.once('error', () => r(false)); server.listen(`\\\\.\\pipe\\gh-player-slot-${i}`, () => r(true)); });
+      if (mine) return () => server.close();
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
 async function playJourney(j, outDir) {
+  const free = await takeSlot();
+  try { return await playInSlot(j, outDir); } finally { free(); }
+}
+
+async function playInSlot(j, outDir) {
   const started = Date.now();
   const checks = [];
   const notes = [];
