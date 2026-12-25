@@ -1211,6 +1211,77 @@ async function main() {
       }
     });
 
+    await runExtraCheck('hoyolab_shrine_of_depths_label_8_9_normalization', async () => {
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      const extracted = [
+        extractFunctionSource(pageMainSrc, '_normalizeHoyolabLabelName'),
+        extractFunctionSource(pageMainSrc, '_resolveRichPinItem')
+      ].join('\n');
+      const res = await hubPage.eval(`(() => {
+        let curLabels = {};
+        const _markerLabelConfig = (m) => (m && m.attrs && m.attrs.config) || null;
+        const _resolveFloorNameFromId = () => '';
+        const _labelParentFor = () => null;
+        const _labelNameFor = (lid) => curLabels[String(lid)] || '';
+        const _labelIconFor = () => '';
+        const tr = (k) => k;
+
+        ${extracted}
+
+        const resolvePin = (raw, cfgName, labelMap) => {
+          curLabels = labelMap || {};
+          return _resolveRichPinItem(raw, { attrs: { marker: raw, config: { id: raw.label_id, name: cfgName } } }, null);
+        };
+
+        return {
+          norm8En: _normalizeHoyolabLabelName(8, 'Mondstadt'),
+          norm8Ru: _normalizeHoyolabLabelName(8, 'Мондштадт'),
+          norm9En: _normalizeHoyolabLabelName(9, 'Liyue'),
+          norm9Ru: _normalizeHoyolabLabelName(9, 'Ли Юэ'),
+          norm8Vi: _normalizeHoyolabLabelName(8, 'Hòm Địa Linh Mondstadt'),
+          norm8Ja: _normalizeHoyolabLabelName(8, 'モンドの地霊壇'),
+          norm8Zh: _normalizeHoyolabLabelName(8, '蒙德地灵龛'),
+          norm1En: _normalizeHoyolabLabelName(1, 'Mondstadt'),
+          pin8En: resolvePin({ id: 801, label_id: 8, name: 'Mondstadt' }, 'Mondstadt', { '8': 'Mondstadt' }),
+          pin8Ru: resolvePin({ id: 802, label_id: 8, name: 'Мондштадт' }, 'Мондштадт', { '8': 'Мондштадт' }),
+          pin9En: resolvePin({ id: 901, label_id: 9, name: 'Liyue' }, 'Liyue', { '9': 'Liyue' }),
+          pin9Ru: resolvePin({ id: 902, label_id: 9, name: 'Ли Юэ' }, 'Ли Юэ', { '9': 'Ли Юэ' }),
+          pin8Vi: resolvePin({ id: 803, label_id: 8, name: 'Hòm Địa Linh Mondstadt' }, 'Hòm Địa Linh Mondstadt', { '8': 'Hòm Địa Linh Mondstadt' }),
+          pin8Custom: resolvePin({ id: 804, label_id: 8, name: 'My Favorite Shrine' }, 'Mondstadt', { '8': 'Mondstadt' })
+        };
+      })()`);
+      if (
+        res.norm8En !== 'Mondstadt Shrine of Depths' ||
+        res.norm8Ru !== 'Усыпальница глубин Мондштадта' ||
+        res.norm9En !== 'Liyue Shrine of Depths' ||
+        res.norm9Ru !== 'Усыпальница глубин Ли Юэ'
+      ) {
+        throw new Error('Unexpected _normalizeHoyolabLabelName output: ' + JSON.stringify(res));
+      }
+      if (
+        res.norm8Vi !== 'Hòm Địa Linh Mondstadt' ||
+        res.norm8Ja !== 'モンドの地霊壇' ||
+        res.norm8Zh !== '蒙德地灵龛' ||
+        res.norm1En !== 'Mondstadt'
+      ) {
+        throw new Error('_normalizeHoyolabLabelName altered localized or non-shrine labels: ' + JSON.stringify(res));
+      }
+      if (
+        res.pin8En.name !== 'Mondstadt Shrine of Depths' ||
+        res.pin8En.labelName !== 'Mondstadt Shrine of Depths' ||
+        res.pin8Ru.name !== 'Усыпальница глубин Мондштадта' ||
+        res.pin8Ru.labelName !== 'Усыпальница глубин Мондштадта' ||
+        res.pin9En.name !== 'Liyue Shrine of Depths' ||
+        res.pin9Ru.name !== 'Усыпальница глубин Ли Юэ' ||
+        res.pin8Vi.name !== 'Hòm Địa Linh Mondstadt' ||
+        res.pin8Custom.name !== 'My Favorite Shrine'
+      ) {
+        throw new Error('Unexpected _resolveRichPinItem shrine normalization: ' + JSON.stringify(res));
+      }
+    });
+
     await runExtraCheck('popup_tools_tab_520x580_zero_scroll', async () => {
       const localeBundles = {
         vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),

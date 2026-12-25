@@ -5458,12 +5458,13 @@
         const pinId = (meta && meta.id !== null && meta.id !== undefined)
             ? String(meta.id)
             : (vuePinId || `web_${resolvedMid}_${Math.round(latlng.lat)}_${Math.round(latlng.lng)}`);
-        const cfgName = (vueConfigObj && vueConfigObj.name) ? String(vueConfigObj.name).trim() : '';
+        const cfgNameRaw = (vueConfigObj && vueConfigObj.name) ? String(vueConfigObj.name).trim() : '';
         const labelId = (meta && meta.labelId !== null && meta.labelId !== undefined)
             ? Number(meta.labelId)
             : ((vueConfigObj && vueConfigObj.id !== undefined && vueConfigObj.id !== null && Number.isFinite(Number(vueConfigObj.id)))
                 ? Number(vueConfigObj.id)
                 : null);
+        const cfgName = _normalizeHoyolabLabelName(labelId, cfgNameRaw);
         const parentLabelId = (meta && meta.parentLabelId !== null && meta.parentLabelId !== undefined)
             ? Number(meta.parentLabelId)
             : ((vueConfigObj && vueConfigObj.parent_id !== undefined && vueConfigObj.parent_id !== null && Number.isFinite(Number(vueConfigObj.parent_id)))
@@ -5471,10 +5472,11 @@
                 : null);
         const locLabel = _labelNameFor(labelId, resolvedMid);
         const pageCat = (meta && meta.labelName) ? meta.labelName : cfgName;
-        const popupTitle = String(getPopupTitle() || '').trim();
-        const metaName = (meta && meta.name) ? String(meta.name).trim() : '';
+        const popupTitleRaw = String(getPopupTitle() || '').trim();
+        const popupTitle = _normalizeHoyolabLabelName(labelId, popupTitleRaw);
+        const metaName = (meta && meta.name) ? _normalizeHoyolabLabelName(labelId, meta.name) : '';
         let name = metaName || popupTitle || cfgName || tr('page.sync.default_pin_title');
-        if (locLabel && (!popupTitle || (cfgName && popupTitle.toLowerCase() === cfgName.toLowerCase()))) {
+        if (locLabel && (!popupTitleRaw || (cfgNameRaw && popupTitleRaw.toLowerCase() === cfgNameRaw.toLowerCase()) || (cfgName && popupTitle.toLowerCase() === cfgName.toLowerCase()))) {
             if (!metaName || (pageCat && metaName.toLowerCase() === pageCat.toLowerCase()) || (cfgName && metaName.toLowerCase() === cfgName.toLowerCase())) {
                 name = locLabel;
             }
@@ -7119,6 +7121,22 @@
         return `${mapId}|${lang}`;
     }
 
+    function _normalizeHoyolabLabelName(labelId, rawName) {
+        const trimmed = String(rawName || '').trim();
+        if (!trimmed) return '';
+        const lid = Number(labelId);
+        if (!Number.isFinite(lid)) return trimmed;
+        const low = trimmed.toLowerCase();
+        if (lid === 8) {
+            if (low === 'mondstadt') return 'Mondstadt Shrine of Depths';
+            if (low === 'мондштадт') return 'Усыпальница глубин Мондштадта';
+        } else if (lid === 9) {
+            if (low === 'liyue') return 'Liyue Shrine of Depths';
+            if (low === 'ли юэ') return 'Усыпальница глубин Ли Юэ';
+        }
+        return trimmed;
+    }
+
     function _ensureLabelNames(mapId) {
         const mid = (mapId !== null && mapId !== undefined && !isNaN(Number(mapId)))
             ? parseInt(mapId, 10)
@@ -7139,7 +7157,7 @@
                         if (!l || typeof l !== 'object') continue;
                         if (l.id !== undefined && l.id !== null) {
                             if (l.name) {
-                                names.set(String(l.id), String(l.name).trim());
+                                names.set(String(l.id), _normalizeHoyolabLabelName(l.id, l.name));
                             }
                             if (typeof l.icon === 'string' && l.icon.trim().startsWith('https://')) {
                                 icons.set(String(l.id), l.icon.trim());
@@ -7265,16 +7283,22 @@
         const parentLabelId = (rawParentLid !== null && rawParentLid !== undefined && rawParentLid !== '' && Number.isFinite(Number(rawParentLid)))
             ? Number(rawParentLid)
             : null;
-        const pageLabel = String(raw.label_name || raw.labelName || (cfg && cfg.name) || '').trim();
-        const localizedLabel = _labelNameFor(labelId);
+        const normLabel = (typeof _normalizeHoyolabLabelName === 'function')
+            ? _normalizeHoyolabLabelName
+            : (_, s) => String(s || '').trim();
+        const pageLabelRaw = String(raw.label_name || raw.labelName || (cfg && cfg.name) || '').trim();
+        const pageLabel = normLabel(labelId, pageLabelRaw);
+        const localizedLabel = normLabel(labelId, _labelNameFor(labelId));
         const labelName = localizedLabel || pageLabel;
         const rawName = String(raw.name || raw.title || opts.title || opts.name || '').trim();
+        const normalizedRawName = normLabel(labelId, rawName);
         const isGenericOrPageCategory = !rawName
+            || (pageLabelRaw && rawName.toLowerCase() === pageLabelRaw.toLowerCase())
             || (pageLabel && rawName.toLowerCase() === pageLabel.toLowerCase())
             || (labelId !== null && labelId !== undefined && rawName === String(labelId));
         const name = (localizedLabel && isGenericOrPageCategory)
             ? localizedLabel
-            : (rawName || labelName || tr('page.sync.default_pin_title'));
+            : (normalizedRawName || labelName || tr('page.sync.default_pin_title'));
         const rawIconUrl = String(
             raw.icon_url || raw.icon || (cfg && (cfg.icon_url || cfg.icon)) ||
             (opts.icon && opts.icon.options && opts.icon.options.iconUrl) ||
