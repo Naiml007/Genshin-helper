@@ -43,6 +43,9 @@ anti-cheat, focus between real windows, controllers, speakers. `scripts/check_fe
 
 ## Writing a journey
 
+Add one for a new feature, or for a fault that reached a player although the set was green. Do not add
+one only to raise the coverage count: every journey costs time in each run.
+
 1. Check outcomes a player notices: a HUD that appears, its text, a beep, the web map moving, a pin
    changing state. Reading internal state is fine to wait for a moment, not as the proof.
 2. Act as the player does: press the key, click the real button (`Input.dispatchMouseEvent`), not the
