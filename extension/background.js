@@ -2976,7 +2976,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               typeof appCtx.progress.deps.ensureCloud === 'function'
             ) {
               const cloud = await appCtx.progress.deps.ensureCloud();
-              const user = cloud && typeof cloud.currentUser === 'function' ? cloud.currentUser() : null;
+              const resolveCloudUser = async (cloudObj) => {
+                if (cloudObj && typeof cloudObj.currentUser === 'function') {
+                  const u = cloudObj.currentUser();
+                  return u && u.uid ? u : null;
+                }
+                if (cloudObj && cloudObj.auth && 'currentUser' in cloudObj.auth) {
+                  if (!cloudObj.auth.currentUser && typeof cloudObj.auth.authStateReady === 'function') {
+                    try {
+                      await Promise.race([
+                        cloudObj.auth.authStateReady(),
+                        new Promise((r) => setTimeout(r, 3000))
+                      ]);
+                    } catch (e) {}
+                  }
+                  const u = cloudObj.auth.currentUser;
+                  return u && u.uid ? u : null;
+                }
+                if (appCtx && appCtx.store && typeof appCtx.store.getState === 'function') {
+                  try {
+                    const stUser = appCtx.store.getState().user;
+                    if (stUser && stUser.uid) return stUser;
+                  } catch (e) {}
+                }
+                return null;
+              };
+              const user = await resolveCloudUser(cloud);
               if (user && user.uid) {
                 loggedIn = true;
                 try {
@@ -3284,7 +3309,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return { ok: false, error: 'Appsample progress API not ready on tab' };
           }
           const cloud = await appCtx.progress.deps.ensureCloud();
-          const user = cloud && typeof cloud.currentUser === 'function' ? cloud.currentUser() : null;
+          const resolveCloudUser = async (cloudObj) => {
+            if (cloudObj && typeof cloudObj.currentUser === 'function') {
+              const u = cloudObj.currentUser();
+              return u && u.uid ? u : null;
+            }
+            if (cloudObj && cloudObj.auth && 'currentUser' in cloudObj.auth) {
+              if (!cloudObj.auth.currentUser && typeof cloudObj.auth.authStateReady === 'function') {
+                try {
+                  await Promise.race([
+                    cloudObj.auth.authStateReady(),
+                    new Promise((r) => setTimeout(r, 3000))
+                  ]);
+                } catch (e) {}
+              }
+              const u = cloudObj.auth.currentUser;
+              return u && u.uid ? u : null;
+            }
+            if (appCtx && appCtx.store && typeof appCtx.store.getState === 'function') {
+              try {
+                const stUser = appCtx.store.getState().user;
+                if (stUser && stUser.uid) return stUser;
+              } catch (e) {}
+            }
+            return null;
+          };
+          const user = await resolveCloudUser(cloud);
           if (!user || !user.uid) {
             return {
               ok: false,

@@ -856,11 +856,206 @@ function runTravelGuideReaderTests() {
   assert.deepStrictEqual(tieRes.ids, [666]);
 }
 
+async function runAppsampleCloudAuthTests() {
+  const readStart = BACKGROUND_JS.indexOf("  if (msg.kind === 'READ_APPSAMPLE_TAB') {");
+  const readEnd = BACKGROUND_JS.indexOf("  if (msg.kind === 'READ_KONGYING_TAB') {");
+  const batchStart = BACKGROUND_JS.indexOf("  if (msg.kind === 'APPSAMPLE_BATCH_MARK') {");
+  const batchEnd = BACKGROUND_JS.indexOf("  if (msg.kind === 'KONGYING_BATCH_MARK') {");
+  assert.ok(readStart > 0 && readEnd > readStart, 'Failed to locate READ_APPSAMPLE_TAB');
+  assert.ok(batchStart > 0 && batchEnd > batchStart, 'Failed to locate APPSAMPLE_BATCH_MARK');
+  const readSrc = BACKGROUND_JS.slice(readStart, readEnd);
+  const batchSrc = BACKGROUND_JS.slice(batchStart, batchEnd);
+
+  const makeInvoker = (handlerSrc, fakeAppCtx) => {
+    const fakeLeaflet = { __reactFiber$1: { memoizedProps: { value: fakeAppCtx }, return: null } };
+    return (msg) => new Promise((resolveReply) => {
+      const context = {
+        msg,
+        sendResponse: resolveReply,
+        chrome: {
+          runtime: { lastError: null },
+          tabs: { query: (_q, cb) => cb([{ id: 7, active: true }]) }
+        },
+        EXT: {
+          scripting: {
+            executeScript: async ({ func, args }) => {
+              const innerCtx = {
+                document: {
+                  querySelector: (sel) => (sel === '.leaflet-container' ? fakeLeaflet : null),
+                  documentElement: null,
+                  getElementById: () => null,
+                  body: null
+                },
+                localStorage: { getItem: () => null, setItem: () => {} },
+                crypto: globalThis.crypto,
+                setTimeout,
+                Promise,
+                TextEncoder,
+                Set,
+                Map,
+                Array,
+                Object,
+                Number,
+                String,
+                Boolean,
+                JSON,
+                Uint8Array
+              };
+              const fn = vm.runInNewContext(`(${func.toString()})`, innerCtx);
+              const result = await fn(...args);
+              return [{ result }];
+            }
+          }
+        },
+        Array,
+        Number,
+        Boolean,
+        String,
+        Set,
+        console
+      };
+      vm.runInNewContext(`(function(){ ${handlerSrc} })()`, context);
+    });
+  };
+
+  // 1. Modern AppSample cloud object (no currentUser() method, uses auth.currentUser)
+  let replacedCalls = [];
+  let appliedCalls = [];
+  let storedIds = new Set(['301']);
+  const modernCloud = {
+    auth: { currentUser: { uid: 'uid-modern' } },
+    loadFound: async (uid) => {
+      assert.strictEqual(uid, 'uid-modern');
+      return new Set(storedIds);
+    },
+    replaceFound: async (uid, arr) => {
+      assert.strictEqual(uid, 'uid-modern');
+      replacedCalls.push([...arr]);
+      storedIds = new Set(arr.map(String));
+    }
+  };
+  const modernCtx = {
+    catalog: {
+      all: [
+        { id: '301', type: 'o5', mapId: 2, level: 6, position: { x: 0.1, y: 0.2 } },
+        { id: '9002', type: 'o17', mapId: 2, level: 5, position: { x: 0.2, y: 0.3 } }
+      ]
+    },
+    store: { getState: () => ({ found: new Set([301]), user: { uid: 'uid-modern' } }) },
+    data: { config: { rules: { progressMinLevel: 5 } } },
+    progress: {
+      deps: { ensureCloud: async () => modernCloud },
+      applyFound: (ids, added) => appliedCalls.push({ ids: [...ids], added })
+    }
+  };
+  const readModern = makeInvoker(readSrc, modernCtx);
+  const batchModern = makeInvoker(batchSrc, modernCtx);
+  const r1 = await readModern({ kind: 'READ_APPSAMPLE_TAB', checkOnly: true });
+  assert.strictEqual(r1.ok, true);
+  assert.strictEqual(r1.loggedIn, true);
+  assert.match(r1.accountId, /^appsample:[0-9a-f]{16}$/);
+
+  const bAdd = await batchModern({
+    kind: 'APPSAMPLE_BATCH_MARK',
+    tabId: 7,
+    markerIds: [9002],
+    isDelete: false,
+    expectedAccountId: r1.accountId
+  });
+  assert.strictEqual(bAdd.ok, true);
+  assert.strictEqual(bAdd.appliedCount, 1);
+  assert.ok(storedIds.has('9002'));
+  assert.strictEqual(replacedCalls.length, 1);
+  assert.deepStrictEqual(appliedCalls[0], { ids: ['9002'], added: true });
+
+  const bDel = await batchModern({
+    kind: 'APPSAMPLE_BATCH_MARK',
+    tabId: 7,
+    markerIds: [9002],
+    isDelete: true,
+    expectedAccountId: r1.accountId
+  });
+  assert.strictEqual(bDel.ok, true);
+  assert.strictEqual(bDel.appliedCount, 1);
+  assert.ok(!storedIds.has('9002'));
+  assert.deepStrictEqual(appliedCalls[1], { ids: ['9002'], added: false });
+
+  // 2. Modern signed-out (auth.currentUser === null, even if store.user is stale)
+  const signedOutCtx = {
+    ...modernCtx,
+    store: { getState: () => ({ found: new Set(), user: { uid: 'stale-uid' } }) },
+    progress: {
+      deps: { ensureCloud: async () => ({ auth: { currentUser: null }, loadFound: async () => [], replaceFound: async () => {} }) },
+      applyFound: () => {}
+    }
+  };
+  const rOut = await makeInvoker(readSrc, signedOutCtx)({ kind: 'READ_APPSAMPLE_TAB', checkOnly: true });
+  assert.strictEqual(rOut.ok, true);
+  assert.strictEqual(rOut.loggedIn, false);
+  assert.strictEqual(rOut.accountId, null);
+  const bOut = await makeInvoker(batchSrc, signedOutCtx)({ kind: 'APPSAMPLE_BATCH_MARK', tabId: 7, markerIds: [9002], isDelete: false });
+  assert.strictEqual(bOut.ok, false);
+  assert.strictEqual(bOut.authRequired, true);
+
+  // 3. Modern late authStateReady()
+  const lateAuth = {
+    currentUser: null,
+    authStateReady: async () => {
+      lateAuth.currentUser = { uid: 'uid-late' };
+    }
+  };
+  const lateCtx = {
+    ...modernCtx,
+    progress: {
+      deps: { ensureCloud: async () => ({ auth: lateAuth, loadFound: async () => new Set() }) },
+      applyFound: () => {}
+    }
+  };
+  const rLate = await makeInvoker(readSrc, lateCtx)({ kind: 'READ_APPSAMPLE_TAB', checkOnly: true });
+  assert.strictEqual(rLate.ok, true);
+  assert.strictEqual(rLate.loggedIn, true);
+  assert.match(rLate.accountId, /^appsample:[0-9a-f]{16}$/);
+
+  // 4. Legacy cloud.currentUser() still works
+  let legacyReplaced = 0;
+  const legacyCtx = {
+    ...modernCtx,
+    progress: {
+      deps: {
+        ensureCloud: async () => ({
+          currentUser: () => ({ uid: 'uid-legacy' }),
+          loadFound: async () => new Set(),
+          replaceFound: async (uid) => {
+            assert.strictEqual(uid, 'uid-legacy');
+            legacyReplaced += 1;
+          }
+        })
+      },
+      applyFound: () => {}
+    }
+  };
+  const rLeg = await makeInvoker(readSrc, legacyCtx)({ kind: 'READ_APPSAMPLE_TAB', checkOnly: true });
+  assert.strictEqual(rLeg.ok, true);
+  assert.strictEqual(rLeg.loggedIn, true);
+  assert.match(rLeg.accountId, /^appsample:[0-9a-f]{16}$/);
+  const bLeg = await makeInvoker(batchSrc, legacyCtx)({
+    kind: 'APPSAMPLE_BATCH_MARK',
+    tabId: 7,
+    markerIds: [9002],
+    isDelete: false,
+    expectedAccountId: rLeg.accountId
+  });
+  assert.strictEqual(bLeg.ok, true);
+  assert.strictEqual(legacyReplaced, 1);
+}
+
 async function main() {
   await runImporterTests();
   console.log('  [OK] extension/importer.js Travel Guide backup parsing & UX states passed (14/14)');
   await runBackgroundFilterIdsTests();
   console.log('  [OK] extension/background.js READ_APPSAMPLE_TAB filterIds preservation & parity passed (4/4)');
+  await runAppsampleCloudAuthTests();
+  console.log('  [OK] extension/background.js AppSample cloud auth resolver passed (4/4)');
   runTravelGuideReaderTests();
   console.log('  [OK] extension/travel_guide_reader.js LevelDB .ldb/.log/Snappy/origin/tombstone/hardening passed (8/8)');
   console.log('ALL TRAVEL GUIDE IMPORT UNIT TESTS PASSED!');
