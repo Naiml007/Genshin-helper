@@ -1293,13 +1293,18 @@
       };
     }
 
+    // AppSample may already have pins marked since preview. Undo only the actual delta.
+    const applied = target === 'appsample' ? new Set(res.appliedIds) : seen;
+    const appliedByMap = target === 'appsample'
+      ? Object.fromEntries(entries.map(([mid, ids]) => [mid, ids.filter((id) => applied.has(Number(id)))]))
+      : byMap;
     onProgress(flatIds.length, flatIds.length, 0);
     return {
       cancelled: false,
-      error: null,
-      donePins: flatIds.length,
+      error: res.skippedUnmarkable ? t('importer.err.appsample_need_tab_catalog') : null,
+      donePins: applied.size,
       totalPins: flatIds.length,
-      appliedByMap: byMap
+      appliedByMap
     };
   }
 
@@ -1381,6 +1386,8 @@
         t('importer.sync.cancelled', { done: totalApplied, total }),
         'warn'
       );
+    } else if (tgt === 'appsample' && totalApplied === 0) {
+      setBanner(syncBanner, t('importer.kpi.already'), 'success');
     } else {
       setBanner(
         syncBanner,

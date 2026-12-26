@@ -980,6 +980,41 @@ async function runAppsampleCloudAuthTests() {
   assert.ok(!storedIds.has('9002'));
   assert.deepStrictEqual(appliedCalls[1], { ids: ['9002'], added: false });
 
+  // catalog.get only indexes the active map. The full list also contains other floors/maps.
+  const allMarkers = [
+    ...modernCtx.catalog.all,
+    { id: '25579', mapId: 7, level: 6 },
+    { id: '25580', mapId: 7, level: 4 }
+  ];
+  const multiMap = makeInvoker(batchSrc, {
+    ...modernCtx,
+    catalog: { allMarkers, get: (id) => allMarkers.find((m) => m.mapId === 2 && m.id === id) }
+  });
+  const request = {
+    kind: 'APPSAMPLE_BATCH_MARK', tabId: 7, expectedAccountId: r1.accountId,
+    markerIds: [301, 9002, 25579, 25580, 99999]
+  };
+  const mixed = await multiMap(request);
+  assert.deepStrictEqual([...storedIds], ['301', '9002', '25579']);
+  assert.deepStrictEqual([...mixed.appliedIds], [9002, 25579]);
+  assert.strictEqual(mixed.skippedUnmarkable, 2);
+  assert.deepStrictEqual(appliedCalls.at(-1), { ids: ['9002', '25579'], added: true });
+  const beforeRepeat = replacedCalls.length;
+  const repeat = await multiMap({ ...request, markerIds: [301, 9002, 25579] });
+  assert.deepStrictEqual([...repeat.appliedIds], []);
+  assert.strictEqual(replacedCalls.length, beforeRepeat);
+  const undo = await multiMap({ ...request, markerIds: mixed.appliedIds, isDelete: true });
+  assert.strictEqual(undo.appliedCount, 2);
+  assert.deepStrictEqual([...storedIds], ['301']);
+
+  // Never replace cloud progress with an empty baseline when reading it is unsupported.
+  const noRead = makeInvoker(batchSrc, {
+    ...modernCtx,
+    progress: { deps: { ensureCloud: async () => ({ ...modernCloud, loadFound: undefined }) } }
+  });
+  assert.strictEqual((await noRead(request)).ok, false);
+  assert.deepStrictEqual([...storedIds], ['301']);
+
   // 2. Modern signed-out (auth.currentUser === null, even if store.user is stale)
   const signedOutCtx = {
     ...modernCtx,
@@ -1055,7 +1090,7 @@ async function main() {
   await runBackgroundFilterIdsTests();
   console.log('  [OK] extension/background.js READ_APPSAMPLE_TAB filterIds preservation & parity passed (4/4)');
   await runAppsampleCloudAuthTests();
-  console.log('  [OK] extension/background.js AppSample cloud auth resolver passed (4/4)');
+  console.log('  [OK] extension/background.js AppSample cloud auth, multi-map writes and undo passed');
   runTravelGuideReaderTests();
   console.log('  [OK] extension/travel_guide_reader.js LevelDB .ldb/.log/Snappy/origin/tombstone/hardening passed (8/8)');
   console.log('ALL TRAVEL GUIDE IMPORT UNIT TESTS PASSED!');

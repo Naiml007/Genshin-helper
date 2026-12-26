@@ -3354,26 +3354,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               return { ok: false, error: 'account_mismatch' };
             }
           }
-          const existing = typeof cloud.loadFound === 'function' ? await cloud.loadFound(user.uid) : [];
-          const nextSet = new Set(Array.from(existing || [], (x) => String(x)));
+          if (typeof cloud.loadFound !== 'function' || typeof cloud.replaceFound !== 'function') {
+            return { ok: false, error: 'Appsample cloud progress API unavailable' };
+          }
+          const existing = await cloud.loadFound(user.uid);
+          if (!(existing instanceof Set) && !Array.isArray(existing)) {
+            return { ok: false, error: 'Invalid Appsample cloud progress' };
+          }
+          const nextSet = new Set(Array.from(existing, String));
           const idStrings = ids.map(String);
-          let writableIds = idStrings;
+          let writableIds = idStrings.filter((id) => del ? nextSet.has(id) : !nextSet.has(id));
           let skippedUnmarkable = 0;
-          if (!del && appCtx.catalog) {
-            const getMarker = typeof appCtx.catalog.get === 'function'
-              ? (id) => appCtx.catalog.get(id)
-              : (Array.isArray(appCtx.catalog.allMarkers)
-                  ? (id) => appCtx.catalog.allMarkers.find((it) => it && String(it.id) === id)
-                  : (Array.isArray(appCtx.catalog.all)
-                      ? (id) => appCtx.catalog.all.find((it) => it && String(it.id) === id)
-                      : null));
-            const cfg = (appCtx.data && appCtx.data.config) || (appCtx.catalog && appCtx.catalog.config) || {};
+          if (!del) {
+            // catalog.get only indexes the open map. Use the same full catalog as preview.
+            const catalog = appCtx.catalog || {};
+            const all = catalog.allMarkers || catalog.officialMarkers || catalog.all;
+            const wanted = new Set(writableIds);
+            const markers = new Map();
+            if (Array.isArray(all)) {
+              for (const m of all) {
+                if (m && wanted.has(String(m.id))) markers.set(String(m.id), m);
+              }
+            }
+            const cfg = (appCtx.data && appCtx.data.config) || catalog.config || {};
             const minLevel = Number.isFinite(Number(cfg.rules && cfg.rules.progressMinLevel))
               ? Number(cfg.rules.progressMinLevel)
               : 5;
             const canMarkId = (id) => {
-              if (!getMarker) return true;
-              const m = getMarker(id);
+              const m = markers.get(id) || (typeof catalog.get === 'function' && catalog.get(id));
               if (!m || typeof m !== 'object') return false;
               if (typeof appCtx.progress.canMarkFound === 'function') {
                 try {
@@ -3384,20 +3392,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               const level = Number(m.level);
               return Number.isFinite(level) && level >= minLevel;
             };
-            writableIds = idStrings.filter(canMarkId);
-            skippedUnmarkable = idStrings.length - writableIds.length;
-          }
-          if (!del && writableIds.length === 0) {
-            return { ok: true, appliedCount: 0, skippedUnmarkable, totalFound: nextSet.size };
+            writableIds = writableIds.filter(canMarkId);
+            skippedUnmarkable = wanted.size - writableIds.length;
           }
           for (const s of writableIds) {
             if (del) nextSet.delete(s);
             else nextSet.add(s);
           }
-          if (typeof cloud.replaceFound !== 'function') {
-            return { ok: false, error: 'Appsample replaceFound API unavailable' };
-          }
-          await cloud.replaceFound(user.uid, Array.from(nextSet));
+          if (writableIds.length) await cloud.replaceFound(user.uid, Array.from(nextSet));
 
           if (del) {
             try {
@@ -3418,10 +3420,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             } catch (e) {}
           }
 
-          if (typeof appCtx.progress.applyFound === 'function') {
-            appCtx.progress.applyFound(writableIds, !del);
+          if ((del || writableIds.length) && typeof appCtx.progress.applyFound === 'function') {
+            appCtx.progress.applyFound(del ? idStrings : writableIds, !del);
           }
-          return { ok: true, appliedCount: writableIds.length, skippedUnmarkable, totalFound: nextSet.size };
+          return { ok: true, appliedIds: writableIds.map(Number), appliedCount: writableIds.length, skippedUnmarkable, totalFound: nextSet.size };
         }
       });
       const payload = results && results[0] && results[0].result;
