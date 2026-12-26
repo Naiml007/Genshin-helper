@@ -325,12 +325,12 @@ pub struct ReplayReport {
 }
 
 #[derive(Debug, Clone)]
-struct MetaRecord {
-    idx: usize,
-    ts: f64,
-    frame_w: i32,
-    frame_h: i32,
-    cursor_client: Option<(f64, f64)>,
+pub(crate) struct MetaRecord {
+    pub(crate) idx: usize,
+    pub(crate) ts: f64,
+    pub(crate) frame_w: i32,
+    pub(crate) frame_h: i32,
+    pub(crate) cursor_client: Option<(f64, f64)>,
     capture_path: Option<String>,
     base_state: Option<String>,
     base_match: Option<String>,
@@ -418,7 +418,7 @@ fn detect_session_kind(source_dir: &Path) -> Result<SessionKind, String> {
     ))
 }
 
-fn load_meta_jsonl(path: &Path) -> Result<Vec<MetaRecord>, String> {
+pub(crate) fn load_meta_jsonl(path: &Path) -> Result<Vec<MetaRecord>, String> {
     let f = std::fs::File::open(path)
         .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let reader = BufReader::new(f);
@@ -904,10 +904,12 @@ fn build_offline_replay_state_with_ocr_cache(
         anchor_seq: AtomicU64::new(0),
         engine_sync_chimed_seqs: Mutex::default(),
         game_state: Mutex::new(GameState::default()),
+        game_display_prefs: None,
         nav_diag_state: Mutex::new(None),
         cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(nav_ctrl),
         route_state: Mutex::new(RouteState::default()),
+        route_publish: Mutex::new(()),
         radar_legs_gen: AtomicU64::new(0),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         floor_cycle: Mutex::new(None),
@@ -956,6 +958,8 @@ fn build_offline_replay_state_with_ocr_cache(
         suppress_ctx: Arc::new(HotkeySuppressContext::new(false)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),
+        guide_video_state: Mutex::new(gh_app::state::GuideVideoRuntimeState::default()),
+        kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog: offline_catalog,
         live_assets: Arc::new(std::sync::RwLock::new(gh_app::state::LiveMapAssets {
             locator: Some(Arc::clone(&stack.locator)),
@@ -1256,7 +1260,7 @@ fn compute_regression(
 
 /// The session's frame rate: `fps` from `info.json` when it is there, else the median spacing of
 /// the recorded frames, else 20.
-fn session_fps(source_dir: &Path, records: &[MetaRecord]) -> f64 {
+pub(crate) fn session_fps(source_dir: &Path, records: &[MetaRecord]) -> f64 {
     let from_info = std::fs::read_to_string(source_dir.join("info.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -2660,13 +2664,14 @@ mod tests {
         let sess_fp = fingerprint_data_dir(&sess_data);
         let fallback_fp = fingerprint_data_dir(&fallback_data_dir);
         assert_ne!(sess_fp, fallback_fp);
+        let (current_commit, _) = resolve_current_git_commit_and_root(BUILD_GIT_COMMIT);
         write_json_atomic(
             &s_hermetic.join("info.json"),
             &json!({
                 "schema_version": 1,
                 "provenance": {
                     "app_version": gh_app::BUILD_APP_VERSION,
-                    "git_commit": BUILD_GIT_COMMIT,
+                    "git_commit": current_commit,
                     "data_source": "installed",
                     "datasets": sess_fp,
                 }
@@ -2697,7 +2702,7 @@ mod tests {
         assert_eq!(rep_hermetic.provenance.replay_data_source, "session");
         assert_eq!(rep_hermetic.provenance.replay_datasets, sess_fp);
         assert_eq!(rep_hermetic.provenance.datasets_match, Some(true));
-        if !BUILD_GIT_COMMIT.eq_ignore_ascii_case("unknown") {
+        if !current_commit.eq_ignore_ascii_case("unknown") {
             assert_eq!(rep_hermetic.provenance.same_commit, Some(true));
         }
 
@@ -2741,7 +2746,7 @@ mod tests {
         assert_eq!(rep_mismatch.provenance.replay_data_source, "data_dir");
         assert_eq!(rep_mismatch.provenance.replay_datasets, fallback_fp);
         assert_eq!(rep_mismatch.provenance.datasets_match, Some(false));
-        if !BUILD_GIT_COMMIT.eq_ignore_ascii_case("unknown") {
+        if !current_commit.eq_ignore_ascii_case("unknown") {
             assert_eq!(rep_mismatch.provenance.same_commit, Some(false));
         }
     }

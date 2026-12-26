@@ -32,6 +32,9 @@ pub struct Win32SwitcherOps;
 
 impl SwitcherOps for Win32SwitcherOps {
     fn foreground_hwnd(&self) -> isize {
+        if let Some(desk) = crate::virtual_desktop::active() {
+            return desk.foreground();
+        }
         // SAFETY: Querying current foreground window handle.
         unsafe { GetForegroundWindow().0 as isize }
     }

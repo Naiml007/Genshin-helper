@@ -2152,6 +2152,10 @@ impl DiagnosticManager {
         if let Some(m) = config_report.as_object_mut() {
             m.insert("audio_cues".to_owned(), cfg_snap.audio_cues.to_json_value());
             m.insert("nav_hud_scale".to_owned(), json!(cfg_snap.nav_hud_scale));
+            m.insert(
+                "nav_hud_guide_video_enabled".to_owned(),
+                Value::Bool(cfg_snap.nav_hud_guide_video_enabled),
+            );
         }
 
         let system_report = json!({

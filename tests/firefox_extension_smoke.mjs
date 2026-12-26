@@ -277,7 +277,7 @@ async function run() {
         const br = btnOpen.getBoundingClientRect();
         const sr = sel.getBoundingClientRect();
         return {
-          lang: langBtn.dataset.lang,
+          lang: langBtn.value,
           label: openLabel(),
           btnH: Math.round(br.height),
           selW: Math.round(sr.width),
@@ -288,11 +288,14 @@ async function run() {
       };
 
       const setLang = async (want) => {
-        const opt = langBtn.querySelector('[data-lang-opt="' + want + '"]');
-        if (opt) { opt.click(); await sleep(180); return; }
-        for (let i = 0; i < 4 && langBtn.dataset.lang !== want; i += 1) {
-          langBtn.click();
-          await sleep(180);
+        if (langBtn.value !== want) {
+          langBtn.value = want;
+          langBtn.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        const deadline = performance.now() + 3000;
+        while (window.GHI18n.getLang() !== want || openLabel() !== window.GHI18n.t('popup.action.open_map')) {
+          if (performance.now() > deadline) throw new Error('Language did not switch to ' + want);
+          await new Promise((resolve) => requestAnimationFrame(resolve));
         }
       };
 
@@ -314,6 +317,10 @@ async function run() {
         await setLang('ru');
         sel.value = 'hoyolab'; sel.dispatchEvent(new Event('change'));
         const ruHoyo = measureTab1();
+        await setLang('ja');
+        const jaHoyo = measureTab1();
+        await setLang('zh-hans');
+        const zhHoyo = measureTab1();
         await setLang('en');
 
         // Tab 2: Tools card UX & 0-scroll bounds
@@ -343,7 +350,7 @@ async function run() {
         return {
           errors,
           hasI18n: Boolean(window.GHI18n),
-          viHoyo, viApp, viKy, enApp, enHoyo, ruHoyo,
+          viHoyo, viApp, viKy, enApp, enHoyo, ruHoyo, jaHoyo, zhHoyo,
           tab2En, tab2Vi, tab2Ru
         };
       })();
@@ -357,13 +364,17 @@ async function run() {
     assert.strictEqual(popCheck.enApp.label, 'Open Map');
     assert.strictEqual(popCheck.enHoyo.label, 'Open Map');
     assert.strictEqual(popCheck.ruHoyo.label, 'Карта');
+    assert.strictEqual(popCheck.jaHoyo.label, 'マップを開く');
+    assert.strictEqual(popCheck.zhHoyo.label, '打开地图');
     for (const [k, m] of Object.entries({
       viHoyo: popCheck.viHoyo,
       viApp: popCheck.viApp,
       viKy: popCheck.viKy,
       enApp: popCheck.enApp,
       enHoyo: popCheck.enHoyo,
-      ruHoyo: popCheck.ruHoyo
+      ruHoyo: popCheck.ruHoyo,
+      jaHoyo: popCheck.jaHoyo,
+      zhHoyo: popCheck.zhHoyo
     })) {
       assert.ok(m.sessionOverflow <= 0, `Firefox Tab1 .session-main overflow on ${k}: ${JSON.stringify(m)}`);
       assert.ok(m.shellScrollW <= 520 && m.shellScrollH <= 580, `Firefox Tab1 shell overflow on ${k}: ${JSON.stringify(m)}`);
@@ -390,14 +401,9 @@ async function run() {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       return (async () => {
         const langBtn = document.getElementById('btn-lang-toggle');
-        const viOpt = langBtn.querySelector('[data-lang-opt="vi"]');
-        if (viOpt) { viOpt.click(); await sleep(160); }
-        else {
-          for (let i = 0; i < 4 && langBtn.dataset.lang !== 'vi'; i += 1) {
-            langBtn.click();
-            await sleep(160);
-          }
-        }
+        langBtn.value = 'vi';
+        langBtn.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(160);
         const pillsNoClip = Array.from(document.querySelectorAll('.dir-pill')).every(
           (el) => el.scrollWidth <= el.clientWidth + 1
         );
@@ -435,8 +441,8 @@ async function run() {
           srcActiveHoyo: document.getElementById('src-tab-hoyolab').classList.contains('is-active'),
           tgtActiveKy: document.getElementById('tgt-tab-kongying').classList.contains('is-active')
         };
-        const enOpt = langBtn.querySelector('[data-lang-opt="en"]');
-        if (enOpt) enOpt.click(); else langBtn.click();
+        langBtn.value = 'en';
+        langBtn.dispatchEvent(new Event('change', { bubbles: true }));
         await sleep(160);
         const enState = {
           title: document.getElementById('step2-title').textContent.trim(),

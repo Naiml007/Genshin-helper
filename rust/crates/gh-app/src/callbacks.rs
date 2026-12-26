@@ -550,6 +550,26 @@ impl ServerCallbacks for AppServerCallbacks {
                 Value::Bool(route_auto_detour_nearby),
             );
             m.insert("audio_cues".into(), audio_cues_json);
+            m.insert(
+                "chat_ui_open".into(),
+                Value::Bool(self.state.hotkey_mgr.is_chat_ui_open()),
+            );
+            m.insert(
+                "nav_hud_guide_video_enabled".into(),
+                Value::Bool(self.state.is_guide_video_enabled()),
+            );
+            if let Some(ref prefs) = self.state.game_display_prefs {
+                m.insert(
+                    "game_display_prefs".into(),
+                    serde_json::json!({
+                        "ocr_lang": prefs.bcp47_ocr_tag(),
+                        "minimap_follow_view": prefs.minimap_is_follow_view(),
+                        "gamma_value": prefs.gamma_value,
+                        "gamma_non_default": prefs.gamma_is_non_default(),
+                        "map_open_vk": prefs.map_open_vk,
+                    }),
+                );
+            }
         }
         out
     }
@@ -815,7 +835,23 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_set_nav_hud(&self, payload: &Value) -> CoreResult<Value> {
         self.state.record_web_input("on_set_nav_hud", payload);
-        self.state.set_nav_hud(payload)
+        let res = self.state.set_nav_hud(payload)?;
+        if self.state.is_guide_video_enabled() {
+            if ["guide_video_enabled", "nav_hud_guide_video_enabled"]
+                .iter()
+                .any(|k| payload.get(k).is_some_and(|v| !v.is_null()))
+            {
+                self.state.on_guide_video_switched_on();
+            }
+            if self.state.nav_hud.is_guide_open() {
+                self.state.sync_guide_video_for_current_target();
+            }
+        }
+        Ok(res)
+    }
+
+    fn on_guide_video_frame(&self, meta: &Value, jpeg_bytes: &[u8]) -> CoreResult<Value> {
+        self.state.ingest_guide_video_frame(meta, jpeg_bytes)
     }
 
     fn on_set_radar(&self, payload: &Value) -> CoreResult<Value> {
@@ -1196,6 +1232,8 @@ impl ServerCallbacks for AppServerCallbacks {
                 };
                 if opened {
                     self.state.ensure_guide(cur.as_ref());
+                } else {
+                    self.state.stop_guide_video(true, true);
                 }
                 Ok(json!({
                     "ok": true,
@@ -1522,6 +1560,22 @@ impl ServerCallbacks for AppServerCallbacks {
     }
 
     fn on_cross_map_export(&self, payload: &Value) -> CoreResult<Value> {
+        if gh_net::cross_map_service::request_uses_cached_kongying_export(payload) {
+            let cache_dir = self.state.paths.cache_dir.clone();
+            let req = payload.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                return handle.block_on(
+                    gh_net::cross_map_service::export_hoyolab_to_kongying_cached(&req, &cache_dir),
+                );
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CoreError::Sync(e.to_string()))?;
+            return rt.block_on(
+                gh_net::cross_map_service::export_hoyolab_to_kongying_cached(&req, &cache_dir),
+            );
+        }
         execute_cross_map_export(payload, Some(&self.state.affine_registry), None)
     }
 
@@ -3935,6 +3989,163 @@ https://gs.hoyoverse.com/gacha?auth_appid=webview_gacha&authkey=TESTKEY333333333
         assert_eq!(evs[3]["sound_played"], true);
 
         rec.finish();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_map_export_kongying_without_target_pins_uses_cached_catalog_and_matches_pins() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_cb_ky_export_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = make_test_state(&tmp_root);
+        let cache_dir = state.paths.cache_dir.clone();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // Seed fresh cached Kongying ref anchors + map 2 catalog (same cache files used by Importer).
+        // Linear map: ky_x = 1.5 * hoyo_x + 100.0, ky_y = 1.5 * hoyo_y - 200.0.
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let anchors_xy = [
+            (100.0, 200.0),
+            (500.0, 200.0),
+            (100.0, 600.0),
+            (500.0, 600.0),
+            (300.0, 400.0),
+        ];
+        let mut hoyo_points = Vec::new();
+        let mut ky_anchors = Vec::new();
+        for (idx, &(hx, hy)) in anchors_xy.iter().enumerate() {
+            hoyo_points.push(json!({
+                "id": 1000 + idx as i64,
+                "label_id": 3,
+                "x_pos": hx,
+                "y_pos": hy
+            }));
+            ky_anchors.push(json!({
+                "id": 9000 + idx as i64,
+                "title": "传送锚点",
+                "x": 1.5 * hx + 100.0,
+                "y": 1.5 * hy - 200.0,
+                "map_id": 2,
+                "area_code": "A:MD:1",
+                "primary_group": "Teleport",
+                "all_groups": ["Teleport"],
+                "item_names": "传送锚点",
+                "is_underground": false
+            }));
+        }
+
+        // Two marked HoYoLAB common chests + matching Kongying catalog entries.
+        hoyo_points.push(json!({ "id": 50001, "label_id": 17, "x_pos": 220.0, "y_pos": 340.0 }));
+        hoyo_points.push(json!({ "id": 50002, "label_id": 17, "x_pos": 410.0, "y_pos": 510.0 }));
+        let ky_targets = vec![
+            json!({
+                "id": 77001,
+                "title": "普通宝箱",
+                "x": 1.5 * 220.0 + 100.0,
+                "y": 1.5 * 340.0 - 200.0,
+                "map_id": 2,
+                "area_code": "A:MD:1",
+                "primary_group": "CommonChest",
+                "all_groups": ["CommonChest"],
+                "item_names": "普通宝箱",
+                "is_underground": false
+            }),
+            json!({
+                "id": 77002,
+                "title": "普通宝箱",
+                "x": 1.5 * 410.0 + 100.0,
+                "y": 1.5 * 510.0 - 200.0,
+                "map_id": 2,
+                "area_code": "A:MD:1",
+                "primary_group": "CommonChest",
+                "all_groups": ["CommonChest"],
+                "item_names": "普通宝箱",
+                "is_underground": false
+            }),
+        ];
+
+        std::fs::write(
+            cache_dir.join("crossmap_kongying_ref_v1.json"),
+            serde_json::to_vec(&json!({
+                "fetched_at": now_secs,
+                "item_meta": {},
+                "anchor_markers": ky_anchors
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cache_dir.join("crossmap_kongying_catalog_map2_v1.json"),
+            serde_json::to_vec(&json!({
+                "fetched_at": now_secs,
+                "map_id": 2,
+                "markers": ky_targets
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cb = AppServerCallbacks::new(Arc::clone(&state));
+        let payload = json!({
+            "target_format": "kongying",
+            "map_id": 2,
+            "point_list": {
+                "retcode": 0,
+                "data": {
+                    "point_list": hoyo_points,
+                    "label_list": [
+                        { "id": 3, "name": "Teleport Waypoint" },
+                        { "id": 17, "name": "Common Chest" }
+                    ]
+                }
+            },
+            "marked_list": {
+                "retcode": 0,
+                "data": {
+                    "list": [
+                        { "id": 50001, "create_time": 1700000001 },
+                        { "id": 50002, "create_time": 1700000002 }
+                    ]
+                }
+            }
+        });
+        let res = tokio::task::spawn_blocking(move || cb.on_cross_map_export(&payload))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["ok"], true, "expected ok:true, got {res}");
+        let mut exported_ids: Vec<i64> = res["payload"]["Data_KYJG"]
+            .as_array()
+            .expect("Data_KYJG array")
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        exported_ids.sort_unstable();
+        assert_eq!(
+            exported_ids,
+            vec![77001, 77002],
+            "quick Kongying export must match both pins using cached catalog, got {res}"
+        );
+        assert_eq!(res["report"]["matched_count"], 2);
+        assert!(
+            gh_core::map_bridge::KongyingAdapter::validate_schema(&res["payload"]).is_empty(),
+            "Kongying export payload schema invalid: {:?}",
+            gh_core::map_bridge::KongyingAdapter::validate_schema(&res["payload"])
+        );
+
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

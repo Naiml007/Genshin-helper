@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Genshin Helper — HoYoLAB Auto-Sync",
-  "version": "5.14.0",
+  "version": "5.15.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr42c2LmLkpzGwbC5wX5UYCgWqGZkYq67Fq5UWtiSQGaytjD3Kp1gh2w5Gs4opJAymDEtmzg9bedjgGdwekoNoGCWuNx21yXgLYiM2rFncEDMG2/yWNkzwSbkomEsyk3PNWZEN820sM30DpK7s6lWtLbz6x1nfd7a58srM4dIIdo3UAdlsSxvmvdYnPvOFAYgW3tMQrW9jlknQDEMawmzKYx4rMjBfPE1Ghg4d/qBzjG8NYS1me/RJ0Aj3nAzuqxDhEDHqbBZC8+VF8rhtt3nUMducH2QKRAXUq8qheUC8X+bSyfDAQUCNezomLdn8JSEn4Uy29TZjBQGzxECiiGLZQIDAQAB",
   "description": "Đồng bộ vị trí người chơi Genshin Impact thời gian thực lên HoYoLAB Interactive Map (Zero-Throttle MV3).",
   "browser_specific_settings": {
@@ -21,7 +21,9 @@
     "alarms",
     "nativeMessaging",
     "scripting",
-    "activeTab"
+    "activeTab",
+    "offscreen",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "https://act.hoyolab.com/*",
@@ -31,6 +33,11 @@
     "https://paimon.moe/*",
     "http://127.0.0.1:8765/*",
     "http://localhost:8765/*"
+  ],
+  "optional_host_permissions": [
+    "https://www.youtube.com/*",
+    "https://m.youtube.com/*",
+    "https://player.bilibili.com/*"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -109,7 +116,8 @@
         "locales/vi.json",
         "locales/en.json",
         "locales/ja.json",
-        "locales/ru.json"
+        "locales/ru.json",
+        "locales/zh-hans.json"
       ],
       "matches": [
         "https://act.hoyolab.com/*",

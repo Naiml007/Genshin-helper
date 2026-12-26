@@ -14,15 +14,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, IDI_APPLICATION,
-    LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+    GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON,
+    IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetWindowLongPtrW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 use windows::core::{PCSTR, PCWSTR, w};
 
@@ -46,6 +46,7 @@ pub const ID_LANG_VI: u32 = 1020;
 pub const ID_LANG_EN: u32 = 1021;
 pub const ID_LANG_JA: u32 = 1022;
 pub const ID_LANG_RU: u32 = 1023;
+pub const ID_LANG_ZH_HANS: u32 = 1024;
 
 /// Enables Win32 dark context menus via undocumented `uxtheme.dll` ordinals 135/136 when present.
 /// Fails silently on older Windows builds.
@@ -314,6 +315,12 @@ pub fn build_menu_items_full(st: &TrayMenuState<'_>) -> Vec<TrayMenuItem> {
             is_checked: cur_lang.starts_with("ru"),
             ..Default::default()
         },
+        TrayMenuItem {
+            cmd_id: ID_LANG_ZH_HANS,
+            label: t_lang("tray.menu.language_zh_hans", st.lang, &[]),
+            is_checked: gh_core::i18n::is_simplified_chinese_tag(&cur_lang),
+            ..Default::default()
+        },
     ];
 
     vec![
@@ -548,10 +555,59 @@ impl TrayShared {
         }
     }
 
+/// Queries the taskbar's native small-icon pixel dimensions `(cx, cy)` using per-monitor DPI
+/// (`GetDpiForWindow(Shell_TrayWnd)` + `GetSystemMetricsForDpi`) when available on Windows 10/11,
+/// falling back cleanly to `GetSystemMetrics(SM_CXSMICON/SM_CYSMICON)` so tray `.ico` frames match
+/// the taskbar 1:1 without GDI stretch blur at 100%/125%/150%/175%/200% scaling.
+fn query_taskbar_small_icon_size() -> (i32, i32) {
+    type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+    type GetDpiForSystemFn = unsafe extern "system" fn() -> u32;
+    type GetSystemMetricsForDpiFn = unsafe extern "system" fn(i32, u32) -> i32;
+
+    // SAFETY: Standard Win32 `user32.dll` optional dynamic lookups (Windows 10 1607+ / 11).
+    unsafe {
+        if let Ok(huser) = GetModuleHandleW(w!("user32.dll")) {
+            let dpi_for_wnd: Option<GetDpiForWindowFn> =
+                GetProcAddress(huser, PCSTR(c"GetDpiForWindow".as_ptr().cast()))
+                    .map(|p| std::mem::transmute(p));
+            let dpi_for_sys: Option<GetDpiForSystemFn> =
+                GetProcAddress(huser, PCSTR(c"GetDpiForSystem".as_ptr().cast()))
+                    .map(|p| std::mem::transmute(p));
+            let metrics_for_dpi: Option<GetSystemMetricsForDpiFn> =
+                GetProcAddress(huser, PCSTR(c"GetSystemMetricsForDpi".as_ptr().cast()))
+                    .map(|p| std::mem::transmute(p));
+
+            if let Some(get_metrics) = metrics_for_dpi {
+                let mut dpi = 0u32;
+                if let Some(f_wnd) = dpi_for_wnd
+                    && let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+                    && !tray_hwnd.0.is_null()
+                {
+                    dpi = f_wnd(tray_hwnd);
+                }
+                if dpi == 0
+                    && let Some(f_sys) = dpi_for_sys
+                {
+                    dpi = f_sys();
+                }
+                if dpi >= 96 {
+                    let cx = get_metrics(SM_CXSMICON.0, dpi);
+                    let cy = get_metrics(SM_CYSMICON.0, dpi);
+                    if cx >= 16 && cy >= 16 {
+                        return (cx, cy);
+                    }
+                }
+            }
+        }
+        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        (cx, cy)
+    }
+}
+
     fn load_icons(&self) {
-        // SAFETY: Querying small system icon metrics.
-        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+        self.destroy_icons();
+        let (cx, cy) = Self::query_taskbar_small_icon_size();
         // SAFETY: Shared stock icon handle (`IDI_APPLICATION`) does not need `DestroyIcon`.
         let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
 
@@ -762,6 +818,7 @@ unsafe extern "system" fn tray_wnd_proc(
         .taskbar_created_msg;
 
     if taskbar_msg != 0 && msg == taskbar_msg {
+        shared.load_icons();
         shared.apply_notify_icon(hwnd, NIM_ADD);
         return LRESULT(0);
     }
@@ -801,11 +858,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 ID_TOGGLE_RADAR => {
                     TrayShared::dispatch_cb(shared.callbacks.on_toggle_radar.as_ref());
                 }
-                ID_LANG_VI | ID_LANG_EN | ID_LANG_JA | ID_LANG_RU => {
+                ID_LANG_VI | ID_LANG_EN | ID_LANG_JA | ID_LANG_RU | ID_LANG_ZH_HANS => {
                     let lang_code = match cmd_id {
                         ID_LANG_VI => "vi",
                         ID_LANG_JA => "ja",
                         ID_LANG_RU => "ru",
+                        ID_LANG_ZH_HANS => "zh-hans",
                         _ => "en",
                     };
                     if let Some(cb) = shared.callbacks.on_set_language.as_ref().cloned() {
@@ -1249,7 +1307,7 @@ mod tests {
 
     #[test]
     fn menu_items_match_contract_in_vi_and_en() {
-        for lang in [Some("vi"), Some("en"), Some("ja"), Some("ru")] {
+        for lang in [Some("vi"), Some("en"), Some("ja"), Some("ru"), Some("zh-hans")] {
             let active_items = build_menu_items(true, lang);
             let paused_items = build_menu_items(false, lang);
 
@@ -1279,7 +1337,7 @@ mod tests {
             assert!(!rad_it.is_checked);
 
             let lang_menu = active_items.iter().find(|i| !i.submenu.is_empty()).unwrap();
-            assert_eq!(lang_menu.submenu.len(), 4);
+            assert_eq!(lang_menu.submenu.len(), 5);
             assert_eq!(lang_menu.submenu.iter().filter(|s| s.is_checked).count(), 1);
 
             assert!(active_items.iter().any(|i| i.cmd_id == ID_CHECK_UPDATE));

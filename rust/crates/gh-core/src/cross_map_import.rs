@@ -162,6 +162,8 @@ pub struct KongyingMarkerLite {
     pub all_groups: Vec<String>,
     pub item_names: String,
     pub is_underground: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub video_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2905,6 +2907,7 @@ mod tests {
                 all_groups: vec!["Teleport".into()],
                 item_names: "传送锚点".into(),
                 is_underground: false,
+                video_path: String::new(),
             });
             hoyo.push(HoyolabPointLite {
                 id: 5000 + i as i64,
@@ -2952,6 +2955,7 @@ mod tests {
             all_groups: vec!["ExquisiteChest".into()],
             item_names: "精致的宝箱".into(),
             is_underground: false,
+            video_path: String::new(),
         }];
 
         let plan = match_kongying_map_to_hoyolab(7, &anchors, &user_marked, &hoyo, &HashSet::new());
@@ -3161,6 +3165,7 @@ mod tests {
                 all_groups: vec!["Teleport".into()],
                 item_names: "传送锚点".into(),
                 is_underground: false,
+                video_path: String::new(),
             });
             hoyo.push(HoyolabPointLite {
                 id: 5000 + i as i64,
@@ -3223,6 +3228,7 @@ mod tests {
                 all_groups: vec!["ExquisiteChest".into()],
                 item_names: "精致的宝箱".into(),
                 is_underground: false,
+                video_path: String::new(),
             },
             KongyingMarkerLite {
                 id: 778,
@@ -3235,6 +3241,7 @@ mod tests {
                 all_groups: vec!["CommonChest".into()],
                 item_names: "普通的宝箱".into(),
                 is_underground: false,
+                video_path: String::new(),
             },
             KongyingMarkerLite {
                 id: 779,
@@ -3247,6 +3254,7 @@ mod tests {
                 all_groups: vec!["CommonChest".into()],
                 item_names: "普通的宝箱".into(),
                 is_underground: false,
+                video_path: String::new(),
             },
             KongyingMarkerLite {
                 id: 780,
@@ -3259,6 +3267,7 @@ mod tests {
                 all_groups: vec!["ExquisiteChest".into()],
                 item_names: "精致的宝箱".into(),
                 is_underground: false,
+                video_path: String::new(),
             },
         ];
 
@@ -3303,6 +3312,7 @@ mod tests {
                 all_groups: vec!["Teleport".into()],
                 item_names: "传送锚点".into(),
                 is_underground: false,
+                video_path: String::new(),
             });
             hoyo.push(HoyolabPointLite {
                 id: 5000 + i as i64,
@@ -3348,6 +3358,7 @@ mod tests {
             all_groups: vec!["CommonChest".into()],
             item_names: "普通的宝箱".into(),
             is_underground: false,
+            video_path: String::new(),
         }];
 
         // Appsample -> Kongying
@@ -3472,6 +3483,7 @@ mod tests {
                 all_groups: vec!["Teleport".into()],
                 item_names: "传送锚点".into(),
                 is_underground: false,
+                video_path: String::new(),
             });
             h_large.push(HoyolabPointLite {
                 id: 40_000 + i,

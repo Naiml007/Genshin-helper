@@ -194,7 +194,26 @@ function buildMockBridgeAndMapScript() {
     })();
 
     window.addEventListener('message', (e) => {
-      if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-bg') return;
+      if (e.source !== window || !e.data || e.data.__gh_ext !== true) return;
+      if (e.data.dir === 'to-isolated' && e.data.kind === 'TRIGGER_DOWNLOAD') {
+        const filename = String(e.data.filename || '');
+        const content = typeof e.data.content === 'string' ? e.data.content : '';
+        window.__ghDownloads.push({
+          filename,
+          href: 'blob:isolated-download',
+          content
+        });
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'TRIGGER_DOWNLOAD_RESULT',
+          reqId: e.data.reqId,
+          ok: true,
+          filename
+        }, window.location.origin);
+        return;
+      }
+      if (e.data.dir !== 'to-bg') return;
       if (e.data.kind !== 'API_REQUEST') return;
       const rec = { path: e.data.path, method: e.data.method || 'GET', body: e.data.body };
       window.__ghRequests.push(rec);
@@ -295,6 +314,10 @@ function buildMockBridgeAndMapScript() {
           window.__ghMockRouteState = { ...window.__ghMockRouteState, active_section: Number(rec.body.section_index || 0) };
           data = window.__ghMockRouteState;
         } else if (act === 'set_sections_enabled' && window.__ghMockRouteState && window.__ghMockRouteState.active) {
+          if (typeof window.__ghRouteEnabledHook === 'function') {
+            window.__ghRouteEnabledHook(e.data.reqId, rec.body, window.__ghMockRouteState);
+            return;
+          }
           const dis = new Set(Array.isArray(rec.body.disabled_indices) ? rec.body.disabled_indices.map(Number) : []);
           const sums = (window.__ghMockRouteState.sections_summary || []).map((s) => ({
             ...s,
@@ -381,6 +404,14 @@ function buildMockBridgeAndMapScript() {
           const lng = Array.isArray(ll) ? Number(ll[1]) : Number(ll.lng);
           return { x: 400 + (lng - center.lng) * 100, y: 300 - (lat - center.lat) * 100 };
         },
+        containerPointToLayerPoint: (pt) => {
+          const x = Array.isArray(pt) ? Number(pt[0]) : Number(pt.x);
+          const y = Array.isArray(pt) ? Number(pt[1]) : Number(pt.y);
+          return { x, y };
+        },
+        eachLayer: (fn) => {
+          for (const l of Object.values(map._layers || {})) fn(l);
+        },
         getBounds: () => ({ contains: () => true }),
         on: (evStr, fn) => {
           for (const ev of String(evStr).split(/\\s+/)) {
@@ -392,6 +423,12 @@ function buildMockBridgeAndMapScript() {
         off: (evStr, fn) => {
           for (const ev of String(evStr).split(/\\s+/)) {
             if (listeners[ev]) listeners[ev] = listeners[ev].filter((f) => f !== fn);
+          }
+          return map;
+        },
+        fire: (evStr, payload) => {
+          for (const ev of String(evStr).split(/\\s+/)) {
+            for (const fn of (listeners[ev] || []).slice()) fn(payload);
           }
           return map;
         },
@@ -2158,6 +2195,295 @@ async function main() {
     })()`);
     record('appsample_route_overview_and_drawer', asDrawerRes.ok, JSON.stringify(asDrawerRes));
 
+    // (h4a-rapid) Rapid drawer toggles coalesce so the last choice always wins and failures revert to app state.
+    const asRapidRes = await page.eval(`(async () => {
+      const makeState = (disabled, title = 'Rapid Provider Route', pathId = 'rapid-a') => {
+        const dis = new Set(disabled);
+        const sums = [
+          { index: 0, name: 'Chenyu Vale', color: '#52C4A0', done: 0, total: 2, enabled: !dis.has(0), points: [[-2000, 1500]] },
+          { index: 1, name: 'Liyue Chasm', color: '#D3BC8E', done: 0, total: 3, enabled: !dis.has(1), points: [[-1850, 1400]] },
+          { index: 2, name: 'Fontaine North', color: '#60A5FA', done: 0, total: 2, enabled: !dis.has(2), points: [[-1700, 1600]] }
+        ];
+        return {
+          ok: true,
+          active: true,
+          provider: 'manual',
+          path_id: pathId,
+          title,
+          map_id: 2,
+          active_section: 0,
+          section_count: 3,
+          enabled_section_count: sums.filter((s) => s.enabled).length,
+          section_done: 0,
+          section_total: 2,
+          section_color: '#52C4A0',
+          active_edges: [],
+          active_stops: [{ id: 'appsample:401', kind: 'collectible', lat: -2000, lng: 1500, collected: false }],
+          sections_summary: sums
+        };
+      };
+      const pending = [];
+      const sent = [];
+      window.__ghRouteEnabledHook = (reqId, body) => {
+        const dis = Array.isArray(body && body.disabled_indices)
+          ? [...body.disabled_indices].map(Number).sort((a, b) => a - b)
+          : [];
+        sent.push(dis);
+        pending.push({ reqId, dis });
+      };
+      const replyOk = (item, stateOverride = null) => {
+        const payload = stateOverride || makeState(item.dis);
+        if (!stateOverride) window.__ghMockRouteState = payload;
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'API_RESPONSE',
+          reqId: item.reqId,
+          response: { ok: true, status: 200, data: payload }
+        }, window.location.origin);
+      };
+      const replyFail = (item) => {
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'API_RESPONSE',
+          reqId: item.reqId,
+          response: { ok: false, status: 500, data: { error: 'boom' } }
+        }, window.location.origin);
+      };
+      const flush = () => new Promise((r) => setTimeout(r, 25));
+      const toggleChk = (i, checked) => {
+        const chk = document.querySelector('#gh-route-drawer .gh-drawer-row[data-sec-idx="' + i + '"] .gh-drawer-chk');
+        chk.checked = checked;
+        chk.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const chkState = () => [0, 1, 2].map((i) => {
+        const row = document.querySelector('#gh-route-drawer .gh-drawer-row[data-sec-idx="' + i + '"]');
+        return {
+          checked: Boolean(row && row.querySelector('.gh-drawer-chk')?.checked),
+          disabled: Boolean(row && row.classList.contains('is-disabled'))
+        };
+      });
+      try {
+        window.__ghMockRouteState = makeState([]);
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_IMPORT', fit: 'all', openDrawer: true });
+        await waitUntil(() => document.querySelectorAll('#gh-route-drawer .gh-drawer-row').length === 3, { label: 'Rapid drawer ready' });
+
+        // Case 1: two quick checkbox clicks while req 1 is pending -> [1] then [1, 2].
+        toggleChk(1, false);
+        toggleChk(2, false);
+        await waitUntil(() => pending.length === 1, { label: 'Req 1 sent for rapid checkbox toggles' });
+        await flush();
+        const c1PendingSent = sent.slice();
+        replyOk(pending.shift());
+        await waitUntil(() => pending.length === 1, { label: 'Req 2 sent after Req 1 resolves' });
+        const c1AfterFirstSent = sent.slice();
+        replyOk(pending.shift());
+        await flush();
+        const c1FinalDom = chkState();
+
+        // Case 2: three quick clicks while req 1 is pending: All([]) -> Active only([1,2]) -> check S2([2]).
+        sent.length = 0;
+        const chips = document.querySelectorAll('#gh-route-drawer .gh-drawer-chip');
+        chips[1].click();
+        chips[2].click();
+        toggleChk(1, true);
+        await waitUntil(() => pending.length === 1, { label: 'Req 1 sent for 3 rapid clicks' });
+        replyOk(pending.shift());
+        await waitUntil(() => pending.length === 1, { label: 'Coalesced Req 2 sent for 3 rapid clicks' });
+        await flush();
+        const c2Sent = sent.slice();
+        replyOk(pending.shift());
+        await flush();
+        const c2FinalDom = chkState();
+
+        // Case 3: failed request reverts checkbox back to app state ([2]).
+        sent.length = 0;
+        toggleChk(1, false);
+        await waitUntil(() => pending.length === 1, { label: 'Req sent for failing toggle' });
+        replyFail(pending.shift());
+        await flush();
+        const c3AfterFailDom = chkState();
+
+        // Case 4: stop A -> start B -> tick 2 sections on B -> A's late reply arrives.
+        pending.length = 0;
+        sent.length = 0;
+        const routeA = makeState([], 'Route A', 'route-a');
+        window.__ghMockRouteState = routeA;
+        window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', ...routeA });
+        await flush();
+        toggleChk(1, false);
+        await waitUntil(() => pending.length === 1, { label: 'A1 sent' });
+        const reqA1 = pending.shift();
+        window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', active: false });
+        await waitUntil(() => !document.getElementById('gh-route-drawer'), { label: 'Drawer closed on stop A' });
+        const routeB = makeState([], 'Route B', 'route-b');
+        window.__ghMockRouteState = routeB;
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_IMPORT', fit: 'all', openDrawer: true });
+        await waitUntil(() => document.querySelectorAll('#gh-route-drawer .gh-drawer-row').length === 3, { label: 'Route B drawer ready' });
+        sent.length = 0;
+        toggleChk(1, false);
+        toggleChk(2, false);
+        await waitUntil(() => pending.length === 1, { label: 'B1 sent' });
+        const reqB1 = pending.shift();
+        replyOk(reqA1, makeState([1], 'Route A', 'route-a'));
+        await flush();
+        const c4BarTitle = document.querySelector('#gh-route-bar .gh-route-title')?.textContent?.trim() || '';
+        replyOk(reqB1, makeState([1], 'Route B', 'route-b'));
+        await waitUntil(() => pending.length === 1, { label: 'B2 flushed after stale A1 reply' }).catch(() => null);
+        await flush();
+        const c4SentB = sent.slice();
+        if (pending.length > 0) replyOk(pending.shift(), makeState([1, 2], 'Route B', 'route-b'));
+        await flush();
+        const c4FinalDom = chkState();
+
+        // Case 5: direct switch A2 -> B2 without stop while A2 has in-flight + queued toggle.
+        pending.length = 0;
+        sent.length = 0;
+        const routeA2 = makeState([], 'Route A2', 'route-a2');
+        window.__ghMockRouteState = routeA2;
+        window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', ...routeA2 });
+        await flush();
+        toggleChk(1, false);
+        toggleChk(2, false);
+        await waitUntil(() => pending.length === 1, { label: 'A2-1 sent' });
+        const reqA2 = pending.shift();
+        sent.length = 0;
+        const routeB2 = makeState([], 'Route B2', 'route-b2');
+        window.__ghMockRouteState = routeB2;
+        window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', ...routeB2 });
+        await flush();
+        replyOk(reqA2, makeState([1], 'Route A2', 'route-a2'));
+        await flush();
+        const c5SentAfterResolve = sent.slice();
+        const c5BarTitle = document.querySelector('#gh-route-bar .gh-route-title')?.textContent?.trim() || '';
+        const c5Dom = chkState();
+
+        const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const ok =
+          eq(c1PendingSent, [[1]]) &&
+          eq(c1AfterFirstSent, [[1], [1, 2]]) &&
+          eq(c1FinalDom, [
+            { checked: true, disabled: false },
+            { checked: false, disabled: true },
+            { checked: false, disabled: true }
+          ]) &&
+          eq(c2Sent, [[], [2]]) &&
+          eq(c2FinalDom, [
+            { checked: true, disabled: false },
+            { checked: true, disabled: false },
+            { checked: false, disabled: true }
+          ]) &&
+          eq(c3AfterFailDom, [
+            { checked: true, disabled: false },
+            { checked: true, disabled: false },
+            { checked: false, disabled: true }
+          ]) &&
+          c4BarTitle.includes('Route B') &&
+          eq(c4SentB, [[1], [1, 2]]) &&
+          eq(c4FinalDom, [
+            { checked: true, disabled: false },
+            { checked: false, disabled: true },
+            { checked: false, disabled: true }
+          ]) &&
+          eq(c5SentAfterResolve, []) &&
+          c5BarTitle.includes('Route B2') &&
+          eq(c5Dom, [
+            { checked: true, disabled: false },
+            { checked: true, disabled: false },
+            { checked: true, disabled: false }
+          ]);
+        return { ok, c1PendingSent, c1AfterFirstSent, c1FinalDom, c2Sent, c2FinalDom, c3AfterFailDom, c4BarTitle, c4SentB, c4FinalDom, c5SentAfterResolve, c5BarTitle, c5Dom };
+      } finally {
+        window.__ghRouteEnabledHook = null;
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_CLEAR' });
+        await waitUntil(() => !document.getElementById('gh-route-drawer'), { label: 'Cleanup after rapid toggles' });
+        window.__ghMockRouteState = { ok: true, active: false };
+      }
+    })()`);
+    record('appsample_route_drawer_rapid_section_toggles', asRapidRes.ok, JSON.stringify(asRapidRes));
+
+    // (h4a-pin-priority) AppSample route SVG stays in overlayPane with pointer-events:none; pin wins over line.
+    const asOverlayPinRes = await page.eval(`(async () => {
+      const ctx = window.__GH_BRIDGE__.getContext();
+      const map = ctx.map;
+      const CT = window.GHCoordTransform;
+      const tf = CT.getTransform('appsample', 2);
+      const cA = CT.leafletToCanonical(tf, 0, 0);
+      const cB = CT.leafletToCanonical(tf, 0, 1.0);
+      const cMid = CT.leafletToCanonical(tf, 0, 0.5);
+      const cPin = CT.leafletToCanonical(tf, 0, 0.7);
+      const cC1 = CT.leafletToCanonical(tf, 0.6, 0.0);
+      const cC2 = CT.leafletToCanonical(tf, 0.6, 1.0);
+      const cS0a = CT.leafletToCanonical(tf, -0.8, 0.0);
+      const cS0b = CT.leafletToCanonical(tf, -0.8, 0.4);
+      window.__ghMockRouteState = {
+        ok: true, active: true, provider: 'manual', path_id: 'pin-prio-as', title: 'Pin Prio AS', map_id: 2,
+        active_section: 0, section_count: 3, enabled_section_count: 3, section_done: 0, section_total: 2,
+        section_color: '#52C4A0', active_edges: [[0, 1]],
+        active_stops: [
+          { id: 's0a', kind: 'collectible', lat: cS0a.lat, lng: cS0a.lng, collected: false },
+          { id: 's0b', kind: 'collectible', lat: cS0b.lat, lng: cS0b.lng, collected: false }
+        ],
+        sections_summary: [
+          { index: 0, name: 'S1', color: '#52C4A0', done: 0, total: 2, enabled: true, points: [[cS0a.lat, cS0a.lng], [cS0b.lat, cS0b.lng]] },
+          { index: 1, name: 'S2', color: '#4DA3FF', done: 0, total: 2, enabled: true, points: [[cA.lat, cA.lng], [cB.lat, cB.lng]] },
+          { index: 2, name: 'S3', color: '#D3BC8E', done: 0, total: 2, enabled: true, points: [[cC1.lat, cC1.lng], [cC2.lat, cC2.lng]] }
+        ]
+      };
+      map.setView([0, 0.5], 0, { animate: false });
+      const pinPt = map.latLngToContainerPoint([0, 0.7]);
+      const emptyPt = map.latLngToContainerPoint([0, 0.5]);
+      const mockHitLayer = { hitTest: (pt) => (Math.hypot(pt.x - pinPt.x, pt.y - pinPt.y) < 12 ? [42] : []) };
+      map._layers.__ghTestGmCanvas = mockHitLayer;
+      try {
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_IMPORT', fit: false, openDrawer: false });
+        await waitUntil(
+          () => Boolean(document.querySelector('#gh-tsp-route-svg .gh-route-sec-badge[data-sec-idx="2"]')),
+          { label: 'AppSample overview SVG ready for pin priority check' }
+        );
+        const svg = document.getElementById('gh-tsp-route-svg');
+        const hit = svg.querySelector('.gh-route-overview-hit[data-sec-idx="1"]');
+        const badge2 = svg.querySelector('.gh-route-sec-badge[data-sec-idx="2"]');
+        const hostIsOverlay = Boolean(svg.parentNode === map.getPane('overlayPane'));
+        const peAllNone = getComputedStyle(svg).pointerEvents === 'none'
+          && getComputedStyle(hit).pointerEvents === 'none'
+          && getComputedStyle(badge2).pointerEvents === 'none';
+
+        // Click on a pin lying directly on S2's overview line -> stays on S1 (no POST section).
+        const rPinStart = window.__ghRequests.length;
+        map.fire('click', { containerPoint: pinPt, layerPoint: pinPt, originalEvent: { button: 0, target: map._container } });
+        await new Promise((r) => setTimeout(r, 80));
+        const pinSwitched = window.__ghRequests.slice(rPinStart).some((r) => r.path === '/route' && r.body && r.body.action === 'section');
+
+        // Click on empty spot of S2's overview line -> switches to S2.
+        const rLineStart = window.__ghRequests.length;
+        map.fire('click', { containerPoint: emptyPt, layerPoint: emptyPt, originalEvent: { button: 0, target: map._container } });
+        const lineSwitched = Boolean(await waitUntil(
+          () => window.__ghRequests.slice(rLineStart).some((r) => r.path === '/route' && r.body && r.body.action === 'section' && r.body.section_index === 1),
+          { label: 'AppSample empty line click switches to S2', timeoutMs: 2500 }
+        ).catch(() => false));
+
+        // Click on S3's badge center (empty of pins) -> switches to S3.
+        const bc = badge2.querySelector('circle');
+        const badgePt = { x: Number(bc.getAttribute('cx')), y: Number(bc.getAttribute('cy')) };
+        const rBadgeStart = window.__ghRequests.length;
+        map.fire('click', { containerPoint: badgePt, layerPoint: badgePt, originalEvent: { button: 0, target: map._container } });
+        const badgeSwitched = Boolean(await waitUntil(
+          () => window.__ghRequests.slice(rBadgeStart).some((r) => r.path === '/route' && r.body && r.body.action === 'section' && r.body.section_index === 2),
+          { label: 'AppSample badge click switches to S3', timeoutMs: 2500 }
+        ).catch(() => false));
+
+        return { ok: hostIsOverlay && peAllNone && !pinSwitched && lineSwitched && badgeSwitched, hostIsOverlay, peAllNone, pinSwitched, lineSwitched, badgeSwitched };
+      } finally {
+        delete map._layers.__ghTestGmCanvas;
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_CLEAR' });
+        await waitUntil(() => !document.getElementById('gh-tsp-route-svg'), { label: 'Cleanup AppSample route SVG' });
+        window.__ghMockRouteState = { ok: true, active: false };
+      }
+    })()`);
+    record('appsample_route_overlay_pin_priority', asOverlayPinRes.ok, JSON.stringify(asOverlayPinRes));
+
     // (h4a-bis) Waypoint and teleport stops stay in polyline legs but do not render .gh-tsp-stop number badges
     const asWpFilterRes = await page.eval(`(async () => {
       window.__ghSendServerEvent({
@@ -3670,6 +3996,82 @@ async function main() {
       }
     })()`);
     record('kongying_in_panel_focus_stars', kyFocusStarsRes.ok, JSON.stringify(kyFocusStarsRes));
+
+    // (k2) Kongying route SVG stays in overlayPane with pointer-events:none; marker click stays on S1.
+    const kyOverlayPinRes = await page.eval(`(async () => {
+      const ctx = window.__GH_BRIDGE__.getContext();
+      const map = ctx.map;
+      const CT = window.GHCoordTransform;
+      const tf = CT.getTransform('kongying', 2);
+      const cA = CT.leafletToCanonical(tf, 1319.5, -3607.0);
+      const cB = CT.leafletToCanonical(tf, 1319.5, -3605.5);
+      const cC1 = CT.leafletToCanonical(tf, 1320.2, -3607.0);
+      const cC2 = CT.leafletToCanonical(tf, 1320.2, -3605.5);
+      const cS0a = CT.leafletToCanonical(tf, 1318.8, -3607.0);
+      const cS0b = CT.leafletToCanonical(tf, 1318.8, -3606.2);
+      window.__ghMockRouteState = {
+        ok: true, active: true, provider: 'manual', path_id: 'pin-prio-ky', title: 'Pin Prio KY', map_id: 2,
+        active_section: 0, section_count: 3, enabled_section_count: 3, section_done: 0, section_total: 2,
+        section_color: '#52C4A0', active_edges: [[0, 1]],
+        active_stops: [
+          { id: 'k0a', kind: 'collectible', lat: cS0a.lat, lng: cS0a.lng, collected: false },
+          { id: 'k0b', kind: 'collectible', lat: cS0b.lat, lng: cS0b.lng, collected: false }
+        ],
+        sections_summary: [
+          { index: 0, name: 'S1', color: '#52C4A0', done: 0, total: 2, enabled: true, points: [[cS0a.lat, cS0a.lng], [cS0b.lat, cS0b.lng]] },
+          { index: 1, name: 'S2', color: '#4DA3FF', done: 0, total: 2, enabled: true, points: [[cA.lat, cA.lng], [cB.lat, cB.lng]] },
+          { index: 2, name: 'S3', color: '#D3BC8E', done: 0, total: 2, enabled: true, points: [[cC1.lat, cC1.lng], [cC2.lat, cC2.lng]] }
+        ]
+      };
+      map.setView([1319.5, -3606.25], 0, { animate: false });
+      const markerIcon = document.createElement('div');
+      markerIcon.className = 'leaflet-marker-icon';
+      map.getPane('markerPane').appendChild(markerIcon);
+      try {
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_IMPORT', fit: false, openDrawer: false });
+        await waitUntil(
+          () => Boolean(document.querySelector('#gh-tsp-route-svg .gh-route-sec-badge[data-sec-idx="2"]')),
+          { label: 'Kongying overview SVG ready for pin priority check' }
+        );
+        const svg = document.getElementById('gh-tsp-route-svg');
+        const hit = svg.querySelector('.gh-route-overview-hit[data-sec-idx="1"]');
+        const badge2 = svg.querySelector('.gh-route-sec-badge[data-sec-idx="2"]');
+        const hostIsOverlay = Boolean(svg.parentNode === map.getPane('overlayPane'));
+        const peAllNone = getComputedStyle(svg).pointerEvents === 'none'
+          && getComputedStyle(hit).pointerEvents === 'none'
+          && getComputedStyle(badge2).pointerEvents === 'none';
+
+        const midPt = map.latLngToContainerPoint([1319.5, -3606.25]);
+        const rMarkerStart = window.__ghRequests.length;
+        map.fire('click', { containerPoint: midPt, layerPoint: midPt, originalEvent: { button: 0, target: markerIcon } });
+        await new Promise((r) => setTimeout(r, 80));
+        const markerSwitched = window.__ghRequests.slice(rMarkerStart).some((r) => r.path === '/route' && r.body && r.body.action === 'section');
+
+        const rLineStart = window.__ghRequests.length;
+        map.fire('click', { containerPoint: midPt, layerPoint: midPt, originalEvent: { button: 0, target: map._container } });
+        const lineSwitched = Boolean(await waitUntil(
+          () => window.__ghRequests.slice(rLineStart).some((r) => r.path === '/route' && r.body && r.body.action === 'section' && r.body.section_index === 1),
+          { label: 'Kongying empty line click switches to S2', timeoutMs: 2500 }
+        ).catch(() => false));
+
+        const bc = badge2.querySelector('circle');
+        const badgePt = { x: Number(bc.getAttribute('cx')), y: Number(bc.getAttribute('cy')) };
+        const rBadgeStart = window.__ghRequests.length;
+        map.fire('click', { containerPoint: badgePt, layerPoint: badgePt, originalEvent: { button: 0, target: map._container } });
+        const badgeSwitched = Boolean(await waitUntil(
+          () => window.__ghRequests.slice(rBadgeStart).some((r) => r.path === '/route' && r.body && r.body.action === 'section' && r.body.section_index === 2),
+          { label: 'Kongying badge click switches to S3', timeoutMs: 2500 }
+        ).catch(() => false));
+
+        return { ok: hostIsOverlay && peAllNone && !markerSwitched && lineSwitched && badgeSwitched, hostIsOverlay, peAllNone, markerSwitched, lineSwitched, badgeSwitched };
+      } finally {
+        markerIcon.remove();
+        window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_CLEAR' });
+        await waitUntil(() => !document.getElementById('gh-tsp-route-svg'), { label: 'Cleanup Kongying route SVG' });
+        window.__ghMockRouteState = { ok: true, active: false };
+      }
+    })()`);
+    record('kongying_route_overlay_pin_priority', kyOverlayPinRes.ok, JSON.stringify(kyOverlayPinRes));
 
     // =========================================================================
     // 3. HoYoLAB Isolation Suite (d)

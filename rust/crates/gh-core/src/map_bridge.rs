@@ -1345,7 +1345,7 @@ fn build_canonical_pin_from_hoyolab_point(
             floor_id.is_some()
                 || group_id.is_some()
                 || z_level != 0
-                || matches!(icon_sign, 1..=3)
+                || matches!(icon_sign, 1 | 3)
         }
     };
 
@@ -3896,6 +3896,7 @@ pub fn execute_cross_map_export(
             "format": format_str,
             "payload": Value::Null,
             "report": Value::Null,
+            "error_code": "no_calibrated_affine",
             "error": format!("No calibrated affine transform available for target={format_str:?}, map_id={map_id}"),
         }));
     };
@@ -5465,6 +5466,36 @@ mod tests {
             CategoryRegistry::from_value(&dup),
             Err(CoreError::InvalidData(_))
         ));
+    }
+
+    #[test]
+    fn hoyolab_icon_sign_2_without_floor_or_z_level_stays_surface() {
+        let point_list = json!({
+            "retcode": 0,
+            "message": "OK",
+            "data": {
+                "label_list": [
+                    {"id": 18, "name": "Exquisite Chest"},
+                    {"id": 77, "name": "Mini Puzzle"},
+                    {"id": 194, "name": "Time Trial Challenge"}
+                ],
+                "point_list": [
+                    {"id": 68764, "label_id": 194, "x_pos": 349.75, "y_pos": 113.25, "z_level": 0, "icon_sign": 2, "point_group": null},
+                    {"id": 54086, "label_id": 18, "x_pos": -4729.75, "y_pos": -2363.5, "z_level": 0, "icon_sign": 2, "point_group": {"group_id": 90, "floor_id": 78}},
+                    {"id": 52932, "label_id": 77, "x_pos": -4544.98, "y_pos": -1026.47, "z_level": 3, "icon_sign": 2, "point_group": null},
+                    {"id": 90003, "label_id": 18, "x_pos": 10.0, "y_pos": 20.0, "z_level": 0, "icon_sign": 3, "point_group": null}
+                ]
+            }
+        });
+        let pins = parse_hoyolab_points(&point_list, 34, None, None).unwrap();
+        let by_id: HashMap<i64, &CanonicalPin> =
+            pins.iter().map(|p| (p.hoyolab_id, p)).collect();
+        assert!(!by_id[&68764].is_underground);
+        assert_eq!(by_id[&68764].floor_id, None);
+        assert!(by_id[&54086].is_underground);
+        assert_eq!(by_id[&54086].floor_id.as_deref(), Some("78"));
+        assert!(by_id[&52932].is_underground);
+        assert!(by_id[&90003].is_underground);
     }
 
     #[test]

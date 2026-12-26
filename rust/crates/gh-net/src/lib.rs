@@ -7,6 +7,7 @@
 pub mod community_guide;
 pub mod community_routes;
 pub mod cross_map_service;
+pub mod guide_video;
 pub mod hd_assets;
 pub mod hoyolab_sync;
 pub mod lan_companion;

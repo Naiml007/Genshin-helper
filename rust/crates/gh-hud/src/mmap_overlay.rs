@@ -13,9 +13,13 @@
 //! [`LEASE_MS`] (also covers Alt+F4 and a stalled tracking loop).
 
 use crate::fonts::{FontWeightRole, HudFonts, TextAlign, TextEffect, TextStyle};
-use crate::layered::{LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost};
+use crate::layered::{
+    CoalesceAction, LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost,
+    TIMER_ID_COALESCE_FLUSH, TIMER_ID_HOVER_FADE, UiCoalescer, WM_APP_HOST_HOVER_CFG,
+};
 use cosmic_text::{Ellipsize, Wrap};
 use gh_core::frame::RectI32;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, IntSize, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -32,7 +36,11 @@ const LEASE_CHECK_MS: u32 = 150;
 
 const _: () = assert!(WM_APP_MMAP_UPDATE != crate::layered::CAPTURE_AFFINITY_MSG);
 const _: () = assert!(WM_APP_MMAP_HIDE != crate::layered::CAPTURE_AFFINITY_MSG);
+const _: () = assert!(WM_APP_MMAP_UPDATE != WM_APP_HOST_HOVER_CFG);
+const _: () = assert!(WM_APP_MMAP_HIDE != WM_APP_HOST_HOVER_CFG);
 const _: () = assert!(TIMER_ID_MMAP_LEASE != crate::layered::TIMER_ID_WDA_REFRESH);
+const _: () = assert!(TIMER_ID_MMAP_LEASE != TIMER_ID_HOVER_FADE);
+const _: () = assert!(TIMER_ID_MMAP_LEASE != TIMER_ID_COALESCE_FLUSH);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MMapOverlayMode {
@@ -113,6 +121,10 @@ pub struct MMapGuideScene {
     pub mode: MMapOverlayMode,
     /// Game client rect in screen coordinates.
     pub game_rect: RectI32,
+    /// Map ID associated with this guidance view (`0` = unspecified).
+    pub map_id: i32,
+    /// Monotonic view generation stamped by the producer (`0` = unstamped/legacy).
+    pub view_generation: u64,
     pub stage: MMapGuideStage,
     pub accent: [u8; 4],
     pub paths: Vec<MMapPath>,
@@ -123,6 +135,14 @@ pub struct MMapGuideScene {
     pub teleport: Option<MMapTeleportMarker>,
     /// Top-centre banner (wrong map, "zoom into …"): title, subtitle.
     pub banner: Option<(String, String)>,
+}
+
+impl MMapGuideScene {
+    /// Stamps a monotonic view generation onto this scene.
+    pub const fn with_generation(mut self, view_generation: u64) -> Self {
+        self.view_generation = view_generation;
+        self
+    }
 }
 
 pub fn parse_hex_rgba(hex: &str, alpha: u8) -> [u8; 4] {
@@ -611,8 +631,16 @@ fn lease_expired(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|t| now.duration_since(t) > Duration::from_millis(LEASE_MS))
 }
 
+#[inline]
+fn is_stale_generation(scene_gen: u64, active_gen: u64) -> bool {
+    active_gen > 0 && scene_gen > 0 && scene_gen < active_gen
+}
+
 struct GuideHandler {
     shared: Arc<Mutex<SharedState>>,
+    update_coalescer: Arc<UiCoalescer>,
+    active_generation: Arc<AtomicU64>,
+    active_map_id: Arc<AtomicI32>,
     fonts: HudFonts,
     drawn: Option<MMapGuideScene>,
     pixmap: Option<Pixmap>,
@@ -626,13 +654,18 @@ impl LayeredHandler for GuideHandler {
             return Some(0);
         }
         if msg == WM_APP_MMAP_UPDATE {
-            self.render(ctx);
+            self.handle_coalesced_update(ctx);
             return Some(0);
         }
         None
     }
 
     fn on_timer(&mut self, ctx: &mut LayeredWindowCtx<'_>, timer_id: usize) {
+        if timer_id == TIMER_ID_COALESCE_FLUSH {
+            ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+            self.handle_coalesced_update(ctx);
+            return;
+        }
         if timer_id != TIMER_ID_MMAP_LEASE {
             return;
         }
@@ -650,6 +683,7 @@ impl LayeredHandler for GuideHandler {
     }
 
     fn on_destroy(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
+        ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
         if self.lease_timer {
             ctx.kill_timer(TIMER_ID_MMAP_LEASE);
             self.lease_timer = false;
@@ -659,6 +693,18 @@ impl LayeredHandler for GuideHandler {
 }
 
 impl GuideHandler {
+    fn handle_coalesced_update(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
+        match self.update_coalescer.begin_paint() {
+            CoalesceAction::DeferMs(ms) => {
+                ctx.set_timer(TIMER_ID_COALESCE_FLUSH, ms);
+            }
+            CoalesceAction::Paint => {
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                self.render(ctx);
+            }
+        }
+    }
+
     fn hide(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
         if self.lease_timer {
             ctx.kill_timer(TIMER_ID_MMAP_LEASE);
@@ -684,6 +730,13 @@ impl GuideHandler {
             self.hide(ctx);
             return;
         };
+        let active_gen = self.active_generation.load(Ordering::Acquire);
+        let active_map = self.active_map_id.load(Ordering::Acquire);
+        if is_stale_generation(scene.view_generation, active_gen)
+            || (active_map != 0 && scene.map_id != 0 && scene.map_id != active_map)
+        {
+            return;
+        }
         if !self.lease_timer {
             ctx.set_timer(TIMER_ID_MMAP_LEASE, LEASE_CHECK_MS);
             self.lease_timer = true;
@@ -698,11 +751,10 @@ impl GuideHandler {
         let Some(pm) = render_guide_pixmap_into(&mut self.fonts, &scene, &layout, &mut self.pixmap) else {
             return;
         };
-        let (ox, oy) = ctx.screen_offset();
         let b = layout.bounds;
         let _ = ctx.present_premultiplied_rgba(
-            scene.game_rect.x + b[0] as i32 + ox,
-            scene.game_rect.y + b[1] as i32 + oy,
+            scene.game_rect.x + b[0] as i32,
+            scene.game_rect.y + b[1] as i32,
             pm.width() as i32,
             pm.height() as i32,
             pm.data(),
@@ -716,6 +768,9 @@ impl GuideHandler {
 pub struct MMapOverlayController {
     shared: Arc<Mutex<SharedState>>,
     host: LayeredWindowHost,
+    update_coalescer: Arc<UiCoalescer>,
+    active_generation: Arc<AtomicU64>,
+    active_map_id: Arc<AtomicI32>,
 }
 
 impl Default for MMapOverlayController {
@@ -741,10 +796,30 @@ impl MMapOverlayController {
                 initial_capture_visible: false,
                 ..Default::default()
             }),
+            update_coalescer: Arc::new(UiCoalescer::new(Duration::from_millis(16))),
+            active_generation: Arc::new(AtomicU64::new(0)),
+            active_map_id: Arc::new(AtomicI32::new(0)),
         }
     }
 
+    /// Monotonically advances the active generation so scenes stamped with older generations are
+    /// dropped before painting.
+    pub fn bump_generation(&self) -> u64 {
+        self.active_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub fn active_generation(&self) -> u64 {
+        self.active_generation.load(Ordering::Acquire)
+    }
+
+    pub fn active_map_id(&self) -> i32 {
+        self.active_map_id.load(Ordering::Acquire)
+    }
+
     /// Shows / refreshes the scene; also renews the display lease.
+    /// Rejects stale scenes whose `(map_id, view_generation)` trails the active generation.
     pub fn update(&self, scene: MMapGuideScene) {
         if scene.mode == MMapOverlayMode::Off || scene.game_rect.width < 320 || scene.game_rect.height < 240 {
             self.hide();
@@ -754,6 +829,17 @@ impl MMapOverlayController {
             let mut g = self.shared.lock().expect("mmap overlay lock poisoned");
             if g.closed {
                 return;
+            }
+            let active_gen = self.active_generation.load(Ordering::Acquire);
+            if is_stale_generation(scene.view_generation, active_gen) {
+                return;
+            }
+            if scene.view_generation > active_gen {
+                self.active_generation
+                    .store(scene.view_generation, Ordering::Release);
+            }
+            if scene.map_id != 0 {
+                self.active_map_id.store(scene.map_id, Ordering::Release);
             }
             g.last_update = Some(Instant::now());
             let changed = g.desired.as_ref() != Some(&scene);
@@ -765,14 +851,22 @@ impl MMapOverlayController {
         };
         if post {
             let sh = Arc::clone(&self.shared);
+            let coal = Arc::clone(&self.update_coalescer);
+            let active_gen = Arc::clone(&self.active_generation);
+            let map = Arc::clone(&self.active_map_id);
             let _ = self.host.ensure_started(move || GuideHandler {
                 shared: sh,
+                update_coalescer: coal,
+                active_generation: active_gen,
+                active_map_id: map,
                 fonts: HudFonts::new(),
                 drawn: None,
                 pixmap: None,
                 lease_timer: false,
             });
-            let _ = self.host.post_message(WM_APP_MMAP_UPDATE, 0, 0);
+            let _ = self
+                .update_coalescer
+                .request(|| self.host.post_message(WM_APP_MMAP_UPDATE, 0, 0));
         }
     }
 
@@ -784,8 +878,12 @@ impl MMapOverlayController {
             g.last_update = None;
             had
         };
-        if was_active && self.host.is_thread_running() {
-            let _ = self.host.post_message(WM_APP_MMAP_HIDE, 0, 0);
+        if was_active {
+            self.bump_generation();
+            self.active_map_id.store(0, Ordering::Release);
+            if self.host.is_thread_running() {
+                let _ = self.host.post_message(WM_APP_MMAP_HIDE, 0, 0);
+            }
         }
     }
 
@@ -796,6 +894,8 @@ impl MMapOverlayController {
             g.desired = None;
             g.last_update = None;
         }
+        self.bump_generation();
+        self.active_map_id.store(0, Ordering::Release);
         self.host.close();
     }
 
@@ -826,6 +926,8 @@ mod tests {
         MMapGuideScene {
             mode: MMapOverlayMode::Full,
             game_rect: RectI32 { x: 0, y: 0, width: 2560, height: 1440 },
+            map_id: 2,
+            view_generation: 0,
             stage,
             accent: [253, 224, 71, 232],
             paths: vec![MMapPath {
@@ -1124,5 +1226,60 @@ mod tests {
             let pm = render_guide_pixmap(&mut fonts, &sc, &layout).expect("pixmap");
             assert!(alpha_at(&pm, &layout, x, y) > 100, "{tag}: arrow body must be opaque");
         }
+    }
+
+    #[test]
+    fn mmap_overlay_rejects_stale_generation_and_bumps_on_hide() {
+        let ctrl = MMapOverlayController::new_with_offset(crate::layered::OFFSCREEN_TEST_OFFSET);
+        assert_eq!(ctrl.active_generation(), 0);
+        assert_eq!(ctrl.active_map_id(), 0);
+
+        let sc_m2_g1 = scene(MMapGuideStage::Section).with_generation(1);
+        ctrl.update(sc_m2_g1.clone());
+        assert_eq!(ctrl.active_generation(), 1);
+        assert_eq!(ctrl.active_map_id(), 2);
+
+        // Explicit bump_generation rejects older gen 1 scenes.
+        assert_eq!(ctrl.bump_generation(), 2);
+        let mut sc_m2_g1_alt = sc_m2_g1.clone();
+        sc_m2_g1_alt.focus_label = "Stale".into();
+        ctrl.update(sc_m2_g1_alt);
+        assert_eq!(
+            ctrl.shared
+                .lock()
+                .unwrap()
+                .desired
+                .as_ref()
+                .map(|s| s.focus_label.as_str()),
+            Some("S2/5 · Vực Hải Sao"),
+            "stale generation scene must be rejected"
+        );
+
+        // Newer cross-map scene (map 7, gen 2) is accepted; stale map 2 gen 1 is rejected.
+        let mut sc_m7_g2 = scene(MMapGuideStage::WrongMap).with_generation(2);
+        sc_m7_g2.map_id = 7;
+        ctrl.update(sc_m7_g2.clone());
+        assert_eq!(ctrl.active_generation(), 2);
+        assert_eq!(ctrl.active_map_id(), 7);
+        ctrl.update(sc_m2_g1);
+        assert_eq!(ctrl.active_map_id(), 7);
+
+        // hide() bumps active_generation once when active; repeated hide() does not runaway.
+        ctrl.hide();
+        assert_eq!(ctrl.active_generation(), 3);
+        assert_eq!(ctrl.active_map_id(), 0);
+        ctrl.hide();
+        assert_eq!(ctrl.active_generation(), 3);
+
+        // Stale gen 2 scene arriving after hide() is rejected; gen 3 scene is accepted.
+        ctrl.update(sc_m7_g2.clone());
+        assert!(ctrl.shared.lock().unwrap().desired.is_none());
+
+        ctrl.update(sc_m7_g2.with_generation(3));
+        assert_eq!(ctrl.active_generation(), 3);
+        assert_eq!(ctrl.active_map_id(), 7);
+        assert!(ctrl.shared.lock().unwrap().desired.is_some());
+
+        ctrl.close();
     }
 }

@@ -144,7 +144,8 @@ async function main() {
     for (let i = 0; i < 150 && !port; i++) {
       await sleep(200);
       const f = join(profile, 'DevToolsActivePort');
-      if (existsSync(f)) port = readFileSync(f, 'utf8').split('\n')[0].trim();
+      // Chromium may still be writing the file (EBUSY): look again.
+      try { port = readFileSync(f, 'utf8').split('\n')[0].trim(); } catch (e) {}
     }
     if (!port) throw new Error('Chromium did not expose a DevTools port');
     const http = (p, method = 'GET') => fetch(`http://127.0.0.1:${port}${p}`, { method, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) }).then((r) => r.json());

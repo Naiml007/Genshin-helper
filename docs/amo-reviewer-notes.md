@@ -24,6 +24,10 @@ Genshin Helper is an open-source (MIT) Windows desktop companion app + browser e
 4. Why `activeTab`, `tabs`, `scripting`, `alarms`, and `storage` are required:
    - `storage`: Persists user popup UI preferences (selected map provider, UI language, toggle states).
    - `tabs` & `scripting`: Detects open interactive map tabs across the 3 allowed map domains so hotkeys route to the active map tab, and re-injects `content_bridge.js` on reconnect/extension reload.
-   - `alarms`: Keeps MV3 background polling alive while a game/map session is active.
+   - `alarms`: Keeps MV3 background polling alive while a game/map session is active, and closes an unused pin video player.
    - `activeTab`: Optional captureVisibleTab screenshot helper when the user triggers a diagnostic bug-report capture (`Alt+F12`) or cross-map tab read (`importer.js` requests optional host permissions at runtime only after user click).
+
+5. Optional host permissions `https://www.youtube.com/*`, `https://m.youtube.com/*` and `https://player.bilibili.com/*`:
+   - Requested only when the user switches on "Video guide" in the popup. The extension then plays one video of the map pin the user is navigating to in a frame of its own background page (`guide_video_host.html`); no tab is opened. `guide_video_player.js` and `guide_video_youtube.js` are registered only while that player is open, and send the video's pictures only to the local desktop app on `127.0.0.1:8765`.
+   - `declarativeNetRequestWithHostAccess`: one session rule sets the `Referer` header of that frame's own `https://www.youtube.com/embed/` request, which YouTube refuses without one. Requests of web pages are not touched.
 ```

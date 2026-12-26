@@ -1,0 +1,13 @@
+{
+  "info": {"name": "Mora Line", "type": "collect", "author": "tests/player", "version": "1.0", "map_name": "Teyvat", "description": "Invented farm line on the walk of sess_20261127_012040, frames 148-364."},
+  "positions": [
+    {"id": 1, "x": 9853.21, "y": -1282.57, "type": "teleport", "move_mode": "walk", "action": ""},
+    {"id": 2, "x": 9811.39, "y": -1257.77, "type": "target", "move_mode": "run", "action": "pick_around", "name": "Spot One"},
+    {"id": 3, "x": 9787.99, "y": -1284.98, "type": "target", "move_mode": "run", "action": "pick_around", "name": "Spot Two"},
+    {"id": 4, "x": 9771.78, "y": -1319.08, "type": "path", "move_mode": "fly", "action": ""},
+    {"id": 5, "x": 9762.18, "y": -1326.28, "type": "target", "move_mode": "run", "action": "pick_around", "name": "Spot Three"},
+    {"id": 6, "x": 9853.21, "y": -1282.57, "type": "teleport", "move_mode": "walk", "action": ""},
+    {"id": 7, "x": 9736.98, "y": -1341.88, "type": "target", "move_mode": "run", "action": "pick_around", "name": "Spot Four"},
+    {"id": 8, "x": 9762.08, "y": -1358.79, "type": "target", "move_mode": "run", "action": "pick_around", "name": "Spot Five"}
+  ]
+}

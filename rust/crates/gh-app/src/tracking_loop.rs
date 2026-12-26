@@ -63,6 +63,8 @@ fn minimap_loop_target_interval_s(
 /// How long a lost tracker searches at full loop speed before it settles into the normal step pace.
 /// Long enough for a teleport or loading screen to recover without any added delay.
 const LOST_FULL_SPEED_S: f64 = 2.0;
+/// How often a loaded farm route is checked for respawned sections (respawn takes hours).
+const RESPAWN_CHECK_S: f64 = 60.0;
 
 /// Loop interval while the minimap is visible but the position is unknown. Every such tick is a
 /// full search, so without a pace a long loss keeps a whole core busy exactly on slow machines.
@@ -314,6 +316,7 @@ pub struct LoopRuntimeState {
     last_hud_sig: Option<HudSig>,
     last_mm_bcast_ts: Option<f64>,
     last_mm_pos_bcast_ts: Option<f64>,
+    last_respawn_check_ts: Option<f64>,
     last_mm_bcast_state: Option<MmBcastState>,
     last_pose_tracking: bool,
     gate_reject_streak: usize,
@@ -375,7 +378,14 @@ impl LoopRuntimeState {
     }
 
     pub fn hide_nav_hud(&mut self, state: &AppState, emit_ui: bool) {
-        if emit_ui && (self.nav_hud_visible || state.nav_hud.is_visible()) {
+        if emit_ui && state.nav_hud.is_guide_video_active() {
+            state.stop_guide_video(true, false);
+        }
+        if emit_ui
+            && (self.nav_hud_visible
+                || state.nav_hud.is_visible()
+                || state.nav_hud.want_visible())
+        {
             state.nav_hud.hide();
         }
         self.nav_hud_visible = false;
@@ -566,10 +576,17 @@ pub struct TickParams {
     pub session_rec_active: bool,
 }
 
+/// Rate limit for gated bottom-strip Chat UI visual detection (runs ONLY while Paimon badge is
+/// absent and Map M is closed, so normal gameplay pays zero extra screen captures).
+const CHAT_UI_PROBE_INTERVAL: Duration = Duration::from_millis(200);
+
 struct TickCaptureScratch {
     mm_fast: FrameBuf,
     probe_roi: FrameBuf,
     hud_bgra: FrameBuf,
+    chat_strip: FrameBuf,
+    chat_debouncer: gh_cv::chat_ui::ChatUiDebouncer,
+    last_chat_probe: Option<Instant>,
     /// Time this tick spent waiting for screen captures, which is not CPU load.
     capture_ms: f64,
 }
@@ -580,6 +597,9 @@ impl Default for TickCaptureScratch {
             mm_fast: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgra8),
             probe_roi: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8),
             hud_bgra: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgra8),
+            chat_strip: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8),
+            chat_debouncer: gh_cv::chat_ui::ChatUiDebouncer::default(),
+            last_chat_probe: None,
             capture_ms: 0.0,
         }
     }
@@ -593,6 +613,10 @@ impl TickCaptureScratch {
         self.probe_roi.data.shrink_to_fit();
         self.hud_bgra.data.clear();
         self.hud_bgra.data.shrink_to_fit();
+        self.chat_strip.data.clear();
+        self.chat_strip.data.shrink_to_fit();
+        self.chat_debouncer.reset();
+        self.last_chat_probe = None;
     }
 }
 
@@ -937,6 +961,10 @@ fn run_tick_worker_with_scratch(
         };
 
         if probe_hit {
+            if scratch.chat_debouncer.is_open() || state.hotkey_mgr.is_chat_ui_open() {
+                scratch.chat_debouncer.reset();
+                state.hotkey_mgr.set_chat_ui_open(false);
+            }
             let pause_ts = resolve_tick_ts(state, p.now_s);
             state.pause_minimap_tracker_at(pause_ts, "map_m_probe");
             if do_auto_sync {
@@ -987,6 +1015,59 @@ fn run_tick_worker_with_scratch(
                 session_capture_path,
                 active_gamepad_hud: None,
             };
+        }
+
+        // Gated two-layer Chat UI visual guard (live mode only):
+        // - While Paimon badge is visible (`map_ruled_out`), chat cannot be open -> zero extra
+        //   capture, immediately clear any stale visual-open state.
+        // - Only when Paimon badge is absent AND Map M is closed (`!map_ruled_out && !probe_hit`),
+        //   probe the small bottom-left chat strip at ~5 Hz (~200 ms) into `scratch.chat_strip`.
+        if p.now_s.is_none() {
+            if map_ruled_out {
+                if scratch.chat_debouncer.is_open() || state.hotkey_mgr.is_chat_ui_open() {
+                    scratch.chat_debouncer.reset();
+                    state.hotkey_mgr.set_chat_ui_open(false);
+                }
+            } else if cw >= 320
+                && ch >= 240
+                && scratch
+                    .last_chat_probe
+                    .is_none_or(|t| t.elapsed() >= CHAT_UI_PROBE_INTERVAL)
+            {
+                scratch.last_chat_probe = Some(Instant::now());
+                let (cx, cy, cw_s, ch_s) =
+                    gh_cv::chat_ui::chat_ui_bottom_strip_roi(cw as u32, ch as u32);
+                if cw_s > 0 && ch_s > 0 {
+                    let t_cap = Instant::now();
+                    let got_chat = state.capturer.capture_region_into(
+                        cl + cx as i32,
+                        ct + cy as i32,
+                        cw_s as i32,
+                        ch_s as i32,
+                        &mut scratch.chat_strip,
+                    );
+                    scratch.capture_ms += t_cap.elapsed().as_secs_f64() * 1000.0;
+                    if got_chat
+                        && let Some(strip_arr) =
+                            gh_cv::ops::color::frame_view_as_bgr_or_bgra(scratch.chat_strip.as_view())
+                    {
+                        let det = gh_cv::chat_ui::detect_chat_ui_in_bottom_strip(
+                            strip_arr,
+                            cw as u32,
+                            ch as u32,
+                            cx,
+                            cy,
+                        );
+                        // Reconcile if VK_ESCAPE / standby / background cleared visual-open while
+                        // the worker scratch debouncer still remembered `open == true`.
+                        if scratch.chat_debouncer.is_open() && !state.hotkey_mgr.is_chat_ui_open() {
+                            scratch.chat_debouncer.reset();
+                        }
+                        let open = scratch.chat_debouncer.update(det.open);
+                        state.hotkey_mgr.set_chat_ui_open(open);
+                    }
+                }
+            }
         }
 
         if let Some((hud_w, hud_h)) = hud_size {
@@ -1543,10 +1624,23 @@ fn apply_tick_output_inner(
                         rt.last_wgc_win_status.clear();
                     }
                     state.mmap_overlay.set_capture_visible(want_mmap_cap_vis);
+                    let engine_epoch = state.mmap_view.as_ref().map(|e| e.epoch()).unwrap_or(0);
+                    let stale_view_tick = tick_out
+                        .view
+                        .is_some_and(|v| engine_epoch > 0 && v.epoch > 0 && v.epoch < engine_epoch);
                     if let Some(sc) = next_scene {
-                        state.mmap_overlay.update(sc);
+                        if !stale_view_tick {
+                            let scene_gen = tick_out
+                                .view
+                                .map(|v| v.epoch)
+                                .unwrap_or(engine_epoch);
+                            state.mmap_overlay.update(sc.with_generation(scene_gen));
+                        }
                     } else if !keep_visible {
                         state.mmap_overlay.hide();
+                        if let Some(engine) = state.mmap_view.as_ref() {
+                            engine.sync_epoch_at_least(state.mmap_overlay.active_generation());
+                        }
                     }
                     if let Some(line) = state.mmap_view.as_ref().and_then(|e| e.take_stats_line()) {
                         tracing::info!("{line}");
@@ -1742,6 +1836,13 @@ fn apply_tick_output_inner(
                     }
 
                     if state.has_active_route_doc() {
+                        if rt
+                            .last_respawn_check_ts
+                            .is_none_or(|t0| (tick_out.tick_ts - t0) >= RESPAWN_CHECK_S)
+                        {
+                            rt.last_respawn_check_ts = Some(tick_out.tick_ts);
+                            state.restart_respawned_route_in_game();
+                        }
                         let floor_id_str = eff_fid.map(|f| f.to_string());
                         let adv = {
                             let mut nav = state
@@ -1760,21 +1861,14 @@ fn apply_tick_output_inner(
                                 ev.passed_kind == Some(gh_core::route_doc::RouteStopKind::Collectible);
                             let section_pushed = if is_collectible_pass {
                                 let pushed = state.maybe_notify_route_section_completion();
-                                if !pushed {
-                                    state.audio.play_cue(AudioCue::Nav, "info", false);
-                                }
+                                state.audio.play_cue(AudioCue::Nav, "info", false);
                                 pushed
                             } else {
                                 false
                             };
                             state.persist_active_route_state();
                             if emit_ui && !section_pushed {
-                                let st = state
-                                    .nav_controller
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .route_status_json();
-                                state.push_route_state_update(&st);
+                                state.push_route_state_update();
                             }
                         }
                     }
@@ -2084,7 +2178,7 @@ fn apply_tick_output_inner(
                         }
                     }
 
-                    if cfg_snap.nav_hud_enabled {
+                    if cfg_snap.nav_hud_enabled && state.nav_hud.is_user_enabled() {
                         if cur_target_id != rt.last_guide_target_id {
                             rt.last_guide_target_id = cur_target_id;
                             if emit_ui {
@@ -2168,7 +2262,7 @@ fn apply_tick_output_inner(
                         state.push_lan_snapshot(false);
                     }
                 }
-                if cfg_snap.nav_hud_enabled {
+                if cfg_snap.nav_hud_enabled && state.nav_hud.is_user_enabled() {
                     if cur_target_id != rt.last_guide_target_id {
                         rt.last_guide_target_id = cur_target_id;
                         if emit_ui {
@@ -2212,6 +2306,42 @@ fn apply_tick_output_inner(
     summary
 }
 
+fn unfocused_overlay_keep_flags(
+    game_visible: bool,
+    nav_hud_enabled: bool,
+    nav_hud_user_enabled: bool,
+    minimap_active: bool,
+    has_active_route: bool,
+    nav_hud_shown: bool,
+    radar_active: bool,
+) -> (bool, bool) {
+    if !game_visible {
+        return (false, false);
+    }
+    let keep_nav_hud = nav_hud_shown
+        && nav_hud_enabled
+        && nav_hud_user_enabled
+        && (minimap_active || has_active_route);
+    let keep_radar = radar_active && minimap_active;
+    (keep_nav_hud, keep_radar)
+}
+
+fn sync_unfocused_overlays(
+    rt: &mut LoopRuntimeState,
+    state: &AppState,
+    keep_nav_hud: bool,
+    keep_radar: bool,
+) {
+    if !keep_nav_hud {
+        rt.hide_nav_hud(state, true);
+    }
+    if keep_radar {
+        state.renew_radar_lease();
+    } else {
+        state.hide_radar();
+    }
+}
+
 async fn sleep_or_shutdown(dur: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
     if *shutdown_rx.borrow() {
         return true;
@@ -2238,16 +2368,19 @@ fn update_nav_hud_if_changed(
     sync_label: String,
     guide_label: String,
 ) {
-    if last_hud_sig.as_ref().is_some_and(|prev| {
-        prev.matches(
-            &guidance,
-            game_rect,
-            position,
-            &cur_lang,
-            &sync_label,
-            &guide_label,
-        )
-    }) {
+    if *nav_hud_visible
+        && state.nav_hud.want_visible()
+        && last_hud_sig.as_ref().is_some_and(|prev| {
+            prev.matches(
+                &guidance,
+                game_rect,
+                position,
+                &cur_lang,
+                &sync_label,
+                &guide_label,
+            )
+        })
+    {
         return;
     }
 
@@ -2286,7 +2419,7 @@ fn update_nav_hud_if_changed(
         game_rect.x + game_rect.width / 2,
         game_rect.y + game_rect.height / 2,
     );
-    state.nav_hud.update(
+    if state.nav_hud.update(
         guidance,
         Some(game_rect),
         Some(wa),
@@ -2297,9 +2430,13 @@ fn update_nav_hud_if_changed(
         0.0,
         None,
         Some(&guide_label),
-    );
-    *nav_hud_visible = true;
-    *last_hud_sig = Some(sig);
+    ) {
+        *nav_hud_visible = true;
+        *last_hud_sig = Some(sig);
+    } else {
+        *nav_hud_visible = false;
+        *last_hud_sig = None;
+    }
     // Keep hidden Escape edit-cancel hotkey disarmed once 120s edit auto-timeout expires.
     state.sync_edit_mode_escape_hotkey();
 }
@@ -2496,6 +2633,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         state.capturer.release_window_capture();
         if let Some(engine) = state.mmap_view.as_ref() {
             engine.reset();
+            engine.sync_epoch_at_least(state.mmap_overlay.active_generation());
         }
         if let Some(ref w) = worker {
             w.release_scratch();
@@ -2518,6 +2656,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 paused_minimap_streak = 0;
                 uipi_checked_hwnd = None;
                 state.pause_minimap_tracker("standby");
+                state.hotkey_mgr.set_chat_ui_open(false);
                 state.trim_minimap_ug_overlay_cache(0);
                 rt.hide_nav_hud(&state, true);
                 state.hide_radar();
@@ -2611,6 +2750,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             rt.reset_bcast_and_verify();
             paused_minimap_streak = 0;
             state.pause_minimap_tracker("window_lost");
+            state.hotkey_mgr.set_chat_ui_open(false);
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
             // Game closed (e.g. Alt+F4 with M-Map open): the M-Map overlay windows are
@@ -2665,6 +2805,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 .reset();
             rt.clear_pending_verify();
             state.pause_minimap_tracker("window_small");
+            state.hotkey_mgr.set_chat_ui_open(false);
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
             rt.reset_mmap_overlay_state();
@@ -2762,6 +2903,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 .reset();
             rt.clear_pending_verify();
             state.pause_minimap_tracker("disabled");
+            state.hotkey_mgr.set_chat_ui_open(false);
             state.trim_minimap_ug_overlay_cache(0);
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
@@ -2815,6 +2957,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             .state();
         if !is_fg && sm_state != MapState::Settling && !rt.has_pending_verify() {
             state.pause_minimap_tracker("background");
+            state.hotkey_mgr.set_chat_ui_open(false);
             hires_timer.set(false);
             rt.reset_mmap_overlay_state();
             hide_mmap_overlay();
@@ -2852,17 +2995,26 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             {
                 hud_hwnds.push(rh);
             }
-            let keep_hud = (rt.nav_hud_visible() || state.is_radar_active())
+            let nav_hud_shown =
+                rt.nav_hud_visible() || state.nav_hud.is_visible() || state.nav_hud.want_visible();
+            let radar_active = state.is_radar_active();
+            let game_visible = (nav_hud_shown || radar_active)
                 && WindowFinder::is_game_visible_unfocused(
                     hwnd,
                     (left, top, width, height),
                     &hud_hwnds,
                     true,
                 );
-            if !keep_hud {
-                rt.hide_nav_hud(&state, true);
-                state.hide_radar();
-            }
+            let (keep_nav_hud, keep_radar) = unfocused_overlay_keep_flags(
+                game_visible,
+                cfg_snap.nav_hud_enabled,
+                state.nav_hud.is_user_enabled(),
+                minimap_active,
+                state.has_active_route_doc(),
+                nav_hud_shown,
+                radar_active,
+            );
+            sync_unfocused_overlays(&mut rt, &state, keep_nav_hud, keep_radar);
             if sleep_or_shutdown(Duration::from_millis(250), &mut shutdown_rx).await {
                 break;
             }
@@ -3272,6 +3424,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     }
 
     hires_timer.set(false);
+    state.hotkey_mgr.set_chat_ui_open(false);
+    state.stop_guide_video(true, true);
     state.mmap_overlay.hide();
     state.nav_hud.hide();
     state.hide_radar();
@@ -5525,6 +5679,565 @@ mod tests {
 
         state.server.set_callbacks(None);
         state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_pass_beeps_on_last_farm_spot_of_section() {
+        use gh_core::route_doc::{RouteDocument, RouteSection, RouteSource, RouteStop, RouteStopKind};
+        use gh_cv::minimap_tracker::{MinimapMode, MinimapPose, TrackerState, ZoomRegime};
+
+        let tmp = std::env::temp_dir().join(format!("gh_last_spot_beep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let (beep_tx, beep_rx) = std::sync::mpsc::channel::<usize>();
+        let audio = Arc::new(gh_win32::audio::AudioFeedback::with_sink(
+            true,
+            50,
+            Arc::new(move |wav: &[u8]| {
+                let _ = beep_tx.send(wav.len());
+            }),
+        ));
+        let state = crate::state::make_test_state_with_audio(&tmp, audio);
+
+        let doc = RouteDocument {
+            title: "Farm Route".to_owned(),
+            map_id: 2,
+            source: RouteSource {
+                provider: "bettergi".to_owned(),
+                ..Default::default()
+            },
+            sections: vec![
+                RouteSection {
+                    index: 0,
+                    name: "Section 1".to_owned(),
+                    color: "#38bdf8".to_owned(),
+                    stops: vec![
+                        RouteStop {
+                            id: "spot_1".to_owned(),
+                            kind: RouteStopKind::Collectible,
+                            lat: 100.0,
+                            lng: 100.0,
+                            name: "Spot 1".to_owned(),
+                            ..Default::default()
+                        },
+                        RouteStop {
+                            id: "spot_2".to_owned(),
+                            kind: RouteStopKind::Collectible,
+                            lat: 120.0,
+                            lng: 100.0,
+                            name: "Spot 2".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                RouteSection {
+                    index: 1,
+                    name: "Section 2".to_owned(),
+                    color: "#4ade80".to_owned(),
+                    stops: vec![RouteStop {
+                        id: "spot_3".to_owned(),
+                        kind: RouteStopKind::Collectible,
+                        lat: 200.0,
+                        lng: 100.0,
+                        name: "Spot 3".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_auto_pass_farm_collectibles(true);
+            nav.load_route_document(doc, Some(0), &[]);
+        }
+
+        let mk_pose = |lat: f64, lng: f64, ts: f64| MinimapPose {
+            state: TrackerState::Tracking,
+            map_id: Some(2),
+            world_x: Some(lng),
+            world_y: Some(lat),
+            lat: Some(lat),
+            lng: Some(lng),
+            confidence: 0.9,
+            timestamp: ts,
+            hdr_clipped: false,
+            is_underground: false,
+            floor_id: None,
+            floor_name: "G".to_owned(),
+            camera_heading: Some(0.0),
+            body_heading: Some(0.0),
+            view_heading: Some(0.0),
+            minimap_mode: MinimapMode::LockDirection,
+            zoom_regime: ZoomRegime::OpenWorld,
+            span_world: 180.0,
+            map_rotation_deg: 0.0,
+            match_method: "hd_sobel".to_owned(),
+            reason: None,
+            paimon_score: 1.0,
+            sift_inliers: 0,
+            zoom_tier: -1,
+            cal_dx_px: 0,
+            cal_dy_px: 0,
+            stationary: false,
+            should_broadcast_web: true,
+        };
+
+        let mut rt = LoopRuntimeState::new();
+        let mut hide_mmap_overlay = || {};
+        let ctx = PostTickContext {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            route_needs_mmap: false,
+            overlay_mode: MMapOverlayMode::Off,
+            session_rec_active: false,
+            enable_ui_side_effects: false,
+        };
+        let cfg = state.config.read().unwrap().clone();
+
+        // Walk onto spot 1 (not last spot in section) -> should beep once.
+        let _ = apply_tick_output(
+            &state,
+            &mut rt,
+            &cfg,
+            &ctx,
+            TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(mk_pose(100.0, 100.0, 1.0)),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 1.0,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            },
+            None,
+            &mut hide_mmap_overlay,
+        );
+        let wav1 = beep_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first farm spot must beep");
+        assert!(wav1 > 44);
+
+        // Walk onto spot 2 (LAST spot of Section 1) -> must ALSO beep!
+        let _ = apply_tick_output(
+            &state,
+            &mut rt,
+            &cfg,
+            &ctx,
+            TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(mk_pose(120.0, 100.0, 2.0)),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 2.0,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            },
+            None,
+            &mut hide_mmap_overlay,
+        );
+        let wav2 = beep_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("last farm spot of a section must also beep");
+        assert!(wav2 > 44);
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unfocused_keep_hud_renews_radar_lease_and_hides_when_covered() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_unfocused_radar_lease_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let state = crate::state::make_test_state(&tmp);
+        state.apply_radar_enabled(true);
+        state.push_radar_frame(
+            RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            2,
+            100.0,
+            -50.0,
+            Some(0.0),
+            Some(0.0),
+            false,
+            None,
+            "G".to_owned(),
+            false,
+        );
+
+        let mut rt = LoopRuntimeState::new();
+        // Simulate 2 unfocused idle ticks (250 ms each = 500 ms > RADAR_LEASE_MS 400 ms) while
+        // the game window remains visible on a second monitor.
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(250));
+            sync_unfocused_overlays(&mut rt, &state, true, true);
+        }
+        let still_live = state
+            .radar_map
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.has_live_scene());
+        assert!(
+            still_live,
+            "radar lease must be renewed while unfocused game remains visible (keep_radar=true)"
+        );
+
+        // Once the game window is covered/minimized (keep_radar=false), radar hides immediately.
+        sync_unfocused_overlays(&mut rt, &state, false, false);
+        let after_hide = state
+            .radar_map
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.has_live_scene());
+        assert!(!after_hide, "keep_hud=false must hide radar immediately");
+
+        state.shutdown_radar();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mini_hud_redraws_after_toggled_off_and_on_without_intervening_tick() {
+        use gh_core::nav_controller::NavPin;
+        use gh_cv::minimap_tracker::{MinimapMode, MinimapPose, TrackerState, ZoomRegime};
+        use gh_core::traits::ServerCallbacks;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_hud_toggle_redraw_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let state = crate::state::make_test_state(&tmp);
+        let callbacks = crate::callbacks::AppServerCallbacks::new(Arc::clone(&state));
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let mut pin = NavPin::new("p1", "Anemoculus", 10.0, 20.0);
+            pin.map_id = 2;
+            nav.set_pins(vec![pin], true, None);
+        }
+
+        let mk_pose = |ts: f64| MinimapPose {
+            state: TrackerState::Tracking,
+            map_id: Some(2),
+            world_x: Some(0.0),
+            world_y: Some(0.0),
+            lat: Some(0.0),
+            lng: Some(0.0),
+            confidence: 0.9,
+            timestamp: ts,
+            hdr_clipped: false,
+            is_underground: false,
+            floor_id: None,
+            floor_name: "G".to_owned(),
+            camera_heading: Some(0.0),
+            body_heading: Some(0.0),
+            view_heading: Some(0.0),
+            minimap_mode: MinimapMode::LockDirection,
+            zoom_regime: ZoomRegime::OpenWorld,
+            span_world: 180.0,
+            map_rotation_deg: 0.0,
+            match_method: "hd_sobel".to_owned(),
+            reason: None,
+            paimon_score: 1.0,
+            sift_inliers: 0,
+            zoom_tier: -1,
+            cal_dx_px: 0,
+            cal_dy_px: 0,
+            stationary: true,
+            should_broadcast_web: false,
+        };
+
+        let mut rt = LoopRuntimeState::new();
+        let mut off = state.nav_hud.offscreen();
+        let mut hide_mmap_overlay = || {};
+        let ctx = PostTickContext {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            route_needs_mmap: false,
+            overlay_mode: MMapOverlayMode::Off,
+            session_rec_active: false,
+            enable_ui_side_effects: true,
+        };
+        let cfg = state.config.read().unwrap().clone();
+
+        let mut run_tick = |rt_arg: &mut LoopRuntimeState, ts: f64| {
+            apply_tick_output(
+                &state,
+                rt_arg,
+                &cfg,
+                &ctx,
+                TickOutput {
+                    mode: TickMode::Minimap,
+                    full_frame: None,
+                    map_pre_state: None,
+                    step_res: None,
+                    pose: Some(mk_pose(ts)),
+                    view: None,
+                    overlay_capture_safe: false,
+                    tick_ts: ts,
+                    session_frame: None,
+                    session_capture_path: None,
+                    active_gamepad_hud: Some(false),
+                },
+                None,
+                &mut hide_mmap_overlay,
+            )
+        };
+
+        // 1. Initial tick shows the Mini-HUD.
+        let _ = run_tick(&mut rt, 1.0);
+        assert!(
+            state
+                .nav_hud
+                .render_offscreen(&mut off, 1.0, (1920, 1080))
+                .is_some(),
+            "Mini-HUD must be visible after initial tick"
+        );
+
+        // 2. Toggle Mini-HUD OFF then back ON in one popup visit (no foreground tick in between).
+        state.set_nav_hud(&json!({ "enabled": false })).unwrap();
+        assert!(
+            state
+                .nav_hud
+                .render_offscreen(&mut off, 1.1, (1920, 1080))
+                .is_none(),
+            "Mini-HUD must hide when toggled OFF"
+        );
+        state.set_nav_hud(&json!({ "enabled": true })).unwrap();
+
+        // Next tick at the exact same standing-still pose must redraw the Mini-HUD.
+        let _ = run_tick(&mut rt, 2.0);
+        assert!(
+            state
+                .nav_hud
+                .render_offscreen(&mut off, 2.0, (1920, 1080))
+                .is_some(),
+            "Mini-HUD must redraw after set_nav_hud(false) -> set_nav_hud(true) even when standing still"
+        );
+
+        // 3. Toggle minimap tracking OFF then back ON in one popup visit (no tick in between).
+        assert!(!callbacks.on_set_minimap_tracking(false).unwrap());
+        assert!(
+            state
+                .nav_hud
+                .render_offscreen(&mut off, 2.1, (1920, 1080))
+                .is_none(),
+            "Mini-HUD must hide when minimap tracking is toggled OFF"
+        );
+        assert!(callbacks.on_set_minimap_tracking(true).unwrap());
+
+        // Next tick at the exact same pose must redraw the Mini-HUD again.
+        let _ = run_tick(&mut rt, 3.0);
+        assert!(
+            state
+                .nav_hud
+                .render_offscreen(&mut off, 3.0, (1920, 1080))
+                .is_some(),
+            "Mini-HUD must redraw after minimap_tracking false -> true even when standing still"
+        );
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn set_nav_hud_off_blocks_stale_tick_and_unfocused_keep_hud() {
+        use gh_core::nav_controller::NavPin;
+        use gh_cv::minimap_tracker::{MinimapMode, MinimapPose, TrackerState, ZoomRegime};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_hud_off_race_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let state = crate::state::make_test_state(&tmp);
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let mut pin = NavPin::new("p1", "Anemoculus", 10.0, 20.0);
+            pin.map_id = 2;
+            nav.set_pins(vec![pin], true, None);
+        }
+
+        let mk_pose = |ts: f64, wx: f64| MinimapPose {
+            state: TrackerState::Tracking,
+            map_id: Some(2),
+            world_x: Some(wx),
+            world_y: Some(0.0),
+            lat: Some(0.0),
+            lng: Some(wx),
+            confidence: 0.9,
+            timestamp: ts,
+            hdr_clipped: false,
+            is_underground: false,
+            floor_id: None,
+            floor_name: "G".to_owned(),
+            camera_heading: Some(0.0),
+            body_heading: Some(0.0),
+            view_heading: Some(0.0),
+            minimap_mode: MinimapMode::LockDirection,
+            zoom_regime: ZoomRegime::OpenWorld,
+            span_world: 180.0,
+            map_rotation_deg: 0.0,
+            match_method: "hd_sobel".to_owned(),
+            reason: None,
+            paimon_score: 1.0,
+            sift_inliers: 0,
+            zoom_tier: -1,
+            cal_dx_px: 0,
+            cal_dy_px: 0,
+            stationary: false,
+            should_broadcast_web: false,
+        };
+
+        let mut rt = LoopRuntimeState::new();
+        let mut off = state.nav_hud.offscreen();
+        let mut hide_mmap_overlay = || {};
+        let ctx = PostTickContext {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            route_needs_mmap: false,
+            overlay_mode: MMapOverlayMode::Off,
+            session_rec_active: false,
+            enable_ui_side_effects: true,
+        };
+        // Snapshot taken BEFORE /set_nav_hud { enabled: false } arrives during the in-flight tick.
+        let stale_cfg_snap = state.config.read().unwrap().clone();
+        assert!(stale_cfg_snap.nav_hud_enabled);
+
+        // 1. HUD appears on screen first.
+        let _ = apply_tick_output(
+            &state,
+            &mut rt,
+            &stale_cfg_snap,
+            &ctx,
+            TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(mk_pose(1.0, 0.0)),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 1.0,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            },
+            None,
+            &mut hide_mmap_overlay,
+        );
+        assert!(state
+            .nav_hud
+            .render_offscreen(&mut off, 1.0, (1920, 1080))
+            .is_some());
+
+        // 2. While a second foreground tick is in flight with stale_cfg_snap.nav_hud_enabled=true,
+        //    POST /set_nav_hud { enabled: false } completes and returns 200.
+        let res = state.set_nav_hud(&json!({ "enabled": false })).unwrap();
+        assert_eq!(res["nav_hud_enabled"], false);
+
+        // 3. The in-flight tick finishes with stale_cfg_snap (changed pose so HudSig differs!).
+        //    It MUST NOT resurrect the Mini-HUD!
+        let _ = apply_tick_output(
+            &state,
+            &mut rt,
+            &stale_cfg_snap,
+            &ctx,
+            TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(mk_pose(1.05, 3.0)),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 1.05,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            },
+            None,
+            &mut hide_mmap_overlay,
+        );
+        assert!(
+            state
+                .nav_hud
+                .render_offscreen(&mut off, 1.1, (1920, 1080))
+                .is_none(),
+            "stale in-flight tick must NOT resurrect Mini-HUD after /set_nav_hud(false)"
+        );
+        assert!(
+            !rt.nav_hud_visible(),
+            "rt.nav_hud_visible must be cleared when nav_hud_enabled is false"
+        );
+        assert!(
+            state.nav_hud.wait_until_render(Duration::from_secs(2), || !state.nav_hud.is_visible()),
+            "Win32 Mini-HUD window must stay hidden after stale tick"
+        );
+
+        // 4. Unfocused branch when browser takes focus while game stays visible on a second monitor:
+        //    with nav_hud_enabled=false and radar active, keep_nav_hud must be false while keep_radar stays true.
+        let (keep_nav, keep_radar) = unfocused_overlay_keep_flags(true, false, false, true, false, true, true);
+        assert!(!keep_nav, "unfocused branch must NOT keep disabled Mini-HUD");
+        assert!(keep_radar, "unfocused branch must still keep enabled Radar");
+        // Even with stale cfg_snap.nav_hud_enabled=true, live user_enabled=false must drop keep_nav_hud.
+        let (keep_nav_stale, _) = unfocused_overlay_keep_flags(true, true, false, true, false, true, false);
+        assert!(!keep_nav_stale, "unfocused branch must respect live nav_hud user_enabled=false");
+        sync_unfocused_overlays(&mut rt, &state, keep_nav_stale, false);
+        assert!(!rt.nav_hud_visible());
+
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

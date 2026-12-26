@@ -7,15 +7,16 @@ use gh_win32::capture::{
     WindowFinder, ensure_default_desktop, ensure_dpi_awareness, BITBLT_ROP_SRCCOPY,
 };
 use gh_win32::game_settings::refresh_exclude_from_capture;
+use gh_win32::virtual_desktop;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -24,21 +25,27 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_MENU, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_TOPMOST, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UnregisterClassW, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_SETCURSOR, WM_SIZING, WM_TIMER, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CREATESTRUCTW, CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorInfo, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_TOPMOST, IDC_HAND,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_SWAPBUTTON, SW_HIDE,
+    SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UnregisterClassW,
+    UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_SIZING,
+    WM_TIMER, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -57,8 +64,336 @@ pub const EX_STYLE_CLICK_THROUGH: u32 = WS_EX_LAYERED.0
 pub const EX_STYLE_INTERACTIVE: u32 = EX_STYLE_CLICK_THROUGH & !WS_EX_TRANSPARENT.0;
 
 pub const TIMER_ID_WDA_REFRESH: usize = 102;
+pub const TIMER_ID_HOVER_FADE: usize = 105;
+pub const TIMER_ID_COALESCE_FLUSH: usize = 106;
+pub const TIMER_ID_ALT_INTERACT: usize = 107;
+pub const ALT_INTERACT_POLL_MS: u32 = 12;
+pub const WM_APP_HOST_HOVER_CFG: u32 = WM_APP + 0x7E;
 pub(crate) const WM_APP_HOST_CLOSE: u32 = WM_APP + 0x7F; // 0x807F, reserved away from 0x8001..=0x8015
+pub const HOVER_FADE_IDLE_TICK_MS: u32 = 25;
+pub const HOVER_FADE_ANIM_TICK_MS: u32 = 12;
+pub const HOVER_FADE_TICK_MS: u32 = HOVER_FADE_IDLE_TICK_MS;
+pub const HOVER_FADE_STEP_ALPHA: u8 = 32;
+pub const HOVER_FADE_OUT_TAU_S: f32 = 0.045;
+pub const HOVER_FADE_IN_TAU_S: f32 = 0.055;
 pub const OFFSCREEN_TEST_OFFSET: (i32, i32) = (-20_000, -20_000);
+
+/// Result of [`UiCoalescer::begin_paint`]: paint now or arm [`TIMER_ID_COALESCE_FLUSH`] so a
+/// trailing-edge paint flushes any updates that arrived within `min_interval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoalesceAction {
+    Paint,
+    DeferMs(u32),
+}
+
+/// Lock-free single-flight UI repaint coalescer with optional minimum frame interval.
+///
+/// Producers call [`Self::request`] after mutating shared state; at most one UI-thread wake-up
+/// message is posted until [`Self::begin_paint`] clears `pending` *before* the UI thread reads
+/// shared state and renders, ensuring mid-paint updates trigger exactly one follow-up frame.
+pub struct UiCoalescer {
+    pending: AtomicBool,
+    min_interval_us: u64,
+    origin: Instant,
+    /// Microseconds since `origin` of the last paint, plus 1 (`0` = never painted).
+    last_paint_us_plus1: AtomicU64,
+}
+
+impl Default for UiCoalescer {
+    fn default() -> Self {
+        Self::new(Duration::ZERO)
+    }
+}
+
+impl UiCoalescer {
+    pub fn new(min_interval: Duration) -> Self {
+        let us = min_interval.as_micros().min(u64::MAX as u128) as u64;
+        Self {
+            pending: AtomicBool::new(false),
+            min_interval_us: us,
+            origin: Instant::now(),
+            last_paint_us_plus1: AtomicU64::new(0),
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub fn min_interval(&self) -> Duration {
+        Duration::from_micros(self.min_interval_us)
+    }
+
+    /// Requests a single-flight repaint. Invokes `post()` ONLY on the `false -> true` transition;
+    /// resets `pending` back to `false` if `post()` returns `false`. Returns `true` when posted
+    /// or already pending in flight, and `false` only if `post()` failed.
+    pub fn request(&self, post: impl FnOnce() -> bool) -> bool {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            if post() {
+                true
+            } else {
+                self.pending.store(false, Ordering::Release);
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    /// Enters the UI paint path. If `min_interval` has not elapsed since the previous paint,
+    /// leaves `pending = true` and returns [`CoalesceAction::DeferMs`] so the caller can arm
+    /// [`TIMER_ID_COALESCE_FLUSH`]. Otherwise clears `pending = false` (`Ordering::AcqRel`)
+    /// BEFORE returning [`CoalesceAction::Paint`].
+    pub fn begin_paint(&self) -> CoalesceAction {
+        self.begin_paint_at(Instant::now())
+    }
+
+    /// Deterministic clock variant of [`Self::begin_paint`] for unit tests.
+    pub fn begin_paint_at(&self, now: Instant) -> CoalesceAction {
+        let now_us = now
+            .saturating_duration_since(self.origin)
+            .as_micros()
+            .min((u64::MAX - 1) as u128) as u64;
+        if self.min_interval_us > 0 {
+            let prev = self.last_paint_us_plus1.load(Ordering::Acquire);
+            if prev != 0 {
+                let elapsed_us = now_us.saturating_sub(prev - 1);
+                if elapsed_us < self.min_interval_us {
+                    let rem_us = self.min_interval_us - elapsed_us;
+                    let rem_ms = rem_us.div_ceil(1000).clamp(1, u64::from(u32::MAX)) as u32;
+                    return CoalesceAction::DeferMs(rem_ms);
+                }
+            }
+        }
+        self.last_paint_us_plus1
+            .store(now_us.saturating_add(1), Ordering::Release);
+        self.pending.swap(false, Ordering::AcqRel);
+        CoalesceAction::Paint
+    }
+
+    /// Unconditionally consumes any pending request and stamps the paint clock (for uncoalesced
+    /// immediate-paint messages such as edit-mode toggles).
+    pub fn consume_immediate(&self) {
+        self.consume_immediate_at(Instant::now());
+    }
+
+    pub fn consume_immediate_at(&self, now: Instant) {
+        let now_us = now
+            .saturating_duration_since(self.origin)
+            .as_micros()
+            .min((u64::MAX - 1) as u128) as u64;
+        self.last_paint_us_plus1
+            .store(now_us.saturating_add(1), Ordering::Release);
+        self.pending.swap(false, Ordering::AcqRel);
+    }
+}
+
+/// Composes a window's base `SourceConstantAlpha` with its cursor-hover fade factor.
+#[inline]
+pub const fn compose_hover_alpha(base_alpha: u8, hover_alpha: u8) -> u8 {
+    ((base_alpha as u16 * hover_alpha as u16 + 127) / 255) as u8
+}
+
+/// Advances `hover_alpha` one tick toward `min_alpha` when `hovered` or `255` otherwise.
+#[inline]
+pub fn step_hover_alpha(current: u8, hovered: bool, min_alpha: u8, step: u8) -> u8 {
+    let target = if hovered { min_alpha } else { 255 };
+    let step = step.max(1);
+    if current > target {
+        current.saturating_sub(step).max(target)
+    } else if current < target {
+        current.saturating_add(step).min(target)
+    } else {
+        current
+    }
+}
+
+/// Time-based exponential ease-out hover alpha step (`(next_f32, next_u8, settled)`).
+#[inline]
+pub fn ease_hover_alpha(current: f32, hovered: bool, min_alpha: u8, dt_s: f32) -> (f32, u8, bool) {
+    let target = if hovered { min_alpha as f32 } else { 255.0 };
+    if (current - target).abs() <= 0.5 {
+        return (target, target.round().clamp(0.0, 255.0) as u8, true);
+    }
+    let dt = dt_s.clamp(0.001, 0.120);
+    let tau = if hovered {
+        HOVER_FADE_OUT_TAU_S
+    } else {
+        HOVER_FADE_IN_TAU_S
+    };
+    let factor = 1.0 - (-dt / tau).exp();
+    let next = current + (target - current) * factor;
+    if (next - target).abs() <= 0.75 {
+        (target, target.round().clamp(0.0, 255.0) as u8, true)
+    } else {
+        (next, next.round().clamp(0.0, 255.0) as u8, false)
+    }
+}
+
+/// Pure hit-test predicate for Alt-held interactive overlay controls (e.g. in-game Guide Video
+/// bar). Only activates while `Alt` is held, the OS cursor is visible, and the window-local point
+/// lies inside `rect`.
+#[inline]
+pub fn alt_interact_hit_local(
+    alt_held: bool,
+    cursor_visible: bool,
+    local_pt: (i32, i32),
+    rect: RectI32,
+) -> bool {
+    alt_held
+        && cursor_visible
+        && rect.width > 0
+        && rect.height > 0
+        && local_pt.0 >= rect.x
+        && local_pt.0 < rect.x.saturating_add(rect.width)
+        && local_pt.1 >= rect.y
+        && local_pt.1 < rect.y.saturating_add(rect.height)
+}
+
+/// Copies what this window now shows into the virtual desktop, in game-screen coordinates.
+fn record_virtual_present(
+    desk: &virtual_desktop::VirtualDesktop,
+    snap: &SurfaceSnapshot,
+    hwnd: HWND,
+    dst_pos: Option<(i32, i32)>,
+    alpha: u8,
+    shown: bool,
+) {
+    let row = snap.width as usize * 4;
+    let mut bgra = Vec::with_capacity(row * snap.height as usize);
+    for y in 0..snap.height as usize {
+        // SAFETY: `bits` is the live DIBSection of `stride_px * height * 4` bytes owned by this
+        // UI thread, and every row is `width <= stride_px` pixels long.
+        bgra.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(snap.bits.add(y * snap.stride_px as usize * 4), row)
+        });
+    }
+    let (ox, oy) = OFFSCREEN_TEST_OFFSET;
+    desk.on_present(
+        hwnd.0 as isize,
+        &window_class_name(hwnd),
+        dst_pos.map(|(x, y)| (x - ox, y - oy)),
+        (snap.width, snap.height),
+        alpha,
+        shown,
+        bgra,
+    );
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: Writable stack buffer for a window owned by this thread.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn hide_window(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: Valid HWND on owning UI thread; zero borrows held across Win32 dispatch.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    if let Some(desk) = virtual_desktop::active() {
+        desk.on_hide(hwnd.0 as isize);
+    }
+}
+
+fn cursor_screen_pos() -> Option<POINT> {
+    if let Some(desk) = virtual_desktop::active() {
+        let (x, y) = desk.cursor()?;
+        let (ox, oy) = OFFSCREEN_TEST_OFFSET;
+        return Some(POINT { x: x + ox, y: y + oy });
+    }
+    let mut pt = POINT::default();
+    // SAFETY: Plain Win32 read-only cursor query.
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some(pt)
+}
+
+fn is_alt_key_down() -> bool {
+    if let Some(desk) = virtual_desktop::active() {
+        return desk.is_key_down(i32::from(VK_MENU.0));
+    }
+    // SAFETY: Read-only Win32 key state query.
+    unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 }
+}
+
+fn visible_cursor_local_pos(hwnd: HWND) -> Option<(i32, i32)> {
+    if let Some(desk) = virtual_desktop::active() {
+        return desk.cursor_in_surface(hwnd.0 as isize);
+    }
+    let mut ci = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut rc = RECT::default();
+    // SAFETY: Stack-allocated `CURSORINFO` (with `cbSize`) and `RECT` for a live HWND.
+    let ok = unsafe { GetCursorInfo(&mut ci).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() };
+    if !ok || (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+        return None;
+    }
+    Some((ci.ptScreenPos.x - rc.left, ci.ptScreenPos.y - rc.top))
+}
+
+fn is_visible_cursor_over_hwnd(hwnd: HWND) -> bool {
+    if let Some(desk) = virtual_desktop::active() {
+        return desk.is_cursor_over_surface(hwnd.0 as isize);
+    }
+    let mut ci = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut rc = RECT::default();
+    // SAFETY: Stack-allocated `CURSORINFO` (with `cbSize` populated) and `RECT` for a live HWND.
+    let ok = unsafe { GetCursorInfo(&mut ci).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() };
+    if !ok || (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+        return false;
+    }
+    let pt = ci.ptScreenPos;
+    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+}
+
+/// What an Alt-held control drag depends on. Polled, not taken from mouse messages: a window that
+/// never activates gets those only while the cursor is over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerSample {
+    pub(crate) alt: bool,
+    pub(crate) button: bool,
+    /// Window-local cursor position, `None` while the cursor is hidden.
+    pub(crate) local: Option<(i32, i32)>,
+}
+
+/// Per-window pointer for tests, which must never move the real mouse or press keys.
+#[cfg(test)]
+pub(crate) static TEST_POINTERS: Mutex<Vec<(isize, PointerSample)>> = Mutex::new(Vec::new());
+
+fn read_pointer(hwnd: HWND) -> PointerSample {
+    #[cfg(test)]
+    if let Some((_, sample)) = TEST_POINTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(h, _)| *h == hwnd.0 as isize)
+    {
+        return *sample;
+    }
+    let button = if let Some(desk) = virtual_desktop::active() {
+        desk.is_key_down(i32::from(VK_LBUTTON.0))
+    } else {
+        // SAFETY: Read-only Win32 metric and key state queries.
+        unsafe {
+            let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+            GetAsyncKeyState(i32::from(vk.0)) < 0
+        }
+    };
+    PointerSample {
+        alt: is_alt_key_down(),
+        button,
+        local: visible_cursor_local_pos(hwnd),
+    }
+}
 
 static INSTANCE_SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -171,6 +506,10 @@ pub fn premultiplied_rgba_to_bgra(pm_rgba: &[u8]) -> HudResult<Vec<u8>> {
 
 /// Queries the Win32 monitor work area `(left, top, right, bottom)` containing `(point_x, point_y)`.
 pub fn query_monitor_work_area(point_x: i32, point_y: i32) -> (i32, i32, i32, i32) {
+    if let Some(desk) = virtual_desktop::active() {
+        let (w, h) = desk.screen();
+        return (0, 0, w, h);
+    }
     // SAFETY: `MonitorFromPoint` and `GetMonitorInfoW` operate on stack structs with `cbSize` set.
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: point_x, y: point_y }, MONITOR_DEFAULTTONEAREST);
@@ -196,6 +535,10 @@ pub fn query_monitor_work_area(point_x: i32, point_y: i32) -> (i32, i32, i32, i3
 /// Queries the full Win32 monitor bounds (`rcMonitor`, including the taskbar strip covered by
 /// Borderless Fullscreen games) containing `(point_x, point_y)`.
 pub fn query_monitor_bounds(point_x: i32, point_y: i32) -> (i32, i32, i32, i32) {
+    if let Some(desk) = virtual_desktop::active() {
+        let (w, h) = desk.screen();
+        return (0, 0, w, h);
+    }
     // SAFETY: `MonitorFromPoint` and `GetMonitorInfoW` operate on stack structs with `cbSize` set.
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: point_x, y: point_y }, MONITOR_DEFAULTTONEAREST);
@@ -505,6 +848,8 @@ impl LayeredDibSurface {
         }
         Some(SurfaceSnapshot {
             memdc: self.memdc,
+            bits: self.bits_ptr,
+            stride_px: self.alloc_width,
             width: self.width,
             height: self.height,
         })
@@ -552,6 +897,9 @@ impl LayeredDibSurface {
             .is_ok()
         };
 
+        if let Some(desk) = virtual_desktop::active() {
+            record_virtual_present(desk, &snap, hwnd, dst_pos, global_alpha, show_topmost);
+        }
         if ok && show_topmost {
             if let Some((x, y)) = dst_pos {
                 // SAFETY: Shows the layered window non-activating and topmost.
@@ -640,6 +988,12 @@ pub struct LayeredWindowConfig {
     pub min_size: (i32, i32),
     pub max_size: (i32, i32),
     pub resize_border_px: i32,
+    /// Opt-in host-managed smooth hover fade using `GetCursorInfo` + `CURSOR_SHOWING` so hidden
+    /// 3D game camera cursors never fade overlays and idle overlays keep zero render wakeups.
+    pub hover_fade_enabled: bool,
+    /// Minimum `hover_alpha` reached while a visible cursor hovers over the click-through window
+    /// (default `64`, ~25% of base alpha).
+    pub hover_fade_min_alpha: u8,
 }
 
 impl Default for LayeredWindowConfig {
@@ -657,6 +1011,8 @@ impl Default for LayeredWindowConfig {
             min_size: (220, 200),
             max_size: (720, 560),
             resize_border_px: 10,
+            hover_fade_enabled: false,
+            hover_fade_min_alpha: 64,
         }
     }
 }
@@ -832,6 +1188,18 @@ pub trait LayeredHandler: Send + 'static {
 
     fn on_wheel(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _delta: i16, _ctrl_held: bool) {}
 
+    /// Left button pressed on an Alt-held control. Return `true` to follow the drag through
+    /// [`Self::on_client_drag`] until [`Self::on_client_drag_end`].
+    fn on_client_click(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// The cursor moved during the drag; it may be outside the window.
+    fn on_client_drag(&mut self, _ctx: &mut LayeredWindowCtx<'_>, _x: i32, _y: i32) {}
+
+    /// The button or `Alt` was released, or the cursor or mouse capture was taken away.
+    fn on_client_drag_end(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {}
+
     fn on_destroy(&mut self, _ctx: &mut LayeredWindowCtx<'_>) {}
 }
 
@@ -841,6 +1209,7 @@ struct HostMutable {
     ready_done: bool,
     visible: bool,
     edit_mode: bool,
+    hover_timer_armed: bool,
     screen_offset: (i32, i32),
     surface_size: (i32, i32),
     surface_realloc_count: usize,
@@ -854,6 +1223,7 @@ struct HostShared {
     hwnd_atomic: AtomicIsize,
     closed_atomic: AtomicBool,
     capture_visible: AtomicBool,
+    hover_fade_enabled: AtomicBool,
     wda_refresh_count: AtomicUsize,
     config: LayeredWindowConfig,
     class_name: String,
@@ -875,6 +1245,8 @@ pub(crate) fn join_with_timeout(handle: JoinHandle<()>, timeout: Duration) {
 #[derive(Clone, Copy)]
 struct SurfaceSnapshot {
     memdc: HDC,
+    bits: *const u8,
+    stride_px: i32,
     width: i32,
     height: i32,
 }
@@ -946,6 +1318,7 @@ impl<'a> LayeredWindowCtx<'a> {
             .expect("layered host lock poisoned");
         guard.visible = self.inner.visible.get();
         guard.edit_mode = self.inner.edit_mode.get();
+        guard.hover_timer_armed = self.inner.hover_timer_armed.get();
         guard.surface_size = surf_size;
         guard.surface_realloc_count = realloc_count;
         guard.state_seq = guard.state_seq.wrapping_add(1);
@@ -956,7 +1329,12 @@ impl<'a> LayeredWindowCtx<'a> {
     /// Toggles edit mode and updates `WS_EX_TRANSPARENT` + `SWP_FRAMECHANGED`.
     pub fn set_edit_mode(&mut self, enabled: bool) {
         self.inner.edit_mode.set(enabled);
+        if enabled {
+            self.inner.alt_interact_active.set(false);
+        }
         self.apply_click_through(!enabled);
+        self.inner.sync_hover_timer(self.hwnd);
+        self.inner.sync_alt_interact_timer(self.hwnd);
         self.sync_shared_flags();
     }
 
@@ -970,6 +1348,31 @@ impl<'a> LayeredWindowCtx<'a> {
             let _ = ReleaseCapture();
         }
         Some(drag.last_rect)
+    }
+
+    /// Sets a window-local rectangle that becomes mouse-clickable ONLY while the user holds `Alt`
+    /// (freeing the Genshin cursor) and hovers inside it, without ever activating/stealing focus.
+    pub fn set_interactive_rect(&mut self, rect: Option<RectI32>) {
+        if self.inner.interactive_rect.replace(rect) != rect {
+            self.inner.sync_alt_interact_timer(self.hwnd);
+        }
+    }
+
+    /// Temporarily suppresses host hover-fade (e.g. while an expanded guide card is shown)
+    /// without altering the user's `hover_fade_enabled` preference.
+    pub fn set_hover_fade_suppressed(&mut self, suppressed: bool) {
+        if self.inner.hover_fade_suppressed.replace(suppressed) != suppressed {
+            self.inner.sync_hover_timer(self.hwnd);
+            self.sync_shared_flags();
+        }
+    }
+
+    pub fn is_hover_fade_suppressed(&self) -> bool {
+        self.inner.hover_fade_suppressed.get()
+    }
+
+    pub fn effective_alpha(&self) -> u8 {
+        compose_hover_alpha(self.inner.base_alpha.get(), self.inner.hover_alpha.get())
     }
 
     /// Updates `WDA_NONE` / `WDA_EXCLUDEFROMCAPTURE` immediately from the UI thread.
@@ -999,28 +1402,7 @@ impl<'a> LayeredWindowCtx<'a> {
     }
 
     fn apply_click_through(&mut self, click_through: bool) {
-        if self.inner.click_through.get() == click_through || self.hwnd.0.is_null() {
-            return;
-        }
-        let style = if click_through {
-            EX_STYLE_CLICK_THROUGH
-        } else {
-            EX_STYLE_INTERACTIVE
-        };
-        // SAFETY: `self.hwnd` is a valid layered window owned by this UI thread.
-        unsafe {
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-        self.inner.click_through.set(click_through);
+        self.inner.apply_click_through_raw(self.hwnd, click_through);
     }
 
     /// Uploads premultiplied RGBA8 pixels and presents the layered window.
@@ -1083,12 +1465,20 @@ impl<'a> LayeredWindowCtx<'a> {
             Some((x + ox, y + oy))
         };
         let show_topmost = !self.inner.visible.get();
+        if self.inner.visible.get() && self.inner.should_arm_hover_timer() {
+            self.inner.step_hover_fade_now(self.hwnd, false);
+        }
+        self.inner.base_alpha.set(global_alpha);
+        let eff_alpha = compose_hover_alpha(global_alpha, self.inner.hover_alpha.get());
         let snap = self.inner.surface.borrow().snapshot();
         let Some(snap) = snap else {
             return Err(HudError::Win32("UpdateLayeredWindow failed".into()));
         };
-        if LayeredDibSurface::present_snapshot(snap, self.hwnd, dst_pos, global_alpha, show_topmost) {
+        if LayeredDibSurface::present_snapshot(snap, self.hwnd, dst_pos, eff_alpha, show_topmost) {
+            self.inner.last_applied_alpha.set(eff_alpha);
             self.inner.visible.set(true);
+            self.inner.sync_hover_timer(self.hwnd);
+            self.inner.sync_alt_interact_timer(self.hwnd);
             self.sync_shared_flags();
             Ok(())
         } else {
@@ -1098,45 +1488,57 @@ impl<'a> LayeredWindowCtx<'a> {
 
     /// Updates `SourceConstantAlpha` without re-uploading pixels (smooth toast fade-out).
     pub fn present_alpha(&mut self, global_alpha: u8) -> bool {
+        if self.inner.visible.get() && self.inner.should_arm_hover_timer() {
+            self.inner.step_hover_fade_now(self.hwnd, false);
+        }
+        self.inner.base_alpha.set(global_alpha);
+        let eff_alpha = compose_hover_alpha(global_alpha, self.inner.hover_alpha.get());
         let snap = self.inner.surface.borrow().snapshot();
-        snap.is_some_and(|s| {
-            LayeredDibSurface::present_snapshot(s, self.hwnd, None, global_alpha, false)
-        })
+        let ok = snap.is_some_and(|s| {
+            LayeredDibSurface::present_snapshot(s, self.hwnd, None, eff_alpha, false)
+        });
+        if ok {
+            self.inner.last_applied_alpha.set(eff_alpha);
+        }
+        ok
     }
 
     /// Moves the layered window smoothly without re-uploading pixels (instant direct drag).
     pub fn present_position(&mut self, x: i32, y: i32, global_alpha: u8) -> bool {
+        if self.inner.visible.get() && self.inner.should_arm_hover_timer() {
+            self.inner.step_hover_fade_now(self.hwnd, false);
+        }
+        self.inner.base_alpha.set(global_alpha);
+        let eff_alpha = compose_hover_alpha(global_alpha, self.inner.hover_alpha.get());
         let (ox, oy) = self.screen_offset();
         let snap = self.inner.surface.borrow().snapshot();
-        snap.is_some_and(|s| {
-            LayeredDibSurface::present_snapshot(s, self.hwnd, Some((x + ox, y + oy)), global_alpha, false)
-        })
+        let ok = snap.is_some_and(|s| {
+            LayeredDibSurface::present_snapshot(s, self.hwnd, Some((x + ox, y + oy)), eff_alpha, false)
+        });
+        if ok {
+            self.inner.last_applied_alpha.set(eff_alpha);
+        }
+        ok
     }
 
     /// Hides the layered window without destroying its DIBSection.
     pub fn hide(&mut self) {
-        if !self.hwnd.0.is_null() {
-            // SAFETY: Valid HWND on owning UI thread; zero borrows held across Win32 dispatch.
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-        }
+        hide_window(self.hwnd);
         self.inner.visible.set(false);
+        self.inner.sync_hover_timer(self.hwnd);
+        self.inner.sync_alt_interact_timer(self.hwnd);
         self.sync_shared_flags();
     }
 
     /// Hides the layered window AND releases its GDI `DIBSection` backing memory.
     pub fn hide_and_release_surface(&mut self) {
-        if !self.hwnd.0.is_null() {
-            // SAFETY: Valid HWND on owning UI thread; zero borrows held across Win32 dispatch.
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-        }
+        hide_window(self.hwnd);
         if let Ok(mut surf) = self.inner.surface.try_borrow_mut() {
             surf.release();
         }
         self.inner.visible.set(false);
+        self.inner.sync_hover_timer(self.hwnd);
+        self.inner.sync_alt_interact_timer(self.hwnd);
         self.sync_shared_flags();
     }
 
@@ -1177,12 +1579,289 @@ struct WindowInner {
     edit_mode: Cell<bool>,
     click_through: Cell<bool>,
     wda_timer_active: Cell<bool>,
+    base_alpha: Cell<u8>,
+    hover_alpha: Cell<u8>,
+    hover_alpha_f: Cell<f32>,
+    hover_last_tick: Cell<Option<Instant>>,
+    hover_settled: Cell<bool>,
+    last_applied_alpha: Cell<u8>,
+    hover_fade_enabled: Cell<bool>,
+    hover_fade_suppressed: Cell<bool>,
+    hover_timer_armed: Cell<bool>,
+    hover_timer_ms: Cell<u32>,
+    interactive_rect: Cell<Option<RectI32>>,
+    alt_interact_active: Cell<bool>,
+    alt_interact_timer_armed: Cell<bool>,
+    alt_interact_last_tick: Cell<Option<Instant>>,
+    /// Last cursor position of a running Alt-held control drag.
+    client_drag: Cell<Option<(i32, i32)>>,
     destroyed: Cell<bool>,
 }
 
 impl WindowInner {
     fn ctx(&self, hwnd: HWND) -> LayeredWindowCtx<'_> {
         LayeredWindowCtx { hwnd, inner: self }
+    }
+
+    fn apply_click_through_raw(&self, hwnd: HWND, click_through: bool) {
+        if self.click_through.get() == click_through || hwnd.0.is_null() {
+            return;
+        }
+        let style = if click_through {
+            EX_STYLE_CLICK_THROUGH
+        } else {
+            EX_STYLE_INTERACTIVE
+        };
+        // SAFETY: `hwnd` is a valid layered window owned by this UI thread.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        self.click_through.set(click_through);
+    }
+
+    fn should_arm_alt_interact_timer(&self) -> bool {
+        self.interactive_rect.get().is_some()
+            && self.visible.get()
+            && !self.edit_mode.get()
+            && !self.destroyed.get()
+            && !self.shared.closed_atomic.load(Ordering::Acquire)
+    }
+
+    fn kill_alt_interact_timer(&self, hwnd: HWND) {
+        if self.alt_interact_timer_armed.get() && !hwnd.0.is_null() {
+            // SAFETY: Valid HWND on owning UI thread.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_ALT_INTERACT);
+            }
+        }
+        self.alt_interact_timer_armed.set(false);
+        self.alt_interact_last_tick.set(None);
+    }
+
+    fn step_alt_interact_now(&self, hwnd: HWND) {
+        if self.client_drag.get().is_some() {
+            return; // `step_client_drag` decides when the controls let go of the mouse.
+        }
+        if !self.should_arm_alt_interact_timer() {
+            self.sync_alt_interact_timer(hwnd);
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .alt_interact_last_tick
+            .get()
+            .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(8))
+        {
+            return;
+        }
+        self.alt_interact_last_tick.set(Some(now));
+        let hit = self.interactive_rect.get().is_some_and(|rect| {
+            let p = read_pointer(hwnd);
+            p.local
+                .is_some_and(|pt| alt_interact_hit_local(p.alt, true, pt, rect))
+        });
+        if hit {
+            if !self.alt_interact_active.replace(true) {
+                self.apply_click_through_raw(hwnd, false);
+            }
+        } else if self.alt_interact_active.replace(false) && !self.edit_mode.get() {
+            self.apply_click_through_raw(hwnd, true);
+        }
+    }
+
+    fn sync_alt_interact_timer(&self, hwnd: HWND) {
+        if hwnd.0.is_null() {
+            self.alt_interact_timer_armed.set(false);
+            self.alt_interact_active.set(false);
+            return;
+        }
+        if self.should_arm_alt_interact_timer() {
+            if !self.alt_interact_timer_armed.get() {
+                // SAFETY: Valid HWND on owning UI thread.
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_ID_ALT_INTERACT, ALT_INTERACT_POLL_MS, None);
+                }
+                self.alt_interact_timer_armed.set(true);
+            }
+        } else {
+            self.kill_alt_interact_timer(hwnd);
+            if self.client_drag.take().is_some() {
+                // SAFETY: Releases our own mouse capture; the drag state is already cleared.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            if self.alt_interact_active.replace(false) && !self.edit_mode.get() {
+                self.apply_click_through_raw(hwnd, true);
+            }
+        }
+    }
+
+    fn should_arm_hover_timer(&self) -> bool {
+        self.hover_fade_enabled.get()
+            && !self.hover_fade_suppressed.get()
+            && self.visible.get()
+            && self.click_through.get()
+            && !self.edit_mode.get()
+            && !self.destroyed.get()
+            && !self.shared.closed_atomic.load(Ordering::Acquire)
+    }
+
+    fn apply_effective_alpha_if_changed(&self, hwnd: HWND) -> bool {
+        let eff = compose_hover_alpha(self.base_alpha.get(), self.hover_alpha.get());
+        if eff == self.last_applied_alpha.get() {
+            return false;
+        }
+        if hwnd.0.is_null() || !self.visible.get() || self.destroyed.get() {
+            return false;
+        }
+        if !self.surface.borrow().is_ready() {
+            return false;
+        }
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: eff,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: `hwnd` is a valid layered window on the owning UI thread; passing `None` for
+        // `hdcSrc`/`psize`/`pptSrc`/`pptDst` updates ONLY `SourceConstantAlpha` with zero pixel
+        // re-upload.
+        let ok = unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                None,
+                None,
+                None,
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok()
+        };
+        if ok {
+            self.last_applied_alpha.set(eff);
+        }
+        ok
+    }
+
+    fn set_hover_timer_cadence(&self, hwnd: HWND, ms: u32) {
+        if hwnd.0.is_null() || ms == 0 {
+            self.kill_hover_timer(hwnd);
+            return;
+        }
+        if self.hover_timer_armed.get() && self.hover_timer_ms.get() == ms {
+            return;
+        }
+        // SAFETY: Valid HWND on owning UI thread; re-arming with the same timer ID updates cadence.
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_ID_HOVER_FADE, ms, None);
+        }
+        self.hover_timer_armed.set(true);
+        self.hover_timer_ms.set(ms);
+    }
+
+    fn kill_hover_timer(&self, hwnd: HWND) {
+        if self.hover_timer_armed.get() && !hwnd.0.is_null() {
+            // SAFETY: Valid HWND on owning UI thread.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_HOVER_FADE);
+            }
+        }
+        self.hover_timer_armed.set(false);
+        self.hover_timer_ms.set(0);
+        self.hover_last_tick.set(None);
+        self.hover_settled.set(true);
+    }
+
+    fn step_hover_fade_now(&self, hwnd: HWND, apply_alpha_only: bool) {
+        if !self.should_arm_hover_timer() {
+            self.sync_hover_timer(hwnd);
+            return;
+        }
+        let now = Instant::now();
+        let was_settled = self.hover_settled.get();
+        if let Some(prev) = self.hover_last_tick.get() {
+            let min_gap = if was_settled {
+                Duration::from_millis(12)
+            } else {
+                Duration::from_millis(6)
+            };
+            if now.saturating_duration_since(prev) < min_gap {
+                return;
+            }
+        }
+        let hovered = is_visible_cursor_over_hwnd(hwnd);
+        let dt_s = if was_settled {
+            0.016
+        } else {
+            self.hover_last_tick
+                .get()
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                .unwrap_or(0.016)
+        };
+        let cur_u8 = self.hover_alpha.get();
+        let cur_f = self.hover_alpha_f.get();
+        let (next_f, next_u8, settled) = ease_hover_alpha(
+            cur_f,
+            hovered,
+            self.shared.config.hover_fade_min_alpha,
+            dt_s,
+        );
+        self.hover_alpha_f.set(next_f);
+        self.hover_last_tick.set(Some(now));
+        self.hover_settled.set(settled);
+        if next_u8 != cur_u8 {
+            self.hover_alpha.set(next_u8);
+            if apply_alpha_only {
+                let _ = self.apply_effective_alpha_if_changed(hwnd);
+            }
+        }
+        self.set_hover_timer_cadence(
+            hwnd,
+            if settled {
+                HOVER_FADE_IDLE_TICK_MS
+            } else {
+                HOVER_FADE_ANIM_TICK_MS
+            },
+        );
+    }
+
+    fn sync_hover_timer(&self, hwnd: HWND) {
+        if hwnd.0.is_null() {
+            self.hover_timer_armed.set(false);
+            self.hover_timer_ms.set(0);
+            self.hover_last_tick.set(None);
+            self.hover_settled.set(true);
+            self.hover_alpha.set(255);
+            self.hover_alpha_f.set(255.0);
+            return;
+        }
+        if self.should_arm_hover_timer() {
+            if !self.hover_timer_armed.get() {
+                self.set_hover_timer_cadence(hwnd, HOVER_FADE_IDLE_TICK_MS);
+            }
+        } else {
+            self.kill_hover_timer(hwnd);
+            if self.hover_alpha.get() != 255 || (self.hover_alpha_f.get() - 255.0).abs() > 0.5 {
+                self.hover_alpha.set(255);
+                self.hover_alpha_f.set(255.0);
+                if self.visible.get() && !self.destroyed.get() {
+                    let _ = self.apply_effective_alpha_if_changed(hwnd);
+                }
+            }
+        }
     }
 
     fn apply_wda(&self, hwnd: HWND) {
@@ -1217,6 +1896,27 @@ fn with_handler_ctx<H: LayeredHandler, R>(
     let mut handler = state.handler.try_borrow_mut().ok()?;
     let mut ctx = state.inner.ctx(hwnd);
     Some(f(&mut *handler, &mut ctx))
+}
+
+/// Follows a running Alt-held control drag, and ends it once the button or `Alt` is up, the cursor
+/// is hidden, or `force_end` is set.
+fn step_client_drag<H: LayeredHandler>(state: &WindowState<H>, hwnd: HWND, force_end: bool) {
+    let Some(last) = state.inner.client_drag.get() else {
+        return;
+    };
+    let p = read_pointer(hwnd);
+    if let Some(pt) = p.local.filter(|pt| p.alt && *pt != last) {
+        state.inner.client_drag.set(Some(pt));
+        with_handler_ctx(state, hwnd, |h, ctx| h.on_client_drag(ctx, pt.0, pt.1));
+    }
+    let holding = p.alt && p.button && p.local.is_some();
+    if (force_end || !holding) && state.inner.client_drag.take().is_some() {
+        // SAFETY: Releases our own mouse capture with zero handler borrow held.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        with_handler_ctx(state, hwnd, |h, ctx| h.on_client_drag_end(ctx));
+    }
 }
 
 unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
@@ -1257,6 +1957,9 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
 
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if msg == WM_NCDESTROY {
+            if let Some(desk) = virtual_desktop::active() {
+                desk.on_hide(hwnd.0 as isize);
+            }
             state.inner.destroyed.set(true);
             if let Ok(mut surf) = state.inner.surface.try_borrow_mut() {
                 surf.release();
@@ -1281,6 +1984,10 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 }
                 state.inner.wda_timer_active.set(false);
             }
+            state.inner.kill_hover_timer(hwnd);
+            state.inner.kill_alt_interact_timer(hwnd);
+            state.inner.alt_interact_active.set(false);
+            state.inner.hover_alpha.set(255);
             // SAFETY: Destroys our own window on the owning UI thread; active `Rc` guards re-entrancy.
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -1291,6 +1998,26 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
         match msg {
             WM_APP_CAPTURE_AFFINITY => {
                 state.inner.apply_wda(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_HOST_HOVER_CFG => {
+                let enabled = state
+                    .inner
+                    .shared
+                    .hover_fade_enabled
+                    .load(Ordering::Acquire);
+                state.inner.hover_fade_enabled.set(enabled);
+                state.inner.sync_hover_timer(hwnd);
+                let mut guard = state
+                    .inner
+                    .shared
+                    .state
+                    .lock()
+                    .expect("layered host lock poisoned");
+                guard.hover_timer_armed = state.inner.hover_timer_armed.get();
+                guard.state_seq = guard.state_seq.wrapping_add(1);
+                drop(guard);
+                state.inner.shared.state_cv.notify_all();
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -1322,7 +2049,22 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                     }
                     return LRESULT(0);
                 }
+                if wparam.0 == TIMER_ID_HOVER_FADE {
+                    state.inner.step_hover_fade_now(hwnd, true);
+                    return LRESULT(0);
+                }
+                if wparam.0 == TIMER_ID_ALT_INTERACT {
+                    step_client_drag(&state, hwnd, false);
+                    state.inner.step_alt_interact_now(hwnd);
+                    return LRESULT(0);
+                }
                 with_handler_ctx(&state, hwnd, |h, ctx| h.on_timer(ctx, wparam.0));
+                if state.inner.should_arm_hover_timer() {
+                    state.inner.step_hover_fade_now(hwnd, true);
+                }
+                if state.inner.should_arm_alt_interact_timer() {
+                    state.inner.step_alt_interact_now(hwnd);
+                }
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -1332,6 +2074,25 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                         return LRESULT(HTCLIENT as isize);
                     }
                     LRESULT(HTCAPTION as isize)
+                } else if state.inner.alt_interact_active.get()
+                    && let Some(rect) = state.inner.interactive_rect.get()
+                {
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut rc = RECT::default();
+                    // SAFETY: Valid HWND on owning UI thread.
+                    let in_rect = unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
+                        && alt_interact_hit_local(
+                            is_alt_key_down(),
+                            true,
+                            (sx - rc.left, sy - rc.top),
+                            rect,
+                        );
+                    if in_rect {
+                        LRESULT(HTCLIENT as isize)
+                    } else {
+                        LRESULT(HTTRANSPARENT as isize)
+                    }
                 } else {
                     // SAFETY: Standard Win32 default hit-testing when click-through.
                     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1343,10 +2104,11 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                         let hit = if let Some(drag) = state.inner.direct_drag.get() {
                             drag.hit
                         } else {
-                            let mut pt = POINT::default();
                             let mut rc = RECT::default();
                             // SAFETY: Valid HWND on owning UI thread.
-                            if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() } {
+                            if let Some(pt) = cursor_screen_pos()
+                                && unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
+                            {
                                 let rect = RectI32 {
                                     x: rc.left,
                                     y: rc.top,
@@ -1380,17 +2142,41 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                         }
                     }
                     LRESULT(1)
+                } else if state.inner.alt_interact_active.get() {
+                    // SAFETY: Sets pointer hand cursor over Alt-interactive HUD controls.
+                    unsafe {
+                        if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                            let _ = SetCursor(Some(cur));
+                        }
+                    }
+                    LRESULT(1)
                 } else {
                     // SAFETY: Standard Win32 cursor fallback.
                     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
                 }
             }
             WM_LBUTTONDOWN => {
+                if !state.inner.edit_mode.get() && state.inner.alt_interact_active.get() {
+                    let lx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if with_handler_ctx(&state, hwnd, |h, ctx| h.on_client_click(ctx, lx, ly))
+                        == Some(true)
+                    {
+                        state.inner.client_drag.set(Some((lx, ly)));
+                        // SAFETY: Captures the mouse without activating the window, so the game
+                        // never sees the drag.
+                        unsafe {
+                            let _ = SetCapture(hwnd);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if state.inner.edit_mode.get() && state.inner.shared.config.resizable {
-                    let mut pt = POINT::default();
                     let mut rc = RECT::default();
                     // SAFETY: Valid HWND on owning UI thread.
-                    if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() } {
+                    if let Some(pt) = cursor_screen_pos()
+                        && unsafe { GetWindowRect(hwnd, &mut rc).is_ok() }
+                    {
                         let (ox, oy) = state
                             .inner
                             .shared
@@ -1444,6 +2230,10 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 }
             }
             WM_MOUSEMOVE => {
+                if state.inner.client_drag.get().is_some() {
+                    step_client_drag(&state, hwnd, false);
+                    return LRESULT(0);
+                }
                 if let Some(mut drag) = state.inner.direct_drag.get() {
                     if !state.inner.edit_mode.get() {
                         state.inner.direct_drag.set(None);
@@ -1457,9 +2247,7 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                         with_handler_ctx(&state, hwnd, |h, ctx| h.on_drag_end(ctx, drag.last_rect));
                         return LRESULT(0);
                     }
-                    let mut pt = POINT::default();
-                    // SAFETY: Plain Win32 read-only cursor query.
-                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                    if let Some(pt) = cursor_screen_pos() {
                         let dx = pt.x - drag.start_cursor.0;
                         let dy = pt.y - drag.start_cursor.1;
                         let next_rect = apply_direct_drag_resize(
@@ -1490,6 +2278,10 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 }
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if state.inner.client_drag.get().is_some() {
+                    step_client_drag(&state, hwnd, true);
+                    return LRESULT(0);
+                }
                 if let Some(drag) = state.inner.direct_drag.take() {
                     state.inner.dragging.set(false);
                     if msg != WM_CAPTURECHANGED {
@@ -1574,6 +2366,10 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                     }
                     state.inner.wda_timer_active.set(false);
                 }
+                state.inner.kill_hover_timer(hwnd);
+                state.inner.kill_alt_interact_timer(hwnd);
+                state.inner.alt_interact_active.set(false);
+                state.inner.hover_alpha.set(255);
                 if !state.inner.destroyed.replace(true) {
                     with_handler_ctx(&state, hwnd, |h, ctx| h.on_destroy(ctx));
                 }
@@ -1589,6 +2385,7 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                         .lock()
                         .expect("layered host lock poisoned");
                     guard.visible = false;
+                    guard.hover_timer_armed = false;
                     guard.surface_size = (0, 0);
                 }
                 // SAFETY: Terminates the dedicated UI thread message loop.
@@ -1596,14 +2393,21 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 LRESULT(0)
             }
             _ if (WM_APP..=0xBFFF).contains(&msg) => {
-                if let Some(Some(res)) =
+                let res = if let Some(Some(res)) =
                     with_handler_ctx(&state, hwnd, |h, ctx| h.on_app_message(ctx, msg, wparam.0, lparam.0))
                 {
                     LRESULT(res)
                 } else {
                     // SAFETY: Default handling for unhandled app messages.
                     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                };
+                if state.inner.should_arm_hover_timer() {
+                    state.inner.step_hover_fade_now(hwnd, true);
                 }
+                if state.inner.should_arm_alt_interact_timer() {
+                    state.inner.step_alt_interact_now(hwnd);
+                }
+                res
             }
             // SAFETY: Standard Win32 default window procedure.
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1626,6 +2430,7 @@ impl LayeredWindowHost {
         let env_offscreen = is_hud_offscreen_env();
         let initial_offset = resolve_screen_offset(config.screen_offset, env_offscreen);
         let initial_cap = config.initial_capture_visible;
+        let initial_hover = config.hover_fade_enabled;
 
         Self {
             shared: Arc::new(HostShared {
@@ -1635,6 +2440,7 @@ impl LayeredWindowHost {
                     ready_done: false,
                     visible: false,
                     edit_mode: false,
+                    hover_timer_armed: false,
                     screen_offset: initial_offset,
                     surface_size: (0, 0),
                     surface_realloc_count: 0,
@@ -1645,6 +2451,7 @@ impl LayeredWindowHost {
                 hwnd_atomic: AtomicIsize::new(0),
                 closed_atomic: AtomicBool::new(false),
                 capture_visible: AtomicBool::new(initial_cap),
+                hover_fade_enabled: AtomicBool::new(initial_hover),
                 wda_refresh_count: AtomicUsize::new(0),
                 config,
                 class_name,
@@ -1696,7 +2503,14 @@ impl LayeredWindowHost {
             let thread_name = self.shared.config.thread_name.to_owned();
             let handle = thread::Builder::new()
                 .name(thread_name)
-                .spawn(move || Self::ui_thread_main(shared, make_handler))
+                .spawn(move || {
+                    // A few ms of drawing at a time that must not wait while a game uses every core.
+                    // SAFETY: Pseudo-handle of the current thread.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    }
+                    Self::ui_thread_main(shared, make_handler)
+                })
                 .ok()?;
             *thread_guard = Some(handle);
         }
@@ -1760,6 +2574,7 @@ impl LayeredWindowHost {
             return;
         }
 
+        let initial_hover = shared.hover_fade_enabled.load(Ordering::Acquire);
         let state_rc = Rc::new(WindowState {
             inner: WindowInner {
                 shared: Arc::clone(&shared),
@@ -1770,6 +2585,21 @@ impl LayeredWindowHost {
                 edit_mode: Cell::new(false),
                 click_through: Cell::new(true),
                 wda_timer_active: Cell::new(false),
+                base_alpha: Cell::new(255),
+                hover_alpha: Cell::new(255),
+                hover_alpha_f: Cell::new(255.0),
+                hover_last_tick: Cell::new(None),
+                hover_settled: Cell::new(true),
+                last_applied_alpha: Cell::new(255),
+                hover_fade_enabled: Cell::new(initial_hover),
+                hover_fade_suppressed: Cell::new(false),
+                hover_timer_armed: Cell::new(false),
+                hover_timer_ms: Cell::new(0),
+                interactive_rect: Cell::new(None),
+                alt_interact_active: Cell::new(false),
+                alt_interact_timer_armed: Cell::new(false),
+                alt_interact_last_tick: Cell::new(None),
+                client_drag: Cell::new(None),
                 destroyed: Cell::new(false),
             },
             handler: RefCell::new(make_handler()),
@@ -1947,6 +2777,31 @@ impl LayeredWindowHost {
         self.shared.capture_visible.load(Ordering::Acquire)
     }
 
+    /// Updates host cursor hover-fade (`GetCursorInfo` + `CURSOR_SHOWING`) and posts
+    /// `WM_APP_HOST_HOVER_CFG` when the UI thread is live.
+    pub fn set_hover_fade_enabled(&self, enabled: bool) -> bool {
+        self.shared
+            .hover_fade_enabled
+            .store(enabled, Ordering::Release);
+        if self.raw_hwnd().is_some() {
+            self.post_message(WM_APP_HOST_HOVER_CFG, 0, 0)
+        } else {
+            true
+        }
+    }
+
+    pub fn hover_fade_enabled(&self) -> bool {
+        self.shared.hover_fade_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_hover_timer_armed(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .expect("layered host lock poisoned")
+            .hover_timer_armed
+    }
+
     pub fn wda_refresh_count(&self) -> usize {
         self.shared.wda_refresh_count.load(Ordering::Acquire)
     }
@@ -2040,6 +2895,7 @@ impl LayeredWindowHost {
         let mut guard = self.shared.state.lock().expect("layered host lock poisoned");
         guard.hwnd = 0;
         guard.visible = false;
+        guard.hover_timer_armed = false;
     }
 }
 
@@ -2049,12 +2905,17 @@ impl Drop for LayeredWindowHost {
     }
 }
 
-// Compile-time check against forbidden SendInput or CAPTUREBLT constants.
+// Compile-time check against forbidden SendInput or CAPTUREBLT constants and host ID collisions.
 const _: () = {
     assert!(CAPTURE_AFFINITY_MSG == 0x8015);
     assert!(WDA_EXCLUDEFROMCAPTURE == 0x11);
     assert!(WDA_NONE == 0x00);
     assert!(CAPTURE_ROP_GUARD == 0x00CC_0020);
+    assert!(TIMER_ID_HOVER_FADE != TIMER_ID_WDA_REFRESH);
+    assert!(TIMER_ID_COALESCE_FLUSH != TIMER_ID_WDA_REFRESH);
+    assert!(TIMER_ID_HOVER_FADE != TIMER_ID_COALESCE_FLUSH);
+    assert!(WM_APP_HOST_HOVER_CFG != WM_APP_HOST_CLOSE);
+    assert!(WM_APP_HOST_HOVER_CFG != CAPTURE_AFFINITY_MSG);
 };
 
 #[cfg(test)]
@@ -2372,7 +3233,13 @@ mod tests {
         assert!(!host.is_visible());
         assert!(!host.is_thread_running());
 
-        let (gdi_after, user_after) = gui_counts();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut counts = gui_counts();
+        while (counts.0 > gdi_base || counts.1 > user_base) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+            counts = gui_counts();
+        }
+        let (gdi_after, user_after) = counts;
         assert!(
             gdi_after <= gdi_base,
             "GDI handle leak: before={gdi_base}, after={gdi_after}"
@@ -2613,5 +3480,321 @@ mod tests {
                 assert_eq!(&slice[d..d + 4], &[77, 77, 77, 77]);
             }
         }
+    }
+
+    #[test]
+    fn ui_coalescer_coalesces_burst_allows_mid_paint_followup_and_handles_failed_post() {
+        let c = UiCoalescer::new(Duration::ZERO);
+        let posts = AtomicUsize::new(0);
+
+        // Failed post resets pending back to false.
+        assert!(!c.request(|| false));
+        assert!(!c.is_pending());
+
+        // 100 rapid requests coalesce into exactly 1 post.
+        for _ in 0..100 {
+            assert!(c.request(|| {
+                posts.fetch_add(1, Ordering::Relaxed);
+                true
+            }));
+        }
+        assert_eq!(posts.load(Ordering::Relaxed), 1);
+        assert!(c.is_pending());
+
+        // begin_paint resets pending BEFORE paint finishes, so mid-paint updates queue 1 follow-up.
+        assert_eq!(c.begin_paint(), CoalesceAction::Paint);
+        assert!(!c.is_pending());
+
+        for _ in 0..25 {
+            assert!(c.request(|| {
+                posts.fetch_add(1, Ordering::Relaxed);
+                true
+            }));
+        }
+        assert_eq!(posts.load(Ordering::Relaxed), 2);
+        assert!(c.is_pending());
+        assert_eq!(c.begin_paint(), CoalesceAction::Paint);
+        assert!(!c.is_pending());
+    }
+
+    #[test]
+    fn ui_coalescer_min_interval_defers_and_guarantees_trailing_edge_paint() {
+        let c = UiCoalescer::new(Duration::from_millis(16));
+        let t0 = Instant::now();
+        let posts = AtomicUsize::new(0);
+
+        assert!(c.request(|| {
+            posts.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        assert_eq!(c.begin_paint_at(t0), CoalesceAction::Paint);
+        assert!(!c.is_pending());
+
+        // Mid/post-paint update schedules 1 message; arriving at +4ms defers for 12ms with pending=true.
+        assert!(c.request(|| {
+            posts.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        assert_eq!(posts.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            c.begin_paint_at(t0 + Duration::from_millis(4)),
+            CoalesceAction::DeferMs(12)
+        );
+        assert!(c.is_pending(), "pending must remain true while deferred");
+
+        // Rapid updates during deferral produce zero additional posts.
+        for _ in 0..20 {
+            assert!(c.request(|| {
+                posts.fetch_add(1, Ordering::Relaxed);
+                true
+            }));
+        }
+        assert_eq!(posts.load(Ordering::Relaxed), 2);
+
+        // Early timer wakeup re-defers cleanly; full interval paints the trailing state.
+        assert_eq!(
+            c.begin_paint_at(t0 + Duration::from_millis(15)),
+            CoalesceAction::DeferMs(1)
+        );
+        assert!(c.is_pending());
+        assert_eq!(
+            c.begin_paint_at(t0 + Duration::from_millis(16)),
+            CoalesceAction::Paint
+        );
+        assert!(!c.is_pending());
+    }
+
+    #[test]
+    fn hover_fade_alpha_composition_and_smooth_stepping_math() {
+        assert_eq!(compose_hover_alpha(255, 255), 255);
+        assert_eq!(compose_hover_alpha(255, 64), 64);
+        assert_eq!(compose_hover_alpha(255, 0), 0);
+        assert_eq!(compose_hover_alpha(128, 128), 64);
+        assert_eq!(compose_hover_alpha(240, 64), 60);
+
+        // Smooth fade down from 255 -> 64 in steps of 32.
+        let mut a = 255u8;
+        let mut steps_down = 0usize;
+        while a > 64 {
+            let next = step_hover_alpha(a, true, 64, HOVER_FADE_STEP_ALPHA);
+            assert!(next < a && next >= 64);
+            a = next;
+            steps_down += 1;
+        }
+        assert_eq!(a, 64);
+        assert_eq!(steps_down, 6);
+        assert_eq!(step_hover_alpha(a, true, 64, HOVER_FADE_STEP_ALPHA), 64);
+
+        // Smooth restore 64 -> 255.
+        let mut steps_up = 0usize;
+        while a < 255 {
+            let next = step_hover_alpha(a, false, 64, HOVER_FADE_STEP_ALPHA);
+            assert!(next > a);
+            a = next;
+            steps_up += 1;
+        }
+        assert_eq!(a, 255);
+        assert_eq!(steps_up, 6);
+
+        // Smooth 60 FPS exponential ease-out reaches min_alpha smoothly without overshoot in ~10-20 frames.
+        let mut af = 255.0f32;
+        let mut prev_u8 = 255u8;
+        let mut anim_frames = 0usize;
+        let mut settled = false;
+        while !settled && anim_frames < 40 {
+            let (nf, nu8, done) = ease_hover_alpha(af, true, 64, 0.016);
+            assert!(nu8 <= prev_u8 && nu8 >= 64);
+            af = nf;
+            prev_u8 = nu8;
+            settled = done;
+            anim_frames += 1;
+        }
+        assert!(settled && prev_u8 == 64 && (8..=25).contains(&anim_frames));
+
+        // Smooth restore back to 255.
+        let mut restore_frames = 0usize;
+        settled = false;
+        while !settled && restore_frames < 40 {
+            let (nf, nu8, done) = ease_hover_alpha(af, false, 64, 0.016);
+            assert!(nu8 >= prev_u8);
+            af = nf;
+            prev_u8 = nu8;
+            settled = done;
+            restore_frames += 1;
+        }
+        assert!(settled && prev_u8 == 255 && (8..=28).contains(&restore_frames));
+    }
+
+    #[test]
+    fn layered_host_hover_timer_lifecycle_and_alpha_only_update() {
+        const MSG_SUPPRESS: u32 = WM_APP + 5;
+        const MSG_SIM_HOVER_STEP: u32 = WM_APP + 6;
+
+        struct HoverProbe {
+            ack_tx: mpsc::Sender<&'static str>,
+        }
+
+        impl LayeredHandler for HoverProbe {
+            fn on_app_message(
+                &mut self,
+                ctx: &mut LayeredWindowCtx<'_>,
+                msg: u32,
+                wparam: usize,
+                lparam: isize,
+            ) -> Option<isize> {
+                match msg {
+                    MSG_TEST_PRESENT => {
+                        let w = wparam as i32;
+                        let h = lparam as i32;
+                        let pm = vec![180u8; (w * h * 4) as usize];
+                        let _ = ctx.present_premultiplied_rgba(10, 20, w, h, &pm, 200, false);
+                        let _ = self.ack_tx.send("present");
+                        Some(0)
+                    }
+                    MSG_TEST_EDIT => {
+                        ctx.set_edit_mode(wparam != 0);
+                        let _ = self.ack_tx.send("edit");
+                        Some(0)
+                    }
+                    MSG_TEST_HIDE => {
+                        ctx.hide();
+                        let _ = self.ack_tx.send("hide");
+                        Some(0)
+                    }
+                    MSG_SUPPRESS => {
+                        ctx.set_hover_fade_suppressed(wparam != 0);
+                        let _ = self.ack_tx.send("suppress");
+                        Some(0)
+                    }
+                    MSG_SIM_HOVER_STEP => {
+                        ctx.inner.hover_alpha.set((wparam & 0xFF) as u8);
+                        let ok = ctx.inner.apply_effective_alpha_if_changed(ctx.hwnd());
+                        assert!(ok, "alpha-only UpdateLayeredWindow must succeed");
+                        assert_eq!(ctx.effective_alpha(), compose_hover_alpha(200, (wparam & 0xFF) as u8));
+                        let _ = self.ack_tx.send("alpha_only");
+                        Some(0)
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let host = LayeredWindowHost::new(LayeredWindowConfig {
+            class_prefix: "GhHudHoverLifecycleTest",
+            window_title: "GhHudHoverLifecycleTest",
+            thread_name: "GH_HoverLifecycleTest",
+            screen_offset: OFFSCREEN_TEST_OFFSET,
+            enable_wda: false,
+            hover_fade_enabled: true,
+            hover_fade_min_alpha: 64,
+            ..LayeredWindowConfig::default()
+        });
+        assert!(host.hover_fade_enabled());
+        assert!(!host.is_hover_timer_armed());
+
+        let (tx, rx) = mpsc::channel();
+        let _hwnd = host
+            .ensure_started(move || HoverProbe { ack_tx: tx })
+            .expect("hover probe must start");
+        assert!(!host.is_hover_timer_armed(), "hidden window must not arm hover timer");
+
+        assert!(host.post_message(MSG_TEST_PRESENT, 64, 32));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "present");
+        let (gdi_base, user_base) = gui_counts();
+        assert!(host.is_visible());
+        assert!(
+            host.is_hover_timer_armed(),
+            "visible click-through window with hover_fade_enabled must arm hover timer"
+        );
+
+        // Verify alpha-only UpdateLayeredWindow succeeds with zero DIB reallocation.
+        let reallocs = host.surface_realloc_count();
+        assert!(host.post_message(MSG_SIM_HOVER_STEP, 64, 0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "alpha_only");
+        assert_eq!(host.surface_realloc_count(), reallocs);
+
+        // Edit mode disarms timer and restores hover_alpha immediately.
+        assert!(host.post_message(MSG_TEST_EDIT, 1, 0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "edit");
+        assert!(!host.is_hover_timer_armed());
+
+        assert!(host.post_message(MSG_TEST_EDIT, 0, 0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "edit");
+        assert!(host.is_hover_timer_armed());
+
+        // Suppressed (e.g. expanded guide card) disarms timer; unsuppressing re-arms it.
+        assert!(host.post_message(MSG_SUPPRESS, 1, 0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "suppress");
+        assert!(!host.is_hover_timer_armed());
+
+        assert!(host.post_message(MSG_SUPPRESS, 0, 0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "suppress");
+        assert!(host.is_hover_timer_armed());
+
+        // Dynamic toggle via LayeredWindowHost::set_hover_fade_enabled.
+        assert!(host.set_hover_fade_enabled(false));
+        assert!(host.wait_until_state(Duration::from_secs(5), || !host.is_hover_timer_armed()));
+        assert!(!host.hover_fade_enabled());
+
+        assert!(host.set_hover_fade_enabled(true));
+        assert!(host.wait_until_state(Duration::from_secs(5), || host.is_hover_timer_armed()));
+        assert!(host.hover_fade_enabled());
+
+        // Hiding disarms timer.
+        assert!(host.post_message(MSG_TEST_HIDE, 0, 0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "hide");
+        assert!(!host.is_hover_timer_armed());
+
+        host.close();
+        assert!(!host.is_hover_timer_armed());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut counts = gui_counts();
+        while (counts.0 > gdi_base || counts.1 > user_base) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+            counts = gui_counts();
+        }
+        let (gdi_after, user_after) = counts;
+        assert!(gdi_after <= gdi_base, "GDI leak: {gdi_base} -> {gdi_after}");
+        assert!(user_after <= user_base, "USER leak: {user_base} -> {user_after}");
+    }
+
+    #[test]
+    fn alt_interact_hit_local_requires_alt_visible_cursor_and_in_bounds() {
+        let bar = RectI32 {
+            x: 10,
+            y: 120,
+            width: 300,
+            height: 28,
+        };
+        assert!(alt_interact_hit_local(true, true, (10, 120), bar));
+        assert!(alt_interact_hit_local(true, true, (309, 147), bar));
+        assert!(!alt_interact_hit_local(false, true, (50, 130), bar));
+        assert!(!alt_interact_hit_local(true, false, (50, 130), bar));
+        assert!(!alt_interact_hit_local(true, true, (9, 130), bar));
+        assert!(!alt_interact_hit_local(true, true, (310, 130), bar));
+        assert!(!alt_interact_hit_local(true, true, (50, 148), bar));
+        assert!(!alt_interact_hit_local(
+            true,
+            true,
+            (10, 120),
+            RectI32 {
+                x: 10,
+                y: 120,
+                width: 0,
+                height: 28
+            }
+        ));
+    }
+
+    #[test]
+    fn ease_hover_alpha_catches_up_smoothly_after_delayed_frame() {
+        let (_f50, u50, _) = ease_hover_alpha(255.0, true, 64, 0.050);
+        let (_f80, u80, _) = ease_hover_alpha(255.0, true, 64, 0.080);
+        let (_f120, u120, _) = ease_hover_alpha(255.0, true, 64, 0.120);
+        let (_f200, u200, _) = ease_hover_alpha(255.0, true, 64, 0.200);
+        assert!(u80 < u50, "80ms step must catch up further than 50ms: {u80} vs {u50}");
+        assert!(u120 < u80, "120ms step must catch up further than 80ms: {u120} vs {u80}");
+        assert_eq!(u200, u120, "dt clamp at 120ms must prevent unbounded overshoot");
+        assert!(u120 >= 64);
     }
 }

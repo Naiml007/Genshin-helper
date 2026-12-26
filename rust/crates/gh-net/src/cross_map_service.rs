@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::guide_video::{is_kongying_video_extra_item, kongying_video_extra_file_name};
 use crate::hoyo_pts_stream::StreamedHoyoPoints;
 use gh_core::atomic_io::{
     create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
@@ -21,10 +22,14 @@ use gh_core::atomic_io::{
 };
 use gh_core::cross_map_import::{
     AppsampleMarkerLite, HoyolabPointLite, KongyingMarkerLite, MapImportPlan, PERMANENT_MAP_IDS,
-    classify_kongying_item_name, kongying_area_code_to_hoyolab_map_id,
-    match_appsample_map_to_hoyolab, match_appsample_map_to_kongying, match_hoyolab_map_to_appsample,
-    match_hoyolab_map_to_kongying, match_kongying_map_to_appsample, match_kongying_map_to_hoyolab,
-    parse_appsample_markers_v5, parse_hoyolab_points_lite, puzzle_chest_label_ids_from_tree,
+    classify_kongying_item_name, hoyolab_labels_for_kongying_group,
+    kongying_area_code_to_hoyolab_map_id, match_appsample_map_to_hoyolab,
+    match_appsample_map_to_kongying, match_hoyolab_map_to_appsample, match_hoyolab_map_to_kongying,
+    match_kongying_map_to_appsample, match_kongying_map_to_hoyolab, parse_appsample_markers_v5,
+    parse_hoyolab_points_lite, puzzle_chest_label_ids_from_tree,
+};
+use gh_core::map_bridge::{
+    CategoryRegistry, KongyingAdapter, TransferSummary, format_kongying_time, parse_hoyolab_export,
 };
 use gh_core::{CoreError, CoreResult};
 use reqwest::{Client, Url, redirect};
@@ -629,6 +634,14 @@ fn raw_kongying_marker_to_lite(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let video_path = obj
+        .get("videoPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(512).collect())
+        .unwrap_or_default();
+
     Some(KongyingMarkerLite {
         id,
         title: obj
@@ -644,6 +657,7 @@ fn raw_kongying_marker_to_lite(
         all_groups: group_set.into_iter().map(str::to_owned).collect(),
         item_names: names.join(" "),
         is_underground,
+        video_path,
     })
 }
 
@@ -685,25 +699,12 @@ async fn load_or_fetch_kongying_ref(
 
     // 2. Items (paginated, size 500)
     let items_url = format!("{KONGYING_API_BASE}/api/item/get/list");
+    let items_page = |page: usize| json!({"current": page, "size": 500});
     let mut item_meta: HashMap<i64, KongyingItemMeta> = HashMap::new();
     let mut anchor_item_ids: Vec<i64> = Vec::new();
-    for page in 1..=15 {
-        let r = post_kongying_json_retry(
-            client,
-            &items_url,
-            bearer,
-            Some(&json!({"current": page, "size": 500})),
-        )
-        .await?;
-        let Some(rec) = r
-            .get("data")
-            .and_then(|d| d.get("record"))
-            .and_then(Value::as_array)
-        else {
-            break;
-        };
-        let rec_len = rec.len();
-        for it in rec {
+    let mut add_items = |r: &Value| {
+        let rec = r.get("data").and_then(|d| d.get("record")).and_then(Value::as_array);
+        for it in rec.into_iter().flatten() {
             let Some(iid) = it.get("id").and_then(Value::as_i64) else {
                 continue;
             };
@@ -747,40 +748,24 @@ async fn load_or_fetch_kongying_ref(
                 },
             );
         }
-        let total = r
-            .get("data")
-            .and_then(|d| d.get("total"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        if rec_len < 500 || (page * 500) >= total {
-            break;
-        }
-    }
+    };
+    let first = post_kongying_json_retry(client, &items_url, bearer, Some(&items_page(1))).await?;
+    let total = first
+        .get("data")
+        .and_then(|d| d.get("total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    add_items(&first);
+    let more_pages = (2..=total.div_ceil(500).min(15)).map(items_page).collect();
+    post_kongying_each(client, bearer, &items_url, more_pages, add_items).await?;
 
     // 3. Calibration anchors (Statues + Teleports + Domains + Oculi across all 7 permanent maps)
-    let byinfo_url = format!("{KONGYING_API_BASE}/api/marker/get/list_byinfo");
-    let mut anchors_by_id: HashMap<i64, KongyingMarkerLite> = HashMap::new();
-    for chunk in anchor_item_ids.chunks(25) {
-        let r = post_kongying_json_retry(
-            client,
-            &byinfo_url,
-            bearer,
-            Some(&json!({"itemIdList": chunk})),
-        )
-        .await?;
-        if let Some(list) = r.get("data").and_then(Value::as_array) {
-            for m in list {
-                if let Some(lite) = raw_kongying_marker_to_lite(m, &item_meta) {
-                    anchors_by_id.insert(lite.id, lite);
-                }
-            }
-        }
-    }
+    let anchor_markers = fetch_kongying_markers(client, bearer, &item_meta, &anchor_item_ids).await?;
 
     let cache = KongyingRefCache {
         fetched_at: now_unix_secs(),
         item_meta,
-        anchor_markers: anchors_by_id.into_values().collect(),
+        anchor_markers,
     };
     let _ = create_dir_all_no_reparse(cache_dir);
     if let Ok(bytes) = serde_json::to_vec(&cache) {
@@ -819,6 +804,80 @@ async fn resolve_kongying_user_markers(
     Ok((ref_cache.anchor_markers, resolved.into_values().collect()))
 }
 
+/// Posts every body to `url`, up to eight requests at a time, and hands over each answer as it arrives.
+async fn post_kongying_each(
+    client: &Client,
+    bearer: &str,
+    url: &str,
+    bodies: Vec<Value>,
+    mut on_answer: impl FnMut(&Value),
+) -> CoreResult<()> {
+    let mut bodies = bodies.into_iter();
+    let mut requests = tokio::task::JoinSet::new();
+    loop {
+        while requests.len() < 8
+            && let Some(body) = bodies.next()
+        {
+            let (client, bearer, url) = (client.clone(), bearer.to_owned(), url.to_owned());
+            requests.spawn(async move {
+                post_kongying_json_retry(&client, &url, &bearer, Some(&body)).await
+            });
+        }
+        let Some(done) = requests.join_next().await else {
+            return Ok(());
+        };
+        on_answer(&done.map_err(|e| CoreError::Sync(format!("Kongying API request aborted: {e}")))??);
+    }
+}
+
+async fn fetch_kongying_markers(
+    client: &Client,
+    bearer: &str,
+    item_meta: &HashMap<i64, KongyingItemMeta>,
+    item_ids: &[i64],
+) -> CoreResult<Vec<KongyingMarkerLite>> {
+    if item_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!("{KONGYING_API_BASE}/api/marker/get/list_byinfo");
+    let chunk_size = if item_ids.len() <= 50 { 13 } else { 25 };
+    let bodies = item_ids
+        .chunks(chunk_size)
+        .map(|chunk| json!({"itemIdList": chunk}))
+        .collect();
+    let mut markers_by_id: HashMap<i64, KongyingMarkerLite> = HashMap::new();
+    post_kongying_each(client, bearer, &url, bodies, |r| {
+        for m in r.get("data").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(lite) = raw_kongying_marker_to_lite(m, item_meta) {
+                markers_by_id.insert(lite.id, lite);
+            }
+        }
+    })
+    .await?;
+    Ok(markers_by_id.into_values().collect())
+}
+
+fn write_kongying_map_catalog(path: &Path, map_id: i64, markers: &[KongyingMarkerLite]) {
+    #[derive(Serialize)]
+    struct KongyingMapCatalogCacheRef<'a> {
+        fetched_at: u64,
+        map_id: i64,
+        markers: &'a [KongyingMarkerLite],
+    }
+
+    let cache = KongyingMapCatalogCacheRef {
+        fetched_at: now_unix_secs(),
+        map_id,
+        markers,
+    };
+    if let Some(dir) = path.parent() {
+        let _ = create_dir_all_no_reparse(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = write_bytes_atomic(path, &bytes);
+    }
+}
+
 async fn load_or_fetch_kongying_map_catalog(
     client: &Client,
     cache_dir: &Path,
@@ -843,45 +902,554 @@ async fn load_or_fetch_kongying_map_catalog(
         .collect();
     item_ids.sort_unstable();
 
-    let byinfo_url = format!("{KONGYING_API_BASE}/api/marker/get/list_byinfo");
-    let mut markers_by_id: HashMap<i64, KongyingMarkerLite> = HashMap::new();
-    for chunk in item_ids.chunks(25) {
-        let r = post_kongying_json_retry(
+    let mut markers = fetch_kongying_markers(client, bearer, &ref_cache.item_meta, &item_ids).await?;
+    markers.retain(|m| m.map_id == map_id);
+    write_kongying_map_catalog(&cat_path, map_id, &markers);
+    Ok(markers)
+}
+
+/// Ensures `crossmap_kongying_ref_v1.json` and `crossmap_kongying_catalog_map{map_id}_v1.json`
+/// are hydrated locally with `video_path` metadata for opt-in cross-map Pin Video Guide lookup,
+/// plus the item types only the videos need (`crossmap_kongying_video_extra_map{map_id}_v1.json`).
+/// Refreshes an older v1 cache file once when every cached marker lacks `video_path`.
+pub async fn ensure_kongying_video_catalog_cached(
+    cache_dir: &Path,
+    map_id: i64,
+) -> CoreResult<usize> {
+    let ref_path = cache_dir.join("crossmap_kongying_ref_v1.json");
+    let cat_path = cache_dir.join(format!("crossmap_kongying_catalog_map{map_id}_v1.json"));
+    let extra_path = cache_dir.join(kongying_video_extra_file_name(map_id));
+    if file_is_fresh(&ref_path, KONGYING_REF_CACHE_TTL_SECS)
+        && file_is_fresh(&cat_path, KONGYING_REF_CACHE_TTL_SECS)
+        && file_is_fresh(&extra_path, KONGYING_REF_CACHE_TTL_SECS)
+        && let Ok(raw) = read_to_string_no_follow_bounded(&cat_path, MAX_CROSSMAP_CACHE_JSON_BYTES)
+        && let Ok(cached) = serde_json::from_str::<KongyingMapCatalogCache>(&raw)
+        && cached.markers.iter().any(|m| !m.video_path.is_empty())
+    {
+        return Ok(cached.markers.iter().filter(|m| !m.video_path.is_empty()).count());
+    }
+
+    // Remove legacy pre-video catalog so `load_or_fetch_kongying_map_catalog` hydrates `video_path`.
+    if cat_path.is_file()
+        && let Ok(raw) = read_to_string_no_follow_bounded(&cat_path, MAX_CROSSMAP_CACHE_JSON_BYTES)
+        && let Ok(cached) = serde_json::from_str::<KongyingMapCatalogCache>(&raw)
+        && cached.markers.iter().all(|m| m.video_path.is_empty())
+    {
+        let _ = std::fs::remove_file(&cat_path);
+    }
+
+    let client = build_http_client()?;
+    let auth_client = build_no_redirect_http_client()?;
+    let bearer = obtain_kongying_guest_bearer(&client, &auth_client).await?;
+    let ref_cache = load_or_fetch_kongying_ref(&client, cache_dir, &bearer).await?;
+    let markers = load_or_fetch_kongying_map_catalog(&client, cache_dir, &bearer, &ref_cache, map_id).await?;
+    let mut extra_ids: Vec<i64> = ref_cache
+        .item_meta
+        .iter()
+        .filter(|(_, meta)| meta.map_id == map_id && is_kongying_video_extra_item(&meta.item_name))
+        .map(|(&iid, _)| iid)
+        .collect();
+    extra_ids.sort_unstable();
+    let mut extra =
+        fetch_kongying_markers(&client, &bearer, &ref_cache.item_meta, &extra_ids).await?;
+    extra.retain(|m| m.map_id == map_id);
+    write_kongying_map_catalog(&extra_path, map_id, &extra);
+    Ok(markers.iter().chain(&extra).filter(|m| !m.video_path.is_empty()).count())
+}
+
+fn read_cached_kongying_ref(path: &Path, require_fresh: bool) -> Option<KongyingRefCache> {
+    if require_fresh && !file_is_fresh(path, KONGYING_REF_CACHE_TTL_SECS) {
+        return None;
+    }
+    let raw = read_to_string_no_follow_bounded(path, MAX_CROSSMAP_CACHE_JSON_BYTES).ok()?;
+    let cached: KongyingRefCache = serde_json::from_str(&raw).ok()?;
+    if cached.anchor_markers.is_empty() {
+        return None;
+    }
+    Some(cached)
+}
+
+fn read_cached_kongying_map_catalog(
+    path: &Path,
+    map_id: i64,
+    require_fresh: bool,
+) -> Option<Vec<KongyingMarkerLite>> {
+    if require_fresh && !file_is_fresh(path, KONGYING_REF_CACHE_TTL_SECS) {
+        return None;
+    }
+    let raw = read_to_string_no_follow_bounded(path, MAX_CROSSMAP_CACHE_JSON_BYTES).ok()?;
+    let cached: KongyingMapCatalogCache = serde_json::from_str(&raw).ok()?;
+    if cached.map_id != map_id || cached.markers.is_empty() {
+        return None;
+    }
+    Some(cached.markers)
+}
+
+const KONGYING_ALL_GROUPS: &[&str] = &[
+    "Statue",
+    "Teleport",
+    "Domain",
+    "Anemoculus",
+    "Geoculus",
+    "CrimsonAgate",
+    "Electroculus",
+    "Lumenspar",
+    "Dendroculus",
+    "Hydroculus",
+    "SpiritCarp",
+    "Pyroculus",
+    "Lunoculus",
+    "Cryoculus",
+    "Shrine",
+    "Viewpoint",
+    "RadiantSpincrystal",
+    "RemarkableChest",
+    "LuxuriousChest",
+    "PreciousChest",
+    "ExquisiteChest",
+    "CommonChest",
+    "Seelie",
+    "Monetoo",
+    "TimeTrial",
+    "MoraChest",
+];
+
+fn kongying_primary_groups_for_labels(label_ids: &HashSet<i64>) -> Option<HashSet<&'static str>> {
+    if label_ids.is_empty() {
+        return None;
+    }
+    let mut groups = HashSet::new();
+    for &lid in label_ids {
+        let mut matched_any = false;
+        for &g in KONGYING_ALL_GROUPS {
+            if hoyolab_labels_for_kongying_group(g).contains(&lid) {
+                groups.insert(g);
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            return None;
+        }
+    }
+    Some(groups)
+}
+
+enum ExportCatalogHandle {
+    Full {
+        anchors: Vec<KongyingMarkerLite>,
+        targets: Vec<KongyingMarkerLite>,
+    },
+    ColdScoped {
+        client: Client,
+        bearer: String,
+        cache_dir: PathBuf,
+        ref_cache: KongyingRefCache,
+        map_id: i64,
+        fetched_item_ids: HashSet<i64>,
+        initial_targets: Vec<KongyingMarkerLite>,
+    },
+}
+
+impl ExportCatalogHandle {
+    fn anchors(&self) -> &[KongyingMarkerLite] {
+        match self {
+            Self::Full { anchors, .. } => anchors,
+            Self::ColdScoped { ref_cache, .. } => &ref_cache.anchor_markers,
+        }
+    }
+
+    fn initial_targets(&self) -> &[KongyingMarkerLite] {
+        match self {
+            Self::Full { targets, .. } => targets,
+            Self::ColdScoped {
+                initial_targets, ..
+            } => initial_targets,
+        }
+    }
+
+    async fn expand_remaining_if_scoped(self) -> CoreResult<Option<(Vec<KongyingMarkerLite>, Vec<KongyingMarkerLite>)>> {
+        let Self::ColdScoped {
             client,
-            &byinfo_url,
             bearer,
-            Some(&json!({"itemIdList": chunk})),
-        )
-        .await?;
-        if let Some(list) = r.get("data").and_then(Value::as_array) {
-            for m in list {
-                if let Some(lite) = raw_kongying_marker_to_lite(m, &ref_cache.item_meta)
-                    && lite.map_id == map_id
-                {
-                    markers_by_id.insert(lite.id, lite);
-                }
+            cache_dir,
+            ref_cache,
+            map_id,
+            fetched_item_ids,
+            initial_targets,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let mut remaining_ids: Vec<i64> = ref_cache
+            .item_meta
+            .iter()
+            .filter(|(iid, meta)| {
+                meta.map_id == map_id && meta.group.is_some() && !fetched_item_ids.contains(*iid)
+            })
+            .map(|(&iid, _)| iid)
+            .collect();
+        remaining_ids.sort_unstable();
+        if remaining_ids.is_empty() {
+            return Ok(None);
+        }
+        let mut rest =
+            fetch_kongying_markers(&client, &bearer, &ref_cache.item_meta, &remaining_ids).await?;
+        rest.retain(|m| m.map_id == map_id);
+        let mut by_id: HashMap<i64, KongyingMarkerLite> =
+            HashMap::with_capacity(initial_targets.len() + rest.len());
+        for m in initial_targets.into_iter().chain(rest) {
+            by_id.insert(m.id, m);
+        }
+        let full: Vec<KongyingMarkerLite> = by_id.into_values().collect();
+        let cat_path = cache_dir.join(format!("crossmap_kongying_catalog_map{map_id}_v1.json"));
+        write_kongying_map_catalog(&cat_path, map_id, &full);
+        Ok(Some((ref_cache.anchor_markers, full)))
+    }
+}
+
+async fn resolve_kongying_catalog_for_export(
+    cache_dir: &Path,
+    map_id: i64,
+    needed_labels: &HashSet<i64>,
+) -> CoreResult<ExportCatalogHandle> {
+    let ref_path = cache_dir.join("crossmap_kongying_ref_v1.json");
+    let cat_path = cache_dir.join(format!("crossmap_kongying_catalog_map{map_id}_v1.json"));
+
+    if let (Some(ref_cache), Some(markers)) = (
+        read_cached_kongying_ref(&ref_path, true),
+        read_cached_kongying_map_catalog(&cat_path, map_id, true),
+    ) {
+        return Ok(ExportCatalogHandle::Full {
+            anchors: ref_cache.anchor_markers,
+            targets: markers,
+        });
+    }
+
+    let fetch_res: CoreResult<ExportCatalogHandle> = async {
+        let client = build_http_client()?;
+        let auth_client = build_no_redirect_http_client()?;
+        let bearer = obtain_kongying_guest_bearer(&client, &auth_client).await?;
+        let ref_cache = load_or_fetch_kongying_ref(&auth_client, cache_dir, &bearer).await?;
+
+        // On a cold cache, fetch only the Stage 1 groups matching the player's marked labels first
+        // so quick export finishes quickly; if any pin stays unmatched, we expand to the full map
+        // catalog and persist it for subsequent exports and Importer runs.
+        if let Some(groups) = kongying_primary_groups_for_labels(needed_labels) {
+            let mut scoped_ids: Vec<i64> = ref_cache
+                .item_meta
+                .iter()
+                .filter(|(_, meta)| {
+                    meta.map_id == map_id
+                        && meta.group.as_deref().is_some_and(|g| groups.contains(g))
+                })
+                .map(|(&iid, _)| iid)
+                .collect();
+            scoped_ids.sort_unstable();
+            let all_count = ref_cache
+                .item_meta
+                .values()
+                .filter(|meta| meta.map_id == map_id && meta.group.is_some())
+                .count();
+            if !scoped_ids.is_empty() && scoped_ids.len() < all_count {
+                let mut scoped_markers =
+                    fetch_kongying_markers(&client, &bearer, &ref_cache.item_meta, &scoped_ids)
+                        .await?;
+                scoped_markers.retain(|m| m.map_id == map_id);
+                let fetched_set: HashSet<i64> = scoped_ids.into_iter().collect();
+                return Ok(ExportCatalogHandle::ColdScoped {
+                    client,
+                    bearer,
+                    cache_dir: cache_dir.to_path_buf(),
+                    ref_cache,
+                    map_id,
+                    fetched_item_ids: fetched_set,
+                    initial_targets: scoped_markers,
+                });
+            }
+        }
+
+        let markers =
+            load_or_fetch_kongying_map_catalog(&client, cache_dir, &bearer, &ref_cache, map_id)
+                .await?;
+        Ok(ExportCatalogHandle::Full {
+            anchors: ref_cache.anchor_markers,
+            targets: markers,
+        })
+    }
+    .await;
+
+    match fetch_res {
+        Ok(handle) if !handle.anchors().is_empty() && !handle.initial_targets().is_empty() => {
+            Ok(handle)
+        }
+        err_or_empty => {
+            if let (Some(ref_cache), Some(markers)) = (
+                read_cached_kongying_ref(&ref_path, false),
+                read_cached_kongying_map_catalog(&cat_path, map_id, false),
+            ) {
+                return Ok(ExportCatalogHandle::Full {
+                    anchors: ref_cache.anchor_markers,
+                    targets: markers,
+                });
+            }
+            match err_or_empty {
+                Err(e) => Err(e),
+                Ok(_) => Err(CoreError::NotFound(format!(
+                    "Kongying catalog has no markers for map_id={map_id}"
+                ))),
+            }
+        }
+    }
+}
+
+/// True when a `/cross_map_export` request asks for `kongying` output directly from HoYoLAB
+/// `point_list` + `marked_list` without supplying caller-provided `target_pins` or a custom affine.
+pub fn request_uses_cached_kongying_export(req: &Value) -> bool {
+    let Some(obj) = req.as_object() else {
+        return false;
+    };
+    let fmt = obj
+        .get("target_format")
+        .or_else(|| obj.get("format"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !fmt.eq_ignore_ascii_case("kongying") {
+        return false;
+    }
+    if obj.get("point_list").is_none_or(Value::is_null)
+        || obj.get("marked_list").is_none_or(Value::is_null)
+    {
+        return false;
+    }
+    let has_explicit_targets = obj
+        .get("target_pins")
+        .or_else(|| obj.get("target_markers"))
+        .is_some_and(|v| match v {
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(m) => !m.is_empty(),
+            _ => false,
+        });
+    if has_explicit_targets {
+        return false;
+    }
+    if obj.get("affine").is_some_and(Value::is_object)
+        || obj.get("src_anchors").is_some_and(Value::is_array)
+        || obj
+            .get("use_identity_affine")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    true
+}
+
+async fn export_hoyolab_to_kongying_with_loader<F, Fut>(
+    req: &Value,
+    load_catalog: F,
+) -> CoreResult<Value>
+where
+    F: FnOnce(i64, HashSet<i64>) -> Fut,
+    Fut: std::future::Future<Output = CoreResult<ExportCatalogHandle>>,
+{
+    let obj = req
+        .as_object()
+        .ok_or_else(|| CoreError::InvalidArgument("Request body must be a JSON object".into()))?;
+    let map_id = obj
+        .get("map_id")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .unwrap_or(2);
+    let point_list = obj
+        .get("point_list")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| CoreError::InvalidArgument("Missing point_list".into()))?;
+    let marked_list = obj
+        .get("marked_list")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| CoreError::InvalidArgument("Missing marked_list".into()))?;
+    let include_ambiguous = obj
+        .get("include_ambiguous")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let existing_payload = obj.get("existing_payload").filter(|v| !v.is_null());
+
+    let reg = CategoryRegistry::embedded();
+    let parsed = parse_hoyolab_export(point_list, marked_list, map_id, Some(reg))?;
+    let source_pins = parsed.pins;
+    let missing_ids = parsed.missing_from_point_list;
+    let now_sec = now_unix_secs() as i64;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_i64, |d| d.as_millis() as i64);
+
+    if source_pins.is_empty() {
+        let base_payload = json!({
+            "Data_KYJG": [],
+            "Time_KYJG": {},
+            "updated_at": now_ms,
+        });
+        let payload = if let Some(existing) = existing_payload
+            && existing.as_object().is_some_and(|m| !m.is_empty())
+        {
+            KongyingAdapter::merge_existing(existing, &base_payload, Some(now_ms))?
+        } else {
+            base_payload
+        };
+        let report = TransferSummary {
+            total_source_pins: 0,
+            matched_count: 0,
+            confident_count: 0,
+            ambiguous_count: 0,
+            unmatched_count: 0,
+            unmapped_categories: Vec::new(),
+            missing_from_point_list_count: missing_ids.len(),
+            match_rate_pct: 0.0,
+        };
+        return Ok(json!({
+            "ok": true,
+            "format": "kongying",
+            "payload": payload,
+            "report": report,
+        }));
+    }
+
+    let needed_labels: HashSet<i64> = source_pins.iter().map(|p| p.label_id).collect();
+    let handle = match load_catalog(map_id, needed_labels).await {
+        Ok(h) => h,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "format": "kongying",
+                "payload": Value::Null,
+                "report": Value::Null,
+                "error_code": "kongying_catalog_unavailable",
+                "error": format!("Kongying catalog unavailable for map_id={map_id}: {err}"),
+            }));
+        }
+    };
+
+    let hoyo_pts = parse_hoyolab_points_lite(point_list, None)?;
+    let marked_ids: HashSet<i64> = source_pins.iter().map(|p| p.hoyolab_id).collect();
+    let empty_marked = HashSet::new();
+    let mut plan = match_hoyolab_map_to_kongying(
+        map_id,
+        &marked_ids,
+        &hoyo_pts,
+        handle.anchors(),
+        handle.initial_targets(),
+        &empty_marked,
+    );
+
+    if plan.calibrated_anchors > 0
+        && plan.unmatched_count > 0
+        && let Ok(Some((full_anchors, full_targets))) = handle.expand_remaining_if_scoped().await
+    {
+        plan = match_hoyolab_map_to_kongying(
+            map_id,
+            &marked_ids,
+            &hoyo_pts,
+            &full_anchors,
+            &full_targets,
+            &empty_marked,
+        );
+    }
+
+    if plan.calibrated_anchors == 0 {
+        return Ok(json!({
+            "ok": false,
+            "format": "kongying",
+            "payload": Value::Null,
+            "report": Value::Null,
+            "error_code": "kongying_catalog_unavailable",
+            "error": format!("Kongying catalog could not calibrate anchors for map_id={map_id}"),
+        }));
+    }
+
+    let mut matched_ids_set: BTreeSet<i64> = BTreeSet::new();
+    for id in plan
+        .exact_ids
+        .iter()
+        .chain(plan.high_ids.iter())
+        .chain(plan.medium_ids.iter())
+    {
+        matched_ids_set.insert(*id);
+    }
+    let confident_count = matched_ids_set.len();
+    let mut ambiguous_count = 0usize;
+    if include_ambiguous {
+        for &id in &plan.ambiguous_ids {
+            if matched_ids_set.insert(id) {
+                ambiguous_count += 1;
             }
         }
     }
 
-#[derive(Serialize)]
-struct KongyingMapCatalogCacheRef<'a> {
-    fetched_at: u64,
-    map_id: i64,
-    markers: &'a [KongyingMarkerLite],
+    let data_kyjg: Vec<i64> = matched_ids_set.into_iter().collect();
+    let ts_str = format_kongying_time(now_sec);
+    let mut time_kyjg = Map::with_capacity(data_kyjg.len());
+    for &kid in &data_kyjg {
+        time_kyjg.insert(kid.to_string(), Value::String(ts_str.clone()));
+    }
+    let base_payload = json!({
+        "Data_KYJG": data_kyjg,
+        "Time_KYJG": Value::Object(time_kyjg),
+        "updated_at": now_ms,
+    });
+    let payload = if let Some(existing) = existing_payload
+        && existing.as_object().is_some_and(|m| !m.is_empty())
+    {
+        KongyingAdapter::merge_existing(existing, &base_payload, Some(now_ms))?
+    } else {
+        base_payload
+    };
+
+    let matched_count = confident_count + ambiguous_count;
+    let total_source = source_pins.len();
+    let unmatched_count = total_source.saturating_sub(matched_count);
+    let total_considered = total_source + missing_ids.len();
+    let match_rate_pct = if total_considered > 0 {
+        ((100.0 * (matched_count as f64) / (total_considered as f64)) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let unmapped_categories: Vec<String> = source_pins
+        .iter()
+        .filter(|p| p.canonical_category.starts_with("unmapped_"))
+        .map(|p| p.canonical_category.clone())
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    let report = TransferSummary {
+        total_source_pins: total_source,
+        matched_count,
+        confident_count,
+        ambiguous_count,
+        unmatched_count,
+        unmapped_categories,
+        missing_from_point_list_count: missing_ids.len(),
+        match_rate_pct,
+    };
+
+    Ok(json!({
+        "ok": true,
+        "format": "kongying",
+        "payload": payload,
+        "report": report,
+    }))
 }
 
-    let markers: Vec<KongyingMarkerLite> = markers_by_id.into_values().collect();
-    let cache = KongyingMapCatalogCacheRef {
-        fetched_at: now_unix_secs(),
-        map_id,
-        markers: &markers,
-    };
-    let _ = create_dir_all_no_reparse(cache_dir);
-    if let Ok(bytes) = serde_json::to_vec(&cache) {
-        let _ = write_bytes_atomic(&cat_path, &bytes);
-    }
-    Ok(markers)
+/// Quick-export HoYoLAB marked pins to Kongying Tavern `Data_KYJG` JSON using the Importer's
+/// cached/live Kongying catalog rather than an empty target list.
+pub async fn export_hoyolab_to_kongying_cached(
+    req: &Value,
+    cache_dir: &Path,
+) -> CoreResult<Value> {
+    let dir = cache_dir.to_path_buf();
+    export_hoyolab_to_kongying_with_loader(req, move |map_id, needed_labels| async move {
+        resolve_kongying_catalog_for_export(&dir, map_id, &needed_labels).await
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -2102,5 +2670,39 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn export_hoyolab_to_kongying_offline_returns_unavailable_error_not_empty_payload() {
+        let req = json!({
+            "target_format": "kongying",
+            "map_id": 2,
+            "point_list": {
+                "retcode": 0,
+                "data": {
+                    "point_list": [
+                        { "id": 50001, "label_id": 17, "x_pos": 220.0, "y_pos": 340.0 }
+                    ],
+                    "label_list": [
+                        { "id": 17, "name": "Common Chest" }
+                    ]
+                }
+            },
+            "marked_list": {
+                "retcode": 0,
+                "data": {
+                    "list": [{ "id": 50001 }]
+                }
+            }
+        });
+        assert!(request_uses_cached_kongying_export(&req));
+        let res = export_hoyolab_to_kongying_with_loader(&req, |_mid, _labels| async {
+            Err(CoreError::Sync("offline test".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], false, "offline Kongying export must fail cleanly, got {res}");
+        assert_eq!(res["error_code"], "kongying_catalog_unavailable");
+        assert!(res["payload"].is_null(), "must not return an empty Data_KYJG file on catalog failure");
     }
 }

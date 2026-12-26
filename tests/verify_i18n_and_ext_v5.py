@@ -35,7 +35,7 @@ def _read_json(rel_path: str) -> dict:
     return json.loads(_read_text(rel_path))
 
 
-def _assert_locale_bundles(label: str, base_dir: str, langs: tuple[str, ...] = ("vi", "en", "ja", "ru")) -> dict[str, dict]:
+def _assert_locale_bundles(label: str, base_dir: str, langs: tuple[str, ...] = ("vi", "en", "ja", "ru", "zh-hans")) -> dict[str, dict]:
     bundles: dict[str, dict] = {}
     for lang in langs:
         data = _read_json(f"{base_dir}/{lang}.json")
@@ -65,11 +65,12 @@ def _assert_locale_bundles(label: str, base_dir: str, langs: tuple[str, ...] = (
 
 
 def verify_desktop_i18n() -> None:
-    bundles = _assert_locale_bundles("Desktop locales", "assets/locales", ("vi", "en", "ja", "ru"))
+    bundles = _assert_locale_bundles("Desktop locales", "assets/locales", ("vi", "en", "ja", "ru", "zh-hans"))
     vi = bundles["vi"]
     en = bundles["en"]
     ja = bundles["ja"]
     ru = bundles["ru"]
+    zh = bundles["zh-hans"]
 
     # Domain coverage verification
     required_prefixes = (
@@ -89,16 +90,17 @@ def verify_desktop_i18n() -> None:
     assert en["hud.state.floor_mismatch"].format(player_floor="G", target_floor="B1") == "Floor mismatch! (G → B1)"
     assert ja["hud.state.floor_mismatch"].format(player_floor="G", target_floor="B1") == "階層が異なります！ (G → B1)"
     assert ru["hud.state.floor_mismatch"].format(player_floor="G", target_floor="B1") == "Другой этаж! (G → B1)"
+    assert zh["hud.state.floor_mismatch"].format(player_floor="G", target_floor="B1") == "楼层不符！（G → B1）"
     assert en["toast.route.loaded_detail"].format(sections=7) == "Open M-Map in-game to see route guidance (7 sections)"
     assert vi["toast.map_update.updated_detail"].format(count=42) == "Đã tải xong 42 bản đồ mới — có hiệu lực từ lần mở app kế tiếp"
     assert ja["toast.map_update.updated_detail"].format(count=42) == "42 件の最新マップデータを取得しました — 次回起動時から有効"
     assert ru["toast.map_update.updated_detail"].format(count=42) == "Загружено карт: 42 — применятся при следующем запуске"
 
-    print("  [OK] assets/locales/{vi,en,ja,ru}.json domain coverage & interpolation passed")
+    print("  [OK] assets/locales/{vi,en,ja,ru,zh-hans}.json domain coverage & interpolation passed")
 
 
 def verify_extension_i18n_and_manifest() -> None:
-    ext_bundles = _assert_locale_bundles("Extension locales", "extension/locales", ("vi", "en", "ja", "ru"))
+    ext_bundles = _assert_locale_bundles("Extension locales", "extension/locales", ("vi", "en", "ja", "ru", "zh-hans"))
     ext_vi, ext_en = ext_bundles["vi"], ext_bundles["en"]
 
     manifest = _read_json("extension/manifest.json")
@@ -170,6 +172,7 @@ def verify_extension_i18n_and_manifest() -> None:
         and "locales/en.json" in war_files
         and "locales/ja.json" in war_files
         and "locales/ru.json" in war_files
+        and "locales/zh-hans.json" in war_files
     )
 
     # Verify popup.html structure & key coverage
@@ -384,7 +387,6 @@ def verify_page_main_v5_upgrades() -> None:
         "body.gh-compact-ui .map-notice-bar",
         "body.gh-compact-ui .bbs-qr",
         'body.gh-compact-ui [class*="bbs-qr"]',
-        "body.gh-compact-ui .mihoyo-cookie-tips",
         "body.gh-compact-ui .strong-tip-closable",
         "body.gh-compact-ui .driver-popover",
         "body.gh-compact-ui .filter-panel",
@@ -396,6 +398,10 @@ def verify_page_main_v5_upgrades() -> None:
         ".map-loading-mask",
     ):
         assert selector in src, f"Missing Compact UI / safety guard selector '{selector}' in page_main.js"
+    for name in ("page_main.js", "provider_runtime.js"):
+        ext_src = _read_text(f"extension/{name}")
+        for hidden in ("cookie-tips", "nitro-ad", "ad-container", '[id*="ad-"]'):
+            assert hidden not in ext_src, f"Compact UI must not hide site ads or cookie notices ('{hidden}' in {name})"
 
     bg_src = _read_text("extension/background.js")
     assert "function reinjectOpenMapTabs(" in bg_src, "Missing reinjectOpenMapTabs in background.js"
@@ -473,6 +479,9 @@ def verify_js_with_node() -> None:
         "extension/paimon_bridge.js",
         "extension/background.js",
         "extension/route_hook.js",
+        "extension/guide_video_player.js",
+        "extension/guide_video_host.js",
+        "extension/guide_video_youtube.js",
     ]
     for rel in js_files:
         full = os.path.join(PROJECT_ROOT, rel)
@@ -485,7 +494,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const root = process.argv[1];
-const { resolveLanguage, createI18n, EMBEDDED_PAGE_BUNDLES } = require(path.join(root, 'extension', 'i18n.js'));
+const { resolveLanguage, normalizeLang, createI18n, EMBEDDED_PAGE_BUNDLES } = require(path.join(root, 'extension', 'i18n.js'));
 
 assert.strictEqual(resolveLanguage('vi'), 'vi');
 assert.strictEqual(resolveLanguage('en-US'), 'en');
@@ -493,14 +502,21 @@ assert.strictEqual(resolveLanguage('ja-JP'), 'ja');
 assert.strictEqual(resolveLanguage('ja'), 'ja');
 assert.strictEqual(resolveLanguage('ru-RU'), 'ru');
 assert.strictEqual(resolveLanguage('ru'), 'ru');
+for (const tag of ['zh', 'zh-CN', 'zh_CN', 'zh-SG', 'zh-Hans', 'zh-Hans-CN']) {
+  assert.strictEqual(normalizeLang(tag), 'zh-hans', tag);
+}
+for (const tag of ['zh-TW', 'zh-HK', 'zh-MO', 'zh-Hant', 'zh-Hant-TW']) {
+  assert.strictEqual(normalizeLang(tag), null, tag);
+}
 
 const viJson = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'locales', 'vi.json'), 'utf8'));
 const enJson = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'locales', 'en.json'), 'utf8'));
 const jaJson = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'locales', 'ja.json'), 'utf8'));
 const ruJson = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'locales', 'ru.json'), 'utf8'));
+const zhJson = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'locales', 'zh-hans.json'), 'utf8'));
 
 assert(
-  EMBEDDED_PAGE_BUNDLES && EMBEDDED_PAGE_BUNDLES.vi && EMBEDDED_PAGE_BUNDLES.en && EMBEDDED_PAGE_BUNDLES.ja && EMBEDDED_PAGE_BUNDLES.ru,
+  EMBEDDED_PAGE_BUNDLES && EMBEDDED_PAGE_BUNDLES.vi && EMBEDDED_PAGE_BUNDLES.en && EMBEDDED_PAGE_BUNDLES.ja && EMBEDDED_PAGE_BUNDLES.ru && EMBEDDED_PAGE_BUNDLES['zh-hans'],
   'Missing EMBEDDED_PAGE_BUNDLES'
 );
 const pageSrc = fs.readFileSync(path.join(root, 'extension', 'page_main.js'), 'utf8');
@@ -511,12 +527,14 @@ for (const k of usedPageKeys) {
   assert.strictEqual(EMBEDDED_PAGE_BUNDLES.en[k], enJson[k], `EMBEDDED_PAGE_BUNDLES.en mismatch for ${k}`);
   assert.strictEqual(EMBEDDED_PAGE_BUNDLES.ja[k], jaJson[k], `EMBEDDED_PAGE_BUNDLES.ja mismatch for ${k}`);
   assert.strictEqual(EMBEDDED_PAGE_BUNDLES.ru[k], ruJson[k], `EMBEDDED_PAGE_BUNDLES.ru mismatch for ${k}`);
+  assert.strictEqual(EMBEDDED_PAGE_BUNDLES['zh-hans'][k], zhJson[k], `EMBEDDED_PAGE_BUNDLES.zh-hans mismatch for ${k}`);
 }
 const inst = createI18n({
   vi: { ...viJson, 'test.empty': '', 'test.blank': '   ' },
   en: { ...enJson, 'test.empty': 'EN fallback', 'test.blank': 'EN blank fallback' },
   ja: { ...jaJson, 'test.empty': '', 'test.blank': '  ' },
-  ru: { ...ruJson, 'test.empty': '', 'test.blank': '  ' }
+  ru: { ...ruJson, 'test.empty': '', 'test.blank': '  ' },
+  'zh-hans': { ...zhJson, 'test.empty': '', 'test.blank': '  ' }
 }, 'vi');
 
 assert.strictEqual(inst.t('test.empty'), 'EN fallback');
@@ -529,6 +547,8 @@ inst.setLangSync('ja');
 assert.strictEqual(inst.t('popup.footer.map_tabs', { count: 2 }), '接続マップタブ: 2');
 inst.setLangSync('ru');
 assert.strictEqual(inst.t('popup.footer.map_tabs', { count: 2 }), 'Вкладки карты: 2');
+inst.setLangSync('zh-CN');
+assert.strictEqual(inst.t('popup.footer.map_tabs', { count: 2 }), '已连接的地图标签页：2');
 
 // Extract unwrapAngle from page_main.js and test 0/360 continuity
 const m = pageSrc.match(/function unwrapAngle\([\s\S]*?\n    \}/);
@@ -562,6 +582,9 @@ const harnessSrc = [
   'let lastMinimapAreaSwitchTs = 0;',
   'let lastMinimapLayerSig = null;',
   'let lastMinimapLayerSyncTs = 0;',
+  'let pendingMinimapPos = null;',
+  'let pendingMinimapPosTimer = null;',
+  'let pendingMinimapPosTries = 0;',
   'const smoothAnim = { rafId: null, lastTs: 0, activeCtx: null, curLat: null, curLng: null, tgtLat: null, tgtLng: null, curDir: null, tgtDir: null, curRot: null, tgtRot: null, hasCam: false, wantPan: false, panZoom: null, panLat: null, panLng: null };',
   'function _cancelSmoothAnim() { smoothAnim.rafId = null; smoothAnim.lastTs = 0; }',
   extractFn('clearMinimapAuxTimers'),
@@ -570,6 +593,8 @@ const harnessSrc = [
   extractFn('getWebLayerState'),
   extractFn('buildLayerSyncSig'),
   extractFn('schedulePostAreaOrLayerRefresh'),
+  extractFn('clearPendingMinimapPos'),
+  extractFn('schedulePendingMinimapPos'),
   extractFn('handleContinuousMinimapUpdate'),
   'return { handleContinuousMinimapUpdate, setFlags: (f) => { if ("autoPanEnabled" in f) autoPanEnabled = f.autoPanEnabled; if ("routeInspecting" in f) routeInspecting = f.routeInspecting; }, getAuxCount: () => minimapAuxTimers.length };'
 ].join('\n');

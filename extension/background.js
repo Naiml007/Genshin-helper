@@ -15,6 +15,7 @@ const EXT = (typeof browser !== 'undefined' && browser && browser.tabs) ? browse
 
 const API_BASE = 'http://127.0.0.1:8765';
 const ALARM_NAME = 'gh-keepalive-poll';
+const GUIDE_VIDEO_IDLE_ALARM = 'gh-guide-video-idle';
 const MAP_DEFAULT_URL = GHMapProviders.getProvider('hoyolab').defaultUrl;
 const NATIVE_HOST_NAME = 'com.genshinhelper.host';
 
@@ -550,6 +551,7 @@ let connected = false;
 let engineActive = true;
 let lastStatus = null;
 let lastSync = null;
+let lastLivePosEvent = null;
 let lastUpdateState = null;
 let postUpdateReconnectTimer = null;
 let postUpdateReconnectUntil = 0;
@@ -558,6 +560,25 @@ let pollTimer = null;
 let pollAbortController = null;
 let pollGeneration = 0;
 let consecutivePollErrors = 0;
+const SHUTDOWN_GUARD_MS = 1600;
+let shutdownGuardUntil = 0;
+
+function isShutdownGuardActive() {
+  return shutdownGuardUntil > Date.now();
+}
+
+function beginShutdownGuard(durationMs = SHUTDOWN_GUARD_MS) {
+  shutdownGuardUntil = Math.max(shutdownGuardUntil, Date.now() + durationMs);
+}
+
+function clearShutdownGuard() {
+  shutdownGuardUntil = 0;
+}
+
+function isShutdownPayload(path, data) {
+  return String(path || '').startsWith('/shutdown')
+    || Boolean(data && typeof data === 'object' && (data.shutting_down === true || data.type === 'SHUTDOWN'));
+}
 let cachedI18nBundles = null;
 let firefoxAuthToken = null;
 let firefoxTokenInflight = null;
@@ -601,7 +622,7 @@ function focusMapTabForPort(preferredProvider = null) {
 async function loadI18nBundlesInSw() {
   if (
     cachedI18nBundles &&
-    ['vi', 'en', 'ja', 'ru'].some((l) => Object.keys(cachedI18nBundles[l] || {}).length > 0)
+    ['vi', 'en', 'ja', 'ru', 'zh-hans'].some((l) => Object.keys(cachedI18nBundles[l] || {}).length > 0)
   ) {
     return cachedI18nBundles;
   }
@@ -615,14 +636,15 @@ async function loadI18nBundlesInSw() {
       return {};
     }
   };
-  const [vi, en, ja, ru] = await Promise.all([
+  const [vi, en, ja, ru, zhHans] = await Promise.all([
     fetchOne('locales/vi.json'),
     fetchOne('locales/en.json'),
     fetchOne('locales/ja.json'),
-    fetchOne('locales/ru.json')
+    fetchOne('locales/ru.json'),
+    fetchOne('locales/zh-hans.json')
   ]);
-  const loaded = { vi, en, ja, ru };
-  if (['vi', 'en', 'ja', 'ru'].some((l) => Object.keys(loaded[l] || {}).length > 0)) {
+  const loaded = { vi, en, ja, ru, 'zh-hans': zhHans };
+  if (['vi', 'en', 'ja', 'ru', 'zh-hans'].some((l) => Object.keys(loaded[l] || {}).length > 0)) {
     cachedI18nBundles = loaded;
   }
   return loaded;
@@ -732,10 +754,21 @@ function broadcastToTabs(payload) {
   }
 }
 
-function setConnectionState(nextConnected) {
+function setConnectionState(nextConnected, opts = {}) {
   const normalized = Boolean(nextConnected);
   const changed = connected !== normalized;
   connected = normalized;
+  if (normalized) {
+    if (ports.size > 0) {
+      ensurePolling({ immediate: !pollInFlight });
+    }
+    if (changed && !engineActive && !(opts && opts.fromStatus)) {
+      refreshStatusQuietly();
+    }
+  } else {
+    // One slow request also lands here: only a lost app may end the video.
+    setTimeout(() => { if (!connected) closeGuideVideoPlayerNow(); }, 8000);
+  }
   updateBadge(connected, engineActive);
   if (changed) {
     broadcastToTabs({ kind: 'CONNECTION_STATUS', connected, engineActive });
@@ -746,6 +779,9 @@ function setEngineActiveState(nextActive) {
   const normalized = Boolean(nextActive);
   const changed = engineActive !== normalized;
   engineActive = normalized;
+  if (!engineActive) {
+    closeGuideVideoPlayerNow();
+  }
   if (lastStatus && typeof lastStatus === 'object' && lastStatus.engine_active !== engineActive) {
     lastStatus = { ...lastStatus, engine_active: engineActive };
   }
@@ -768,6 +804,11 @@ function pickNavHudExtras(data) {
   } else if (typeof data.nav_hud_capture_visible === 'boolean') {
     out.nav_hud_capture_visible = data.nav_hud_capture_visible;
   }
+  if (typeof data.nav_hud_guide_video_enabled === 'boolean') {
+    out.nav_hud_guide_video_enabled = data.nav_hud_guide_video_enabled;
+  } else if (typeof data.guide_video_enabled === 'boolean') {
+    out.nav_hud_guide_video_enabled = data.guide_video_enabled;
+  }
   const zoomMode = typeof data.nav_hud_guide_zoom_mode === 'string' ? data.nav_hud_guide_zoom_mode
     : (typeof data.guide_zoom_mode === 'string' ? data.guide_zoom_mode : null);
   if (zoomMode) out.nav_hud_guide_zoom_mode = zoomMode;
@@ -788,29 +829,40 @@ function syncStatusCacheFromEvent(data) {
   }
 
   if (data.type === 'AUTO_SYNC_UPDATED' && typeof data.auto_sync_m === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, auto_sync_m: data.auto_sync_m };
   } else if (data.type === 'SINGLE_MONITOR_UPDATED' && typeof data.single_monitor_mode === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, single_monitor_mode: data.single_monitor_mode };
   } else if (data.type === 'ENGINE_STATE_UPDATED' && typeof data.engine_active === 'boolean') {
+    apiMutationSeq += 1;
     setEngineActiveState(data.engine_active);
   } else if (data.type === 'LANGUAGE_UPDATED' && typeof data.language === 'string' && data.language) {
+    apiMutationSeq += 1;
     lastStatus = { ...lastStatus, language: data.language };
   } else if (data.type === 'MINIMAP_TRACKING_UPDATED') {
     const val = typeof data.minimap_tracking === 'boolean'
       ? data.minimap_tracking
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
     if (val !== null) {
+      apiMutationSeq += 1;
       lastStatus = { ...lastStatus, minimap_tracking: val };
     }
   } else if (data.type === 'NAV_HUD_UPDATED') {
+    apiMutationSeq += 1;
     const val = typeof data.nav_hud_enabled === 'boolean'
       ? data.nav_hud_enabled
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
     if (val !== null) {
       lastStatus = { ...lastStatus, nav_hud_enabled: val };
     }
-    lastStatus = { ...lastStatus, ...pickNavHudExtras(data) };
+    const extras = pickNavHudExtras(data);
+    lastStatus = { ...lastStatus, ...extras };
+    if (val === false || extras.nav_hud_guide_video_enabled === false) {
+      closeGuideVideoPlayerNow();
+    }
   } else if (data.type === 'RADAR_UPDATED') {
+    apiMutationSeq += 1;
     const next = { ...lastStatus };
     const enabled = typeof data.radar_enabled === 'boolean'
       ? data.radar_enabled
@@ -821,6 +873,7 @@ function syncStatusCacheFromEvent(data) {
     if (Array.isArray(data.radar_rect)) next.radar_rect = data.radar_rect;
     lastStatus = next;
   } else if (data.type === 'LAN_COMPANION_UPDATED') {
+    apiMutationSeq += 1;
     const running = typeof data.lan_companion_running === 'boolean'
       ? data.lan_companion_running
       : (typeof data.is_running === 'boolean'
@@ -836,6 +889,7 @@ function syncStatusCacheFromEvent(data) {
     }
     lastStatus = next;
   } else if (data.type === 'AUDIO_UPDATED') {
+    apiMutationSeq += 1;
     const next = { ...lastStatus };
     if (typeof data.audio_enabled === 'boolean') next.audio_enabled = data.audio_enabled;
     else if (typeof data.enabled === 'boolean') next.audio_enabled = data.enabled;
@@ -851,10 +905,12 @@ function syncStatusCacheFromEvent(data) {
       : Boolean(data.uipi_blocked || data.needs_elevation);
     lastStatus = { ...lastStatus, uipi_mismatch: mismatch };
   } else if (data.type === 'APP_UPDATE_UPDATED') {
+    apiMutationSeq += 1;
     applyAppUpdateSnapshot(data);
   } else if (data.type === 'HOTKEY_UPDATED') {
     const act = String(data.action || '').trim().toLowerCase();
     if (act) {
+      apiMutationSeq += 1;
       const next = { ...lastStatus };
       if (data.hotkey) next[`hotkey_${act}`] = data.hotkey;
       if (data.display_name) next[`display_name_${act}`] = data.display_name;
@@ -862,6 +918,7 @@ function syncStatusCacheFromEvent(data) {
     }
   } else if (data.type === 'GAMEPAD_UPDATED') {
     if (data.gamepad && typeof data.gamepad === 'object') {
+      apiMutationSeq += 1;
       lastStatus = { ...lastStatus, gamepad: data.gamepad };
     }
   } else if (data.type === 'SYNC_POSITION_ONLY' && data.has_world_coords === true) {
@@ -1059,9 +1116,18 @@ function maybeAutoReloadForAppUpgrade(serverVersion) {
   triggerOnce();
 }
 
-function syncStatusCacheFromApi(path, ok, data) {
+let apiMutationSeq = 0;
+
+function syncStatusCacheFromApi(path, ok, data, statusStartMutSeq = apiMutationSeq) {
   if (!ok || !data || typeof data !== 'object') return;
   if (path.startsWith('/status')) {
+    if (statusStartMutSeq !== apiMutationSeq) {
+      // A newer mutation finished after this /status request began; do not revert lastStatus.
+      if (typeof data.version === 'string' && data.version) {
+        maybeAutoReloadForAppUpgrade(data.version);
+      }
+      return;
+    }
     const normalized = { ...data };
     if (typeof normalized.uipi_mismatch !== 'boolean' && typeof normalized.uipi_blocked === 'boolean') {
       normalized.uipi_mismatch = normalized.uipi_blocked;
@@ -1085,27 +1151,34 @@ function syncStatusCacheFromApi(path, ok, data) {
       lastSync = data.last_sync || null;
     }
     if (typeof data.latest_seq === 'number') {
-      if (lastEventSeq < 0 || data.latest_seq < lastEventSeq) {
-        lastEventSeq = data.latest_seq;
+      if (lastEventSeq >= 0 && data.latest_seq < lastEventSeq) {
+        lastEventSeq = -1;
+        lastLivePosEvent = null;
       }
     }
   } else if (path.startsWith('/set_engine_state') && typeof data.engine_active === 'boolean') {
+    apiMutationSeq += 1;
     engineActive = data.engine_active;
     lastStatus = { ...(lastStatus || {}), engine_active: engineActive };
   } else if (path.startsWith('/set_auto_sync') && typeof data.auto_sync_m === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), auto_sync_m: data.auto_sync_m };
   } else if (path.startsWith('/set_single_monitor') && typeof data.single_monitor_mode === 'boolean') {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), single_monitor_mode: data.single_monitor_mode };
   } else if (path.startsWith('/set_language') && typeof data.language === 'string' && data.language) {
+    apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), language: data.language };
   } else if (path.startsWith('/set_minimap_tracking')) {
     const val = typeof data.minimap_tracking === 'boolean'
       ? data.minimap_tracking
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
     if (val !== null) {
+      apiMutationSeq += 1;
       lastStatus = { ...(lastStatus || {}), minimap_tracking: val };
     }
   } else if (path.startsWith('/set_nav_hud')) {
+    apiMutationSeq += 1;
     const val = typeof data.nav_hud_enabled === 'boolean'
       ? data.nav_hud_enabled
       : (typeof data.enabled === 'boolean' ? data.enabled : null);
@@ -1114,6 +1187,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     }
     lastStatus = { ...(lastStatus || {}), ...pickNavHudExtras(data) };
   } else if (path.startsWith('/set_radar')) {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     const enabled = typeof data.radar_enabled === 'boolean'
       ? data.radar_enabled
@@ -1124,6 +1198,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     if (Array.isArray(data.radar_rect)) next.radar_rect = data.radar_rect;
     lastStatus = next;
   } else if (path.startsWith('/set_audio')) {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     if (typeof data.audio_enabled === 'boolean') next.audio_enabled = data.audio_enabled;
     if (typeof data.audio_volume === 'number') next.audio_volume = data.audio_volume;
@@ -1131,7 +1206,11 @@ function syncStatusCacheFromApi(path, ok, data) {
       next.audio_cues = { ...(next.audio_cues || {}), ...data.audio_cues };
     }
     lastStatus = next;
+  } else if (path.startsWith('/set_gamepad') && data.gamepad && typeof data.gamepad === 'object') {
+    apiMutationSeq += 1;
+    lastStatus = { ...(lastStatus || {}), gamepad: data.gamepad };
   } else if (path.startsWith('/lan_companion')) {
+    apiMutationSeq += 1;
     const info = (data.info && typeof data.info === 'object') ? data.info : data;
     const running = typeof data.lan_companion_running === 'boolean'
       ? data.lan_companion_running
@@ -1145,6 +1224,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     next.lan_companion = running === false ? { is_running: false } : info;
     lastStatus = next;
   } else if (path.startsWith('/set_hotkey') && data.results && typeof data.results === 'object') {
+    apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
     for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'nav_floor', 'radar_toggle', 'route_prev', 'route_next', 'route_stop']) {
       const r = data.results[act];
@@ -1157,12 +1237,14 @@ function syncStatusCacheFromApi(path, ok, data) {
   } else if (path.startsWith('/remap_external_hotkey') && data.ok && data.claim_updated && typeof data.claim_updated === 'object') {
     const cu = data.claim_updated;
     if (cu.action) {
+      apiMutationSeq += 1;
       const next = { ...(lastStatus || {}) };
       if (cu.hotkey) next[`hotkey_${cu.action}`] = cu.hotkey;
       if (cu.display_name) next[`display_name_${cu.action}`] = cu.display_name;
       lastStatus = next;
     }
   } else if (path.startsWith('/app_update')) {
+    apiMutationSeq += 1;
     applyAppUpdateSnapshot(data);
   }
 }
@@ -1175,6 +1257,8 @@ async function ensureFirefoxAuthToken(forceRefresh = false) {
     const res = await sendNativeHostMessage({ cmd: 'ping' });
     if (res && typeof res.firefox_token === 'string' && res.firefox_token.trim()) {
       firefoxAuthToken = res.firefox_token.trim();
+    } else if (forceRefresh) {
+      firefoxAuthToken = null;
     }
     return firefoxAuthToken;
   })();
@@ -1218,6 +1302,7 @@ async function fetchApi(
       return opts;
     };
 
+    const startMutSeq = apiMutationSeq;
     let res = await fetch(`${API_BASE}${path}`, buildOpts());
     if (IS_FIREFOX_EXT && res.status === 403) {
       const refreshed = await ensureFirefoxAuthToken(true);
@@ -1235,11 +1320,15 @@ async function fetchApi(
       }
     }
 
-    syncStatusCacheFromApi(path, res.ok, parsed);
-    if (path.startsWith('/status')) {
-      setConnectionState(res.ok);
-    } else if (res.ok || res.status !== 403) {
-      setConnectionState(true);
+    if (isShutdownPayload(path, parsed) || isShutdownGuardActive()) {
+      // Ignore drain/shutdown replies so a quitting app never flips the badge back to ON.
+    } else {
+      syncStatusCacheFromApi(path, res.ok, parsed, startMutSeq);
+      if (path.startsWith('/status')) {
+        setConnectionState(res.ok, { fromStatus: true });
+      } else if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 403)) {
+        setConnectionState(true);
+      }
     }
     return {
       ok: res.ok,
@@ -1248,6 +1337,9 @@ async function fetchApi(
       error: res.ok ? null : (parsed && parsed.error) || `HTTP ${res.status}`
     };
   } catch (err) {
+    if (!err || err.name !== 'AbortError') {
+      clearShutdownGuard();
+    }
     setConnectionState(false);
     return {
       ok: false,
@@ -1311,7 +1403,7 @@ async function handleSetEnginePower(active) {
   if (httpRes && httpRes.ok) {
     setEngineActiveState(Boolean(httpRes.data && typeof httpRes.data.engine_active === 'boolean' ? httpRes.data.engine_active : true));
     await refreshStatusQuietly();
-    ensurePolling();
+    ensurePolling({ immediate: true });
     return { ok: true, engine_active: engineActive, via: 'http' };
   }
 
@@ -1336,12 +1428,13 @@ async function handleSetEnginePower(active) {
   }
 
   if (statusRes && statusRes.ok) {
+    clearShutdownGuard();
     if (statusRes.data && statusRes.data.engine_active === false) {
       await fetchApi('/set_engine_state', 'POST', { active: true }, 2500);
     } else {
       setEngineActiveState(true);
     }
-    ensurePolling();
+    ensurePolling({ immediate: true });
     return { ok: true, engine_active: true, via: 'native_host' };
   }
 
@@ -1352,7 +1445,17 @@ async function handleSetEnginePower(active) {
 }
 
 async function handleHardShutdown(preferNative = false) {
+  beginShutdownGuard();
   stopPolling();
+  connected = false;
+  engineActive = false;
+  lastEventSeq = -1;
+  lastLivePosEvent = null;
+  if (lastStatus && typeof lastStatus === 'object') {
+    lastStatus = { ...lastStatus, engine_active: false };
+  }
+  updateBadge(false, false);
+  broadcastToTabs({ kind: 'CONNECTION_STATUS', connected: false, engineActive: false });
   let via = null;
   let httpRes = null;
   let nativeRes = null;
@@ -1371,9 +1474,11 @@ async function handleHardShutdown(preferNative = false) {
     }
   }
 
+  beginShutdownGuard();
   connected = false;
   engineActive = false;
   lastEventSeq = -1;
+  lastLivePosEvent = null;
   if (lastStatus && typeof lastStatus === 'object') {
     lastStatus = { ...lastStatus, engine_active: false };
   }
@@ -1381,11 +1486,8 @@ async function handleHardShutdown(preferNative = false) {
   broadcastToTabs({ kind: 'CONNECTION_STATUS', connected: false, engineActive: false });
 
   if (ports.size > 0) {
-    setTimeout(() => {
-      if (ports.size > 0 && !connected) {
-        ensurePolling();
-      }
-    }, 2000);
+    const gen = ++pollGeneration;
+    scheduleNextPoll(gen, 1000);
   }
 
   if (via) {
@@ -1400,6 +1502,8 @@ async function handleHardShutdown(preferNative = false) {
 
 function stopPolling() {
   pollGeneration += 1;
+  lastEventSeq = -1;
+  lastLivePosEvent = null;
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
@@ -1487,18 +1591,33 @@ async function focusBestMapTab(targetProvider = null) {
 function dispatchPollEvent(data) {
   if (!data || typeof data !== 'object') return false;
   if (data.type === 'SHUTDOWN') {
+    beginShutdownGuard();
     engineActive = false;
     setConnectionState(false);
+    closeGuideVideoPlayerNow();
     lastEventSeq = -1;
+    lastLivePosEvent = null;
     return true;
   }
+  clearShutdownGuard();
   consecutivePollErrors = 0;
   if (typeof data.engine_active === 'boolean') {
     engineActive = data.engine_active;
   }
   if (data.type && data.type !== 'HEARTBEAT') {
+    if (
+      (data.type === 'MINIMAP_POSITION' || data.type === 'LIVE_POSITION') &&
+      typeof data.lat === 'number' &&
+      typeof data.lng === 'number'
+    ) {
+      lastLivePosEvent = data;
+    }
     syncStatusCacheFromEvent(data);
     setConnectionState(true);
+    if (data.type === 'GUIDE_VIDEO_CMD') {
+      handleGuideVideoCommand(data);
+      return false;
+    }
     if (data.type === 'FOCUS_MAP_TAB') {
       focusBestMapTab(data.target_provider || null);
     }
@@ -1561,8 +1680,13 @@ async function pollLoop(gen) {
 
     if (data && typeof data._seq === 'number') {
       if (data.type === 'HEARTBEAT') {
-        if (lastEventSeq < 0 || data._seq < lastEventSeq) {
+        if (lastEventSeq < 0) {
           lastEventSeq = data._seq;
+        } else if (data._seq < lastEventSeq) {
+          // App restarted with a lower event counter: reset to -1 so the next poll
+          // immediately fetches the restarted app's current MINIMAP_POSITION.
+          lastEventSeq = -1;
+          lastLivePosEvent = null;
         }
       } else {
         lastEventSeq = data._seq > lastEventSeq ? data._seq : lastEventSeq;
@@ -1592,6 +1716,9 @@ async function pollLoop(gen) {
     }
   } catch (err) {
     if (gen !== pollGeneration) return;
+    if (!controller.signal.aborted) {
+      clearShutdownGuard();
+    }
     setConnectionState(false);
     consecutivePollErrors += 1;
     nextDelay = consecutivePollErrors <= 3 ? 1000 : (consecutivePollErrors <= 8 ? 2500 : 4000);
@@ -1608,9 +1735,13 @@ async function pollLoop(gen) {
   }
 }
 
-function ensurePolling() {
-  if (ports.size === 0) return;
-  if (pollInFlight || pollTimer) return;
+function ensurePolling({ immediate = false } = {}) {
+  if (ports.size === 0 || pollInFlight) return;
+  if (pollTimer) {
+    if (!immediate) return;
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
   consecutivePollErrors = 0;
   const gen = ++pollGeneration;
   pollLoop(gen);
@@ -1708,6 +1839,12 @@ chrome.runtime.onConnect.addListener((port) => {
   const tabId = (port.sender && port.sender.tab && typeof port.sender.tab.id === 'number')
     ? port.sender.tab.id
     : null;
+  const portProvider = (
+    port.sender &&
+    port.sender.tab &&
+    typeof port.sender.tab.url === 'string' &&
+    GHMapProviders.detectProviderFromUrl(port.sender.tab.url)
+  ) || 'hoyolab';
   if (tabId !== null && (primaryMapTabId === null || (port.sender.tab && port.sender.tab.active))) {
     primaryMapTabId = tabId;
   }
@@ -1719,25 +1856,63 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener((msg) => {
     if (msg && msg.type === 'PING') {
       ensurePolling();
+    } else if (msg && msg.type === 'PAGE_READY') {
+      if (connected && lastLivePosEvent) {
+        try {
+          port.postMessage({ kind: 'SERVER_EVENT', data: lastLivePosEvent });
+        } catch (err) {
+          void err;
+        }
+      }
+      ensurePolling();
     }
   });
 
   port.onDisconnect.addListener(() => {
     ports.delete(port);
-    if (tabId !== null && primaryMapTabId === tabId) {
+    const wasPrimary = tabId !== null && primaryMapTabId === tabId;
+    const stillConnected = tabId !== null && Boolean(getConnectedPortForTab(tabId));
+    if (wasPrimary) {
       primaryMapTabId = null;
+    }
+    const notifyNextPrimary = () => {
       const nextPrimary = resolvePrimaryMapTabId();
-      if (nextPrimary !== null) {
-        const nextPort = getConnectedPortForTab(nextPrimary);
-        if (nextPort) {
-          try {
-            nextPort.postMessage({
-              kind: 'SERVER_EVENT',
-              data: { type: 'GH_CMD_REFRESH_PINS', _local_cmd: true }
-            });
-          } catch (e) {}
-        }
+      if (nextPrimary === null) return;
+      const nextPort = getConnectedPortForTab(nextPrimary);
+      if (!nextPort) return;
+      try {
+        nextPort.postMessage({
+          kind: 'SERVER_EVENT',
+          data: { type: 'GH_CMD_REFRESH_PINS', _local_cmd: true }
+        });
+      } catch (err) {
+        void err;
       }
+    };
+    if (tabId !== null && !stillConnected) {
+      const closingAuthTabId = getAuthoritativeTabId(tabId);
+      if (closingAuthTabId) {
+        fetchApi(
+          '/tab_visibility',
+          'POST',
+          {
+            tab_id: closingAuthTabId,
+            provider_id: portProvider,
+            visible: false,
+            focused: false,
+            interacted: false,
+            closing: true
+          },
+          4000,
+          { 'X-GH-Caller-Tier': 'map-tab' }
+        ).finally(() => {
+          notifyNextPrimary();
+        });
+      } else if (wasPrimary) {
+        notifyNextPrimary();
+      }
+    } else if (wasPrimary) {
+      notifyNextPrimary();
     }
     if (ports.size === 0) {
       stopPolling();
@@ -1767,7 +1942,7 @@ async function tabHasLiveBridge(tabId) {
         );
         if (alive && typeof window.__gh_bridge_reconnect_now === 'function') {
           try {
-            window.__gh_bridge_reconnect_now();
+            window.__gh_bridge_reconnect_now(true);
           } catch (e) {}
         }
         return alive;
@@ -1973,7 +2148,7 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
 }
 
 function getSanitizedExtensionInfo(extra = {}) {
-  let extVersion = '5.14.0';
+  let extVersion = '5.15.0';
   try {
     const manifest = chrome.runtime && typeof chrome.runtime.getManifest === 'function'
       ? chrome.runtime.getManifest()
@@ -2194,6 +2369,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
   const trustedExt = isTrustedExtensionPageSender(sender);
 
+  if (msg.kind === 'GH_GV_CLOSE_MANAGED_TAB') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    closeGuideVideoPlayerNow();
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.kind === 'GH_GV_PENDING_ENABLE') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    setPendingGuideVideoEnable(120000);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.kind === 'GH_GV_CLEAR_PENDING_ENABLE') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    setPendingGuideVideoEnable(0);
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (msg.kind === 'GET_BROWSER_INSTANCE_ID') {
     if (!trustedExt) {
       sendResponse({ ok: false, error: 'Forbidden' });
@@ -2227,6 +2432,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const senderActive = Boolean(senderTab && senderTab.active);
 
     if (!trustedExt) {
+      if (senderTabId !== null && !getConnectedPortForTab(senderTabId)) {
+        reinjectOpenMapTabs();
+      }
       if (
         path === '/plan_tsp_route' &&
         requestBody &&
@@ -2312,11 +2520,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       routeAction === 'import_multi'
     )
       ? 120000
-      : ((path.startsWith('/cross_map_export') || routeAction === 'build_from_pins')
-          ? 30000
-          : ((path.startsWith('/trigger_diagnostic') || path.startsWith('/attach_diagnostic_browser'))
-              ? 25000
-              : (path.startsWith('/app_update') || path.startsWith('/cross_map_import_history') || path.startsWith('/wish_url') ? 25000 : 12000)));
+      : (path.startsWith('/cross_map_export')
+          ? 60000
+          : (routeAction === 'build_from_pins'
+              ? 30000
+              : ((path.startsWith('/trigger_diagnostic') || path.startsWith('/attach_diagnostic_browser'))
+                  ? 25000
+                  : (path.startsWith('/app_update') || path.startsWith('/cross_map_import_history') || path.startsWith('/wish_url') ? 25000 : 12000))));
     const extraHeaders = trustedExt ? null : { 'X-GH-Caller-Tier': 'map-tab' };
     fetchApi(path, method, requestBody, timeoutMs, extraHeaders).then((result) => {
       sendResponse(result);
@@ -3682,12 +3892,373 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false;
 });
 
+// ---------------------------------------------------------------------------
+// Opt-In In-Game Pin Video Guide (single embedded player + strict URL allowlist)
+// ---------------------------------------------------------------------------
+//
+// Browsers do not play media in a tab that has not been visible yet, so a background tab stays
+// black. The embed player runs in guide_video_host.html instead: no tab, no window, always
+// "visible". Chromium holds that page in its one offscreen document. Firefox has no offscreen API,
+// but its background script runs in a real page, which holds it as a frame. Either way
+// guide_video_player.js talks to us over one runtime port.
+
+// Read once: it is undefined on Firefox, and Mozilla's linter reports every direct use of it.
+const OFFSCREEN_API = chrome.offscreen;
+const GUIDE_VIDEO_OFFSCREEN = Boolean(OFFSCREEN_API && typeof OFFSCREEN_API.createDocument === 'function');
+const GUIDE_VIDEO_BILIBILI_MATCH = 'https://player.bilibili.com/player.html*';
+const GUIDE_VIDEO_YOUTUBE_MATCH = 'https://www.youtube.com/embed/*';
+const GUIDE_VIDEO_SCRIPT_IDS = ['gh-guide-video-player', 'gh-guide-video-youtube'];
+const GUIDE_VIDEO_REFERER_RULE_ID = 1;
+const GUIDE_VIDEO_REFERER = 'https://tuanminh26596.github.io/Genshin-helper/';
+
+let guideVideoPort = null;
+let guideVideoHostFrame = null; // Firefox only
+let guideVideoKey = ''; // "provider:id:page" currently loaded in the player
+let guideVideoUrl = ''; // player URL whose script may connect; '' while the player is being replaced
+let guideVideoStart = null; // what the player does as soon as it connects
+let activeGuideVideoSessionId = 0;
+let guideVideoOpSeq = 0;
+let guideVideoHostOp = Promise.resolve();
+
+function parseGuideVideoUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length > 256) return null;
+  let m = /^https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})(?:&t=\d{1,6})?$/.exec(rawUrl);
+  if (m) return { provider: 'youtube', id: m[1], page: 1 };
+  m = /^https:\/\/www\.bilibili\.com\/video\/(BV[A-Za-z0-9]{10}|av\d{1,12})(?:\?(?:p=(\d{1,3})(?:&t=\d{1,6})?|t=\d{1,6}))?$/.exec(rawUrl);
+  if (m) return { provider: 'bilibili', id: m[1], page: Number(m[2]) || 1 };
+  return null;
+}
+
+function guideVideoPlayerUrl(video, startSecs) {
+  const t = Math.floor(startSecs);
+  if (video.provider === 'bilibili') {
+    const id = video.id.startsWith('BV') ? `bvid=${video.id}` : `aid=${video.id.slice(2)}`;
+    return `https://player.bilibili.com/player.html?${id}&p=${video.page}&t=${t}&danmaku=0&high_quality=0&autoplay=1&muted=1`;
+  }
+  return `https://www.youtube.com/embed/${video.id}?autoplay=1&mute=1&playsinline=1&rel=0&start=${t}`;
+}
+
+function hasGuideVideoOriginPermission(originPattern) {
+  try {
+    return Promise.resolve(EXT.permissions.contains({ origins: [originPattern] })).then(Boolean).catch(() => false);
+  } catch (e) {
+    return Promise.resolve(false);
+  }
+}
+
+function postToGuideVideoPlayer(payload) {
+  if (!guideVideoPort) return;
+  try { guideVideoPort.postMessage(payload); } catch (e) {}
+}
+
+function clearGuideVideoIdleAlarm() {
+  try { chrome.alarms.clear(GUIDE_VIDEO_IDLE_ALARM); } catch (e) {}
+}
+
+// Only one player may exist, so opening and closing the player run strictly in order.
+function queueGuideVideoHostOp(fn) {
+  guideVideoHostOp = guideVideoHostOp.then(fn).catch(() => {});
+  return guideVideoHostOp;
+}
+
+async function closeGuideVideoHost() {
+  guideVideoPort = null;
+  guideVideoUrl = '';
+  if (GUIDE_VIDEO_OFFSCREEN) {
+    await OFFSCREEN_API.closeDocument().catch(() => {});
+  } else if (guideVideoHostFrame) {
+    guideVideoHostFrame.remove();
+    guideVideoHostFrame = null;
+  }
+  await EXT.scripting.unregisterContentScripts({ ids: GUIDE_VIDEO_SCRIPT_IDS }).catch(() => {});
+}
+
+async function openGuideVideoHost(video, startSecs) {
+  const url = guideVideoPlayerUrl(video, startSecs);
+  const common = { allFrames: true, runAt: 'document_start', persistAcrossSessions: false };
+  await EXT.scripting.registerContentScripts([
+    {
+      id: GUIDE_VIDEO_SCRIPT_IDS[0],
+      js: ['guide_video_player.js'],
+      matches: [GUIDE_VIDEO_BILIBILI_MATCH, GUIDE_VIDEO_YOUTUBE_MATCH],
+      ...common
+    },
+    {
+      id: GUIDE_VIDEO_SCRIPT_IDS[1],
+      js: ['guide_video_youtube.js'],
+      matches: [GUIDE_VIDEO_YOUTUBE_MATCH],
+      world: 'MAIN',
+      ...common
+    }
+  ]);
+  if (video.provider === 'youtube') {
+    // YouTube refuses embeds without a Referer, and extension pages never send one.
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [GUIDE_VIDEO_REFERER_RULE_ID],
+      addRules: [{
+        id: GUIDE_VIDEO_REFERER_RULE_ID,
+        action: {
+          type: 'modifyHeaders',
+          requestHeaders: [{ header: 'referer', operation: 'set', value: GUIDE_VIDEO_REFERER }]
+        },
+        condition: {
+          urlFilter: '||www.youtube.com/embed/',
+          resourceTypes: ['sub_frame'],
+          initiatorDomains: [location.hostname]
+        }
+      }]
+    });
+  }
+  guideVideoUrl = url;
+  const hostPage = `guide_video_host.html#${encodeURIComponent(url)}`;
+  if (!GUIDE_VIDEO_OFFSCREEN) {
+    guideVideoHostFrame = document.createElement('iframe');
+    guideVideoHostFrame.src = hostPage;
+    document.body.appendChild(guideVideoHostFrame);
+    return;
+  }
+  await OFFSCREEN_API.createDocument({
+    url: hostPage,
+    reasons: ['IFRAME_SCRIPTING'],
+    justification: 'Plays the pin video guide the user enabled and sends its frames to the local Genshin Helper app.'
+  });
+}
+
+function closeGuideVideoPlayerNow() {
+  guideVideoOpSeq += 1;
+  activeGuideVideoSessionId = 0;
+  guideVideoStart = null;
+  if (!guideVideoKey) return;
+  guideVideoKey = '';
+  clearGuideVideoIdleAlarm();
+  postToGuideVideoPlayer({ action: 'hold' });
+  queueGuideVideoHostOp(closeGuideVideoHost);
+}
+
+// sid 0 only gets the video ready: loaded, at its start position, paused.
+async function openGuideVideo(cmd, sid) {
+  const video = parseGuideVideoUrl(cmd.url);
+  if (!video) return;
+  if (sid > 0) clearGuideVideoIdleAlarm();
+  const op = ++guideVideoOpSeq;
+  const startSecs = Math.max(0, Number(cmd.start_secs) || 0);
+  activeGuideVideoSessionId = sid;
+  const key = `${video.provider}:${video.id}:${video.page}`;
+  const pinSecs = Math.max(startSecs, Number(cmd.pin_secs) || 0);
+  const endSecs = Math.max(0, Number(cmd.end_secs) || 0);
+  guideVideoStart = { action: sid > 0 ? 'start' : 'hold', sessionId: sid, startSecs, pinSecs, endSecs, key };
+  if (guideVideoKey === key) {
+    // Same video, other pin: seek in the loaded player. A player still loading starts on connect.
+    postToGuideVideoPlayer(guideVideoStart);
+    return;
+  }
+  const allowed = await hasGuideVideoOriginPermission(
+    video.provider === 'bilibili' ? 'https://player.bilibili.com/*' : 'https://www.youtube.com/*'
+  );
+  if (op !== guideVideoOpSeq) return;
+  if (!allowed) {
+    closeGuideVideoPlayerNow();
+    if (sid > 0) reportGuideVideoState(sid, 'no_permission');
+    return;
+  }
+  const open = async () => {
+    if (op !== guideVideoOpSeq) return;
+    guideVideoKey = key;
+    await closeGuideVideoHost();
+    try {
+      await openGuideVideoHost(video, startSecs);
+    } catch (e) {
+      if (op !== guideVideoOpSeq) return;
+      closeGuideVideoPlayerNow();
+      if (sid > 0) reportGuideVideoState(sid, 'unavailable');
+    }
+  };
+  queueGuideVideoHostOp(open);
+  // The site's page sometimes hangs before it runs anything: load it once more.
+  setTimeout(() => {
+    if (op === guideVideoOpSeq && guideVideoKey === key && !guideVideoPort) queueGuideVideoHostOp(open);
+  }, 5000);
+}
+
+async function handleGuideVideoCommand(cmd) {
+  if (!cmd || typeof cmd !== 'object') return;
+  const action = String(cmd.action || '');
+  const sid = Number(cmd.session_id) || 0;
+
+  if (action === 'close') {
+    // Keep the paused player for a while: the next pin is often in the same video.
+    if (activeGuideVideoSessionId === 0 || !guideVideoStart) return;
+    activeGuideVideoSessionId = 0;
+    guideVideoStart = { ...guideVideoStart, action: 'hold', sessionId: 0 };
+    postToGuideVideoPlayer({ action: 'hold' });
+    try { chrome.alarms.create(GUIDE_VIDEO_IDLE_ALARM, { delayInMinutes: 2 }); } catch (e) {}
+    return;
+  }
+  if (action === 'preload') {
+    if (guideVideoKey && activeGuideVideoSessionId === 0) await openGuideVideo(cmd, 0);
+    return;
+  }
+  if (action === 'open') {
+    if (sid > 0) await openGuideVideo(cmd, sid);
+    return;
+  }
+
+  // Everything below belongs to the browser that plays this session.
+  if (sid <= 0 || sid !== activeGuideVideoSessionId) return;
+  if (action === 'open_external') {
+    closeGuideVideoPlayerNow();
+    if (!parseGuideVideoUrl(cmd.url)) return;
+    const tab = await EXT.tabs.create({ url: cmd.url, active: true }).catch(() => null);
+    if (tab && typeof tab.windowId === 'number') {
+      await EXT.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    }
+  } else if (action === 'play_pause' || action === 'toggle_mute' || action === 'seek_abs') {
+    postToGuideVideoPlayer({ action, sessionId: sid, timeSecs: cmd.time_secs, final: cmd.final !== false });
+  }
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (!port || port.name !== 'gh-guide-video') return;
+  const sender = port.sender || {};
+  if (sender.tab || !guideVideoUrl || sender.url !== guideVideoUrl || sender.id !== chrome.runtime.id) {
+    port.disconnect();
+    return;
+  }
+  guideVideoPort = port;
+  port.onDisconnect.addListener(() => {
+    if (port !== guideVideoPort) return;
+    // The player went away on its own (crash): hand the HUD back to the image guide.
+    guideVideoPort = null;
+    const sid = activeGuideVideoSessionId;
+    closeGuideVideoPlayerNow();
+    if (sid > 0) reportGuideVideoState(sid, 'unavailable');
+  });
+  // While the user skips through pins, this player may already be waiting for its replacement.
+  if (guideVideoStart && guideVideoStart.key === guideVideoKey) postToGuideVideoPlayer(guideVideoStart);
+});
+
+// A restarted service worker has lost its session: drop the player the old one left behind.
+if (GUIDE_VIDEO_OFFSCREEN) queueGuideVideoHostOp(closeGuideVideoHost);
+
+// Status reports of this script and, on Firefox, the pictures too: guide_video_host.js calls this
+// there, because only this script has the app's Firefox token.
+async function postGuideVideoFrame(query, bytes = new Uint8Array(0)) {
+  try {
+    if (IS_FIREFOX_EXT) {
+      await ensureFirefoxAuthToken(false);
+    }
+    const post = () => {
+      const headers = { 'Content-Type': 'image/jpeg' };
+      if (IS_FIREFOX_EXT && firefoxAuthToken) {
+        headers['X-GH-Firefox-Token'] = firefoxAuthToken;
+      }
+      return fetch(`${API_BASE}/guide_video_frame?${new URLSearchParams(query)}`, {
+        method: 'POST',
+        headers,
+        body: bytes,
+        cache: 'no-store',
+        credentials: 'omit',
+        signal: AbortSignal.timeout(3000)
+      });
+    };
+    const res = await post();
+    if (IS_FIREFOX_EXT && res.status === 403 && (await ensureFirefoxAuthToken(true))) {
+      await post();
+    }
+  } catch (e) {}
+}
+
+function reportGuideVideoState(sid, state) {
+  return postGuideVideoFrame({ session_id: String(sid), state });
+}
+
+const GUIDE_VIDEO_PENDING_KEY = 'gh_gv_pending_enable_until';
+let pendingGuideVideoEnableUntil = 0;
+
+function hasAnyGuideVideoOrigin(origins) {
+  if (!Array.isArray(origins)) return false;
+  return origins.some((raw) => {
+    const s = String(raw || '').toLowerCase();
+    return s.includes('youtube.com') || s.includes('bilibili.com');
+  });
+}
+
+function setPendingGuideVideoEnable(ttlMs) {
+  const until = ttlMs > 0 ? Date.now() + ttlMs : 0;
+  pendingGuideVideoEnableUntil = until;
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      if (until > 0) {
+        chrome.storage.local.set({ [GUIDE_VIDEO_PENDING_KEY]: until }, () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        });
+      } else {
+        chrome.storage.local.remove(GUIDE_VIDEO_PENDING_KEY, () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        });
+      }
+    }
+  } catch (e) {}
+}
+
+async function consumePendingGuideVideoEnable() {
+  let until = pendingGuideVideoEnableUntil;
+  if (until <= 0) {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        const stored = await new Promise((resolve) => {
+          try {
+            chrome.storage.local.get([GUIDE_VIDEO_PENDING_KEY], (res) => {
+              void (chrome.runtime && chrome.runtime.lastError);
+              resolve(res && typeof res[GUIDE_VIDEO_PENDING_KEY] === 'number' ? res[GUIDE_VIDEO_PENDING_KEY] : 0);
+            });
+          } catch (e) {
+            resolve(0);
+          }
+        });
+        until = Number(stored) || 0;
+      }
+    } catch (e) {}
+  }
+  setPendingGuideVideoEnable(0);
+  return until > Date.now();
+}
+
+if (typeof chrome !== 'undefined' && chrome.permissions) {
+  if (chrome.permissions.onAdded && typeof chrome.permissions.onAdded.addListener === 'function') {
+    chrome.permissions.onAdded.addListener(async (perms) => {
+      if (!perms || !Array.isArray(perms.origins) || !hasAnyGuideVideoOrigin(perms.origins)) return;
+      const shouldEnable = await consumePendingGuideVideoEnable();
+      if (!shouldEnable) return;
+      await fetchApi('/set_nav_hud', 'POST', {
+        guide_video_enabled: true,
+        nav_hud_guide_video_enabled: true
+      });
+    });
+  }
+  if (chrome.permissions.onRemoved && typeof chrome.permissions.onRemoved.addListener === 'function') {
+    chrome.permissions.onRemoved.addListener((perms) => {
+      if (perms && Array.isArray(perms.origins) && hasAnyGuideVideoOrigin(perms.origins)) {
+        closeGuideVideoPlayerNow();
+      }
+    });
+  }
+}
+
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (!alarm || alarm.name !== ALARM_NAME) return;
+  if (!alarm) return;
+  if (alarm.name === GUIDE_VIDEO_IDLE_ALARM) {
+    if (activeGuideVideoSessionId === 0) {
+      closeGuideVideoPlayerNow();
+    }
+    return;
+  }
+  if (alarm.name !== ALARM_NAME) return;
   if (ports.size > 0) {
     ensurePolling();
   } else {
     refreshStatusQuietly();
+    reinjectOpenMapTabs();
   }
 });
 

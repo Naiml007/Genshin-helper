@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const VALID_LANGUAGES: [&str; 5] = ["auto", "vi", "en", "ja", "ru"];
+pub const VALID_LANGUAGES: [&str; 6] = ["auto", "vi", "en", "ja", "ru", "zh-hans"];
 pub const VALID_GUIDE_ZOOM_MODES: [&str; 3] = ["cycle", "compact", "large"];
 pub const VALID_MMAP_OVERLAY_MODES: [&str; 3] = ["full", "minimal", "off"];
 pub const VALID_AUTO_UPDATE_MODES: [&str; 3] = ["auto_download", "notify_only", "off"];
@@ -424,6 +424,8 @@ pub struct AppConfig {
     /// Size of the Mini-HUD and its cards (`0.8..=2.0`, default `1.0`).
     pub nav_hud_scale: f64,
     pub nav_hud_guide_zoom_mode: String,
+    /// Opt-in in-game Pin Video Guide inside `Alt+H` (default `false` = zero extra browser/HUD work).
+    pub nav_hud_guide_video_enabled: bool,
     pub mmap_overlay_mode: String,
     /// Opt-in Native Floating Live Radar Map (`false` by default = strict zero-overhead).
     pub radar_enabled: bool,
@@ -442,6 +444,10 @@ pub struct AppConfig {
     pub auto_check_app_updates: bool,
     /// Automatically mark repeatable farming route collectibles (`BetterGI` / `bgi:` stops) when
     /// walking within ~5 m on matching floor. Never applies to HoYoLAB/AppSample 1-time pins.
+    ///
+    /// On by default since 2026-12-25. Older versions wrote `route_auto_pass_farm: false` into
+    /// every config, chosen or not, so the setting lives under a new key and that one is ignored.
+    #[serde(rename = "route_auto_pass")]
     pub route_auto_pass_farm: bool,
     /// Opt-in: automatically steer to an uncollected same-floor off-route pin within 15m while
     /// walking along a route (cleared back to route after marking or walking away).
@@ -487,6 +493,7 @@ impl Default for AppConfig {
             nav_hud_custom_pos: None,
             nav_hud_scale: 1.0,
             nav_hud_guide_zoom_mode: "cycle".to_owned(),
+            nav_hud_guide_video_enabled: false,
             mmap_overlay_mode: "full".to_owned(),
             radar_enabled: false,
             radar_rect: None,
@@ -497,7 +504,7 @@ impl Default for AppConfig {
             // Matches `normalize`: Linux builds never self-update.
             app_update_mode: if cfg!(windows) { "notify" } else { "off" }.to_owned(),
             auto_check_app_updates: cfg!(windows),
-            route_auto_pass_farm: false,
+            route_auto_pass_farm: true,
             route_auto_detour_nearby: false,
             gamepad: GamepadConfig::default(),
             hoyolab_sync: HoyolabSyncConfig::default(),
@@ -640,6 +647,10 @@ impl AppConfig {
             map.get("nav_hud_guide_zoom_mode"),
             &cfg.nav_hud_guide_zoom_mode,
         );
+        cfg.nav_hud_guide_video_enabled = parse_bool_or(
+            map.get("nav_hud_guide_video_enabled"),
+            cfg.nav_hud_guide_video_enabled,
+        );
         cfg.mmap_overlay_mode = parse_string_or(
             map.get("mmap_overlay_mode"),
             &cfg.mmap_overlay_mode,
@@ -664,7 +675,7 @@ impl AppConfig {
             };
         }
         cfg.route_auto_pass_farm =
-            parse_bool_or(map.get("route_auto_pass_farm"), cfg.route_auto_pass_farm);
+            parse_bool_or(map.get("route_auto_pass"), cfg.route_auto_pass_farm);
         cfg.route_auto_detour_nearby =
             parse_bool_or(map.get("route_auto_detour_nearby"), cfg.route_auto_detour_nearby);
 
@@ -1118,7 +1129,7 @@ mod tests {
         assert_eq!(cfg.hotkey_route_stop, "alt+f7");
         assert_eq!(cfg.hotkey_nav_detour, "alt+v");
         assert_eq!(cfg.hotkey_nav_floor, "alt+b");
-        assert!(!cfg.route_auto_pass_farm);
+        assert!(cfg.route_auto_pass_farm);
         assert!(!cfg.route_auto_detour_nearby);
         assert_eq!(cfg.hotkey_profile_version, CURRENT_HOTKEY_PROFILE_VERSION);
         assert_eq!(cfg.ws_port, 8765);
@@ -1134,6 +1145,16 @@ mod tests {
         assert_eq!(cfg.auto_check_app_updates, cfg!(windows));
         assert_eq!(cfg.hoyolab_sync.priority_for_map(40), 2);
         assert_eq!(cfg.hoyolab_sync.priority_for_map(99), 149);
+    }
+
+    #[test]
+    fn farm_auto_pass_turns_on_for_old_configs_and_keeps_a_later_choice() {
+        let old = AppConfig::from_json_str(r#"{"route_auto_pass_farm": false}"#).unwrap();
+        assert!(old.route_auto_pass_farm, "the old key was written without the user choosing");
+
+        let off = AppConfig { route_auto_pass_farm: false, ..AppConfig::default() };
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(!AppConfig::from_json_str(&saved).unwrap().route_auto_pass_farm);
     }
 
     #[test]

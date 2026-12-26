@@ -87,7 +87,9 @@
   let enabledMaps = new Set();
   let syncRunning = false;
   let cancelRequested = false;
-  let pendingTravelGuideFiles = null;
+  let previewReqSeq = 0;
+  let recheckInFlight = false;
+  let pendingPermissionRetry = null;
   let startSyncConfirmTimer = null;
   let undoConfirmStates = new WeakMap();
 
@@ -132,8 +134,13 @@
     void onConfirm();
   }
 
-  function showPermissionRetryBanner(files) {
-    pendingTravelGuideFiles = files;
+  function showPermissionRetryBanner(files, onRetry = null) {
+    const queuedFiles = Array.isArray(files) ? files : (files ? [files] : []);
+    pendingPermissionRetry = typeof onRetry === 'function'
+      ? () => onRetry(queuedFiles)
+      : () => {
+          if (queuedFiles.length > 0) void handleTravelGuideFiles(queuedFiles);
+        };
     setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
     if (
       !sourceBanner ||
@@ -149,9 +156,9 @@
     retryBtn.textContent = t('importer.err.permission_retry_btn');
     if (typeof retryBtn.addEventListener === 'function') {
       retryBtn.addEventListener('click', () => {
-        const queued = pendingTravelGuideFiles;
-        pendingTravelGuideFiles = null;
-        if (queued && queued.length > 0) void handleTravelGuideFiles(queued);
+        const retryFn = pendingPermissionRetry;
+        pendingPermissionRetry = null;
+        if (typeof retryFn === 'function') void retryFn();
       });
     }
     sourceBanner.appendChild(retryBtn);
@@ -194,16 +201,7 @@
   }
 
   function updateLangToggleUi() {
-    if (!btnLangToggle || !window.GHI18n) return;
-    const lang = window.GHI18n.getLang();
-    btnLangToggle.dataset.lang = lang;
-    for (const opt of btnLangToggle.querySelectorAll('.lang-opt')) {
-      const act = opt.dataset.langOpt === lang;
-      opt.classList.toggle('is-active', act);
-      if (typeof opt.setAttribute === 'function') {
-        opt.setAttribute('aria-checked', String(act));
-      }
-    }
+    if (btnLangToggle && window.GHI18n) btnLangToggle.value = window.GHI18n.getLang();
   }
 
   function setBtnLabel(btn, text) {
@@ -626,6 +624,7 @@
       setBanner(sourceBanner, t('importer.err.engine_offline'), 'error');
       return false;
     }
+    const seq = ++previewReqSeq;
     setBanner(sourceBanner, '');
     previewLoadingText.textContent = loadingMsg || t('importer.preview.loading');
     showPreviewState('loading');
@@ -635,16 +634,19 @@
 
     if (tgt === 'hoyolab') {
       const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: PERMANENT_MAP_IDS });
+      if (seq !== previewReqSeq) return false;
       if (mkRes && mkRes.ok && mkRes.loggedIn) {
         hoyolabState = {
           loggedIn: true,
           tabId: mkRes.tabId || hoyolabState.tabId,
+          accountId: mkRes.accountId || hoyolabState.accountId || null,
           markedByMap: mkRes.markedByMap || {}
         };
       }
       targetPayload.already_marked_by_map = hoyolabState.markedByMap || {};
     } else if (tgt === 'appsample') {
       const asRes = await sendBg({ kind: 'READ_APPSAMPLE_TAB', includeCatalog: true });
+      if (seq !== previewReqSeq) return false;
       if (!asRes || !asRes.ok || !asRes.catalogReady || !asRes.markers) {
         showPreviewState('empty');
         setBanner(sourceBanner, t('importer.err.appsample_need_tab_catalog'), 'warn');
@@ -653,6 +655,7 @@
       appsampleState = {
         tabId: asRes.tabId || null,
         loggedIn: Boolean(asRes.loggedIn),
+        accountId: asRes.accountId || appsampleState.accountId || null,
         catalogReady: Boolean(asRes.catalogReady),
         foundIds: Array.isArray(asRes.foundIds) ? asRes.foundIds : []
       };
@@ -660,6 +663,7 @@
       targetPayload.target_marked_ids = appsampleState.foundIds;
     } else if (tgt === 'kongying') {
       const kyRes = await sendBg({ kind: 'READ_KONGYING_TAB' });
+      if (seq !== previewReqSeq) return false;
       if (kyRes && kyRes.ok) {
         kongyingState = {
           tabId: kyRes.tabId || null,
@@ -673,6 +677,7 @@
       ...payload,
       ...targetPayload
     });
+    if (seq !== previewReqSeq) return false;
 
     if (!res || !res.ok || !res.data || res.data.ok === false) {
       showPreviewState('empty');
@@ -689,6 +694,7 @@
     }
 
     await refreshReadiness();
+    if (seq !== previewReqSeq) return false;
     renderPreview(res.data);
     return true;
   }
@@ -964,7 +970,7 @@
     try {
       const text = await file.text();
       if (!(await permPromise)) {
-        showPermissionRetryBanner(files);
+        showPermissionRetryBanner([file], () => handleAppsampleFile(file, opts));
         return;
       }
       const parsed = JSON.parse(text);
@@ -1002,7 +1008,7 @@
     try {
       const text = await file.text();
       if (!(await permPromise)) {
-        showPermissionRetryBanner(files);
+        showPermissionRetryBanner([file], () => handleKongyingFile(file));
         return;
       }
       const parsed = JSON.parse(text);
@@ -1228,7 +1234,7 @@
             break;
           }
           lastErr = (res && (res.message || res.error)) || 'Batch request failed';
-          if (res && res.noTab) break;
+          if (res && (res.noTab || res.error === 'account_mismatch' || res.code === 'account_mismatch')) break;
           await sleep(900 * (attempt + 1));
         }
         if (!batchOk) {
@@ -1388,84 +1394,94 @@
 
   async function handleUndoSnapshot(snap, btnEl) {
     if (syncRunning) return;
-    const tgt = snap.target || 'hoyolab';
-    const granted = await requestOptionalOrigins(originsForProvider(tgt));
-    if (!granted) {
-      setBanner(syncBanner, t('importer.err.permission_denied'), 'warn');
-      return;
-    }
-    const tgtCheck = await checkProviderStatus(tgt);
-    if (!tgtCheck || !tgtCheck.ready) {
-      setBanner(
-        syncBanner,
-        t('importer.err.target_not_ready', {
-          target: providerName(tgt),
-          reason: (tgtCheck && tgtCheck.text) || ''
-        }),
-        'warn'
-      );
-      return;
-    }
-    await ensureBrowserInstanceId();
-    if (isSnapshotAccountMismatch(snap)) {
-      setBanner(
-        syncBanner,
-        t('importer.history.undo_error', { error: 'account_mismatch' }),
-        'error'
-      );
-      await loadAndRenderHistory();
-      return;
-    }
-
     syncRunning = true;
     cancelRequested = false;
-    btnEl.disabled = true;
-    btnCancelSync.hidden = tgt !== 'hoyolab';
-    progressWrap.hidden = false;
-    setBanner(syncBanner, '');
-
-    const res = await executeTargetWrite(
-      tgt,
-      tgtCheck.tabId,
-      snap.maps || {},
-      true,
-      (done, tot, mapId) => {
-        const pct = tot > 0 ? Math.round((done / tot) * 100) : 100;
-        progressBar.style.width = `${pct}%`;
-        progressLabel.textContent = tgt === 'hoyolab'
-          ? t('importer.history.undo_progress', { done, total: tot, mapId })
-          : t('importer.sync.progress_target', { count: tot, target: providerName(tgt) });
-        progressPct.textContent = `${pct}%`;
-      },
-      snap.target_account_id || null
-    );
-
-    syncRunning = false;
-    btnCancelSync.hidden = true;
-    if (res.error) {
-      btnEl.disabled = false;
-      setBanner(syncBanner, t('importer.history.undo_error', { error: res.error }), 'error');
-    } else if (res.cancelled) {
-      btnEl.disabled = false;
-      setBanner(
-        syncBanner,
-        t('importer.history.undo_cancelled', { done: res.donePins, total: res.totalPins }),
-        'warn'
-      );
-    } else {
-      await markSnapshotReverted(snap.id);
-      if (tgt === 'hoyolab') {
-        await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', reload: false });
-        setBtnLabel(btnReloadMap, t('importer.sync.reload_target_btn', { target: providerName(tgt) }));
-        btnReloadMap.hidden = false;
+    if (btnEl) btnEl.disabled = true;
+    const tgt = snap.target || 'hoyolab';
+    let shouldRefresh = false;
+    try {
+      const granted = await requestOptionalOrigins(originsForProvider(tgt));
+      if (!granted) {
+        if (btnEl) btnEl.disabled = false;
+        setBanner(syncBanner, t('importer.err.permission_denied'), 'warn');
+        return;
       }
-      setBanner(
-        syncBanner,
-        t('importer.history.undo_done_target', { count: res.donePins, target: providerName(tgt) }),
-        'success'
+      const tgtCheck = await checkProviderStatus(tgt);
+      if (!tgtCheck || !tgtCheck.ready) {
+        if (btnEl) btnEl.disabled = false;
+        setBanner(
+          syncBanner,
+          t('importer.err.target_not_ready', {
+            target: providerName(tgt),
+            reason: (tgtCheck && tgtCheck.text) || ''
+          }),
+          'warn'
+        );
+        return;
+      }
+      await ensureBrowserInstanceId();
+      if (isSnapshotAccountMismatch(snap)) {
+        if (btnEl) btnEl.disabled = false;
+        setBanner(
+          syncBanner,
+          t('importer.history.undo_error', { error: 'account_mismatch' }),
+          'error'
+        );
+        await loadAndRenderHistory();
+        return;
+      }
+
+      btnCancelSync.hidden = tgt !== 'hoyolab';
+      progressWrap.hidden = false;
+      setBanner(syncBanner, '');
+
+      const res = await executeTargetWrite(
+        tgt,
+        tgtCheck.tabId,
+        snap.maps || {},
+        true,
+        (done, tot, mapId) => {
+          const pct = tot > 0 ? Math.round((done / tot) * 100) : 100;
+          progressBar.style.width = `${pct}%`;
+          progressLabel.textContent = tgt === 'hoyolab'
+            ? t('importer.history.undo_progress', { done, total: tot, mapId })
+            : t('importer.sync.progress_target', { count: tot, target: providerName(tgt) });
+          progressPct.textContent = `${pct}%`;
+        },
+        snap.target_account_id || null
       );
+
+      if (res.error) {
+        if (btnEl) btnEl.disabled = false;
+        setBanner(syncBanner, t('importer.history.undo_error', { error: res.error }), 'error');
+      } else if (res.cancelled) {
+        if (btnEl) btnEl.disabled = false;
+        setBanner(
+          syncBanner,
+          t('importer.history.undo_cancelled', { done: res.donePins, total: res.totalPins }),
+          'warn'
+        );
+      } else {
+        await markSnapshotReverted(snap.id);
+        if (tgt === 'hoyolab') {
+          await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', reload: false });
+          setBtnLabel(btnReloadMap, t('importer.sync.reload_target_btn', { target: providerName(tgt) }));
+          btnReloadMap.hidden = false;
+        }
+        setBanner(
+          syncBanner,
+          t('importer.history.undo_done_target', { count: res.donePins, target: providerName(tgt) }),
+          'success'
+        );
+      }
+      shouldRefresh = true;
+    } finally {
+      syncRunning = false;
+      btnCancelSync.hidden = true;
     }
-    await refreshReadiness();
+    if (shouldRefresh) {
+      await refreshReadiness();
+    }
   }
 
   function handleDownloadKongyingJson() {
@@ -1600,6 +1616,10 @@
     }
     activeSource = src;
     activeTarget = tgt;
+    previewReqSeq += 1;
+    if (previewLoading && !previewLoading.hidden) {
+      showPreviewState('empty');
+    }
     if (currentPreview && (currentPreview.source !== src || currentPreview.target !== tgt)) {
       currentPreview = null;
       showPreviewState('empty');
@@ -1690,18 +1710,23 @@
     sendBg({ kind: 'OPEN_MAP_TAB', providerId: activeTarget })
   );
   btnRecheck.addEventListener('click', async () => {
-    await refreshReadiness();
-    await loadAndRenderHistory();
+    if (recheckInFlight) return;
+    recheckInFlight = true;
+    btnRecheck.disabled = true;
+    try {
+      await refreshReadiness();
+      await loadAndRenderHistory();
+    } finally {
+      recheckInFlight = false;
+      btnRecheck.disabled = false;
+    }
   });
 
   if (btnLangToggle) {
-    btnLangToggle.addEventListener('click', async (evt) => {
+    btnLangToggle.addEventListener('change', async () => {
       if (!window.GHI18n) return;
-      const clickedOpt = evt && evt.target && evt.target.closest ? evt.target.closest('.lang-opt') : null;
-      const order = ['vi', 'en', 'ja', 'ru'];
-      const cur = window.GHI18n.getLang();
-      const candidate = clickedOpt ? clickedOpt.getAttribute('data-lang-opt') : null;
-      const next = order.includes(candidate) ? candidate : order[(order.indexOf(cur) + 1) % order.length];
+      const next = btnLangToggle.value;
+      if (!next || next === window.GHI18n.getLang()) return;
       await window.GHI18n.setLang(next);
       window.GHI18n.applyDom(document);
       updateLangToggleUi();

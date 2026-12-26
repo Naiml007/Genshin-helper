@@ -4,7 +4,9 @@
 
 use crate::fonts::{FontWeightRole, HudFonts, TextAlign, TextEffect, TextStyle};
 use crate::layered::{
-    LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost, WDA_REFRESH_MS,
+    CoalesceAction, LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost,
+    TIMER_ID_ALT_INTERACT, TIMER_ID_COALESCE_FLUSH, TIMER_ID_HOVER_FADE, UiCoalescer,
+    WDA_REFRESH_MS,
 };
 use crate::toast::build_rounded_rect_path;
 use crate::{HudError, HudResult};
@@ -19,10 +21,11 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
 use image::{AnimationDecoder, Delay, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_skia::{
@@ -38,6 +41,8 @@ use gh_core::WM_APP;
 pub const POSITION_NOISE_M: f64 = 1.4;
 pub const RADAR_RANGE_M: f64 = 25.0;
 pub const COMPACT_DIST_THRESHOLD_M: f64 = 14.0;
+/// Longer waypoint notes are sentences, not a move; they stay on the guide card.
+const MAX_WAYPOINT_TITLE_CHARS: usize = 28;
 pub const LOCK_ON_DEG: f64 = 12.0;
 pub const BEHIND_DEG: f64 = 135.0;
 pub const BADGE_STEP_DEG: i32 = 4;
@@ -74,13 +79,26 @@ pub const WM_APP_UPDATE: u32 = WM_APP + 0x11; // 0x8011
 pub const WM_APP_HIDE: u32 = WM_APP + 0x12; // 0x8012
 pub const WM_APP_CLOSE: u32 = WM_APP + 0x13; // 0x8013
 pub const WM_APP_EDIT: u32 = WM_APP + 0x14; // 0x8014
+/// A new video picture: painted at once, ahead of the coalesced updates.
+pub const WM_APP_VIDEO: u32 = WM_APP + 0x16; // 0x8016
 
 pub const TIMER_RENDER: usize = 101;
 pub const TIMER_GUIDE_ANIM: usize = 103;
 const TIMER_USER_SCALE_PERSIST: usize = 104;
 pub const RENDER_TICK_MS: u32 = 16;
-const IDLE_HOVER_TICK_MS: u32 = 125;
 pub const EDIT_TIMEOUT_S: f64 = 120.0;
+
+const _: () = {
+    assert!(TIMER_RENDER != TIMER_ID_HOVER_FADE);
+    assert!(TIMER_RENDER != TIMER_ID_COALESCE_FLUSH);
+    assert!(TIMER_RENDER != TIMER_ID_ALT_INTERACT);
+    assert!(TIMER_GUIDE_ANIM != TIMER_ID_HOVER_FADE);
+    assert!(TIMER_GUIDE_ANIM != TIMER_ID_COALESCE_FLUSH);
+    assert!(TIMER_GUIDE_ANIM != TIMER_ID_ALT_INTERACT);
+    assert!(TIMER_USER_SCALE_PERSIST != TIMER_ID_HOVER_FADE);
+    assert!(TIMER_USER_SCALE_PERSIST != TIMER_ID_COALESCE_FLUSH);
+    assert!(TIMER_USER_SCALE_PERSIST != TIMER_ID_ALT_INTERACT);
+};
 pub const HOVER_FADE_FULL_ALPHA: u8 = 255;
 pub const HOVER_FADE_MIN_ALPHA: u8 = 78;
 pub const HOVER_FADE_STEP: u8 = 11;
@@ -1931,6 +1949,7 @@ pub struct HudRenderMeta {
     pub has_spot_card: bool,
     pub guide_open: bool,
     pub guide_zoomed: bool,
+    pub video_seek_track: Option<GuideSeekTrack>,
     pub guide_animated: bool,
     pub guide_frame_index: usize,
     pub card_cache_hit: bool,
@@ -1983,11 +2002,232 @@ struct CardKey {
     target_locked: bool,
     show_guide: bool,
     guide_loading: bool,
+    reserve_video_box: bool,
     guide_placeholder: String,
     guide_footer: String,
     eff_guide_zoomed: bool,
     max_guide_w: Option<u32>,
     max_guide_h: Option<u32>,
+}
+
+/// Interactive button actions exposed on the Alt-held Guide Video bar inside the Mini-HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideVideoControlAction {
+    PlayPause,
+    /// Seek bar position; `done` once the user has let go of the thumb.
+    SeekTo { ms: u32, done: bool },
+    RestartTimestamp,
+    ToggleMute,
+    SwitchToImage,
+    SwitchToVideo,
+    OpenExternal,
+}
+
+pub type GuideVideoActionCallback = Arc<dyn Fn(GuideVideoControlAction) + Send + Sync>;
+
+/// Position the user asked for. Pictures from before the jump must not pull the thumb back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeekHold {
+    pub target_s: f64,
+    /// `None` while the thumb is being dragged.
+    pub until: Option<Instant>,
+}
+
+/// While pictures arrive, they set the pace: navigation updates wait this long for the next one
+/// and are painted together with it, so they never hold a picture back.
+const VIDEO_PACE: Duration = Duration::from_millis(60);
+/// When the last pictures (~5 s) reached the app and the screen, for the `Alt+F12` report: it
+/// tells a slow video from a slow HUD.
+#[derive(Debug, Default)]
+struct VideoPacing {
+    arrived: VecDeque<Instant>,
+    painted: VecDeque<Instant>,
+}
+
+impl VideoPacing {
+    fn push(times: &mut VecDeque<Instant>) {
+        if times.len() >= 150 {
+            times.pop_front();
+        }
+        times.push_back(Instant::now());
+    }
+
+    /// `[median, p95, max]` milliseconds between two pictures.
+    fn gaps_ms(times: &VecDeque<Instant>) -> Option<[u64; 3]> {
+        let mut gaps: Vec<u64> = times
+            .iter()
+            .zip(times.iter().skip(1))
+            .map(|(a, b)| b.saturating_duration_since(*a).as_millis() as u64)
+            .collect();
+        gaps.sort_unstable();
+        let last = gaps.len().checked_sub(1)?;
+        Some([gaps[last / 2], gaps[last * 95 / 100], gaps[last]])
+    }
+}
+
+/// How long the thumb waits at the requested position for the browser to get there.
+const SEEK_HOLD: Duration = Duration::from_millis(2500);
+/// Positions sent to the browser while the thumb is dragged: at most one per interval.
+const SCRUB_SEND_GAP: Duration = Duration::from_millis(120);
+
+/// The seek bar as drawn: `x0..x0 + width` maps to the pin's part of the video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuideSeekTrack {
+    pub hit: RectI32,
+    pub x0: i32,
+    pub width: i32,
+    /// Video time at the left end.
+    pub from_ms: u32,
+    pub duration_ms: u32,
+}
+
+impl GuideSeekTrack {
+    /// Video position under window-local `x`. It stops just before the end, where players would
+    /// close the video or start the next one.
+    pub fn ms_at(&self, x: i32) -> u32 {
+        let frac = (f64::from(x - self.x0) / f64::from(self.width)).clamp(0.0, 1.0);
+        let ms = (frac * f64::from(self.duration_ms)).round() as u32;
+        self.from_ms + ms.min(self.duration_ms.saturating_sub(500))
+    }
+}
+
+/// Forwards drag positions in order: the newest one per `gap`, and the final one at once.
+fn run_scrub_worker(
+    rx: &mpsc::Receiver<(u32, bool)>,
+    gap: Duration,
+    mut send: impl FnMut(u32, bool),
+) {
+    let mut next = rx.recv().ok();
+    while let Some((ms, done)) = next {
+        send(ms, done);
+        if done {
+            return;
+        }
+        let gap_end = Instant::now() + gap;
+        next = rx.recv().ok();
+        while let Some((_, false)) = next
+            && let Some(left) = gap_end.checked_duration_since(Instant::now())
+            && let Ok(newer) = rx.recv_timeout(left)
+        {
+            next = Some(newer);
+        }
+    }
+}
+
+/// Runtime state and latest decoded frame for the opt-in in-game Pin Video Guide (`Alt+H`).
+#[derive(Debug, Clone, Default)]
+pub struct GuideVideoHudState {
+    pub active: bool,
+    pub available_on_pin: bool,
+    pub session_id: u64,
+    pub provider_label: String,
+    pub loading: bool,
+    pub ad_playing: bool,
+    pub paused: bool,
+    pub muted: bool,
+    pub current_time_s: f64,
+    pub duration_s: f64,
+    pub frame: Option<Arc<Pixmap>>,
+    pub frame_seq: u64,
+    /// Brief optimistic guard after clicking Pause/Mute so older in-flight frames do not
+    /// flicker the button icon backward before the browser processes the command.
+    pub control_override_until: Option<Instant>,
+    pub seek_hold: Option<SeekHold>,
+    /// The pin's part of a longer video, in seconds.
+    pub segment_s: Option<(f64, f64)>,
+}
+
+impl GuideVideoHudState {
+    /// Moves the thumb to `target_s` at once and keeps it there until the browser arrives.
+    pub fn jump_to(&mut self, target_s: f64) {
+        self.current_time_s = target_s;
+        self.seek_hold = Some(SeekHold {
+            target_s,
+            until: Some(Instant::now() + SEEK_HOLD),
+        });
+    }
+
+    /// Video time the seek bar covers: the pin's part, else the whole video. `None` until the
+    /// length is known.
+    fn bar_range_s(&self) -> Option<(f64, f64)> {
+        if !self.duration_s.is_finite() || self.duration_s <= 0.1 {
+            return None;
+        }
+        Some(match self.segment_s {
+            Some((from, to)) if from < self.duration_s => (from, to.min(self.duration_s)),
+            _ => (0.0, self.duration_s),
+        })
+    }
+
+    fn take_browser_time(&mut self, t: f64, now: Instant) {
+        if let Some(hold) = self.seek_hold {
+            let arrived = hold.until.is_some() && (-0.75..=2.5).contains(&(t - hold.target_s));
+            if !arrived && hold.until.is_none_or(|until| now < until) {
+                return;
+            }
+            self.seek_hold = None;
+        }
+        self.current_time_s = t;
+    }
+
+    fn sig(&self) -> (bool, bool, u64, u64, bool, bool, bool, bool, i32, i32) {
+        (
+            self.active,
+            self.available_on_pin,
+            self.session_id,
+            self.frame_seq,
+            self.loading,
+            self.ad_playing,
+            self.paused,
+            self.muted,
+            self.current_time_s.floor() as i32,
+            self.duration_s.floor() as i32,
+        )
+    }
+}
+
+fn format_mm_ss(secs: f64) -> String {
+    let total = if secs.is_finite() && secs > 0.0 {
+        secs.floor() as u64
+    } else {
+        0
+    };
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins:02}:{rem:02}")
+}
+
+fn premultiply_straight_rgba_to_pixmap(
+    width: u32,
+    height: u32,
+    straight_rgba: &[u8],
+) -> Option<Pixmap> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if straight_rgba.len() != expected {
+        return None;
+    }
+    let mut pm = Pixmap::new(width, height)?;
+    let dst = pm.data_mut();
+    for (src, out) in straight_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = u16::from(src[3]);
+        if a == 255 {
+            out.copy_from_slice(src);
+        } else {
+            out[0] = ((u16::from(src[0]) * a + 127) / 255) as u8;
+            out[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
+            out[2] = ((u16::from(src[2]) * a + 127) / 255) as u8;
+            out[3] = src[3];
+        }
+    }
+    Some(pm)
 }
 
 struct CachedCard {
@@ -2168,6 +2408,17 @@ fn resolve_texts_and_mode(
                 let lid = target.label_id.and_then(|v| i32::try_from(v).ok())?;
                 resolver(target.map_id, Some(lid), lang)
             });
+            // An unnamed route waypoint shows how to get there ("Glide") when the route says so.
+            // It belongs in the title: the subtitle only opens closer than a waypoint is passed.
+            let how = target.description.trim();
+            if target.stop_kind.as_deref() == Some("waypoint")
+                && gh_core::nav_controller::is_generic_waypoint_name(&target.name)
+                && !how.is_empty()
+                && !how.contains('\n')
+                && how.chars().count() <= MAX_WAYPOINT_TITLE_CHARS
+            {
+                return how.to_owned();
+            }
             gh_core::nav_controller::resolve_localized_pin_name(target, localized.as_deref(), lang)
         })
         .unwrap_or_default();
@@ -2406,6 +2657,9 @@ pub struct NavHudRenderer {
     anim_player: Option<StreamingAnimPlayer>,
     label_resolver: Option<LabelResolver>,
     last_render_meta: HudRenderMeta,
+    last_video_hit_targets: Vec<(RectI32, GuideVideoControlAction)>,
+    last_video_interactive_rect: Option<RectI32>,
+    last_video_seek_track: Option<GuideSeekTrack>,
     card_builds: u64,
     badge_builds: u64,
     text_shape_calls: u64,
@@ -2449,6 +2703,9 @@ impl NavHudRenderer {
             anim_player: None,
             label_resolver: None,
             last_render_meta: HudRenderMeta::default(),
+            last_video_hit_targets: Vec::new(),
+            last_video_interactive_rect: None,
+            last_video_seek_track: None,
             card_builds: 0,
             badge_builds: 0,
             text_shape_calls: 0,
@@ -2467,6 +2724,14 @@ impl NavHudRenderer {
 
     pub fn set_label_resolver(&mut self, resolver: Option<LabelResolver>) {
         self.label_resolver = resolver;
+    }
+
+    pub fn last_video_hit_targets(&self) -> &[(RectI32, GuideVideoControlAction)] {
+        &self.last_video_hit_targets
+    }
+
+    pub fn last_video_interactive_rect(&self) -> Option<RectI32> {
+        self.last_video_interactive_rect
     }
 
     fn insert_card_bounded(&mut self, key: CardKey, val: CachedCard) {
@@ -3028,6 +3293,7 @@ impl NavHudRenderer {
         spot_media_large: Option<&GuideMedia>,
         spot_placeholder: &str,
         guide_loading: bool,
+        reserve_video_box: bool,
         spot_footer: &str,
         guide_zoomed: bool,
         max_guide_w: Option<u32>,
@@ -3255,7 +3521,7 @@ impl NavHudRenderer {
                     .fonts
                     .wrap_lines(body, desc_style, inner_w as f32, max_desc_lines);
             }
-            if spot_media_large.is_none() && guide_loading {
+            if spot_media_large.is_none() && (guide_loading || reserve_video_box) {
                 let ph_h = (((inner_w as f32) * 9.0 / 16.0).round() as i32)
                     .clamp((84.0 * s).round() as i32, max_gh);
                 guide_loading_box = Some((inner_w, ph_h));
@@ -3518,6 +3784,8 @@ impl NavHudRenderer {
             let mut cur_y = spot_top + spot_pad_y;
             if let Some(gp) = &guide_pixmap {
                 let gx = (total_w - gp.width() as i32) / 2;
+                let gw_i = gp.width() as i32;
+                let gh_i = gp.height() as i32;
                 pixmap.draw_pixmap(
                     gx,
                     cur_y,
@@ -3526,10 +3794,13 @@ impl NavHudRenderer {
                     Transform::identity(),
                     None,
                 );
-                cur_y += gp.height() as i32 + (8.0 * s).round() as i32;
+                guide_rect = Some([gx, cur_y, gw_i, gh_i]);
+                cur_y += gh_i + (8.0 * s).round() as i32;
             } else if let Some((bw_i, bh_i)) = guide_loading_box {
-                let bx = ((total_w - bw_i) / 2) as f32;
+                let bx_i = (total_w - bw_i) / 2;
+                let bx = bx_i as f32;
                 let by = cur_y as f32;
+                guide_rect = Some([bx_i, cur_y, bw_i, bh_i]);
                 let r_box = (8.0 * s).clamp(5.0, 12.0);
                 if let Some(p_box) = build_rounded_rect_path(bx, by, bw_i as f32, bh_i as f32, r_box) {
                     pixmap.fill_path(
@@ -3772,7 +4043,21 @@ impl NavHudRenderer {
         opts: &NavRenderOptions<'_>,
         out_pm_rgba: &mut Vec<u8>,
     ) -> HudResult<(u32, u32)> {
+        self.render_into_with_video(guidance, opts, None, out_pm_rgba)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn render_into_with_video(
+        &mut self,
+        guidance: &NavGuidance,
+        opts: &NavRenderOptions<'_>,
+        guide_video: Option<&GuideVideoHudState>,
+        out_pm_rgba: &mut Vec<u8>,
+    ) -> HudResult<(u32, u32)> {
         let t_start = Instant::now();
+        self.last_video_hit_targets.clear();
+        self.last_video_interactive_rect = None;
+        self.last_video_seek_track = None;
         if !opts.scale.is_finite() {
             return Err(HudError::InvalidBuffer(format!(
                 "HUD scale must be finite, got {}",
@@ -3887,12 +4172,15 @@ impl NavHudRenderer {
         let mut guide_placeholder = String::new();
         let mut guide_footer = String::new();
         let mut guide_loading = false;
+        let video_active = show_guide && guide_video.is_some_and(|v| v.active);
+        let video_available = show_guide && guide_video.is_some_and(|v| v.available_on_pin);
+        let reserve_video_box = video_active;
         let eff_guide_zoomed = show_guide && opts.guide_zoomed;
         if show_guide && let Some(t) = target {
             guide_loading = guide_media.is_none()
                 && !t.image_url.is_empty()
                 && (opts.guide_status == "loading" || opts.guide_status.is_empty());
-            if t.description.is_empty() && guide_media.is_none() {
+            if t.description.is_empty() && guide_media.is_none() && !video_active {
                 let source = [("source", guide_source_name(&t.id))];
                 if opts.guide_status == "error" {
                     guide_placeholder = t_lang("hud.guide.image_failed", Some(&eff_lang), &source);
@@ -3902,42 +4190,60 @@ impl NavHudRenderer {
                     guide_placeholder = t_lang("hud.guide.empty", Some(&eff_lang), &source);
                 }
             }
-            if !opts.guide_hotkey_label.is_empty() {
-                guide_footer = if opts.guide_zoom_mode == GuideZoomMode::Cycle && !eff_guide_zoomed
-                {
-                    t_lang(
-                        "hud.guide.zoom_hint",
-                        Some(&eff_lang),
-                        &[("hotkey", opts.guide_hotkey_label)],
-                    )
+            if video_active {
+                let next_hk = if opts.guide_next_hotkey_label.is_empty() {
+                    "Alt+N"
                 } else {
-                    t_lang(
-                        "hud.guide.close_hint",
-                        Some(&eff_lang),
-                        &[("hotkey", opts.guide_hotkey_label)],
-                    )
+                    opts.guide_next_hotkey_label
                 };
-            }
-            // Several community suggestions: render suggestion tip and Alt+H hint on separate lines
-            // so long tips never truncate the close/zoom hotkey hint.
-            if let Some((index, total)) = opts.guide_suggestion
-                && total > 1
-                && !opts.guide_next_hotkey_label.is_empty()
-            {
-                let hint = t_lang(
-                    "hud.guide.suggestion_hint",
+                let guide_hk = if opts.guide_hotkey_label.is_empty() {
+                    "Alt+H"
+                } else {
+                    opts.guide_hotkey_label
+                };
+                guide_footer = t_lang(
+                    "hud.guide.video_hint",
                     Some(&eff_lang),
-                    &[
-                        ("index", &index.to_string()),
-                        ("total", &total.to_string()),
-                        ("hotkey", opts.guide_next_hotkey_label),
-                    ],
+                    &[("next", next_hk), ("hotkey", guide_hk)],
                 );
-                guide_footer = if guide_footer.is_empty() {
-                    hint
-                } else {
-                    format!("{hint}\n{guide_footer}")
-                };
+            } else {
+                if !opts.guide_hotkey_label.is_empty() {
+                    guide_footer =
+                        if opts.guide_zoom_mode == GuideZoomMode::Cycle && !eff_guide_zoomed {
+                            t_lang(
+                                "hud.guide.zoom_hint",
+                                Some(&eff_lang),
+                                &[("hotkey", opts.guide_hotkey_label)],
+                            )
+                        } else {
+                            t_lang(
+                                "hud.guide.close_hint",
+                                Some(&eff_lang),
+                                &[("hotkey", opts.guide_hotkey_label)],
+                            )
+                        };
+                }
+                // Several community suggestions: render suggestion tip and Alt+H hint on separate
+                // lines so long tips never truncate the close/zoom hotkey hint.
+                if let Some((index, total)) = opts.guide_suggestion
+                    && total > 1
+                    && !opts.guide_next_hotkey_label.is_empty()
+                {
+                    let hint = t_lang(
+                        "hud.guide.suggestion_hint",
+                        Some(&eff_lang),
+                        &[
+                            ("index", &index.to_string()),
+                            ("total", &total.to_string()),
+                            ("hotkey", opts.guide_next_hotkey_label),
+                        ],
+                    );
+                    guide_footer = if guide_footer.is_empty() {
+                        hint
+                    } else {
+                        format!("{hint}\n{guide_footer}")
+                    };
+                }
             }
         }
 
@@ -3972,6 +4278,7 @@ impl NavHudRenderer {
             target_locked,
             show_guide,
             guide_loading,
+            reserve_video_box,
             guide_placeholder: guide_placeholder.clone(),
             guide_footer: guide_footer.clone(),
             eff_guide_zoomed,
@@ -4007,6 +4314,7 @@ impl NavHudRenderer {
                     guide_media.as_ref(),
                     &guide_placeholder,
                     guide_loading,
+                    reserve_video_box,
                     &guide_footer,
                     eff_guide_zoomed,
                     san_guide_w,
@@ -4106,7 +4414,10 @@ impl NavHudRenderer {
 
         let mut eff_guide_animated = false;
         let mut eff_guide_frame_index = 0usize;
+        let video_has_live_frame =
+            video_active && guide_video.is_some_and(|v| v.frame.is_some());
         if show_guide
+            && !video_has_live_frame
             && let Some([gx, gy, gw, gh]) = guide_rect
             && let Some(GuideMedia::Animated(anim)) = &guide_media
             && let Some((_, gid)) = thumb_token
@@ -4151,12 +4462,26 @@ impl NavHudRenderer {
             }
         }
 
+        if show_guide
+            && let Some(vstate) = guide_video
+            && (video_active || video_available)
+        {
+            self.draw_guide_video_overlay(
+                &mut frame,
+                guide_rect,
+                vstate,
+                scale_f,
+                &eff_lang,
+            );
+        }
+
         self.last_frame_ns = t_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.last_render_meta = HudRenderMeta {
             expanded,
             has_spot_card: has_spot,
             guide_open: show_guide,
             guide_zoomed: eff_guide_zoomed,
+            video_seek_track: self.last_video_seek_track,
             guide_animated: eff_guide_animated,
             guide_frame_index: eff_guide_frame_index,
             card_cache_hit: card_hit,
@@ -4175,6 +4500,633 @@ impl NavHudRenderer {
         };
 
         Ok((w, h))
+    }
+
+    fn draw_guide_video_overlay(
+        &mut self,
+        frame: &mut PixmapMut<'_>,
+        guide_rect: Option<[i32; 4]>,
+        video: &GuideVideoHudState,
+        s: f32,
+        lang: &str,
+    ) {
+        let fw = frame.width() as i32;
+        let fh = frame.height() as i32;
+        let btn_px = (10.5 * s).round().clamp(9.0, 16.0);
+        let gold_style = TextStyle::new(btn_px, FontWeightRole::Bold, [245, 231, 196, 255]);
+        let muted_style = TextStyle::new(
+            (10.0 * s).round().clamp(8.5, 14.0),
+            FontWeightRole::Regular,
+            [196, 190, 178, 255],
+        );
+
+        if !video.active {
+            if !video.available_on_pin {
+                return;
+            }
+            let lbl = t_lang("hud.guide.video_btn_video", Some(lang), &[]);
+            let lm = self
+                .fonts
+                .measure_text(&lbl, gold_style, None, Wrap::None, Ellipsize::None);
+            let pad_x = (8.0 * s).round().max(5.0) as i32;
+            let pill_h = (22.0 * s).round().clamp(18.0, 32.0) as i32;
+            let pill_w = (lm.width.ceil() as i32 + pad_x * 2).max((58.0 * s).round() as i32);
+            let margin = (6.0 * s).round().max(4.0) as i32;
+            let (px, py) = if let Some([gx, gy, gw, gh]) = guide_rect {
+                (
+                    (gx + gw - pill_w - margin).clamp(0, (fw - pill_w).max(0)),
+                    (gy + gh - pill_h - margin).clamp(0, (fh - pill_h).max(0)),
+                )
+            } else {
+                (
+                    (fw - pill_w - margin * 2).max(0),
+                    (fh - pill_h - margin * 2).max(0),
+                )
+            };
+            if let Some(p) = build_rounded_rect_path(
+                px as f32 + 0.5,
+                py as f32 + 0.5,
+                (pill_w - 1).max(2) as f32,
+                (pill_h - 1).max(2) as f32,
+                (pill_h as f32 * 0.45).min(10.0),
+            ) {
+                frame.fill_path(
+                    &p,
+                    &make_paint([18, 22, 32, 234]),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                frame.stroke_path(
+                    &p,
+                    &make_paint([223, 196, 140, 225]),
+                    &Stroke {
+                        width: (1.1 * s).max(1.0),
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+            let th = lm.visual_height.max(btn_px * 0.72);
+            let tx = px as f32 + (pill_w as f32 - lm.width) * 0.5;
+            let ty = py as f32 + (pill_h as f32 - th) * 0.5 - lm.visual_top_offset;
+            self.fonts.draw_text(
+                frame,
+                &lbl,
+                tx,
+                ty,
+                None,
+                TextAlign::Left,
+                Wrap::None,
+                Ellipsize::None,
+                gold_style,
+                TextEffect::None,
+            );
+            let r = RectI32 {
+                x: px,
+                y: py,
+                width: pill_w,
+                height: pill_h,
+            };
+            self.last_video_hit_targets
+                .push((r, GuideVideoControlAction::SwitchToVideo));
+            self.last_video_interactive_rect = Some(r);
+            return;
+        }
+
+        let Some([gx, gy, gw, gh]) = guide_rect else {
+            return;
+        };
+        if gw < 60 || gh < 48 {
+            return;
+        }
+
+        // 1. Live decoded video frame (letterboxed inside guide_rect). While loading/buffering,
+        // keep the official image guide underneath visible so there is zero black flicker.
+        if let Some(vpm) = video.frame.as_ref() {
+            if let Some(bg) = build_rounded_rect_path(
+                gx as f32,
+                gy as f32,
+                gw as f32,
+                gh as f32,
+                (6.0 * s).clamp(3.0, 10.0),
+            ) {
+                frame.fill_path(
+                    &bg,
+                    &make_paint([14, 17, 24, 248]),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            let vw = vpm.width().max(1) as f32;
+            let vh = vpm.height().max(1) as f32;
+            let fit = (gw as f32 / vw).min(gh as f32 / vh);
+            let dw = (vw * fit).max(1.0);
+            let dh = (vh * fit).max(1.0);
+            let dx = gx as f32 + (gw as f32 - dw) * 0.5;
+            let dy = gy as f32 + (gh as f32 - dh) * 0.5;
+            let paint = PixmapPaint {
+                quality: FilterQuality::Bilinear,
+                ..Default::default()
+            };
+            frame.draw_pixmap(
+                0,
+                0,
+                Pixmap::as_ref(vpm),
+                &paint,
+                Transform::from_scale(dw / vw, dh / vh).post_translate(dx, dy),
+                None,
+            );
+        }
+
+        // 2. Top-left compact provider / loading / ad status pill.
+        let prov = if video.provider_label.trim().is_empty() {
+            "Video"
+        } else {
+            video.provider_label.trim()
+        };
+        let (pill_text, pill_color) = if video.ad_playing {
+            (
+                format!("{prov} · {}", t_lang("hud.guide.video_ad", Some(lang), &[])),
+                [246, 224, 180, 255],
+            )
+        } else if video.loading || video.frame.is_none() {
+            (
+                format!(
+                    "{prov} · {}",
+                    t_lang("hud.guide.video_loading", Some(lang), &[])
+                ),
+                [232, 236, 244, 255],
+            )
+        } else {
+            (prov.to_owned(), [223, 196, 140, 240])
+        };
+        let badge_style = TextStyle::new(
+            (10.0 * s).round().clamp(8.5, 14.0),
+            FontWeightRole::Bold,
+            pill_color,
+        );
+        let bm = self
+            .fonts
+            .measure_text(&pill_text, badge_style, None, Wrap::None, Ellipsize::None);
+        let bp_pad = (6.0 * s).round().max(4.0) as i32;
+        let bp_h = (18.0 * s).round().clamp(15.0, 26.0) as i32;
+        let bp_w = (bm.width.ceil() as i32 + bp_pad * 2 + (8.0 * s).round() as i32)
+            .min((gw - bp_pad * 2).max(24));
+        let bp_x = gx + bp_pad;
+        let bp_y = gy + bp_pad;
+        if let Some(p) = build_rounded_rect_path(
+            bp_x as f32,
+            bp_y as f32,
+            bp_w as f32,
+            bp_h as f32,
+            (bp_h as f32 * 0.45).min(8.0),
+        ) {
+            frame.fill_path(
+                &p,
+                &make_paint([14, 17, 24, 205]),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            frame.stroke_path(
+                &p,
+                &make_paint([211, 188, 142, 115]),
+                &Stroke {
+                    width: 1.0,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        // Tiny play dot inside provider pill.
+        let tri_cx = bp_x as f32 + (7.0 * s).max(5.0);
+        let tri_cy = bp_y as f32 + bp_h as f32 * 0.5;
+        let tri_r = (3.2 * s).clamp(2.5, 5.0);
+        if let Some(tri) = build_polygon_path(&[
+            (tri_cx - tri_r * 0.5, tri_cy - tri_r),
+            (tri_cx + tri_r, tri_cy),
+            (tri_cx - tri_r * 0.5, tri_cy + tri_r),
+        ]) {
+            frame.fill_path(
+                &tri,
+                &make_paint(pill_color),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        let bth = bm.visual_height.max(10.0 * s * 0.72);
+        let max_pill_text_w = (bp_w as f32 - 16.0 * s).max(16.0);
+        let pill_display = self
+            .fonts
+            .truncate_line(&pill_text, badge_style, max_pill_text_w);
+        self.fonts.draw_text(
+            frame,
+            &pill_display,
+            bp_x as f32 + (13.0 * s).max(9.0),
+            bp_y as f32 + (bp_h as f32 - bth) * 0.5 - bm.visual_top_offset,
+            None,
+            TextAlign::Left,
+            Wrap::None,
+            Ellipsize::None,
+            badge_style,
+            TextEffect::None,
+        );
+
+        // 3. Bottom interactive control bar (clickable while holding Alt in-game): a seek bar over
+        // the whole width, the buttons below it.
+        let seek_h = (15.0 * s).round().clamp(13.0, 24.0) as i32;
+        let btn_row_h = (24.0 * s).round().clamp(20.0, 38.0) as i32;
+        let bar_h = seek_h + btn_row_h;
+        let bar_x = gx;
+        let bar_w = gw;
+        let bar_y = gy + gh - bar_h;
+        if let Some(bar_bg) = build_rounded_rect_path(
+            bar_x as f32,
+            bar_y as f32,
+            bar_w as f32,
+            bar_h as f32,
+            (4.0 * s).clamp(2.0, 6.0),
+        ) {
+            frame.fill_path(
+                &bar_bg,
+                &make_paint([14, 17, 24, 224]),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        let bar_range = video.bar_range_s();
+        let dragging = video.seek_hold.is_some_and(|h| h.until.is_none());
+        let thumb_r = (4.6 * s).clamp(4.0, 8.0) * if dragging { 1.3 } else { 1.0 };
+        let track_h = (3.0 * s).clamp(2.5, 5.0);
+        let track_inset = (9.0 * s).clamp(8.0, 14.0);
+        let track_x0 = bar_x as f32 + track_inset;
+        let track_w = (bar_w as f32 - track_inset * 2.0).max(1.0);
+        let track_cy = bar_y as f32 + seek_h as f32 * 0.5 + 0.5;
+        let mut fill_rounded = |x: f32, y: f32, w: f32, h: f32, color: [u8; 4]| {
+            if let Some(p) = build_rounded_rect_path(x, y, w, h, h * 0.5) {
+                frame.fill_path(
+                    &p,
+                    &make_paint(color),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        };
+        let track_y = track_cy - track_h * 0.5;
+        fill_rounded(track_x0, track_y, track_w, track_h, [211, 188, 142, 72]);
+        if let Some((from_s, to_s)) = bar_range.filter(|_| !video.ad_playing) {
+            let frac = ((video.current_time_s - from_s) / (to_s - from_s)).clamp(0.0, 1.0) as f32;
+            let thumb_x = track_x0 + track_w * frac;
+            fill_rounded(track_x0, track_y, (track_w * frac).max(track_h), track_h, [223, 196, 140, 245]);
+            for (r, color) in [(thumb_r + 1.2, [14, 17, 24, 255]), (thumb_r, [245, 231, 196, 255])] {
+                fill_rounded(thumb_x - r, track_cy - r, r * 2.0, r * 2.0, color);
+            }
+            self.last_video_seek_track = Some(GuideSeekTrack {
+                hit: RectI32 {
+                    x: bar_x,
+                    y: bar_y,
+                    width: bar_w,
+                    height: seek_h,
+                },
+                x0: track_x0.round() as i32,
+                width: (track_w.round() as i32).max(1),
+                from_ms: (from_s * 1000.0) as u32,
+                duration_ms: ((to_s - from_s) * 1000.0) as u32,
+            });
+        }
+
+        let pad = (4.0 * s).round().max(3.0) as i32;
+        let gap = (3.0 * s).round().max(2.0) as i32;
+        let btn_h = (btn_row_h - pad).max(14);
+        let btn_y = bar_y + seek_h;
+        let btn_r = (4.0 * s).clamp(3.0, 6.0);
+
+        let draw_btn_box = |pm: &mut PixmapMut<'_>, x: i32, y: i32, w: i32, h: i32, gold: bool| {
+            if let Some(p) = build_rounded_rect_path(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                (w - 1).max(2) as f32,
+                (h - 1).max(2) as f32,
+                btn_r,
+            ) {
+                pm.fill_path(
+                    &p,
+                    &make_paint(if gold {
+                        [46, 42, 32, 232]
+                    } else {
+                        [32, 38, 52, 224]
+                    }),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                pm.stroke_path(
+                    &p,
+                    &make_paint(if gold {
+                        [223, 196, 140, 210]
+                    } else {
+                        [211, 188, 142, 92]
+                    }),
+                    &Stroke {
+                        width: 1.0,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        };
+
+        let mut cursor_x = bar_x + pad;
+
+        // Button 1: Play / Pause (vector glyph)
+        let sq_w = btn_h.max((20.0 * s).round() as i32);
+        draw_btn_box(frame, cursor_x, btn_y, sq_w, btn_h, false);
+        let cx = cursor_x as f32 + sq_w as f32 * 0.5;
+        let cy = btn_y as f32 + btn_h as f32 * 0.5;
+        let gr = (btn_h as f32 * 0.28).max(3.0);
+        if video.paused {
+            if let Some(tri) = build_polygon_path(&[
+                (cx - gr * 0.65, cy - gr),
+                (cx + gr * 0.95, cy),
+                (cx - gr * 0.65, cy + gr),
+            ]) {
+                frame.fill_path(
+                    &tri,
+                    &make_paint([245, 231, 196, 255]),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        } else {
+            let bw = (gr * 0.55).max(1.8);
+            let bh = gr * 1.9;
+            for ox in [-gr * 0.55, gr * 0.55] {
+                if let Some(bar) =
+                    build_rounded_rect_path(cx + ox - bw * 0.5, cy - bh * 0.5, bw, bh, 0.8)
+                {
+                    frame.fill_path(
+                        &bar,
+                        &make_paint([245, 231, 196, 255]),
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
+        self.last_video_hit_targets.push((
+            RectI32 {
+                x: cursor_x,
+                y: btn_y,
+                width: sq_w,
+                height: btn_h,
+            },
+            GuideVideoControlAction::PlayPause,
+        ));
+        cursor_x += sq_w + gap;
+
+        // Button 2: Restart at pin ?t= (vector rewind loop)
+        draw_btn_box(frame, cursor_x, btn_y, sq_w, btn_h, false);
+        let rcx = cursor_x as f32 + sq_w as f32 * 0.5;
+        let rcy = btn_y as f32 + btn_h as f32 * 0.5;
+        let rr = (btn_h as f32 * 0.27).max(3.0);
+        let mut arc_pb = PathBuilder::new();
+        for step in 0..=14 {
+            let ang = (-40.0f32 + step as f32 * 20.0).to_radians();
+            let ax = rcx + rr * ang.cos();
+            let ay = rcy + rr * ang.sin();
+            if step == 0 {
+                arc_pb.move_to(ax, ay);
+            } else {
+                arc_pb.line_to(ax, ay);
+            }
+        }
+        if let Some(arc_p) = arc_pb.finish() {
+            frame.stroke_path(
+                &arc_p,
+                &make_paint([226, 232, 240, 245]),
+                &Stroke {
+                    width: (1.4 * s).clamp(1.2, 2.2),
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        let ah_x = rcx + rr * (-40.0f32).to_radians().cos();
+        let ah_y = rcy + rr * (-40.0f32).to_radians().sin();
+        if let Some(ah) = build_polygon_path(&[
+            (ah_x + 0.5, ah_y - 2.6),
+            (ah_x - 3.2, ah_y - 0.6),
+            (ah_x + 1.4, ah_y + 1.8),
+        ]) {
+            frame.fill_path(
+                &ah,
+                &make_paint([226, 232, 240, 245]),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        self.last_video_hit_targets.push((
+            RectI32 {
+                x: cursor_x,
+                y: btn_y,
+                width: sq_w,
+                height: btn_h,
+            },
+            GuideVideoControlAction::RestartTimestamp,
+        ));
+        cursor_x += sq_w + gap;
+
+        // Button 3: Mute / Unmute (vector speaker)
+        draw_btn_box(frame, cursor_x, btn_y, sq_w, btn_h, false);
+        let scx = cursor_x as f32 + sq_w as f32 * 0.44;
+        let scy = btn_y as f32 + btn_h as f32 * 0.5;
+        let sr = (btn_h as f32 * 0.26).max(3.0);
+        let spk_col = if video.muted {
+            [232, 168, 92, 245]
+        } else {
+            [110, 231, 183, 255]
+        };
+        if let Some(cone) = build_polygon_path(&[
+            (scx - sr * 1.0, scy - sr * 0.48),
+            (scx - sr * 0.35, scy - sr * 0.48),
+            (scx + sr * 0.35, scy - sr * 1.05),
+            (scx + sr * 0.35, scy + sr * 1.05),
+            (scx - sr * 0.35, scy + sr * 0.48),
+            (scx - sr * 1.0, scy + sr * 0.48),
+        ]) {
+            frame.fill_path(
+                &cone,
+                &make_paint(spk_col),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        let mut spk_pb = PathBuilder::new();
+        if video.muted {
+            spk_pb.move_to(scx + sr * 0.72, scy - sr * 0.55);
+            spk_pb.line_to(scx + sr * 1.48, scy + sr * 0.55);
+            spk_pb.move_to(scx + sr * 1.48, scy - sr * 0.55);
+            spk_pb.line_to(scx + sr * 0.72, scy + sr * 0.55);
+        } else {
+            spk_pb.move_to(scx + sr * 0.85, scy - sr * 0.55);
+            spk_pb.quad_to(scx + sr * 1.35, scy, scx + sr * 0.85, scy + sr * 0.55);
+        }
+        if let Some(sp) = spk_pb.finish() {
+            frame.stroke_path(
+                &sp,
+                &make_paint(spk_col),
+                &Stroke {
+                    width: (1.3 * s).clamp(1.1, 2.0),
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        self.last_video_hit_targets.push((
+            RectI32 {
+                x: cursor_x,
+                y: btn_y,
+                width: sq_w,
+                height: btn_h,
+            },
+            GuideVideoControlAction::ToggleMute,
+        ));
+        cursor_x += sq_w + gap;
+
+        // Right-aligned buttons: [Open External ↗] then [Images]
+        let mut right_x = bar_x + bar_w - pad;
+
+        // Button Right 1: Open in Browser (vector diagonal arrow)
+        right_x -= sq_w;
+        if right_x > cursor_x {
+            draw_btn_box(frame, right_x, btn_y, sq_w, btn_h, false);
+            let ecx = right_x as f32 + sq_w as f32 * 0.5;
+            let ecy = btn_y as f32 + btn_h as f32 * 0.5;
+            let er = (btn_h as f32 * 0.25).max(3.0);
+            let mut ext_pb = PathBuilder::new();
+            ext_pb.move_to(ecx - er * 0.8, ecy + er * 0.8);
+            ext_pb.line_to(ecx + er * 0.8, ecy - er * 0.8);
+            ext_pb.move_to(ecx - er * 0.1, ecy - er * 0.8);
+            ext_pb.line_to(ecx + er * 0.8, ecy - er * 0.8);
+            ext_pb.line_to(ecx + er * 0.8, ecy + er * 0.1);
+            if let Some(ep) = ext_pb.finish() {
+                frame.stroke_path(
+                    &ep,
+                    &make_paint([226, 232, 240, 245]),
+                    &Stroke {
+                        width: (1.4 * s).clamp(1.2, 2.2),
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+            self.last_video_hit_targets.push((
+                RectI32 {
+                    x: right_x,
+                    y: btn_y,
+                    width: sq_w,
+                    height: btn_h,
+                },
+                GuideVideoControlAction::OpenExternal,
+            ));
+            right_x -= gap;
+        }
+
+        // Button Right 2: Switch to Official Image Guide
+        let img_lbl = t_lang("hud.guide.video_btn_image", Some(lang), &[]);
+        let im = self
+            .fonts
+            .measure_text(&img_lbl, gold_style, None, Wrap::None, Ellipsize::None);
+        let img_bw = (im.width.ceil() as i32 + (10.0 * s).round() as i32).max(sq_w);
+        right_x -= img_bw;
+        if right_x > cursor_x {
+            draw_btn_box(frame, right_x, btn_y, img_bw, btn_h, true);
+            let th = im.visual_height.max(btn_px * 0.72);
+            self.fonts.draw_text(
+                frame,
+                &img_lbl,
+                right_x as f32 + (img_bw as f32 - im.width) * 0.5,
+                btn_y as f32 + (btn_h as f32 - th) * 0.5 - im.visual_top_offset,
+                None,
+                TextAlign::Left,
+                Wrap::None,
+                Ellipsize::None,
+                gold_style,
+                TextEffect::None,
+            );
+            self.last_video_hit_targets.push((
+                RectI32 {
+                    x: right_x,
+                    y: btn_y,
+                    width: img_bw,
+                    height: btn_h,
+                },
+                GuideVideoControlAction::SwitchToImage,
+            ));
+            right_x -= gap;
+        }
+
+        // Middle time readout (if space remains)
+        let avail_time_w = right_x - cursor_x - gap;
+        if avail_time_w >= (34.0 * s).round() as i32 {
+            let time_txt = if let Some((from_s, to_s)) = bar_range {
+                format!(
+                    "{} / {}",
+                    format_mm_ss((video.current_time_s - from_s).min(to_s - from_s)),
+                    format_mm_ss(to_s - from_s)
+                )
+            } else if video.current_time_s > 0.0 {
+                format_mm_ss(video.current_time_s)
+            } else {
+                String::new()
+            };
+            if !time_txt.is_empty() {
+                let tm = self
+                    .fonts
+                    .measure_text(&time_txt, muted_style, None, Wrap::None, Ellipsize::None);
+                if tm.width.ceil() as i32 <= avail_time_w {
+                    let th = tm.visual_height.max(10.0 * s * 0.72);
+                    self.fonts.draw_text(
+                        frame,
+                        &time_txt,
+                        cursor_x as f32 + (avail_time_w as f32 - tm.width) * 0.5,
+                        btn_y as f32 + (btn_h as f32 - th) * 0.5 - tm.visual_top_offset,
+                        None,
+                        TextAlign::Left,
+                        Wrap::None,
+                        Ellipsize::None,
+                        muted_style,
+                        TextEffect::None,
+                    );
+                }
+            }
+        }
+
+        self.last_video_interactive_rect = Some(RectI32 {
+            x: bar_x,
+            y: bar_y,
+            width: bar_w,
+            height: bar_h,
+        });
     }
 }
 
@@ -4370,6 +5322,7 @@ struct UploadedSig {
     guide_zoomed: bool,
     guide_zoom_mode: GuideZoomMode,
     guide_frame_index: usize,
+    guide_video_sig: (bool, bool, u64, u64, bool, bool, bool, bool, i32, i32),
 }
 
 struct NavHudShared {
@@ -4386,6 +5339,7 @@ struct NavHudShared {
     guidance: Option<NavGuidance>,
     hold_progress: f32,
     spot_image: Option<Arc<Vec<u8>>>,
+    user_enabled: bool,
     want_visible: bool,
     state_version: u64,
     force_invalidate: bool,
@@ -4396,6 +5350,8 @@ struct NavHudShared {
     /// `(pin_id, index, total)` of the community guide suggestion currently shown.
     guide_suggestion: Option<(String, usize, usize)>,
     guide_next_hotkey_label: String,
+    guide_video: GuideVideoHudState,
+    on_guide_video_action: Option<GuideVideoActionCallback>,
     flash: Option<FlashState>,
     flash_request: FlashRequest,
     edit_mode: bool,
@@ -4409,6 +5365,7 @@ struct NavHudShared {
     last_render_meta: HudRenderMeta,
     render_stats: HudRenderStats,
     render_seq: u64,
+    video_pacing: VideoPacing,
     hide_ack_seq: u64,
 }
 
@@ -4719,18 +5676,25 @@ struct CachedNavSnapshot {
     guide_status: String,
     guide_suggestion: Option<(String, usize, usize)>,
     guide_next_label: String,
+    guide_video: GuideVideoHudState,
     edit_mode: bool,
-    auto_fade_enabled: bool,
+}
+
+/// A seek bar drag in progress; dropping it ends its worker thread.
+struct ScrubDrag {
+    track: GuideSeekTrack,
+    session_id: u64,
+    ms: u32,
+    tx: mpsc::Sender<(u32, bool)>,
 }
 
 struct NavHandler {
     shared: Arc<Mutex<NavHudShared>>,
     render_cv: Arc<Condvar>,
+    update_coalescer: Arc<UiCoalescer>,
     renderer: NavHudRenderer,
     smoother: SpringAngleSmoother,
     distance_smoother: ScalarSmoother,
-    hover_fade: HoverFadeController,
-    last_hud_screen_rect: Option<RectI32>,
     last_target_id: Option<String>,
     render_timer_interval_ms: u32,
     cached_snap: Option<CachedNavSnapshot>,
@@ -4741,19 +5705,17 @@ struct NavHandler {
     anim_frame_index: usize,
     anim_next_due: Instant,
     anim_timer_active: bool,
+    video_hit_targets: Vec<(RectI32, GuideVideoControlAction)>,
+    video_seek_track: Option<GuideSeekTrack>,
+    scrub: Option<ScrubDrag>,
+    video_paint_pending: Arc<AtomicBool>,
+    last_video_paint: Option<Instant>,
     frame_pm_rgba: Vec<u8>,
     origin: Instant,
     user_scale_unsaved: bool,
 }
 
 impl NavHandler {
-    fn cursor_over_hud(&self) -> bool {
-        let Some(rect) = self.last_hud_screen_rect else {
-            return false;
-        };
-        WindowFinder::cursor_screen_pos().is_some_and(|(x, y)| point_in_rect(x, y, rect))
-    }
-
     fn set_render_timer(&mut self, ctx: &LayeredWindowCtx<'_>, interval_ms: u32) {
         if self.render_timer_interval_ms == interval_ms {
             return;
@@ -4766,30 +5728,90 @@ impl NavHandler {
         self.render_timer_interval_ms = interval_ms;
     }
 
-    fn step_hover_fade(
-        &mut self,
-        ctx: &LayeredWindowCtx<'_>,
-        suppressed: bool,
-        allow_step: bool,
-    ) -> (bool, bool) {
-        if suppressed || !self.hover_fade.is_enabled() {
-            let changed = self.hover_fade.tick(false, true).is_some();
-            let anim = changed || self.hover_fade.current_alpha() != self.hover_fade.full_alpha();
-            return (changed, anim);
+    /// Milliseconds left in which the next video picture is expected to paint everything.
+    fn video_pace_left_ms(&self) -> Option<u32> {
+        let left = VIDEO_PACE.checked_sub(self.last_video_paint?.elapsed())?;
+        Some(left.as_millis() as u32 + 1)
+    }
+
+    fn handle_coalesced_update(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
+        if let Some(wait_ms) = self.video_pace_left_ms() {
+            ctx.set_timer(TIMER_ID_COALESCE_FLUSH, wait_ms);
+            return;
         }
-        let hovered = ctx.is_visible() && self.cursor_over_hud();
-        let target = if hovered {
-            self.hover_fade.faded_alpha()
-        } else {
-            self.hover_fade.full_alpha()
+        match self.update_coalescer.begin_paint() {
+            CoalesceAction::DeferMs(ms) => {
+                ctx.set_timer(TIMER_ID_COALESCE_FLUSH, ms);
+            }
+            CoalesceAction::Paint => {
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                self.render_tick(ctx, true);
+            }
+        }
+    }
+
+    fn clear_video_controls(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
+        ctx.set_interactive_rect(None);
+        self.video_hit_targets.clear();
+        self.video_seek_track = None;
+        if self.scrub.take().is_some() {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.guide_video.seek_hold = None;
+        }
+    }
+
+    fn begin_scrub(&mut self, ctx: &mut LayeredWindowCtx<'_>, track: GuideSeekTrack, x: i32) -> bool {
+        let (session_id, cb) = {
+            let g = self.shared.lock().expect("nav hud shared lock poisoned");
+            (g.guide_video.session_id, g.on_guide_video_action.clone())
         };
-        let changed = if allow_step {
-            self.hover_fade.tick(hovered, false).is_some()
-        } else {
-            false
+        let Some(cb) = cb else {
+            return false;
         };
-        let anim = changed || self.hover_fade.current_alpha() != target;
-        (changed, anim)
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("GH_GuideVideoScrub".to_owned())
+            .spawn(move || {
+                run_scrub_worker(&rx, SCRUB_SEND_GAP, |ms, done| {
+                    cb(GuideVideoControlAction::SeekTo { ms, done });
+                });
+            });
+        if worker.is_err() {
+            return false;
+        }
+        self.scrub = Some(ScrubDrag {
+            track,
+            session_id,
+            ms: u32::MAX,
+            tx,
+        });
+        self.scrub_to(ctx, x);
+        true
+    }
+
+    fn scrub_to(&mut self, ctx: &mut LayeredWindowCtx<'_>, x: i32) {
+        let Some(scrub) = self.scrub.as_mut() else {
+            return;
+        };
+        let ms = scrub.track.ms_at(x);
+        if ms == scrub.ms {
+            return;
+        }
+        scrub.ms = ms;
+        {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if g.guide_video.session_id == scrub.session_id {
+                let target_s = f64::from(ms) / 1000.0;
+                g.guide_video.current_time_s = target_s;
+                g.guide_video.seek_hold = Some(SeekHold {
+                    target_s,
+                    until: None,
+                });
+                g.state_version += 1;
+            }
+        }
+        let _ = scrub.tx.send((ms, false));
+        self.render_tick(ctx, true);
     }
 
     fn stop_guide_anim(&mut self, ctx: &LayeredWindowCtx<'_>) {
@@ -4900,7 +5922,7 @@ impl NavHandler {
         }
     }
 
-    fn render_tick(&mut self, ctx: &mut LayeredWindowCtx<'_>, force: bool, from_render_timer: bool) {
+    fn render_tick(&mut self, ctx: &mut LayeredWindowCtx<'_>, force: bool) {
         let now = Instant::now();
         let now_s = self.origin.elapsed().as_secs_f64();
 
@@ -4926,7 +5948,7 @@ impl NavHandler {
             let need_snap = self.cached_snap.is_none() || g.state_version != self.cached_state_ver;
             let refreshed = if need_snap {
                 Some(CachedNavSnapshot {
-                    want_visible: g.want_visible,
+                    want_visible: g.want_visible && g.user_enabled,
                     guidance: g.guidance.clone(),
                     window_rect: g.window_rect,
                     work_area: g.work_area,
@@ -4948,8 +5970,8 @@ impl NavHandler {
                     guide_status: g.guide_status.clone(),
                     guide_suggestion: g.guide_suggestion.clone(),
                     guide_next_label: g.guide_next_hotkey_label.clone(),
+                    guide_video: g.guide_video.clone(),
                     edit_mode: g.edit_mode,
-                    auto_fade_enabled: g.auto_fade_enabled,
                 })
             } else {
                 None
@@ -4967,7 +5989,7 @@ impl NavHandler {
         }
 
         let mut snap = self.cached_snap.take().expect("cached_snap initialized");
-        self.render_tick_with_snap(ctx, force, from_render_timer, force_inv, &mut snap, now, now_s);
+        self.render_tick_with_snap(ctx, force, force_inv, &mut snap, now, now_s);
         self.cached_snap = Some(snap);
     }
 
@@ -4976,25 +5998,22 @@ impl NavHandler {
         &mut self,
         ctx: &mut LayeredWindowCtx<'_>,
         force: bool,
-        from_render_timer: bool,
         force_inv: bool,
         snap: &mut CachedNavSnapshot,
         now: Instant,
         now_s: f64,
     ) {
-        self.hover_fade.set_enabled(snap.auto_fade_enabled);
-
         if ctx.is_edit_mode() != snap.edit_mode {
             ctx.set_edit_mode(snap.edit_mode);
         }
+        ctx.set_hover_fade_suppressed(snap.guide_open);
 
         if !snap.edit_mode && (!snap.want_visible || snap.guidance.is_none()) {
+            self.clear_video_controls(ctx);
             if ctx.is_visible() {
                 ctx.hide();
                 self.last_uploaded_sig = None;
             }
-            self.hover_fade.reset();
-            self.last_hud_screen_rect = None;
             self.stop_guide_anim(ctx);
             self.set_render_timer(ctx, 0);
             return;
@@ -5067,32 +6086,21 @@ impl NavHandler {
             guide_zoomed: snap.guide_zoomed,
             guide_zoom_mode: snap.guide_zoom_mode,
             guide_frame_index,
+            guide_video_sig: snap.guide_video.sig(),
         };
 
-        let fade_suppressed = snap.edit_mode || snap.guide_open || ctx.is_dragging();
-        let (hover_changed, hover_animating) =
-            self.step_hover_fade(ctx, fade_suppressed, from_render_timer);
         let smoothers_settled = self.smoother.is_settled()
             && (guidance.distance_opt_m().is_none() || self.distance_smoother.is_settled());
-        let desired_timer_ms = if smoothers_settled
-            && snap.flash.is_none()
-            && !snap.edit_mode
-            && !hover_animating
-        {
-            if snap.auto_fade_enabled && !fade_suppressed {
-                IDLE_HOVER_TICK_MS
-            } else {
-                0
-            }
+        // Host `TIMER_ID_HOVER_FADE` handles cursor hover-fade independently; `TIMER_RENDER`
+        // stops completely once smoothers settle (zero idle render wakeups).
+        let desired_timer_ms = if smoothers_settled && snap.flash.is_none() && !snap.edit_mode {
+            0
         } else {
             RENDER_TICK_MS
         };
 
         if !force && !force_inv && ctx.is_visible() && self.last_uploaded_sig.as_ref() == Some(&sig)
         {
-            if hover_changed {
-                let _ = ctx.present_alpha(self.hover_fade.current_alpha());
-            }
             self.set_render_timer(ctx, desired_timer_ms);
             return;
         }
@@ -5127,13 +6135,29 @@ impl NavHandler {
             edit_hint: &edit_hint,
         };
 
-        let Ok((w, h)) = self
-            .renderer
-            .render_into(guidance, &opts, &mut self.frame_pm_rgba)
-        else {
+        let video_arg = if snap.guide_open
+            && (snap.guide_video.active || snap.guide_video.available_on_pin)
+        {
+            Some(&snap.guide_video)
+        } else {
+            None
+        };
+        let Ok((w, h)) = self.renderer.render_into_with_video(
+            guidance,
+            &opts,
+            video_arg,
+            &mut self.frame_pm_rgba,
+        ) else {
             self.set_render_timer(ctx, desired_timer_ms);
             return;
         };
+        if snap.edit_mode {
+            self.clear_video_controls(ctx);
+        } else {
+            self.video_hit_targets = self.renderer.last_video_hit_targets().to_vec();
+            self.video_seek_track = self.renderer.last_meta().video_seek_track;
+            ctx.set_interactive_rect(self.renderer.last_video_interactive_rect());
+        }
         let (x, y) = compute_hud_position(
             w as i32,
             h as i32,
@@ -5143,7 +6167,20 @@ impl NavHandler {
             snap.work_area,
             snap.custom_pos,
         );
-        let global_alpha = self.hover_fade.current_alpha();
+        let still_allowed = {
+            let g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.edit_mode || (g.want_visible && g.user_enabled)
+        };
+        if !still_allowed {
+            self.clear_video_controls(ctx);
+            if ctx.is_visible() {
+                ctx.hide();
+                self.last_uploaded_sig = None;
+            }
+            self.stop_guide_anim(ctx);
+            self.set_render_timer(ctx, 0);
+            return;
+        }
         if ctx
             .present_premultiplied_rgba(
                 x,
@@ -5151,20 +6188,11 @@ impl NavHandler {
                 w as i32,
                 h as i32,
                 &self.frame_pm_rgba,
-                global_alpha,
+                HOVER_FADE_FULL_ALPHA,
                 ctx.is_dragging(),
             )
             .is_ok()
         {
-            if !ctx.is_dragging() {
-                let (ox, oy) = ctx.screen_offset();
-                self.last_hud_screen_rect = Some(RectI32 {
-                    x: x.saturating_add(ox),
-                    y: y.saturating_add(oy),
-                    width: w as i32,
-                    height: h as i32,
-                });
-            }
             self.last_uploaded_sig = Some(sig);
             let meta = self.renderer.last_meta().clone();
             let stats = self.renderer.stats();
@@ -5189,17 +6217,29 @@ impl LayeredHandler for NavHandler {
     ) -> Option<isize> {
         match msg {
             WM_APP_UPDATE => {
-                self.render_tick(ctx, true, false);
+                self.handle_coalesced_update(ctx);
+                Some(0)
+            }
+            WM_APP_VIDEO => {
+                self.video_paint_pending.store(false, Ordering::Release);
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                self.update_coalescer.consume_immediate();
+                self.last_video_paint = Some(Instant::now());
+                self.render_tick(ctx, true);
+                let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+                VideoPacing::push(&mut g.video_pacing.painted);
                 Some(0)
             }
             WM_APP_EDIT => {
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                self.update_coalescer.consume_immediate();
                 let edit = self
                     .shared
                     .lock()
                     .expect("nav hud shared lock poisoned")
                     .edit_mode;
                 ctx.set_edit_mode(edit);
-                self.render_tick(ctx, true, false);
+                self.render_tick(ctx, true);
                 let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
                 g.render_seq = g.render_seq.wrapping_add(1);
                 drop(g);
@@ -5215,13 +6255,14 @@ impl LayeredHandler for NavHandler {
                     self.render_cv.notify_all();
                     return Some(0);
                 }
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+                self.update_coalescer.consume_immediate();
                 self.set_render_timer(ctx, 0);
                 self.stop_guide_anim(ctx);
+                self.clear_video_controls(ctx);
                 if ctx.is_visible() {
                     ctx.hide();
                 }
-                self.hover_fade.reset();
-                self.last_hud_screen_rect = None;
                 self.last_uploaded_sig = None;
                 self.cached_snap = None;
                 let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
@@ -5232,6 +6273,7 @@ impl LayeredHandler for NavHandler {
                 Some(0)
             }
             WM_APP_CLOSE => {
+                ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
                 self.set_render_timer(ctx, 0);
                 self.stop_guide_anim(ctx);
                 // Post asynchronously so the host finishes releasing `&mut self` before destroying.
@@ -5243,10 +6285,13 @@ impl LayeredHandler for NavHandler {
     }
 
     fn on_timer(&mut self, ctx: &mut LayeredWindowCtx<'_>, timer_id: usize) {
-        if timer_id == TIMER_RENDER {
-            self.render_tick(ctx, false, true);
-        } else if timer_id == TIMER_GUIDE_ANIM {
-            self.render_tick(ctx, false, false);
+        if timer_id == TIMER_ID_COALESCE_FLUSH {
+            ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+            self.handle_coalesced_update(ctx);
+        } else if timer_id == TIMER_RENDER || timer_id == TIMER_GUIDE_ANIM {
+            if self.video_pace_left_ms().is_none() {
+                self.render_tick(ctx, false);
+            }
         } else if timer_id == TIMER_USER_SCALE_PERSIST {
             self.flush_user_scale(ctx);
         }
@@ -5271,7 +6316,7 @@ impl LayeredHandler for NavHandler {
         }
         self.user_scale_unsaved = true;
         ctx.set_timer(TIMER_USER_SCALE_PERSIST, USER_SCALE_PERSIST_DEBOUNCE_MS);
-        self.render_tick(ctx, true, false);
+        self.render_tick(ctx, true);
     }
 
     fn on_drag_end(&mut self, ctx: &mut LayeredWindowCtx<'_>, window_rect: RectI32) {
@@ -5299,10 +6344,57 @@ impl LayeredHandler for NavHandler {
                 .name("GH_NavHudPosCb".to_owned())
                 .spawn(move || cb(PositionMode::Custom, pos));
         }
-        self.render_tick(ctx, true, false);
+        self.render_tick(ctx, true);
+    }
+
+    fn on_client_click(&mut self, ctx: &mut LayeredWindowCtx<'_>, x: i32, y: i32) -> bool {
+        if let Some(track) = self.video_seek_track.filter(|t| point_in_rect(x, y, t.hit)) {
+            return self.begin_scrub(ctx, track, x);
+        }
+        let hit_action = self
+            .video_hit_targets
+            .iter()
+            .find(|(r, _)| point_in_rect(x, y, *r))
+            .map(|(_, act)| *act);
+        let Some(action) = hit_action else {
+            return false;
+        };
+        let cb = self
+            .shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .on_guide_video_action
+            .clone();
+        if let Some(cb) = cb {
+            let _ = thread::Builder::new()
+                .name("GH_GuideVideoBtnCb".to_owned())
+                .spawn(move || cb(action));
+        }
+        false
+    }
+
+    fn on_client_drag(&mut self, ctx: &mut LayeredWindowCtx<'_>, x: i32, _y: i32) {
+        self.scrub_to(ctx, x);
+    }
+
+    fn on_client_drag_end(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
+        let Some(scrub) = self.scrub.take() else {
+            return;
+        };
+        {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if g.guide_video.session_id == scrub.session_id {
+                g.guide_video.jump_to(f64::from(scrub.ms) / 1000.0);
+                g.state_version += 1;
+            }
+        }
+        let _ = scrub.tx.send((scrub.ms, true));
+        self.render_tick(ctx, true);
     }
 
     fn on_destroy(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
+        ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
+        self.clear_video_controls(ctx);
         self.flush_user_scale(ctx);
         self.set_render_timer(ctx, 0);
         self.cached_snap = None;
@@ -5316,6 +6408,8 @@ pub struct NavMiniHud {
     shared: Arc<Mutex<NavHudShared>>,
     render_cv: Arc<Condvar>,
     image_cache: Arc<Mutex<NavHudImageCache>>,
+    update_coalescer: Arc<UiCoalescer>,
+    video_paint_pending: Arc<AtomicBool>,
 }
 
 impl Default for NavMiniHud {
@@ -5334,6 +6428,7 @@ impl NavMiniHud {
             enable_wda: true,
             initial_capture_visible: config.capture_visible,
             wda_refresh_ms: WDA_REFRESH_MS,
+            hover_fade_enabled: true,
             ..LayeredWindowConfig::default()
         });
         let shared = Arc::new(Mutex::new(NavHudShared {
@@ -5354,6 +6449,7 @@ impl NavMiniHud {
             guidance: None,
             hold_progress: 0.0,
             spot_image: None,
+            user_enabled: true,
             want_visible: false,
             state_version: 0,
             force_invalidate: false,
@@ -5363,6 +6459,8 @@ impl NavMiniHud {
             guide_status: String::new(),
             guide_suggestion: None,
             guide_next_hotkey_label: String::new(),
+            guide_video: GuideVideoHudState::default(),
+            on_guide_video_action: None,
             flash: None,
             flash_request: FlashRequest::default(),
             edit_mode: false,
@@ -5376,6 +6474,7 @@ impl NavMiniHud {
             last_render_meta: HudRenderMeta::default(),
             render_stats: HudRenderStats::default(),
             render_seq: 0,
+            video_pacing: VideoPacing::default(),
             hide_ack_seq: 0,
         }));
         Self {
@@ -5383,6 +6482,26 @@ impl NavMiniHud {
             shared,
             render_cv: Arc::new(Condvar::new()),
             image_cache: Arc::new(Mutex::new(NavHudImageCache::new())),
+            update_coalescer: Arc::new(UiCoalescer::new(Duration::from_millis(RENDER_TICK_MS as u64))),
+            video_paint_pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn request_update(&self) -> bool {
+        if self.host.raw_hwnd().is_none() {
+            return false;
+        }
+        self.update_coalescer
+            .request(|| self.host.post_message(WM_APP_UPDATE, 0, 0))
+    }
+
+    /// Paints now instead of waiting for the update pace: video pictures and clicks.
+    fn request_video_paint(&self) {
+        if self.host.raw_hwnd().is_some()
+            && !self.video_paint_pending.swap(true, Ordering::AcqRel)
+            && !self.host.post_message(WM_APP_VIDEO, 0, 0)
+        {
+            self.video_paint_pending.store(false, Ordering::Release);
         }
     }
 
@@ -5418,7 +6537,7 @@ impl NavMiniHud {
         g.resolver_version += 1;
         g.force_invalidate = true;
         drop(g);
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
     }
 
     pub fn set_auto_fade_enabled(&self, enabled: bool) {
@@ -5427,7 +6546,7 @@ impl NavMiniHud {
             g.auto_fade_enabled = enabled;
             g.state_version += 1;
         }
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.host.set_hover_fade_enabled(enabled);
     }
 
     pub fn is_auto_fade_enabled(&self) -> bool {
@@ -5449,14 +6568,15 @@ impl NavMiniHud {
         let shared = Arc::clone(&self.shared);
         let render_cv = Arc::clone(&self.render_cv);
         let image_cache = Arc::clone(&self.image_cache);
+        let update_coalescer = Arc::clone(&self.update_coalescer);
+        let video_paint_pending = Arc::clone(&self.video_paint_pending);
         self.host.ensure_started(move || NavHandler {
             shared,
             render_cv,
+            update_coalescer,
             renderer: NavHudRenderer::with_image_cache(image_cache),
             smoother: SpringAngleSmoother::default(),
             distance_smoother: ScalarSmoother::default(),
-            hover_fade: HoverFadeController::default(),
-            last_hud_screen_rect: None,
             last_target_id: None,
             render_timer_interval_ms: 0,
             cached_snap: None,
@@ -5467,6 +6587,15 @@ impl NavMiniHud {
             anim_frame_index: 0,
             anim_next_due: Instant::now(),
             anim_timer_active: false,
+            video_hit_targets: Vec::new(),
+            video_seek_track: None,
+            scrub: None,
+            video_paint_pending: {
+                // A picture posted to an earlier window may never have been painted.
+                video_paint_pending.store(false, Ordering::Release);
+                video_paint_pending
+            },
+            last_video_paint: None,
             frame_pm_rgba: Vec::new(),
             origin: Instant::now(),
             user_scale_unsaved: false,
@@ -5515,6 +6644,39 @@ impl NavMiniHud {
 
     pub fn is_visible(&self) -> bool {
         self.host.is_visible()
+    }
+
+    /// True while the Mini-HUD is enabled by user/engine config and currently expects to show.
+    pub fn want_visible(&self) -> bool {
+        let g = self.shared.lock().expect("nav hud shared lock poisoned");
+        g.user_enabled && g.want_visible
+    }
+
+    pub fn is_user_enabled(&self) -> bool {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .user_enabled
+    }
+
+    /// Atomically enables or disables the Mini-HUD under the shared state lock so stale/in-flight
+    /// tracking ticks cannot resurrect the window after it has been switched off.
+    pub fn set_user_enabled(&self, enabled: bool) {
+        let should_hide = {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.user_enabled = enabled;
+            g.state_version += 1;
+            if !enabled {
+                g.want_visible = false;
+                g.guide_zoomed = false;
+                !g.edit_mode
+            } else {
+                false
+            }
+        };
+        if should_hide {
+            let _ = self.host.post_message(WM_APP_HIDE, 0, 0);
+        }
     }
 
     pub fn is_edit_mode(&self) -> bool {
@@ -5665,7 +6827,7 @@ impl NavMiniHud {
             g.state_version += 1;
             g.force_invalidate = true;
         }
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
         norm
     }
 
@@ -5678,7 +6840,7 @@ impl NavMiniHud {
             }
             g.state_version += 1;
         }
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
     }
 
     pub fn set_custom_position(&self, custom_pos: Option<[f64; 2]>) {
@@ -5687,13 +6849,16 @@ impl NavMiniHud {
             g.custom_pos = norm_custom_pos(custom_pos);
             g.state_version += 1;
         }
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
     }
 
     pub fn set_gamepad_mode(&self, enabled: bool) {
-        let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
-        g.gamepad_mode = enabled;
-        g.state_version += 1;
+        {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.gamepad_mode = enabled;
+            g.state_version += 1;
+        }
+        let _ = self.request_update();
     }
 
     pub fn user_scale(&self) -> f64 {
@@ -5706,7 +6871,7 @@ impl NavMiniHud {
             g.user_scale = clamp_nav_hud_scale(scale);
             g.state_version += 1;
         }
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
     }
 
     pub fn is_gamepad_mode(&self) -> bool {
@@ -5720,7 +6885,7 @@ impl NavMiniHud {
             g.state_version += 1;
             g.force_invalidate = true;
         }
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
     }
 
     pub fn invalidate_render(&self) {
@@ -5729,7 +6894,7 @@ impl NavMiniHud {
             g.state_version += 1;
             g.force_invalidate = true;
         }
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
     }
 
     pub fn set_hotkey_labels(
@@ -5814,7 +6979,7 @@ impl NavMiniHud {
                 .lock()
                 .expect("nav hud shared lock poisoned")
                 .state_version += 1;
-            let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+            let _ = self.request_update();
         }
         ok
     }
@@ -5853,7 +7018,7 @@ impl NavMiniHud {
             }
             g.state_version += 1;
         }
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
     }
 
     /// A renderer that draws this HUD without its window, for [`Self::render_offscreen`].
@@ -5873,7 +7038,7 @@ impl NavMiniHud {
         let inputs = {
             let g = self.shared.lock().expect("nav hud shared lock poisoned");
             OffscreenInputs {
-                visible: g.want_visible,
+                visible: g.want_visible && g.user_enabled,
                 guidance: g.guidance.clone(),
                 win_rect: g.window_rect,
                 work_area: g.work_area,
@@ -5918,7 +7083,7 @@ impl NavMiniHud {
             g.force_invalidate = true;
             g.guide_open
         };
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
         res
     }
 
@@ -5955,7 +7120,7 @@ impl NavMiniHud {
             g.force_invalidate = true;
             g.guide_open
         };
-        let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+        let _ = self.request_update();
         opened
     }
 
@@ -5974,7 +7139,7 @@ impl NavMiniHud {
             }
         };
         if changed {
-            let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+            let _ = self.request_update();
         }
     }
 
@@ -5998,8 +7163,176 @@ impl NavMiniHud {
             }
         };
         if changed {
-            let _ = self.host.post_message(WM_APP_UPDATE, 0, 0);
+            let _ = self.request_update();
         }
+    }
+
+    pub fn set_on_guide_video_action(&self, cb: Option<GuideVideoActionCallback>) {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .on_guide_video_action = cb;
+    }
+
+    pub fn set_guide_video_state(&self, state: GuideVideoHudState) {
+        {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if state.session_id != g.guide_video.session_id && state.active {
+                g.video_pacing = VideoPacing::default();
+            }
+            g.guide_video = state;
+            g.state_version += 1;
+        }
+        let _ = self.request_update();
+    }
+
+    pub fn clear_guide_video(&self) {
+        let changed = {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if g.guide_video.active
+                || g.guide_video.available_on_pin
+                || g.guide_video.frame.is_some()
+                || g.guide_video.session_id != 0
+            {
+                g.guide_video = GuideVideoHudState::default();
+                g.state_version += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.request_update();
+        }
+    }
+
+    pub fn is_guide_video_active(&self) -> bool {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .guide_video
+            .active
+    }
+
+    /// `Some(ad_playing)` while `session_id` is on screen but has not shown a picture yet.
+    pub fn guide_video_waiting(&self, session_id: u64) -> Option<bool> {
+        let g = self.shared.lock().expect("nav hud shared lock poisoned");
+        let v = &g.guide_video;
+        (v.active && v.session_id == session_id && v.frame.is_none()).then_some(v.ad_playing)
+    }
+
+    /// The player found out where the pin's part ends.
+    pub fn set_guide_video_end(&self, session_id: u64, end_s: f64) {
+        let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+        let v = &mut g.guide_video;
+        if v.session_id == session_id
+            && let Some((from, _)) = v.segment_s
+        {
+            v.segment_s = Some((from, end_s));
+        }
+    }
+
+    /// `[median, p95, max]` gaps in ms between the last pictures: as they arrived, as painted.
+    pub fn guide_video_gaps_ms(&self) -> (Option<[u64; 3]>, Option<[u64; 3]>) {
+        let g = self.shared.lock().expect("nav hud shared lock poisoned");
+        (
+            VideoPacing::gaps_ms(&g.video_pacing.arrived),
+            VideoPacing::gaps_ms(&g.video_pacing.painted),
+        )
+    }
+
+    pub fn guide_video_time_s(&self) -> f64 {
+        self.shared
+            .lock()
+            .expect("nav hud shared lock poisoned")
+            .guide_video
+            .current_time_s
+    }
+
+    /// Optimistically mutates local video HUD state immediately upon an Alt-click so buttons
+    /// feel instantaneous (<1 ms) without waiting for the browser round-trip.
+    pub fn mutate_guide_video_state<F>(&self, f: F) -> bool
+    where
+        F: FnOnce(&mut GuideVideoHudState) -> bool,
+    {
+        let changed = {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if f(&mut g.guide_video) {
+                g.state_version += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.request_video_paint();
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_guide_video_frame_rgba(
+        &self,
+        session_id: u64,
+        width: u32,
+        height: u32,
+        straight_rgba: &[u8],
+        current_time_s: f64,
+        duration_s: f64,
+        paused: bool,
+        muted: bool,
+        ad_playing: bool,
+    ) -> bool {
+        let pm = if !straight_rgba.is_empty() && width > 0 && height > 0 {
+            premultiply_straight_rgba_to_pixmap(width, height, straight_rgba).map(Arc::new)
+        } else {
+            None
+        };
+        let has_picture = pm.is_some();
+        let accepted = {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if !g.guide_video.active || g.guide_video.session_id != session_id {
+                false
+            } else {
+                if let Some(frame_pm) = pm {
+                    VideoPacing::push(&mut g.video_pacing.arrived);
+                    g.guide_video.frame = Some(frame_pm);
+                    g.guide_video.loading = false;
+                }
+                let now = Instant::now();
+                if current_time_s.is_finite() {
+                    g.guide_video.take_browser_time(current_time_s.max(0.0), now);
+                }
+                g.guide_video.duration_s = if duration_s.is_finite() {
+                    duration_s.max(0.0)
+                } else {
+                    g.guide_video.duration_s
+                };
+                let override_active = g
+                    .guide_video
+                    .control_override_until
+                    .is_some_and(|until| now < until);
+                if override_active {
+                    if g.guide_video.paused == paused && g.guide_video.muted == muted {
+                        g.guide_video.control_override_until = None;
+                    }
+                } else {
+                    g.guide_video.control_override_until = None;
+                    g.guide_video.paused = paused;
+                    g.guide_video.muted = muted;
+                }
+                g.guide_video.ad_playing = ad_playing;
+                g.guide_video.frame_seq = g.guide_video.frame_seq.wrapping_add(1);
+                g.state_version += 1;
+                true
+            }
+        };
+        if accepted && has_picture {
+            self.request_video_paint();
+        } else if accepted {
+            let _ = self.request_update();
+        }
+        accepted
     }
 
     pub fn set_edit_mode(&self, enabled: bool) -> bool {
@@ -6036,11 +7369,17 @@ impl NavMiniHud {
         spot_image: Option<&[u8]>,
         guide_hotkey_label: Option<&str>,
     ) -> bool {
+        if !self.is_user_enabled() && !self.is_edit_mode() {
+            return false;
+        }
         let Some(_) = self.ensure_started() else {
             return false;
         };
         {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            if !g.user_enabled && !g.edit_mode {
+                return false;
+            }
             g.guidance = Some(guidance);
             if let Some(wr) = window_rect {
                 g.window_rect = Some(wr);
@@ -6072,7 +7411,7 @@ impl NavMiniHud {
             g.want_visible = true;
             g.state_version += 1;
         }
-        self.host.post_message(WM_APP_UPDATE, 0, 0)
+        self.request_update()
     }
 
     pub fn set_window_rect(&self, window_rect: Option<RectI32>) {
@@ -7138,6 +8477,34 @@ mod tests {
             .unwrap();
         assert_eq!(r.last_meta().title, "Section S2 done (5/5)");
         assert_eq!(r.last_meta().palette, HudPalette::Success);
+
+        // A waypoint says how to get there; named or unexplained ones keep their name.
+        for (name, note, want) in [
+            ("Điểm dẫn hướng", "Lượn", "Lượn • 40m"),
+            ("Điểm dẫn hướng", "", "Điểm dẫn hướng • 40m"),
+            ("Điểm dẫn hướng", "Lượn\nqua vách đá", "Điểm dẫn hướng • 40m"),
+            ("Cầu gãy", "Lượn", "Cầu gãy • 40m"),
+        ] {
+            let g_wp = NavGuidance {
+                state: NavState::Tracking,
+                is_route_mode: true,
+                route_stop_kind: "waypoint".into(),
+                target: Some(NavPin {
+                    id: "wp".into(),
+                    name: name.into(),
+                    description: note.into(),
+                    stop_kind: Some("waypoint".into()),
+                    ..Default::default()
+                }),
+                distance_m: 40.0,
+                target_distance_m: Some(40.0),
+                ..Default::default()
+            };
+            let _ = r
+                .render(&g_wp, &NavRenderOptions { lang: Some("vi"), ..Default::default() })
+                .unwrap();
+            assert_eq!(r.last_meta().title, want);
+        }
     }
 
     #[test]
@@ -8963,5 +10330,440 @@ mod tests {
         );
         let short = "Chest • 9m";
         assert_eq!(truncate_title_preserving_suffix(&mut fonts, short, style, 220.0), short);
+    }
+
+    #[test]
+    fn guide_video_overlay_reuses_card_cache_and_exposes_controls_and_switch_pill() {
+        let mut r = NavHudRenderer::new();
+        let pin = NavPin::new("vid_pin_1", "Luxurious Chest", 0.0, 0.0);
+        let g = NavigationController::with_pins(vec![pin]).compute_guidance(
+            0.0,
+            -20.0,
+            Some(0.0),
+            2,
+            None,
+            false,
+            "TRACKING",
+            "",
+        );
+        let opts = NavRenderOptions {
+            delta_deg: Some(0.0),
+            lang: Some("vi"),
+            scale: 1.0,
+            guide_open: true,
+            guide_hotkey_label: "Alt+H",
+            guide_next_hotkey_label: "Alt+N",
+            ..Default::default()
+        };
+
+        let frame1 = Arc::new(
+            premultiply_straight_rgba_to_pixmap(16, 9, &vec![200u8; 16 * 9 * 4])
+                .expect("pixmap 1"),
+        );
+        let frame2 = Arc::new(
+            premultiply_straight_rgba_to_pixmap(16, 9, &vec![90u8; 16 * 9 * 4])
+                .expect("pixmap 2"),
+        );
+        let mut vstate = GuideVideoHudState {
+            active: true,
+            available_on_pin: true,
+            session_id: 7,
+            provider_label: "Bilibili".to_owned(),
+            loading: false,
+            ad_playing: false,
+            paused: false,
+            muted: true,
+            current_time_s: 12.0,
+            duration_s: 120.0,
+            frame: Some(frame1),
+            frame_seq: 1,
+            control_override_until: None,
+            seek_hold: None,
+            segment_s: None,
+        };
+        let mut buf = Vec::new();
+        let (w1, h1) = r
+            .render_into_with_video(&g, &opts, Some(&vstate), &mut buf)
+            .expect("render video frame 1");
+        assert!(w1 > 200 && h1 > 120);
+        assert!(r.last_video_interactive_rect().is_some());
+        let acts: Vec<GuideVideoControlAction> = r
+            .last_video_hit_targets()
+            .iter()
+            .map(|(_, a)| *a)
+            .collect();
+        assert!(acts.contains(&GuideVideoControlAction::PlayPause));
+        let track = r.last_meta().video_seek_track.expect("seek bar");
+        assert!(track.hit.height >= 13, "seek bar must be easy to grab: {track:?}");
+        assert!(
+            r.last_video_hit_targets().iter().all(|(b, _)| b.y >= track.hit.y + track.hit.height),
+            "buttons must not overlap the seek bar"
+        );
+        assert!(acts.contains(&GuideVideoControlAction::RestartTimestamp));
+        assert!(acts.contains(&GuideVideoControlAction::ToggleMute));
+        assert!(acts.contains(&GuideVideoControlAction::SwitchToImage));
+        assert!(acts.contains(&GuideVideoControlAction::OpenExternal));
+
+        let builds_after_first = r.stats().card_builds;
+        vstate.frame = Some(frame2);
+        vstate.frame_seq = 2;
+        vstate.current_time_s = 13.0;
+        let _ = r
+            .render_into_with_video(&g, &opts, Some(&vstate), &mut buf)
+            .expect("render video frame 2");
+        assert!(
+            r.last_meta().card_cache_hit,
+            "live video frame updates must reuse cached static card with zero card rebuilds"
+        );
+        assert_eq!(r.stats().card_builds, builds_after_first);
+
+        vstate.active = false;
+        vstate.frame = None;
+        let _ = r
+            .render_into_with_video(&g, &opts, Some(&vstate), &mut buf)
+            .expect("render image mode with video available");
+        assert_eq!(
+            r.last_video_hit_targets()
+                .iter()
+                .map(|(_, a)| *a)
+                .collect::<Vec<_>>(),
+            vec![GuideVideoControlAction::SwitchToVideo]
+        );
+    }
+
+    #[test]
+    fn seek_track_maps_the_cursor_to_the_video_and_stops_before_the_end() {
+        let track = GuideSeekTrack {
+            hit: RectI32 { x: 10, y: 100, width: 220, height: 15 },
+            x0: 20,
+            width: 200,
+            from_ms: 0,
+            duration_ms: 600_000,
+        };
+        assert_eq!(track.ms_at(20), 0);
+        assert_eq!(track.ms_at(-500), 0);
+        assert_eq!(track.ms_at(120), 300_000);
+        assert_eq!(track.ms_at(220), 599_500);
+        assert_eq!(track.ms_at(9_000), 599_500);
+        let part = GuideSeekTrack { from_ms: 611_000, duration_ms: 30_000, ..track };
+        assert_eq!((part.ms_at(0), part.ms_at(120), part.ms_at(999)), (611_000, 626_000, 640_500));
+    }
+
+    #[test]
+    fn scrub_worker_sends_the_newest_position_in_order_and_the_final_one_at_once() {
+        let (tx, rx) = mpsc::channel();
+        for ms in 1..=50 {
+            tx.send((ms, false)).unwrap();
+        }
+        tx.send((51, true)).unwrap();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+        run_scrub_worker(&rx, Duration::from_secs(5), |ms, done| sent.push((ms, done)));
+        assert_eq!(sent, vec![(1, false), (51, true)]);
+        assert!(t0.elapsed() < Duration::from_secs(1), "the release must not wait for the gap");
+
+        // A drag that is dropped without a release ends the worker.
+        let (tx, rx) = mpsc::channel();
+        tx.send((7, false)).unwrap();
+        drop(tx);
+        sent.clear();
+        run_scrub_worker(&rx, Duration::from_secs(5), |ms, done| sent.push((ms, done)));
+        assert_eq!(sent, vec![(7, false)]);
+    }
+
+    #[test]
+    fn late_pictures_do_not_pull_the_thumb_back_after_a_jump() {
+        let now = Instant::now();
+        let mut v = GuideVideoHudState {
+            current_time_s: 10.0,
+            ..Default::default()
+        };
+        v.jump_to(300.0);
+        v.take_browser_time(10.4, now);
+        assert_eq!(v.current_time_s, 300.0, "picture from before the jump");
+        v.take_browser_time(300.2, now);
+        assert_eq!(v.current_time_s, 300.2, "the browser arrived");
+        v.take_browser_time(299.0, now);
+        assert_eq!(v.current_time_s, 299.0, "the hold is over");
+
+        v.jump_to(500.0);
+        v.take_browser_time(299.5, now + SEEK_HOLD + Duration::from_millis(50));
+        assert_eq!(v.current_time_s, 299.5, "a jump that never happens must not freeze the bar");
+    }
+
+    #[test]
+    fn dragging_the_seek_bar_follows_the_cursor_and_gives_the_mouse_back() {
+        use crate::layered::{PointerSample, TEST_POINTERS};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+            WM_LBUTTONDOWN, WS_EX_TRANSPARENT,
+        };
+        let hud = NavMiniHud::new(NavHudConfig {
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        });
+        let (tx, rx) = mpsc::channel();
+        hud.set_on_guide_video_action(Some(Arc::new(move |act| {
+            let _ = tx.send(act);
+        })));
+        let win = RectI32 { x: 0, y: 0, width: 1920, height: 1080 };
+        assert!(hud.update(
+            tracking_to("vid", 0.0),
+            Some(win),
+            Some((0, 0, 1920, 1080)),
+            None,
+            None,
+            None,
+            None,
+            0.0,
+            None,
+            None
+        ));
+        hud.set_guide_open(true, None);
+        hud.set_guide_video_state(GuideVideoHudState {
+            active: true,
+            available_on_pin: true,
+            session_id: 7,
+            provider_label: "Bilibili".to_owned(),
+            muted: true,
+            current_time_s: 12.0,
+            duration_s: 600.0,
+            ..Default::default()
+        });
+        wait_render(&hud, || hud.last_render_meta().video_seek_track.is_some(), "seek bar");
+        let track = hud.last_render_meta().video_seek_track.unwrap();
+        let hwnd = hud.host.raw_hwnd().expect("window");
+        let click_through = || {
+            let st = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut std::ffi::c_void), GWL_EXSTYLE) };
+            (st as u32 & WS_EX_TRANSPARENT.0) != 0
+        };
+        let point = |alt, button, local| {
+            let mut all = TEST_POINTERS.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|(h, _)| *h != hwnd);
+            all.push((hwnd, PointerSample { alt, button, local: Some(local) }));
+        };
+        let x_at = |frac: f32| track.x0 + (track.width as f32 * frac).round() as i32;
+        let y = track.hit.y + track.hit.height / 2;
+        let press = |x: i32| {
+            assert!(hud.host.post_message(WM_LBUTTONDOWN, 1, ((y as isize) << 16) | x as isize));
+        };
+        let wait = Duration::from_secs(5);
+        let near = |frac: f64| move |t: f64| (t - 600.0 * frac).abs() < 5.0;
+
+        // Without Alt the bar belongs to the game.
+        point(false, false, (x_at(0.5), y));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(click_through());
+
+        point(true, false, (x_at(0.25), y));
+        wait_until(wait, || !click_through(), "Alt over the bar takes the mouse");
+        point(true, true, (x_at(0.25), y));
+        press(x_at(0.25));
+        wait_until(wait, || near(0.25)(hud.guide_video_time_s()), "press jumps to the cursor");
+        assert!(matches!(rx.recv_timeout(wait), Ok(GuideVideoControlAction::SeekTo { done: false, .. })));
+
+        // Following the cursor, also far below the bar, while older pictures keep arriving.
+        point(true, true, (x_at(0.75), y + 400));
+        wait_until(wait, || near(0.75)(hud.guide_video_time_s()), "drag follows outside the bar");
+        assert!(hud.put_guide_video_frame_rgba(7, 0, 0, &[], 12.5, 600.0, false, true, false));
+        assert!(near(0.75)(hud.guide_video_time_s()));
+        assert!(!click_through());
+
+        // Release: the final position goes out, and the thumb waits for the browser there.
+        point(true, false, (x_at(0.75), y + 400));
+        let done_ms = |rx: &mpsc::Receiver<GuideVideoControlAction>| loop {
+            if let GuideVideoControlAction::SeekTo { ms, done: true } = rx.recv_timeout(wait).unwrap() {
+                break ms;
+            }
+        };
+        assert!(near(0.75)(f64::from(done_ms(&rx)) / 1000.0));
+        wait_until(wait, click_through, "the mouse goes back to the game");
+        assert!(hud.put_guide_video_frame_rgba(7, 0, 0, &[], 12.9, 600.0, false, true, false));
+        assert!(near(0.75)(hud.guide_video_time_s()));
+
+        // Letting go of Alt in the middle of a drag ends it at the last position.
+        point(true, false, (x_at(0.1), y));
+        wait_until(wait, || !click_through(), "Alt over the bar again");
+        point(true, true, (x_at(0.1), y));
+        press(x_at(0.1));
+        wait_until(wait, || near(0.1)(hud.guide_video_time_s()), "second press");
+        point(false, true, (x_at(0.9), y));
+        assert!(near(0.1)(f64::from(done_ms(&rx)) / 1000.0));
+        wait_until(wait, click_through, "the mouse goes back to the game after Alt");
+
+        // Hiding the HUD during a drag must not leave it holding the mouse.
+        point(true, false, (x_at(0.5), y));
+        wait_until(wait, || !click_through(), "Alt over the bar once more");
+        point(true, true, (x_at(0.5), y));
+        press(x_at(0.5));
+        wait_until(wait, || near(0.5)(hud.guide_video_time_s()), "third press");
+        assert!(hud.hide());
+        wait_until(wait, click_through, "hidden HUD is click-through");
+
+        // Other programs may bring a window to the front meanwhile; only ours must not.
+        let mut front_pid = 0;
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut front_pid)) };
+        assert_ne!(front_pid, std::process::id(), "the HUD never takes the focus");
+        TEST_POINTERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(h, _)| *h != hwnd);
+        hud.close();
+    }
+
+    #[test]
+    fn navigation_updates_ride_along_with_video_pictures_instead_of_delaying_them() {
+        let hud = Arc::new(NavMiniHud::new(NavHudConfig {
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        }));
+        let navigate = |hud: &NavMiniHud, step: u32| {
+            hud.update(
+                tracking_to("vid", f64::from(step % 90)),
+                Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 }),
+                Some((0, 0, 1920, 1080)),
+                None,
+                None,
+                None,
+                None,
+                0.0,
+                None,
+                None,
+            )
+        };
+        assert!(navigate(&hud, 0));
+        hud.set_guide_open(true, None);
+        hud.set_guide_video_state(GuideVideoHudState {
+            active: true,
+            session_id: 7,
+            duration_s: 600.0,
+            ..Default::default()
+        });
+        wait_render(&hud, || hud.last_render_meta().guide_open, "guide open");
+
+        // 40 pictures at 30 per second, with a navigation update every 8 ms in between.
+        let rgba = vec![120u8; 32 * 18 * 4];
+        let picture = |t: f64| hud.put_guide_video_frame_rgba(7, 32, 18, &rgba, t, 600.0, false, true, false);
+        assert!(picture(0.0));
+        let paints = || hud.shared.lock().unwrap().render_seq;
+        wait_until(Duration::from_secs(5), || hud.shared.lock().unwrap().video_pacing.painted.len() == 1, "first picture");
+        let before = paints();
+        for i in 1..=160u32 {
+            navigate(&hud, i);
+            if i % 4 == 0 {
+                assert!(picture(f64::from(i) / 120.0));
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let extra = paints() - before;
+        assert!(extra <= 52, "{extra} paints for 40 pictures: updates paint on their own again");
+
+        // Once the pictures stop, navigation paints by itself again.
+        std::thread::sleep(VIDEO_PACE);
+        let idle = paints();
+        navigate(&hud, 45);
+        wait_until(Duration::from_secs(5), || paints() > idle, "update without pictures");
+        let (arrived, painted) = hud.guide_video_gaps_ms();
+        assert!(arrived.is_some() && painted.is_some());
+        hud.close();
+    }
+
+    #[test]
+    fn user_enabled_false_blocks_update_and_re_enabling_allows_redraw() {
+        let hud = NavMiniHud::new(NavHudConfig {
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        });
+        let mut off = hud.offscreen();
+        let rect = Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 });
+        let wa = Some((0, 0, 1920, 1080));
+
+        assert!(hud.update(tracking_to("p1", 10.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.0, (1920, 1080)).is_some());
+
+        // Switching user_enabled off hides immediately and blocks any concurrent/stale update().
+        hud.set_user_enabled(false);
+        assert!(!hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.1, (1920, 1080)).is_none());
+        assert!(!hud.update(tracking_to("p1", 25.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(!hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.2, (1920, 1080)).is_none());
+
+        // Re-enabling keeps want_visible=false until the next update() redraws it.
+        hud.set_user_enabled(true);
+        assert!(!hud.want_visible());
+        assert!(hud.update(tracking_to("p1", 25.0), rect, wa, None, None, None, None, 0.0, None, None));
+        assert!(hud.want_visible());
+        assert!(hud.render_offscreen(&mut off, 1.3, (1920, 1080)).is_some());
+        hud.close();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_gamepad_mode_triggers_immediate_redraw_and_moves_hud() {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let hud = NavMiniHud::new(NavHudConfig {
+            position_mode: PositionMode::UnderMinimap,
+            gamepad_mode: false,
+            screen_offset: (-20000, -20000),
+            ..Default::default()
+        });
+        let rect = Some(RectI32 { x: 0, y: 0, width: 1920, height: 1080 });
+        let wa = Some((0, 0, 1920, 1080));
+
+        // Idle guidance has no active needle/distance smoothers, so TIMER_RENDER stops immediately
+        // after the initial paint (no background timer hides a missing request_update()).
+        let settled_guidance = NavGuidance {
+            state: NavState::Idle,
+            route_target_name: "Ready".to_owned(),
+            ..Default::default()
+        };
+        assert!(hud.update(
+            settled_guidance,
+            rect,
+            wa,
+            Some(false),
+            Some("under_minimap"),
+            Some("en"),
+            None,
+            0.0,
+            None,
+            None,
+        ));
+        assert!(
+            hud.wait_until_render(Duration::from_secs(3), || hud.is_visible()),
+            "initial Mini-HUD paint did not become visible"
+        );
+
+        let hwnd = HWND(hud.hwnd().expect("HUD HWND") as *mut core::ffi::c_void);
+        let mut before_rect = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut before_rect).expect("GetWindowRect before");
+        }
+        let before_seq = hud.shared.lock().unwrap().render_seq;
+
+        // Switching controller HUD Safe-Area must trigger an immediate redraw and reposition.
+        hud.set_gamepad_mode(true);
+        assert!(
+            hud.wait_until_render(Duration::from_millis(800), || {
+                hud.shared.lock().unwrap().render_seq > before_seq
+            }),
+            "set_gamepad_mode(true) must immediately trigger a HUD redraw"
+        );
+
+        let mut after_rect = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut after_rect).expect("GetWindowRect after");
+        }
+        assert_ne!(
+            (after_rect.left, after_rect.top),
+            (before_rect.left, before_rect.top),
+            "Mini-HUD window must move to gamepad safe-area coordinates after set_gamepad_mode(true)"
+        );
+        hud.close();
     }
 }

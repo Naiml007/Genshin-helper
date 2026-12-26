@@ -1,8 +1,10 @@
 //! Image resizing (`Nearest`, `Linear`, `Area` with OpenCV upscale block-replication, `Cubic`)
 //! and `copy_make_border` for `u8` (2D / 3D HWC) and `f32` (2D).
 
+use crate::ops::filters::{RowSpans, span_union};
 use crate::ops::{BorderMode, CvError, CvResult, Interpolation, map_border_coord};
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3};
+use rayon::prelude::*;
 use std::cell::RefCell;
 
 const MAX_RESIZE_SCRATCH_CAP: usize = 512 * 1024;
@@ -1380,67 +1382,98 @@ fn resize_u8_hwc_2x_linear(src: ArrayView3<'_, u8>) -> Array3<u8> {
     out
 }
 
+/// Doubles row `sy`, which is zero outside `lo..hi`, into `dst`.
 #[inline]
-fn fill_horiz_2x_linear_f64(src: ArrayView2<'_, f32>, sy: usize, dst: &mut [f64]) {
-    let (_, src_w) = src.dim();
+fn fill_horiz_2x_linear_f64(src: ArrayView2<'_, f32>, sy: usize, (lo, hi): (usize, usize), dst: &mut [f64]) {
+    let src_w = src.ncols();
+    dst.fill(0.0);
+    if lo >= hi {
+        return;
+    }
     let row = src.row(sy);
+    dst[0] = row[0] as f64;
+    let (first, last) = (lo.saturating_sub(1), hi.min(src_w - 1));
     if let Some(s) = row.as_slice() {
-        dst[0] = s[0] as f64;
-        for sx in 0..(src_w - 1) {
+        for sx in first..last {
             let a = s[sx] as f64;
             let b = s[sx + 1] as f64;
             dst[2 * sx + 1] = a * 0.75 + b * 0.25;
             dst[2 * sx + 2] = a * 0.25 + b * 0.75;
         }
-        dst[2 * src_w - 1] = s[src_w - 1] as f64;
     } else {
-        dst[0] = row[0] as f64;
-        for sx in 0..(src_w - 1) {
+        for sx in first..last {
             let a = row[sx] as f64;
             let b = row[sx + 1] as f64;
             dst[2 * sx + 1] = a * 0.75 + b * 0.25;
             dst[2 * sx + 2] = a * 0.25 + b * 0.75;
         }
-        dst[2 * src_w - 1] = row[src_w - 1] as f64;
     }
+    dst[2 * src_w - 1] = row[src_w - 1] as f64;
 }
 
 fn resize_f32_2x_linear(src: ArrayView2<'_, f32>) -> Array2<f32> {
+    let spans = vec![(0, src.ncols()); src.nrows()];
+    resize_f32_2x_linear_spanned(src, &spans).0
+}
+
+/// Doubles an image that is `+0.0` outside `spans`; also returns the spans of the result.
+pub(crate) fn resize_f32_2x_linear_spanned(
+    src: ArrayView2<'_, f32>,
+    spans: &[(usize, usize)],
+) -> (Array2<f32>, RowSpans) {
     let (src_h, src_w) = src.dim();
     let dst_w = src_w * 2;
     let dst_h = src_h * 2;
     let mut out = Array2::<f32>::zeros((dst_h, dst_w));
     let out_s = out.as_slice_mut().expect("contiguous output");
 
-    let mut h_prev = vec![0.0f64; dst_w];
-    let mut h_curr = vec![0.0f64; dst_w];
-    fill_horiz_2x_linear_f64(src, 0, &mut h_prev);
+    // Source rows a destination row is mixed from, with their weights.
+    let mix = |dy: usize| match dy {
+        0 => (0, 0, 1.0, 0.0),
+        _ if dy == dst_h - 1 => (src_h - 1, src_h - 1, 1.0, 0.0),
+        _ if dy % 2 == 1 => (dy / 2, dy / 2 + 1, 0.75, 0.25),
+        _ => (dy / 2 - 1, dy / 2, 0.25, 0.75),
+    };
+    let out_spans: RowSpans = (0..dst_h)
+        .map(|dy| {
+            let (y0, y1, ..) = mix(dy);
+            let (lo, hi) = span_union(spans[y0], spans[y1]);
+            if lo < hi { ((2 * lo).saturating_sub(1), (2 * hi + 1).min(dst_w)) } else { (0, 0) }
+        })
+        .collect();
 
-    let r0 = &mut out_s[0..dst_w];
-    for (d, &hv) in r0.iter_mut().zip(h_prev.iter()) {
-        *d = hv as f32;
-    }
-
-    for sy in 0..(src_h - 1) {
-        fill_horiz_2x_linear_f64(src, sy + 1, &mut h_curr);
-        let dy1 = 2 * sy + 1;
-        let dy2 = dy1 + 1;
-        let out1 = &mut out_s[dy1 * dst_w..(dy1 + 1) * dst_w];
-        for ((d, &a), &b) in out1.iter_mut().zip(h_prev.iter()).zip(h_curr.iter()) {
-            *d = (a * 0.75 + b * 0.25) as f32;
+    let fill_band = |first: usize, band: &mut [f32]| {
+        // Doubled source rows, at index `sy % 2`.
+        let mut doubled = [vec![0.0f64; dst_w], vec![0.0f64; dst_w]];
+        let mut held = [usize::MAX; 2];
+        for (dy, out_row) in (first..).zip(band.chunks_exact_mut(dst_w)) {
+            let (lo, hi) = out_spans[dy];
+            if lo >= hi {
+                continue;
+            }
+            let (y0, y1, w0, w1) = mix(dy);
+            for sy in [y0, y1] {
+                if held[sy % 2] != sy {
+                    fill_horiz_2x_linear_f64(src, sy, spans[sy], &mut doubled[sy % 2]);
+                    held[sy % 2] = sy;
+                }
+            }
+            let (a, b) = (&doubled[y0 % 2][lo..hi], &doubled[y1 % 2][lo..hi]);
+            for ((d, &a), &b) in out_row[lo..hi].iter_mut().zip(a).zip(b) {
+                *d = (a * w0 + b * w1) as f32;
+            }
         }
-        let out2 = &mut out_s[dy2 * dst_w..(dy2 + 1) * dst_w];
-        for ((d, &a), &b) in out2.iter_mut().zip(h_prev.iter()).zip(h_curr.iter()) {
-            *d = (a * 0.25 + b * 0.75) as f32;
-        }
-        std::mem::swap(&mut h_prev, &mut h_curr);
+    };
+    if dst_h * dst_w >= 262_144 {
+        const ROWS_PER_TASK: usize = 64;
+        out_s
+            .par_chunks_mut(ROWS_PER_TASK * dst_w)
+            .enumerate()
+            .for_each(|(i, band)| fill_band(i * ROWS_PER_TASK, band));
+    } else {
+        fill_band(0, out_s);
     }
-
-    let rlast = &mut out_s[(dst_h - 1) * dst_w..dst_h * dst_w];
-    for (d, &hv) in rlast.iter_mut().zip(h_prev.iter()) {
-        *d = hv as f32;
-    }
-    out
+    (out, out_spans)
 }
 
 #[cfg(test)]
@@ -1711,5 +1744,37 @@ mod tests {
             assert_eq!(sc.h_curr.capacity(), 0);
             assert_eq!(sc.gray_row.capacity(), 0);
         });
+    }
+
+    #[test]
+    fn doubling_a_partly_empty_image_is_bit_exact_with_plain_interpolation() {
+        for (h, w) in [(5usize, 4usize), (90, 70), (300, 260)] {
+            let spans: RowSpans = (0..h)
+                // Empty rows in between, so every edge of the content also shows on its own.
+                .map(|y| match y % 8 {
+                    1 => (0, w),
+                    3 => (w / 3, w / 2 + 1),
+                    5 => (w - 1, w),
+                    6 => (0, 1),
+                    _ => (0, 0),
+                })
+                .collect();
+            let src = Array2::from_shape_fn((h, w), |(y, x)| {
+                if (spans[y].0..spans[y].1).contains(&x) { ((y * 31 + x * 17) % 251 + 1) as f32 / 255.0 } else { 0.0 }
+            });
+            let (xt, yt) = (
+                build_axis_taps(w, 2 * w, Interpolation::Linear),
+                build_axis_taps(h, 2 * h, Interpolation::Linear),
+            );
+            let row = |sy: usize, dx: usize| -> f64 {
+                xt.span(dx).iter().map(|&(sx, k)| src[[sy, sx]] as f64 * k).sum()
+            };
+            let (got, out_spans) = resize_f32_2x_linear_spanned(src.view(), &spans);
+            for ((dy, dx), v) in got.indexed_iter() {
+                let want = yt.span(dy).iter().map(|&(sy, k)| row(sy, dx) * k).sum::<f64>() as f32;
+                assert_eq!(v.to_bits(), want.to_bits(), "{h}x{w} at ({dy}, {dx})");
+                assert!(want == 0.0 || (out_spans[dy].0..out_spans[dy].1).contains(&dx), "span at ({dy}, {dx})");
+            }
+        }
     }
 }

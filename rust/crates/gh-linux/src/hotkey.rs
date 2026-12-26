@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -30,6 +30,99 @@ pub type ShouldSuppressFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Titles of the game window; grabs are active only while it has focus.
 const GAME_WINDOW_TITLES: [&str; 2] = ["Genshin Impact", "原神"];
+/// Instant Layer-1 chat-open prime window (ms) mirroring `gh-win32::hotkey`.
+pub const CHAT_KEY_PRIME_WINDOW_MS: u64 = 280;
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_ms() -> u64 {
+    MONOTONIC_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Returns `true` for utility, overlay-toggle, and cancel actions that remain active while
+/// Genshin's in-game chat input is open.
+pub fn action_exempt_from_chat_guard(action_id: &str) -> bool {
+    matches!(
+        action_id,
+        "debug"
+            | "switch"
+            | "nav_toggle"
+            | "radar_toggle"
+            | "edit_mode_cancel"
+            | "dev_record_toggle"
+    )
+}
+
+/// Lock-free two-layer chat-UI hotkey guard mirroring `gh-win32::hotkey::ChatUiHotkeyGuard`.
+#[derive(Debug)]
+pub struct ChatUiHotkeyGuard {
+    enabled: AtomicBool,
+    visual_open: AtomicBool,
+    prime_until_ms: AtomicU64,
+}
+
+impl Default for ChatUiHotkeyGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChatUiHotkeyGuard {
+    pub const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(true),
+            visual_open: AtomicBool::new(false),
+            prime_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.prime_until_ms.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_visual_open(&self, open: bool) {
+        self.visual_open.store(open, Ordering::Release);
+    }
+
+    pub fn is_visual_open(&self) -> bool {
+        self.visual_open.load(Ordering::Acquire)
+    }
+
+    pub fn prime_from_enter(&self, now_ms: u64) {
+        if self.enabled.load(Ordering::Acquire) {
+            self.prime_until_ms
+                .store(now_ms.saturating_add(CHAT_KEY_PRIME_WINDOW_MS), Ordering::Release);
+        }
+    }
+
+    pub fn clear_on_escape(&self) {
+        self.prime_until_ms.store(0, Ordering::Release);
+        self.visual_open.store(false, Ordering::Release);
+    }
+
+    pub fn is_active_at(&self, now_ms: u64) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.visual_open.load(Ordering::Acquire) {
+            return true;
+        }
+        let until = self.prime_until_ms.load(Ordering::Acquire);
+        until != 0 && now_ms < until
+    }
+
+    pub fn reset(&self) {
+        self.prime_until_ms.store(0, Ordering::Release);
+        self.visual_open.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HookHealthSnapshot {
@@ -73,6 +166,7 @@ struct Stats {
     dirty: AtomicBool,
     stop: AtomicBool,
     last_kb_event: Mutex<Option<Instant>>,
+    chat_guard: ChatUiHotkeyGuard,
 }
 
 pub struct UnifiedHotkeyManager {
@@ -145,6 +239,7 @@ impl UnifiedHotkeyManager {
 
     pub fn stop(&self) {
         self.lock().running = false;
+        self.stats.chat_guard.reset();
         self.stats.stop.store(true, Ordering::Release);
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
@@ -186,6 +281,35 @@ impl UnifiedHotkeyManager {
     }
 
     pub fn set_should_suppress(&self, _callback: Option<ShouldSuppressFn>) {}
+
+    pub fn set_chat_ui_open(&self, open: bool) {
+        let prev = self.stats.chat_guard.visual_open.swap(open, Ordering::AcqRel);
+        if prev != open {
+            self.changed();
+        }
+    }
+
+    pub fn is_chat_ui_open(&self) -> bool {
+        self.stats.chat_guard.is_visual_open()
+    }
+
+    pub fn set_chat_guard_enabled(&self, enabled: bool) {
+        let prev = self.stats.chat_guard.enabled.swap(enabled, Ordering::AcqRel);
+        if !enabled {
+            self.stats.chat_guard.prime_until_ms.store(0, Ordering::Release);
+        }
+        if prev != enabled {
+            self.changed();
+        }
+    }
+
+    pub fn is_chat_guard_enabled(&self) -> bool {
+        self.stats.chat_guard.is_enabled()
+    }
+
+    pub fn is_chat_guard_active(&self) -> bool {
+        self.stats.chat_guard.is_active_at(monotonic_ms())
+    }
 
     /// Rejects hotkeys the parser does not understand, keeping the old binding (as on Windows).
     pub fn update_binding(&self, name: &str, new_hotkey_str: &str) -> bool {
@@ -375,7 +499,7 @@ fn grab_loop(inner: &Mutex<Inner>, stats: &Stats) {
     let mut pending: Option<Event> = None;
     while !stats.stop.load(Ordering::Acquire) {
         if stats.dirty.swap(false, Ordering::AcqRel) || grabs.is_empty() == game_focused {
-            let wanted = if game_focused { wanted_grabs(inner, &keymap) } else { Vec::new() };
+            let wanted = if game_focused { wanted_grabs(inner, stats, &keymap) } else { Vec::new() };
             if wanted != grabs {
                 set_grabs(&conn, root, &keymap, &grabs, &wanted, stats);
                 grabs = wanted;
@@ -432,6 +556,9 @@ fn grab_loop(inner: &Mutex<Inner>, stats: &Stats) {
 
 fn fire(inner: &Mutex<Inner>, stats: &Stats, grabs: &[Grab], key: Grabbed, mods: u16, tx: &Sender<HotkeyCallback>) {
     let Some(grab) = grabs.iter().find(|g| g.key == key && g.mods == mods) else { return };
+    if stats.chat_guard.is_active_at(monotonic_ms()) && !action_exempt_from_chat_guard(&grab.name) {
+        return;
+    }
     let callback = {
         let g = inner.lock().unwrap_or_else(|e| e.into_inner());
         g.bindings.get(&grab.name).filter(|b| b.enabled).map(|b| Arc::clone(&b.callback))
@@ -442,12 +569,16 @@ fn fire(inner: &Mutex<Inner>, stats: &Stats, grabs: &[Grab], key: Grabbed, mods:
     }
 }
 
-fn wanted_grabs(inner: &Mutex<Inner>, keymap: &Keymap) -> Vec<Grab> {
+fn wanted_grabs(inner: &Mutex<Inner>, stats: &Stats, keymap: &Keymap) -> Vec<Grab> {
+    let chat_active = stats.chat_guard.is_active_at(monotonic_ms());
     let g = inner.lock().unwrap_or_else(|e| e.into_inner());
     let grabs = g
         .order
         .iter()
         .filter_map(|name| {
+            if chat_active && !action_exempt_from_chat_guard(name) {
+                return None;
+            }
             let b = g.bindings.get(name).filter(|b| b.enabled)?;
             keymap.grab_for(name, parse_trigger(&b.hotkey_str)?)
         })
@@ -558,6 +689,26 @@ mod tests {
         assert_eq!(owners(41, ALT | shift), ["mark"]);
         assert_eq!(owners(45, ALT | shift), ["undo"]);
         assert_eq!(out.len(), 6);
+    }
+
+    #[test]
+    fn chat_guard_api_and_exemptions_match_windows_parity() {
+        assert!(action_exempt_from_chat_guard("debug"));
+        assert!(action_exempt_from_chat_guard("nav_toggle"));
+        assert!(action_exempt_from_chat_guard("radar_toggle"));
+        assert!(!action_exempt_from_chat_guard("nav_mark"));
+        assert!(!action_exempt_from_chat_guard("route_next"));
+
+        let mgr = UnifiedHotkeyManager::with_os_hooks(true, None, false);
+        assert!(!mgr.is_chat_ui_open());
+        assert!(mgr.is_chat_guard_enabled());
+        mgr.set_chat_ui_open(true);
+        assert!(mgr.is_chat_ui_open());
+        assert!(mgr.is_chat_guard_active());
+        mgr.set_chat_guard_enabled(false);
+        assert!(!mgr.is_chat_guard_active());
+        mgr.stop();
+        assert!(!mgr.is_chat_ui_open());
     }
 
     /// Needs an X display: `cargo test -p gh-linux live_keymap -- --ignored --nocapture`.

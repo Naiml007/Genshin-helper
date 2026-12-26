@@ -22,7 +22,7 @@ use gh_core::map_bridge::PerMapAffineRegistry;
 use gh_core::multimap::MultimapDb;
 use gh_core::nav_controller::{
     FloorResolver, InitialNavControllerState, NavPin, NavigationController, RouteSectionStepResult,
-    resolve_localized_pin_name,
+    effective_localized_label_for_pin, resolve_localized_pin_name,
 };
 use gh_core::paths::AppPaths;
 use gh_core::protocol::format_hotkey_display_name;
@@ -42,7 +42,9 @@ use gh_cv::view_tracker::ViewTransform;
 use gh_hud::mmap_overlay::{
     MMapGuideScene, MMapOverlayController, MMapOverlayMode, parse_hex_rgba,
 };
-use gh_hud::nav_hud::{HudPalette, NavMiniHud, PositionMode};
+use gh_hud::nav_hud::{
+    GuideVideoControlAction, GuideVideoHudState, HudPalette, NavMiniHud, PositionMode,
+};
 use gh_hud::radar_map::{
     DEFAULT_RADAR_ROUTE_COLOR, RadarAssetSource, RadarEditPlaceholder, RadarMapController,
     RadarPin, RadarRouteLeg, RadarScene, RadarTargetHint, parse_radar_pins_payload,
@@ -53,7 +55,12 @@ use gh_net::community_routes::{
     CommunityCatalogRequest, CommunityDownloadProgress, CommunityDownloadRequest,
     CommunityPreviewRequest, DownloadProgressRegistry, download_community_route_detailed,
     enrich_route_doc_guide_pins, enrich_route_doc_guide_pins_cached_only,
-    fetch_community_catalog, preview_community_pack_with_db, route_doc_needs_guide_enrichment,
+    fetch_community_catalog, localize_bettergi_stop_texts, preview_community_pack_with_db,
+    route_doc_needs_guide_enrichment,
+};
+use gh_net::guide_video::{
+    GuideVideoFrameMeta, KongyingVideoIndex, VerifiedVideoUrl, decode_guide_video_jpeg,
+    parse_verified_video_url,
 };
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
@@ -82,6 +89,8 @@ use tokio::sync::watch;
 
 pub const WINDOW_TITLES: [&str; 2] = ["Genshin Impact", "原神"];
 pub const NAV_MARK_CONFIRM_DIST_M: f64 = 25.0;
+/// Minimum pause after arming a far-pin confirmation so rapid multi-taps cannot auto-confirm.
+pub const NAV_MARK_CONFIRM_MIN_DELAY_SECS: f64 = 0.5;
 
 /// Hotkey actions whose handlers are pure app-state changes safe to dispatch during offline replay.
 /// Excludes `sync` (real game window capture), `switch` (real window focus), and `debug` (writes a
@@ -252,8 +261,130 @@ fn current_epoch_ms() -> u64 {
 #[derive(Debug, Clone, Default)]
 pub struct NavMarkConfirm {
     pub pin_id: Option<String>,
+    pub armed_at: Option<f64>,
     pub until: Option<f64>,
 }
+
+/// Runtime state for the opt-in in-game Pin Video Guide (`Alt+H`).
+#[derive(Debug, Default)]
+pub struct GuideVideoRuntimeState {
+    pub next_session_id: u64,
+    pub active_session_id: u64,
+    pub active_pin_id: Option<String>,
+    pub active_video: Option<VerifiedVideoUrl>,
+    /// Pin ID whose user explicitly stepped from Video to Official/Community Images (`Alt+N` or `[Ảnh]`).
+    /// Cleared on Guide close or target switch so subsequent `Alt+N` cycles images only.
+    pub image_only_pin_id: Option<String>,
+    /// Rate-limit stamp for loopback video frames (prevents redundant JPEG decodes on bursts).
+    pub last_frame_at: Option<Instant>,
+    /// Guards background Kongying video catalog hydration to at most 1 task per `map_id`.
+    pub kongying_fetching_maps: HashSet<i32>,
+    /// Last failed hydration per map, so an offline PC does not retry on every pin.
+    pub kongying_failed_at: BTreeMap<i32, Instant>,
+    /// Hotkeys run on plain threads, so background work needs the app's runtime from here.
+    pub runtime: Option<tokio::runtime::Handle>,
+    /// A browser answered that the user has not allowed the video site yet.
+    pub no_permission: bool,
+    /// When the last video was put away; the browser keeps its player for a while after that.
+    pub last_watched_at: Option<Instant>,
+    /// Video URL last handed to that waiting player.
+    pub preloaded_url: Option<String>,
+    pub playback: Option<VideoPlaybackStats>,
+}
+
+/// How one video session went. The last ones are kept in `cache/guide_video_stats.json`, so a
+/// stutter can be traced to the site, the browser or the HUD without a bug report.
+#[derive(Debug, Clone)]
+pub struct VideoPlaybackStats {
+    provider: &'static str,
+    opened_at: Instant,
+    first_picture_ms: Option<u64>,
+    last_picture_at: Option<Instant>,
+    pictures: u32,
+    gaps_over_100ms: u32,
+    longest_gap_ms: u64,
+    longest_page_block_ms: f64,
+    least_buffer_s: f64,
+}
+
+impl VideoPlaybackStats {
+    fn new(provider: &'static str) -> Self {
+        Self {
+            provider,
+            opened_at: Instant::now(),
+            first_picture_ms: None,
+            last_picture_at: None,
+            pictures: 0,
+            gaps_over_100ms: 0,
+            longest_gap_ms: 0,
+            longest_page_block_ms: 0.0,
+            least_buffer_s: f64::INFINITY,
+        }
+    }
+
+    fn on_frame(&mut self, meta: &GuideVideoFrameMeta, has_picture: bool, now: Instant) {
+        if meta.paused {
+            self.last_picture_at = None;
+            return;
+        }
+        if !has_picture {
+            return;
+        }
+        self.pictures += 1;
+        self.least_buffer_s = self.least_buffer_s.min(meta.buffer_s);
+        match self.last_picture_at {
+            None => {
+                let ms = now.saturating_duration_since(self.opened_at).as_millis() as u64;
+                self.first_picture_ms.get_or_insert(ms);
+            }
+            Some(prev) => {
+                let gap = now.saturating_duration_since(prev).as_millis() as u64;
+                self.gaps_over_100ms += u32::from(gap > 100);
+                self.longest_gap_ms = self.longest_gap_ms.max(gap);
+                self.longest_page_block_ms = self.longest_page_block_ms.max(meta.block_ms);
+            }
+        }
+        self.last_picture_at = Some(now);
+    }
+
+    fn to_json(&self, paint_gap_ms: Option<[u64; 3]>) -> Value {
+        json!({
+            "ended_at": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            "provider": self.provider,
+            "first_picture_ms": self.first_picture_ms,
+            "pictures": self.pictures,
+            "gaps_over_100ms": self.gaps_over_100ms,
+            "longest_gap_ms": self.longest_gap_ms,
+            "longest_page_block_ms": self.longest_page_block_ms,
+            "least_buffer_s": self.least_buffer_s.is_finite().then_some(self.least_buffer_s),
+            "paint_gap_ms": paint_gap_ms,
+        })
+    }
+}
+
+fn save_video_playback_stats(path: &std::path::Path, session: Value) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sessions: Vec<Value> = std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    sessions.push(session);
+    let excess = sessions.len().saturating_sub(30);
+    sessions.drain(..excess);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&sessions) {
+        let _ = gh_core::atomic_io::write_bytes_atomic(path, &bytes);
+    }
+}
+
+/// The extension closes an unused player after 2 minutes (`GUIDE_VIDEO_IDLE_ALARM`).
+const GUIDE_VIDEO_PLAYER_KEPT: std::time::Duration = std::time::Duration::from_secs(115);
+/// Another browser profile may have the permission; by then it would have answered.
+const GUIDE_VIDEO_PERMISSION_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 150 } else { 2500 });
+/// No picture for this long after that: the video does not open.
+const GUIDE_VIDEO_START_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 400 } else { 13_000 });
 
 #[derive(Debug, Clone, Default)]
 pub struct FloorCycleState {
@@ -770,10 +901,14 @@ pub struct AppState {
     pub anchor_seq: AtomicU64,
     pub engine_sync_chimed_seqs: Mutex<VecDeque<u64>>,
     pub game_state: Mutex<GameState>,
+    /// Read-only non-PII Genshin display preferences sampled from HKCU `GENERAL_DATA*` at startup.
+    pub game_display_prefs: Option<gh_win32::game_settings::GenshinDisplayPrefs>,
     pub nav_diag_state: Mutex<Option<NavDiagSnapshot>>,
     pub cached_hud_labels: Mutex<Option<CachedHudLabels>>,
     pub nav_controller: Mutex<NavigationController>,
     pub route_state: Mutex<RouteState>,
+    /// Held while the route is saved or announced, so the last one always shows the newest state.
+    pub route_publish: Mutex<()>,
     pub radar_legs_gen: AtomicU64,
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,
     pub floor_cycle: Mutex<Option<FloorCycleState>>,
@@ -811,6 +946,8 @@ pub struct AppState {
     pub suppress_ctx: Arc<HotkeySuppressContext>,
     pub conflict_advisor: Arc<HotkeyConflictAdvisor>,
     pub guide_fetcher: PinGuideFetcher,
+    pub guide_video_state: Mutex<GuideVideoRuntimeState>,
+    pub kongying_video_index: Arc<KongyingVideoIndex>,
     pub label_catalog: HoYoLABLabelCatalog,
     pub live_assets: Arc<RwLock<LiveMapAssets>>,
     pub affine_registry: PerMapAffineRegistry,
@@ -1113,17 +1250,33 @@ impl AppState {
         data_dir: PathBuf,
         offline_mode: bool,
     ) -> gh_core::CoreResult<()> {
-        let ocr: Option<Arc<dyn gh_core::traits::OcrProvider>> =
-            gh_win32::win_ocr::WindowsOcrService::try_new()
-                .ok()
-                .map(|s| Arc::new(s) as Arc<dyn gh_core::traits::OcrProvider>);
+        let ocr: Option<Arc<dyn gh_core::traits::OcrProvider>> = self
+            .game_display_prefs
+            .as_ref()
+            .and_then(|p| p.bcp47_ocr_tag())
+            .and_then(|tag| gh_win32::win_ocr::WindowsOcrService::try_with_language(tag).ok())
+            .or_else(|| gh_win32::win_ocr::WindowsOcrService::try_new().ok())
+            .map(|s| Arc::new(s) as Arc<dyn gh_core::traits::OcrProvider>);
         let mut opts = crate::tracking_stack::TrackingStackOptions::for_live(
             &self.paths,
             offline_mode,
             ocr,
         );
         opts.explicit_data_dir = Some(data_dir);
-        let stack = crate::tracking_stack::build_tracking_stack(opts)?;
+        let mut stack = crate::tracking_stack::build_tracking_stack(opts)?;
+        if let Some(follow_view) = self
+            .game_display_prefs
+            .as_ref()
+            .and_then(|p| p.minimap_is_follow_view())
+        {
+            stack
+                .minimap_tracker
+                .set_initial_minimap_mode(if follow_view {
+                    gh_cv::minimap_tracker::MinimapMode::FollowView
+                } else {
+                    gh_cv::minimap_tracker::MinimapMode::LockDirection
+                });
+        }
         self.reload_tracking_stack(stack);
         Ok(())
     }
@@ -1810,17 +1963,63 @@ impl AppState {
         }
     }
 
-    pub fn push_route_state_update(&self, status_json: &Value) {
+    /// Announces the route as it is now, not as the calling command left it: commands run on several
+    /// threads, and an older status sent last would bring a stopped route back on the web map.
+    pub fn push_route_state_update(&self) {
         self.sync_tracker_ug_route_hints();
-        self.lan_companion.update_route_snapshot(status_json.clone());
+        {
+            let _order = self.route_publish.lock().unwrap_or_else(|e| e.into_inner());
+            let status = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .route_status_json();
+            self.lan_companion.update_route_snapshot(status.clone());
+            let mut bcast = status.as_object().cloned().unwrap_or_default();
+            bcast.insert("type".to_owned(), Value::String("ROUTE_UPDATED".to_owned()));
+            self.server.broadcast(Value::Object(bcast), false, false);
+        }
         self.push_lan_snapshot(true);
-        let mut bcast = status_json.as_object().cloned().unwrap_or_default();
-        bcast.insert("type".to_owned(), Value::String("ROUTE_UPDATED".to_owned()));
-        self.server.broadcast(Value::Object(bcast), false, false);
         self.broadcast_active_target_state(false);
     }
 
-    pub fn notify_route_loaded_in_game(&self, status_json: &Value) {
+    /// Restarts the sections of the active farm route whose spots have respawned; returns how many.
+    fn restart_respawned_sections(&self) -> usize {
+        let last_progress_ms = {
+            let rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
+            rs.active_route_key
+                .as_ref()
+                .and_then(|key| rs.persisted_state.progress_by_key.get(key))
+                .map(|entry| entry.updated_at_ms)
+        };
+        let Some(last_progress_ms) = last_progress_ms else {
+            return 0;
+        };
+        self.nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restart_respawned_sections(current_epoch_ms(), last_progress_ms)
+    }
+
+    /// For a route that stayed loaded since it was last run (the app lives in the tray): checked
+    /// now and then while the player is in the game, and announced on the HUD.
+    pub fn restart_respawned_route_in_game(&self) {
+        let count = self.restart_respawned_sections();
+        if count == 0 {
+            return;
+        }
+        self.persist_active_route_state();
+        self.sync_active_route_progress_update();
+        self.nav_flash(
+            "hud.route.respawned",
+            HudPalette::Info,
+            4.0,
+            &[("count", &count.to_string())],
+        );
+        self.audio.play_cue(AudioCue::Nav, "info", false);
+    }
+
+    pub fn notify_route_loaded_in_game(&self, status_json: &Value, respawned: usize) {
         let title = status_json
             .get("title")
             .and_then(Value::as_str)
@@ -1837,7 +2036,11 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .rect;
         let toast_title = t("toast.route.loaded_title", &[("title", title)]);
-        let toast_detail = t("toast.route.loaded_detail", &[("sections", &secs)]);
+        let toast_detail = if respawned > 0 {
+            t("hud.route.respawned", &[("count", &respawned.to_string())])
+        } else {
+            t("toast.route.loaded_detail", &[("sections", &secs)])
+        };
         self.hud_toast
             .show_toast(&toast_title, &toast_detail, ToastKind::Info, 4200, game_rect);
         self.nav_flash(
@@ -1862,7 +2065,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .route_status_json();
-        self.push_route_state_update(&st);
+        self.push_route_state_update();
         if let Some(next_idx) = evt.next_section_index {
             let sec_num = format!("S{}", next_idx + 1);
             let done_num = format!("S{}", evt.finished_section_index + 1);
@@ -1880,16 +2083,11 @@ impl AppState {
     }
 
     pub fn sync_active_route_progress_update(&self) -> bool {
-        let st_opt = {
-            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
-            nav.active_route_doc().map(|_| nav.route_status_json())
-        };
-        if let Some(st) = st_opt {
-            self.push_route_state_update(&st);
-            true
-        } else {
-            false
+        let active = self.has_active_route_doc();
+        if active {
+            self.push_route_state_update();
         }
+        active
     }
 
     pub fn init_route_persistence(&self) {
@@ -1947,7 +2145,7 @@ impl AppState {
                     None,
                 );
             }
-            let st = {
+            {
                 let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
                 let sec = saved_entry.as_ref().map(|e| e.active_section_idx);
                 let marked = saved_entry
@@ -1963,15 +2161,15 @@ impl AppState {
                     );
                     nav.restore_section_completed_at(&entry.section_completed_at_ms);
                 }
-                nav.route_status_json()
-            };
-            self.push_route_state_update(&st);
+            }
+            self.push_route_state_update();
         } else {
             self.sync_tracker_ug_route_hints();
         }
     }
 
     pub fn persist_active_route_state(&self) {
+        let _order = self.route_publish.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = current_epoch_ms();
         let (doc_opt, prog_opt, section_completed_at_ms) = {
             let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
@@ -2027,9 +2225,9 @@ impl AppState {
             nav.route_status_json()
         };
         self.persist_active_route_state();
-        self.push_route_state_update(&st);
+        self.push_route_state_update();
         if !silent {
-            self.notify_route_loaded_in_game(&st);
+            self.notify_route_loaded_in_game(&st, 0);
         }
         st
     }
@@ -2173,6 +2371,7 @@ impl AppState {
                 }
                 let maps_db = self.maps_db();
                 let mut doc = parse_route_auto(payload, Some(&maps_db))?;
+                localize_bettergi_stop_texts(&mut doc, &get_language());
                 if !doc.source.provider.eq_ignore_ascii_case("hoyolab") {
                     let lang_tag = hoyolab_lang_tag(Some(&get_language()));
                     for sec in &mut doc.sections {
@@ -2265,7 +2464,7 @@ impl AppState {
                     nav.route_status_json()
                 };
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 self.record_diag_event(
                     "route_load",
                     &format!(
@@ -2276,7 +2475,7 @@ impl AppState {
                     ),
                 );
                 if !silent {
-                    self.notify_route_loaded_in_game(&st);
+                    self.notify_route_loaded_in_game(&st, 0);
                 }
                 Ok(st)
             }
@@ -2306,7 +2505,7 @@ impl AppState {
                     .route_status_json();
                 if changed && !section_pushed {
                     self.persist_active_route_state();
-                    self.push_route_state_update(&st);
+                    self.push_route_state_update();
                 }
                 Ok(st)
             }
@@ -2328,7 +2527,7 @@ impl AppState {
                     self.broadcast_target_lock_state();
                 }
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 Ok(st)
             }
             "set_sections_enabled" => {
@@ -2371,7 +2570,7 @@ impl AppState {
                 }
                 if changed {
                     self.persist_active_route_state();
-                    self.push_route_state_update(&st);
+                    self.push_route_state_update();
                 }
                 Ok(st)
             }
@@ -2394,7 +2593,7 @@ impl AppState {
                     }
                 }
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 self.nav_flash("hud.flash.route_reset", HudPalette::Info, 2.8, &[]);
                 Ok(st)
             }
@@ -2418,7 +2617,7 @@ impl AppState {
                     (idx, nav.route_status_json())
                 };
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 let sec_label = format!("S{}", reset_idx + 1);
                 self.nav_flash(
                     "hud.flash.route_section_reset",
@@ -2445,7 +2644,7 @@ impl AppState {
                     nav.route_status_json()
                 };
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 self.record_diag_event("route_clear", "cleared");
                 Ok(st)
             }
@@ -2555,6 +2754,8 @@ impl AppState {
                             .unwrap_or(0);
                     }
                 }
+                // Routes the player runs come first; the rest keep newest-file order.
+                routes.sort_by_key(|r| std::cmp::Reverse((r.is_active, r.last_used_ms)));
                 Ok(json!({ "routes": routes }))
             }
             "load_saved" => {
@@ -2599,7 +2800,7 @@ impl AppState {
                     .iter()
                     .flat_map(|s| s.stops.iter().map(|st| st.id.clone()))
                     .collect();
-                let st = {
+                {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
                     nav.clear_exclusions_for_ids(&doc_stop_ids);
                     let sec = saved_entry.as_ref().map(|e| e.active_section_idx);
@@ -2616,12 +2817,17 @@ impl AppState {
                         );
                         nav.restore_section_completed_at(&entry.section_completed_at_ms);
                     }
-                    nav.route_status_json()
-                };
+                }
+                let respawned = self.restart_respawned_sections();
+                let st = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .route_status_json();
                 self.persist_active_route_state();
-                self.push_route_state_update(&st);
+                self.push_route_state_update();
                 if !silent {
-                    self.notify_route_loaded_in_game(&st);
+                    self.notify_route_loaded_in_game(&st, respawned);
                 }
                 Ok(st)
             }
@@ -2655,12 +2861,12 @@ impl AppState {
                         || rs.active_route_key.as_deref() == Some(fname.as_str())
                 };
                 if is_cur_active {
-                    let st = {
-                        let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = nav.reset_route_progress();
-                        nav.route_status_json()
-                    };
-                    self.push_route_state_update(&st);
+                    let _ = self
+                        .nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset_route_progress();
+                    self.push_route_state_update();
                 } else {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
                     nav.clear_exclusions_for_ids(&doc_stop_ids);
@@ -2679,8 +2885,8 @@ impl AppState {
                     nav.set_auto_pass_farm_collectibles(enabled);
                     nav.active_route_doc().map(|_| nav.route_status_json())
                 };
-                if let Some(ref st) = st_opt {
-                    self.push_route_state_update(st);
+                if st_opt.is_some() {
+                    self.push_route_state_update();
                 }
                 Ok(json!({
                     "auto_pass_farm": enabled,
@@ -2698,8 +2904,8 @@ impl AppState {
                     nav.set_auto_detour_nearby(enabled);
                     nav.active_route_doc().map(|_| nav.route_status_json())
                 };
-                if let Some(ref st) = st_opt {
-                    self.push_route_state_update(st);
+                if st_opt.is_some() {
+                    self.push_route_state_update();
                 }
                 Ok(json!({
                     "auto_detour_nearby": enabled,
@@ -2712,7 +2918,9 @@ impl AppState {
                 ensure_no_reparse_in_path(&dir)?;
                 let canon = std::fs::canonicalize(&dir)?;
                 #[cfg(windows)]
-                {
+                if let Some(desk) = gh_win32::virtual_desktop::active() {
+                    desk.on_open(&canon.to_string_lossy());
+                } else {
                     let _ = std::process::Command::new("explorer.exe").arg(&canon).spawn();
                 }
                 #[cfg(not(windows))]
@@ -2737,7 +2945,9 @@ impl AppState {
                 let maps_db = self.maps_db();
                 let mut docs = Vec::with_capacity(items.len());
                 for item in items {
-                    docs.push(parse_route_auto(item, Some(&maps_db))?);
+                    let mut doc = parse_route_auto(item, Some(&maps_db))?;
+                    localize_bettergi_stop_texts(&mut doc, &get_language());
+                    docs.push(doc);
                 }
                 let title = json_str_trimmed(req.get("title"));
                 let filter_map = json_i64(req.get("map_id"))
@@ -3211,9 +3421,10 @@ impl AppState {
             .label_id
             .and_then(|v| i32::try_from(v).ok())
             .and_then(|lid| self.label_catalog.get_label(pin.map_id, Some(lid), Some(lang)));
+        let effective = effective_localized_label_for_pin(pin, localized.as_deref(), lang);
         let mut out = pin.clone();
         out.name = resolve_localized_pin_name(pin, localized.as_deref(), lang);
-        if let Some(cat) = localized
+        if let Some(cat) = effective
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
         {
@@ -3802,7 +4013,7 @@ impl AppState {
     }
 
     fn deliver_guide_to_targets(
-        &self,
+        self: &Arc<Self>,
         display_pin_id: &str,
         source_pin_id: &str,
         preview_lead: Option<&str>,
@@ -3846,6 +4057,787 @@ impl AppState {
                 self.apply_guide_for(&cur_id, guide);
             }
         }
+        if guide.video_url.is_some()
+            && self.is_guide_video_enabled()
+            && self.nav_hud.is_guide_open()
+        {
+            self.sync_guide_video_for_current_target();
+        }
+    }
+
+    pub fn is_guide_video_enabled(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .nav_hud_guide_video_enabled
+    }
+
+    fn resolve_guide_source_pin(&self, pin: &NavPin) -> NavPin {
+        self.nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upcoming_collectible_for_nav_only_stop(&pin.id)
+            .unwrap_or_else(|| pin.clone())
+    }
+
+    /// Returns whether a fetch was started.
+    fn maybe_spawn_kongying_video_hydration(self: &Arc<Self>, map_id: i32) -> bool {
+        if self
+            .kongying_video_index
+            .is_up_to_date(&self.paths.cache_dir, &self.maps_db(), map_id)
+        {
+            return false;
+        }
+        let runtime = {
+            let st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.runtime.clone()
+        };
+        let Some(runtime) = runtime else {
+            return false;
+        };
+        let online_allowed = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.nav_hud_guide_video_enabled
+                && cfg.hoyolab_sync.auto_check_on_startup
+                && !cfg
+                    .hoyolab_sync
+                    .auto_update_mode
+                    .eq_ignore_ascii_case("off")
+        };
+        if !online_allowed || !self.server.has_active_client(30.0) {
+            return false;
+        }
+        {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let failed_recently = st
+                .kongying_failed_at
+                .get(&map_id)
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300));
+            if failed_recently || !st.kongying_fetching_maps.insert(map_id) {
+                return false;
+            }
+        }
+        let state_weak = Arc::downgrade(self);
+        let cache_dir = self.paths.cache_dir.clone();
+        runtime.spawn(async move {
+            let res = gh_net::cross_map_service::ensure_kongying_video_catalog_cached(
+                &cache_dir,
+                i64::from(map_id),
+            )
+            .await;
+            if let Some(st) = state_weak.upgrade() {
+                {
+                    let mut gv = st
+                        .guide_video_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    gv.kongying_fetching_maps.remove(&map_id);
+                    if res.is_err() {
+                        gv.kongying_failed_at.insert(map_id, Instant::now());
+                    }
+                }
+                if let Ok(count) = res
+                    && count > 0
+                {
+                    st.kongying_video_index.invalidate_map(map_id);
+                    if st.is_guide_video_enabled() && st.nav_hud.is_guide_open() {
+                        st.sync_guide_video_for_current_target();
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    /// The user has just switched the feature on (or allowed the video sites): forget earlier
+    /// failures, and fetch the current map's video list so the first `Alt+H` does not wait for it.
+    pub fn on_guide_video_switched_on(self: &Arc<Self>) {
+        {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.image_only_pin_id = None;
+            st.kongying_failed_at.clear();
+        }
+        let target_map = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_target()
+            .map(|p| p.map_id);
+        let map_id = target_map.unwrap_or_else(|| {
+            self.game_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_pos
+                .as_ref()
+                .and_then(|v| json_i64(v.get("map_id")))
+                .map_or(2, |id| id as i32)
+        });
+        self.maybe_spawn_kongying_video_hydration(map_id);
+    }
+
+    /// Strict verified video lookup across all 3 map providers (Route/Kongying direct URL ->
+    /// AppSample vote>=5 comment -> nearby AppSample -> calibrated Kongying spatial+semantic).
+    pub fn resolve_verified_video_for_pin(
+        self: &Arc<Self>,
+        source_pin: &NavPin,
+    ) -> Option<VerifiedVideoUrl> {
+        if !source_pin.video_url.trim().is_empty()
+            && let Some(v) = parse_verified_video_url(&source_pin.video_url)
+        {
+            let tag = if source_pin.id.starts_with("kongying:") {
+                "kongying"
+            } else {
+                "route"
+            };
+            self.maybe_spawn_kongying_video_hydration(source_pin.map_id);
+            return Some(self.kongying_video_index.with_part(
+                &self.paths.cache_dir,
+                &self.maps_db(),
+                source_pin.map_id,
+                v.with_source(tag),
+            ));
+        }
+
+        if let Some(raw) = self.guide_fetcher.community_video_url(&source_pin.id, None)
+            && let Some(v) = parse_verified_video_url(&raw)
+        {
+            return Some(v.with_source("appsample"));
+        }
+
+        if let Some((as_id, _, _)) = self.find_nearby_appsample_guide_pin(source_pin)
+            && let Some(raw) = self.guide_fetcher.community_video_url(&as_id, None)
+            && let Some(v) = parse_verified_video_url(&raw)
+        {
+            return Some(v.with_source("appsample"));
+        }
+
+        self.maybe_spawn_kongying_video_hydration(source_pin.map_id);
+        self.kongying_video_index.lookup(
+            &self.paths.cache_dir,
+            &self.maps_db(),
+            source_pin.map_id,
+            source_pin.lng,
+            source_pin.lat,
+            source_pin.is_underground,
+            source_pin.label_id,
+            source_pin.parent_label_id,
+        )
+    }
+
+    fn keep_video_playback_stats(
+        &self,
+        finished: Option<VideoPlaybackStats>,
+        runtime: Option<&tokio::runtime::Handle>,
+    ) {
+        if let (Some(stats), Some(runtime)) = (finished, runtime) {
+            let session = stats.to_json(self.nav_hud.guide_video_gaps_ms().1);
+            let path = self.paths.cache_dir.join("guide_video_stats.json");
+            runtime.spawn_blocking(move || save_video_playback_stats(&path, session));
+        }
+    }
+
+    pub fn stop_guide_video(&self, broadcast_close: bool, clear_image_only: bool) {
+        let had_active = {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let was = st.active_session_id != 0 || st.active_video.is_some();
+            if was {
+                let finished = st.playback.take();
+                self.keep_video_playback_stats(finished, st.runtime.as_ref());
+                st.last_watched_at = Some(Instant::now());
+                st.preloaded_url = None;
+            }
+            st.active_session_id = 0;
+            st.active_pin_id = None;
+            st.active_video = None;
+            st.last_frame_at = None;
+            if clear_image_only {
+                st.image_only_pin_id = None;
+            }
+            was
+        };
+        self.nav_hud.clear_guide_video();
+        if broadcast_close && had_active {
+            self.server.broadcast(
+                json!({
+                    "type": "GUIDE_VIDEO_CMD",
+                    "action": "close",
+                }),
+                false,
+                false,
+            );
+        }
+    }
+
+    fn start_guide_video_for_pin(self: &Arc<Self>, source_pin: &NavPin, video: VerifiedVideoUrl) {
+        let session_id = {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.next_session_id = st.next_session_id.saturating_add(1).max(1);
+            let sid = st.next_session_id;
+            let finished = st.playback.replace(VideoPlaybackStats::new(video.provider.as_str()));
+            self.keep_video_playback_stats(finished, st.runtime.as_ref());
+            st.active_session_id = sid;
+            st.active_pin_id = Some(source_pin.id.clone());
+            st.active_video = Some(video.clone());
+            st.image_only_pin_id = None;
+            st.last_frame_at = None;
+            st.no_permission = false;
+            sid
+        };
+        self.nav_hud.set_guide_video_state(GuideVideoHudState {
+            active: true,
+            available_on_pin: true,
+            session_id,
+            provider_label: video.provider.display_name().to_owned(),
+            loading: true,
+            ad_playing: false,
+            paused: false,
+            muted: true,
+            current_time_s: f64::from(video.play_from_secs()),
+            duration_s: 0.0,
+            frame: None,
+            frame_seq: 0,
+            control_override_until: None,
+            seek_hold: None,
+            segment_s: video.from_secs.map(|from| {
+                let end = video.end_secs.map_or(f64::INFINITY, f64::from);
+                (f64::from(from), end)
+            }),
+        });
+        self.server.broadcast(
+            json!({
+                "type": "GUIDE_VIDEO_CMD",
+                "action": "open",
+                "session_id": session_id,
+                "url": video.canonical_url,
+                "provider": video.provider.as_str(),
+                "start_secs": video.play_from_secs(),
+                "pin_secs": video.start_secs,
+                "end_secs": video.end_secs,
+                "muted": true,
+            }),
+            false,
+            false,
+        );
+        self.watch_guide_video_start(session_id);
+    }
+
+    /// A video that never shows a picture must not say "loading" forever: go back to the image
+    /// guide and say why.
+    fn watch_guide_video_start(self: &Arc<Self>, session_id: u64) {
+        let runtime = {
+            let st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.runtime.clone()
+        };
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        runtime.spawn(async move {
+            tokio::time::sleep(GUIDE_VIDEO_PERMISSION_WAIT).await;
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let refused = {
+                let st = state
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.no_permission && st.last_frame_at.is_none()
+            };
+            if refused {
+                state.fail_guide_video(session_id, "hud.flash.guide_video_no_permission");
+                // The HUD line is too short to say where to allow it.
+                let rect = state
+                    .game_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .rect;
+                state.hud_toast.show_toast(
+                    &t("toast.guide_video_permission.title", &[]),
+                    &t("toast.guide_video_permission.detail", &[]),
+                    ToastKind::Warning,
+                    6000,
+                    rect,
+                );
+                return;
+            }
+            drop(state);
+            loop {
+                tokio::time::sleep(GUIDE_VIDEO_START_WAIT).await;
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                match state.nav_hud.guide_video_waiting(session_id) {
+                    Some(true) => {} // an ad is running
+                    Some(false) => {
+                        state.fail_guide_video(session_id, "hud.flash.guide_video_unavailable");
+                        return;
+                    }
+                    None => return,
+                }
+            }
+        });
+    }
+
+    fn fail_guide_video(self: &Arc<Self>, session_id: u64, flash_key: &str) {
+        let active = self
+            .guide_video_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_session_id;
+        if active != session_id {
+            return;
+        }
+        let cur = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_target()
+            .cloned();
+        match cur {
+            Some(pin) => self.switch_active_guide_video_to_official_image(
+                &pin,
+                flash_key,
+                HudPalette::Warning,
+            ),
+            None => self.stop_guide_video(true, false),
+        }
+    }
+
+    /// The player of the last video is still open in the browser: load this pin's video there,
+    /// paused, so `Alt+H` shows it at once.
+    fn preload_guide_video_for_pin(self: &Arc<Self>, pin: &NavPin) {
+        let player_kept = self
+            .guide_video_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_watched_at
+            .is_some_and(|t| t.elapsed() < GUIDE_VIDEO_PLAYER_KEPT);
+        if !player_kept {
+            return;
+        }
+        let source_pin = self.resolve_guide_source_pin(pin);
+        let Some(video) = self.resolve_verified_video_for_pin(&source_pin) else {
+            return;
+        };
+        {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.preloaded_url.as_ref() == Some(&video.canonical_url) {
+                return;
+            }
+            st.preloaded_url = Some(video.canonical_url.clone());
+        }
+        self.server.broadcast(
+            json!({
+                "type": "GUIDE_VIDEO_CMD",
+                "action": "preload",
+                "url": video.canonical_url,
+                "start_secs": video.play_from_secs(),
+            }),
+            false,
+            false,
+        );
+    }
+
+    pub fn sync_guide_video_for_current_target(self: &Arc<Self>) {
+        let cur = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_target()
+            .cloned();
+        self.sync_guide_video_for_pin(cur.as_ref());
+    }
+
+    pub fn sync_guide_video_for_pin(self: &Arc<Self>, pin: Option<&NavPin>) {
+        let guide_open = self.nav_hud.is_guide_open();
+        if !self.is_guide_video_enabled() || !guide_open {
+            self.stop_guide_video(true, !guide_open);
+            if self.is_guide_video_enabled()
+                && let Some(pin) = pin
+            {
+                self.preload_guide_video_for_pin(pin);
+            }
+            return;
+        }
+        let Some(pin) = pin else {
+            self.stop_guide_video(true, true);
+            return;
+        };
+        let source_pin = self.resolve_guide_source_pin(pin);
+        let (already_playing_same, image_only) = {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st
+                .image_only_pin_id
+                .as_deref()
+                .is_some_and(|pid| pid != source_pin.id)
+            {
+                st.image_only_pin_id = None;
+            }
+            let same = st.active_session_id != 0
+                && st.active_pin_id.as_deref() == Some(source_pin.id.as_str());
+            let img_only = st.image_only_pin_id.as_deref() == Some(source_pin.id.as_str());
+            (same, img_only)
+        };
+        if already_playing_same {
+            return;
+        }
+        let video_opt = self.resolve_verified_video_for_pin(&source_pin);
+        match (video_opt, image_only) {
+            (Some(video), false) => {
+                self.start_guide_video_for_pin(&source_pin, video);
+            }
+            (Some(video), true) => {
+                self.stop_guide_video(true, false);
+                self.nav_hud.set_guide_video_state(GuideVideoHudState {
+                    active: false,
+                    available_on_pin: true,
+                    session_id: 0,
+                    provider_label: video.provider.display_name().to_owned(),
+                    ..Default::default()
+                });
+            }
+            (None, _) => {
+                self.stop_guide_video(true, false);
+                let loading_catalog = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .kongying_fetching_maps
+                    .contains(&source_pin.map_id);
+                if loading_catalog {
+                    self.nav_flash("hud.flash.guide_video_catalog", HudPalette::Info, 3.0, &[]);
+                }
+            }
+        }
+    }
+
+    fn switch_active_guide_video_to_official_image(
+        self: &Arc<Self>,
+        pin: &NavPin,
+        flash_key: &str,
+        flash_kind: HudPalette,
+    ) {
+        let source_pin = self.resolve_guide_source_pin(pin);
+        let provider_label = {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let label = st
+                .active_video
+                .as_ref()
+                .map(|v| v.provider.display_name().to_owned())
+                .unwrap_or_else(|| "Video".to_owned());
+            st.image_only_pin_id = Some(source_pin.id.clone());
+            st.active_session_id = 0;
+            st.active_pin_id = None;
+            st.active_video = None;
+            st.last_frame_at = None;
+            label
+        };
+        // Immediate <1 ms HUD transition: show official image & `[▶ Video]` pill before network.
+        self.nav_hud.set_guide_video_state(GuideVideoHudState {
+            active: false,
+            available_on_pin: true,
+            session_id: 0,
+            provider_label,
+            ..Default::default()
+        });
+        self.server.broadcast(
+            json!({
+                "type": "GUIDE_VIDEO_CMD",
+                "action": "close",
+            }),
+            false,
+            false,
+        );
+        self.guide_fetcher
+            .reset_community_index(&source_pin.id, None);
+        if let Some((as_id, _, _)) = self.find_nearby_appsample_guide_pin(&source_pin) {
+            self.guide_fetcher.reset_community_index(&as_id, None);
+        }
+        self.ensure_guide(Some(pin));
+        let secs = if flash_kind == HudPalette::Info { 1.8 } else { 4.5 };
+        self.nav_flash(flash_key, flash_kind, secs, &[]);
+    }
+
+    pub fn handle_guide_video_control_action(
+        self: &Arc<Self>,
+        action: GuideVideoControlAction,
+    ) {
+        match action {
+            GuideVideoControlAction::SwitchToImage => {
+                let cur = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .current_target()
+                    .cloned();
+                if let Some(pin) = cur {
+                    self.switch_active_guide_video_to_official_image(
+                        &pin,
+                        "hud.flash.guide_video_to_image",
+                        HudPalette::Info,
+                    );
+                } else {
+                    self.stop_guide_video(true, false);
+                }
+            }
+            GuideVideoControlAction::SwitchToVideo => {
+                if !self.is_guide_video_enabled() {
+                    return;
+                }
+                {
+                    let mut st = self
+                        .guide_video_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.image_only_pin_id = None;
+                }
+                self.sync_guide_video_for_current_target();
+            }
+            GuideVideoControlAction::PlayPause => {
+                let sid = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if sid == 0 {
+                    return;
+                }
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid {
+                        v.paused = !v.paused;
+                        v.control_override_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(450));
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "play_pause",
+                        "session_id": sid,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            GuideVideoControlAction::ToggleMute => {
+                let sid = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if sid == 0 {
+                    return;
+                }
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid {
+                        v.muted = !v.muted;
+                        v.control_override_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(450));
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "toggle_mute",
+                        "session_id": sid,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            GuideVideoControlAction::SeekTo { ms, done } => {
+                // The HUD has already moved the thumb.
+                let sid = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if sid == 0 {
+                    return;
+                }
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "seek_abs",
+                        "session_id": sid,
+                        "time_secs": f64::from(ms) / 1000.0,
+                        "final": done,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            GuideVideoControlAction::RestartTimestamp => {
+                let (sid, start_t) = {
+                    let st = self
+                        .guide_video_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (
+                        st.active_session_id,
+                        st.active_video
+                            .as_ref()
+                            .map(|v| f64::from(v.play_from_secs()))
+                            .unwrap_or(0.0),
+                    )
+                };
+                if sid == 0 {
+                    return;
+                }
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid {
+                        v.jump_to(start_t);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "seek_abs",
+                        "session_id": sid,
+                        "time_secs": start_t,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            GuideVideoControlAction::OpenExternal => {
+                let at_secs = self.nav_hud.guide_video_time_s().max(0.0) as u32;
+                let (sid, url) = {
+                    let mut st = self
+                        .guide_video_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let sid = st.active_session_id;
+                    let url = st.active_video.as_ref().map(|v| v.url_at(at_secs));
+                    st.active_session_id = 0;
+                    st.active_pin_id = None;
+                    st.active_video = None;
+                    st.last_frame_at = None;
+                    (sid, url)
+                };
+                if sid == 0 {
+                    return;
+                }
+                self.nav_hud.clear_guide_video();
+                self.server.broadcast(
+                    json!({
+                        "type": "GUIDE_VIDEO_CMD",
+                        "action": "open_external",
+                        "session_id": sid,
+                        "url": url,
+                    }),
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+
+    pub fn ingest_guide_video_frame(
+        self: &Arc<Self>,
+        meta_val: &Value,
+        jpeg_bytes: &[u8],
+    ) -> CoreResult<Value> {
+        let meta = GuideVideoFrameMeta::from_json(meta_val);
+        if meta.session_id == 0 {
+            return Ok(json!({ "ok": false, "dropped": "missing_session_id" }));
+        }
+        let now = Instant::now();
+        {
+            let mut st = self
+                .guide_video_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.active_session_id != meta.session_id {
+                return Ok(json!({ "ok": false, "dropped": "stale_session" }));
+            }
+            if meta.state == "no_permission" {
+                st.no_permission = true;
+                return Ok(json!({ "ok": true }));
+            }
+            // Loopback burst guard: drop excess pixels arriving <12 ms apart while playing.
+            if !jpeg_bytes.is_empty()
+                && meta.state == "playing"
+                && !meta.paused
+                && st
+                    .last_frame_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < std::time::Duration::from_millis(12))
+            {
+                return Ok(json!({ "ok": true, "dropped": "rate_limited" }));
+            }
+            st.last_frame_at = Some(now);
+            if let Some(stats) = st.playback.as_mut() {
+                stats.on_frame(&meta, !jpeg_bytes.is_empty(), now);
+            }
+        }
+        if meta.state == "unavailable" {
+            self.fail_guide_video(meta.session_id, "hud.flash.guide_video_unavailable");
+            return Ok(json!({ "ok": true }));
+        }
+
+        let (w, h, rgba) = if jpeg_bytes.is_empty() {
+            (0u32, 0u32, Vec::new())
+        } else {
+            let Some(decoded) = decode_guide_video_jpeg(jpeg_bytes) else {
+                return Err(CoreError::InvalidArgument(
+                    "invalid or oversized guide video JPEG frame".to_owned(),
+                ));
+            };
+            decoded
+        };
+        if meta.end_s > 0.0 {
+            self.nav_hud.set_guide_video_end(meta.session_id, meta.end_s);
+        }
+        let ad_playing = meta.state.eq_ignore_ascii_case("ad");
+        let accepted = self.nav_hud.put_guide_video_frame_rgba(
+            meta.session_id,
+            w,
+            h,
+            &rgba,
+            meta.current_time_s,
+            meta.duration_s,
+            meta.paused,
+            meta.muted,
+            ad_playing,
+        );
+        Ok(json!({ "ok": accepted }))
     }
 
     fn find_nearby_appsample_guide_pin(&self, pin: &NavPin) -> Option<(String, String, String)> {
@@ -3931,6 +4923,7 @@ impl AppState {
         let Some(pin) = pin else {
             self.nav_hud.set_guide_status("");
             self.nav_hud.set_guide_suggestion(None);
+            self.stop_guide_video(true, true);
             return;
         };
         let upcoming_src = self
@@ -3945,6 +4938,7 @@ impl AppState {
         } else {
             self.ensure_guide_for_display(pin, pin, None);
         }
+        self.sync_guide_video_for_pin(Some(pin));
     }
 
     fn ensure_guide_for_display(
@@ -4290,6 +5284,7 @@ impl AppState {
         }
 
         if !active {
+            self.stop_guide_video(true, true);
             self.nav_hud.set_edit_mode(false);
             self.nav_hud.set_guide_open(false, None);
             self.set_radar_edit_mode(false);
@@ -4299,8 +5294,8 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner())
                 .reset();
             self.pause_minimap_tracker("standby");
-            self.nav_hud.hide();
         }
+        self.sync_nav_hud_user_enabled();
         self.sync_edit_mode_escape_hotkey();
         self.refresh_tray_state();
         active
@@ -4717,6 +5712,7 @@ impl AppState {
             edit_req_toggle: bool,
             edit_req_set: Option<bool>,
             capture_visible_set: Option<bool>,
+            guide_video_disabled: bool,
             guide_zoom_set: Option<String>,
             hide_mmap: bool,
         }
@@ -4790,6 +5786,18 @@ impl AppState {
                 plan.capture_visible_set = Some(vis);
             }
 
+            if let Some(gv_req) = req
+                .get("guide_video_enabled")
+                .or_else(|| req.get("nav_hud_guide_video_enabled"))
+                .filter(|v| !v.is_null())
+            {
+                let en = json_truthy(Some(gv_req), false);
+                cfg.nav_hud_guide_video_enabled = en;
+                if !en {
+                    plan.guide_video_disabled = true;
+                }
+            }
+
             if let Some(zoom_req) = req
                 .get("guide_zoom_mode")
                 .or_else(|| req.get("nav_hud_guide_zoom_mode"))
@@ -4848,13 +5856,14 @@ impl AppState {
         if let Some(ref gz) = plan.guide_zoom_set {
             self.nav_hud.set_guide_zoom_mode(gz);
         }
+        if plan.guide_video_disabled || !cfg_clone.nav_hud_enabled {
+            self.stop_guide_video(true, true);
+        }
         if plan.hide_mmap {
             self.mmap_overlay.hide();
         }
         let edit_mode = self.nav_hud.is_edit_mode();
-        if !cfg_clone.nav_hud_enabled && !edit_mode {
-            self.nav_hud.hide();
-        }
+        self.sync_nav_hud_user_enabled();
         self.sync_edit_mode_escape_hotkey();
         self.sync_toast_top_clearance();
         self.refresh_tray_state();
@@ -4868,10 +5877,22 @@ impl AppState {
             "edit_mode": edit_mode,
             "capture_visible": cfg_clone.nav_hud_capture_visible,
             "nav_hud_capture_visible": cfg_clone.nav_hud_capture_visible,
+            "guide_video_enabled": cfg_clone.nav_hud_guide_video_enabled,
+            "nav_hud_guide_video_enabled": cfg_clone.nav_hud_guide_video_enabled,
             "guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "nav_hud_guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "mmap_overlay_mode": cfg_clone.mmap_overlay_mode,
         }))
+    }
+
+    /// Keeps `NavMiniHud`'s atomic user-enabled flag synchronized with config and engine state so
+    /// in-flight tracking ticks cannot resurrect the Mini-HUD after it is switched off.
+    pub fn sync_nav_hud_user_enabled(&self) {
+        let enabled = {
+            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
+            g.nav_hud_enabled
+        } && self.engine_active.load(Ordering::Acquire);
+        self.nav_hud.set_user_enabled(enabled);
     }
 
     /// Keeps top-center toast notifications clear of the Mini-HUD when positioned at `top_center`.
@@ -5106,8 +6127,12 @@ impl AppState {
             .unwrap_or_else(|| "notify".to_owned());
         let updater_snap = self.updater.status_summary_json(&app_update_mode);
 
+        let (video_arrive_gap_ms, video_paint_gap_ms) = self.nav_hud.guide_video_gaps_ms();
         let provider_and_overlays = json!({
             "active_provider": self.server.active_provider(),
+            "guide_video_active": self.nav_hud.is_guide_video_active(),
+            "guide_video_arrive_gap_ms": video_arrive_gap_ms,
+            "guide_video_paint_gap_ms": video_paint_gap_ms,
             "poll_waiters": self.server.active_poll_waiters(),
             "has_active_client": self.server.has_active_client(15.0),
             "radar_pins_cached": radar_pins_cached,
@@ -5135,12 +6160,25 @@ impl AppState {
             .snapshot(self.start_instant.elapsed().as_millis() as u64);
         let gamepad_health = self.gamepad_mgr.telemetry_snapshot();
 
+        let game_prefs_json = match self.game_display_prefs.as_ref() {
+            Some(p) => json!({
+                "ocr_lang": p.bcp47_ocr_tag(),
+                "minimap_follow_view": p.minimap_is_follow_view(),
+                "gamma_value": p.gamma_value,
+                "gamma_non_default": p.gamma_is_non_default(),
+                "map_open_vk": p.map_open_vk,
+            }),
+            None => Value::Null,
+        };
+
         json!({
             "uptime_sec": self.start_instant.elapsed().as_secs(),
             "elevated_self": gh_win32::game_settings::is_process_elevated(),
             "engine_active": self.engine_active.load(Ordering::Acquire),
             "game_hwnd": game_hwnd,
             "uipi_status": uipi_val,
+            "game_display_prefs": game_prefs_json,
+            "chat_ui_open": self.hotkey_mgr.is_chat_ui_open(),
             "datasets": {
                 "multimap_maps_count": assets.maps_db.maps.len(),
                 "terrain_maps_count": terrain_count,
@@ -5251,33 +6289,43 @@ impl AppState {
             return;
         }
 
-        let confirmed = {
+        let (armed, too_soon) = {
             let conf = self
                 .nav_mark_confirm
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            conf.pin_id.as_deref() == Some(target.id.as_str())
-                && conf.until.is_some_and(|u| now_s < u)
+            let is_armed = conf.pin_id.as_deref() == Some(target.id.as_str())
+                && conf.until.is_some_and(|u| now_s < u);
+            let early = is_armed
+                && conf
+                    .armed_at
+                    .is_some_and(|a| now_s < a + NAV_MARK_CONFIRM_MIN_DELAY_SECS);
+            (is_armed, early)
         };
         if let Some(d) = dist
             && d > NAV_MARK_CONFIRM_DIST_M
-            && !confirmed
         {
-            let mut conf = self
-                .nav_mark_confirm
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            conf.pin_id = Some(target.id.clone());
-            conf.until = Some(now_s + 3.0);
-            let meters = (d.round() as i64).to_string();
-            let hk = self.hotkey_mgr.get_display_name("nav_mark");
-            self.nav_flash(
-                "hud.flash.far_confirm",
-                HudPalette::Warning,
-                3.0,
-                &[("meters", &meters), ("hotkey", &hk)],
-            );
-            return;
+            if !armed {
+                let mut conf = self
+                    .nav_mark_confirm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                conf.pin_id = Some(target.id.clone());
+                conf.armed_at = Some(now_s);
+                conf.until = Some(now_s + 3.0);
+                let meters = (d.round() as i64).to_string();
+                let hk = self.hotkey_mgr.get_display_name("nav_mark");
+                self.nav_flash(
+                    "hud.flash.far_confirm",
+                    HudPalette::Warning,
+                    3.0,
+                    &[("meters", &meters), ("hotkey", &hk)],
+                );
+                return;
+            }
+            if too_soon {
+                return;
+            }
         }
 
         {
@@ -5286,6 +6334,7 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             conf.pin_id = None;
+            conf.armed_at = None;
             conf.until = None;
         }
 
@@ -5428,11 +6477,15 @@ impl AppState {
                 self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
             }
             self.ensure_guide(cur.as_ref());
+        } else {
+            self.stop_guide_video(true, true);
         }
     }
 
     /// Shows the target pin's next community guide suggestion (AppSample screenshots, by votes),
     /// so the player can skip memes and unrelated photos. Opens the guide card if it is closed.
+    /// When Pin Video Guide is currently active, the first `Alt+N` switches cleanly to the
+    /// official image guide (Page 1), and subsequent `Alt+N` presses cycle images only.
     pub fn handle_nav_guide_next_hotkey(self: &Arc<Self>) {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
@@ -5447,6 +6500,14 @@ impl AppState {
             self.nav_flash("hud.flash.no_target", HudPalette::Warning, 2.6, &[]);
             return;
         };
+        if self.nav_hud.is_guide_open() && self.nav_hud.is_guide_video_active() {
+            self.switch_active_guide_video_to_official_image(
+                &pin,
+                "hud.flash.guide_video_to_image",
+                HudPalette::Info,
+            );
+            return;
+        }
         if !self.nav_hud.is_guide_open() {
             self.nav_hud.set_guide_open(true, None);
         }
@@ -5778,15 +6839,14 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .rect;
 
-        let (was_active, lock_cleared, st) = {
+        let (was_active, lock_cleared) = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             if !nav.is_route_mode() {
-                (false, false, Value::Null)
+                (false, false)
             } else {
                 let lc = nav.clear_target_lock();
                 nav.clear_route_document();
-                let status = nav.route_status_json();
-                (true, lc, status)
+                (true, lc)
             }
         };
         if !was_active {
@@ -5817,7 +6877,7 @@ impl AppState {
             self.broadcast_target_lock_state();
         }
         self.persist_active_route_state();
-        self.push_route_state_update(&st);
+        self.push_route_state_update();
         self.audio.play_cue(AudioCue::Nav, "info", false);
 
         let msg = t("hud.flash.route_stopped", &[]);
@@ -5833,16 +6893,11 @@ impl AppState {
         if !self.engine_active.load(Ordering::Acquire) {
             return;
         }
-        let (step, status_opt, next_target) = {
+        let (step, next_target) = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             let step = nav.step_route_section(delta);
-            if matches!(step, RouteSectionStepResult::Switched { .. }) {
-                let st = nav.route_status_json();
-                let tgt = nav.current_target_peek().cloned();
-                (step, Some(st), tgt)
-            } else {
-                (step, None, None)
-            }
+            let switched = matches!(step, RouteSectionStepResult::Switched { .. });
+            (step, switched.then(|| nav.current_target_peek().cloned()).flatten())
         };
         let nav_hud_enabled = self
             .config
@@ -5903,10 +6958,8 @@ impl AppState {
                 if lock_cleared {
                     self.broadcast_target_lock_state();
                 }
-                if let Some(ref st) = status_opt {
-                    self.persist_active_route_state();
-                    self.push_route_state_update(st);
-                }
+                self.persist_active_route_state();
+                self.push_route_state_update();
                 self.ensure_guide(next_target.as_ref());
                 self.audio.play_cue(AudioCue::Nav, "info", false);
 
@@ -6041,6 +7094,48 @@ impl AppState {
                 ctrl.set_edit_placeholder(placeholder);
             }
             ctrl.set_edit_mode(enabled);
+        }
+    }
+
+    /// `true` when live minimap tracking is on, M-Map is closed, and a finite player position is
+    /// already known (so a freshly toggled Radar will receive its first frame on the next tick).
+    fn has_known_player_position(&self) -> bool {
+        let minimap_on = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .minimap_tracking;
+        if !minimap_on {
+            return false;
+        }
+        let map_closed = self
+            .state_machine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state()
+            == MapState::Closed;
+        if !map_closed {
+            return false;
+        }
+        self.game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_pos
+            .as_ref()
+            .is_some_and(|lp| {
+                json_f64(lp.get("lat")).is_some_and(f64::is_finite)
+                    && json_f64(lp.get("lng")).is_some_and(f64::is_finite)
+            })
+    }
+
+    pub fn renew_radar_lease(&self) {
+        if !self.radar_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = self.radar_map.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.renew_lease();
         }
     }
 
@@ -6251,7 +7346,10 @@ impl AppState {
         } else {
             "toast.radar_hidden"
         };
-        let (sub, dur_ms) = if final_enabled && self.radar_waiting_for_position() {
+        let (sub, dur_ms) = if final_enabled
+            && self.radar_waiting_for_position()
+            && !self.has_known_player_position()
+        {
             (t("toast.radar_no_position.body", &[]), 3500u64)
         } else {
             (self.hotkey_mgr.get_display_name("radar_toggle"), 1500u64)
@@ -6589,9 +7687,11 @@ impl AppState {
         if let Ok(guard) = self.radar_map.lock()
             && let Some(ref ctrl) = *guard
         {
+            let view_generation = ctrl.active_generation();
             ctrl.update(RadarScene {
                 game_rect,
                 map_id,
+                view_generation,
                 world_x,
                 world_y,
                 vx: 0.0,
@@ -6640,6 +7740,34 @@ impl AppState {
             Value::String("NAV_HUD_UPDATED".to_owned()),
         );
         self.server.broadcast(Value::Object(bcast), false, false);
+
+        let tracking_off = !self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .minimap_tracking;
+        if tracking_off {
+            // The Mini-HUD stays hidden either way, and with it the notice it would show itself.
+            let rect = self
+                .game_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rect;
+            let title = if final_enabled {
+                "toast.hud_shown"
+            } else {
+                "toast.hud_hidden"
+            };
+            self.hud_toast.show_toast(
+                &t(title, &[]),
+                &t("toast.hud_tracking_off.body", &[]),
+                ToastKind::Info,
+                3500,
+                rect,
+            );
+            self.audio.play_cue(AudioCue::Nav, "info", false);
+            return;
+        }
 
         if final_enabled {
             let has_guidance = self
@@ -6722,7 +7850,7 @@ pub fn make_test_state_with_db(
     cli_lan_port: Option<u16>,
     custom_maps_db: Option<Arc<MultimapDb>>,
 ) -> Arc<AppState> {
-    make_test_state_full(root, cli_port, cli_lan_port, custom_maps_db, None, None)
+    make_test_state_full(root, cli_port, cli_lan_port, custom_maps_db, None, None, None)
 }
 
 #[cfg(test)]
@@ -6730,7 +7858,7 @@ pub fn make_test_state_with_capturer(
     root: &std::path::Path,
     capturer: Arc<dyn FrameCapturer>,
 ) -> Arc<AppState> {
-    make_test_state_full(root, None, None, None, Some(capturer), None)
+    make_test_state_full(root, None, None, None, Some(capturer), None, None)
 }
 
 /// Test state whose `guide_fetcher` is supplied by the test (e.g. with mocked `fetch_json` /
@@ -6740,7 +7868,15 @@ pub fn make_test_state_with_guide_fetcher(
     root: &std::path::Path,
     guide_fetcher: PinGuideFetcher,
 ) -> Arc<AppState> {
-    make_test_state_full(root, None, None, None, None, Some(guide_fetcher))
+    make_test_state_full(root, None, None, None, None, Some(guide_fetcher), None)
+}
+
+#[cfg(test)]
+pub fn make_test_state_with_audio(
+    root: &std::path::Path,
+    audio: Arc<AudioFeedback>,
+) -> Arc<AppState> {
+    make_test_state_full(root, None, None, None, None, None, Some(audio))
 }
 
 #[cfg(test)]
@@ -6751,6 +7887,7 @@ fn make_test_state_full(
     custom_maps_db: Option<Arc<MultimapDb>>,
     custom_capturer: Option<Arc<dyn FrameCapturer>>,
     custom_guide_fetcher: Option<PinGuideFetcher>,
+    custom_audio: Option<Arc<AudioFeedback>>,
 ) -> Arc<AppState> {
     use gh_core::paths::RuntimeMode;
     use gh_net::sync_server::SyncServerConfig;
@@ -6873,10 +8010,12 @@ fn make_test_state_full(
         anchor_seq: AtomicU64::new(0),
         engine_sync_chimed_seqs: Mutex::default(),
         game_state,
+        game_display_prefs: None,
         nav_diag_state,
         cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
         route_state: Mutex::new(RouteState::default()),
+        route_publish: Mutex::new(()),
         radar_legs_gen: AtomicU64::new(0),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         floor_cycle: Mutex::new(None),
@@ -6912,7 +8051,8 @@ fn make_test_state_full(
         hud_toast: Arc::new(HudToastOverlay::with_screen_offset(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
-        audio: Arc::new(AudioFeedback::with_sink(false, 50, Arc::new(|_| {}))),
+        audio: custom_audio
+            .unwrap_or_else(|| Arc::new(AudioFeedback::with_sink(false, 50, Arc::new(|_| {})))),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
         gamepad_mgr: GamepadManager::new(
@@ -6923,6 +8063,8 @@ fn make_test_state_full(
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: custom_guide_fetcher
             .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),
+        guide_video_state: Mutex::new(GuideVideoRuntimeState::default()),
+        kongying_video_index: Arc::new(KongyingVideoIndex::new()),
         label_catalog: test_label_catalog,
         live_assets: Arc::new(RwLock::new(LiveMapAssets {
             locator: None,
@@ -8221,6 +9363,7 @@ mod tests {
             ok: true,
             lang: "vi-vn".into(),
             suggestion: Some((2, 3)),
+            video_url: None,
         };
         merge_guide_into_pin(&mut pin, &guide);
         assert_eq!(pin.image_url, "https://a/shot2.jpg");
@@ -8364,6 +9507,114 @@ mod tests {
         state.handle_nav_layout_hotkey();
         assert!(!state.nav_hud.is_edit_mode());
         assert_eq!(state.hud_toast.last_request().0, seq_before);
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn radar_toggle_hotkey_omits_no_position_hint_when_position_is_known() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_radar_toggle_pos_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+        let no_pos_body = t("toast.radar_no_position.body", &[]);
+        let shown_title = t("toast.radar_shown", &[]);
+
+        // 1. No known position yet: turning Radar ON explains it appears while playing.
+        state.handle_radar_toggle_hotkey();
+        let (_, title1) = state.hud_toast.last_request();
+        let sub1 = state.hud_toast.last_subtitle();
+        assert_eq!(title1.as_deref(), Some(shown_title.as_str()));
+        assert_eq!(sub1.as_deref(), Some(no_pos_body.as_str()));
+
+        // Toggle back OFF (tears down radar_map so no scene exists).
+        state.handle_radar_toggle_hotkey();
+        assert!(!state.is_radar_active());
+
+        // 2. Position is already known while playing: turning Radar ON must NOT show the
+        //    "appears when you are playing" hint before the first radar scene arrives.
+        {
+            let mut gs = state.game_state.lock().unwrap();
+            gs.last_pos = Some(json!({
+                "map_id": 2,
+                "lat": 100.0,
+                "lng": -200.0,
+                "world_x": -200.0,
+                "world_y": 100.0,
+            }));
+        }
+        state.handle_radar_toggle_hotkey();
+        let (_, title2) = state.hud_toast.last_request();
+        let sub2 = state.hud_toast.last_subtitle();
+        assert_eq!(title2.as_deref(), Some(shown_title.as_str()));
+        assert_ne!(
+            sub2.as_deref(),
+            Some(no_pos_body.as_str()),
+            "should show shortcut subtitle instead of no-position hint when position is known"
+        );
+        assert_eq!(
+            sub2.as_deref(),
+            Some(state.hotkey_mgr.get_display_name("radar_toggle").as_str())
+        );
+
+        // 3. Position known, but minimap tracking is disabled: still show no-position hint.
+        state.handle_radar_toggle_hotkey();
+        let _ = state.mutate_and_save_config(|cfg| cfg.minimap_tracking = false);
+        state.handle_radar_toggle_hotkey();
+        let (_, title3) = state.hud_toast.last_request();
+        let sub3 = state.hud_toast.last_subtitle();
+        assert_eq!(title3.as_deref(), Some(shown_title.as_str()));
+        assert_eq!(sub3.as_deref(), Some(no_pos_body.as_str()));
+
+        state.shutdown_radar();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn hud_toggle_hotkey_explains_tracking_off() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir()
+            .join(format!("gh_app_state_hud_tracking_off_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+        let why = t("toast.hud_tracking_off.body", &[]);
+        let set = |tracking: bool, hud: bool| {
+            let _ = state.mutate_and_save_config(|cfg| {
+                cfg.minimap_tracking = tracking;
+                cfg.nav_hud_enabled = hud;
+            });
+        };
+
+        set(false, false);
+        for title in ["toast.hud_shown", "toast.hud_hidden"] {
+            let before = state.hud_toast.last_request().0;
+            state.handle_nav_toggle_hotkey();
+            let req = state.hud_toast.last_request();
+            assert!(req.0 > before, "{title}: no notice");
+            assert_eq!(req.1, Some(t(title, &[])));
+            assert_eq!(state.hud_toast.last_subtitle(), Some(why.clone()));
+        }
+
+        // Tracking on: the usual notice, without the reason.
+        set(true, true);
+        state.handle_nav_toggle_hotkey();
+        let req = state.hud_toast.last_request();
+        assert_eq!(req.1, Some(t("toast.hud_hidden", &[])));
+        assert_ne!(state.hud_toast.last_subtitle(), Some(why));
 
         state.nav_hud.close();
         state.hud_toast.close();
@@ -8969,6 +10220,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Two quick clicks reach the app on two threads. Whatever their order, the last message to the
+    /// web map and the saved file must show the route as it is now, or a stopped route comes back.
+    #[tokio::test]
+    async fn stop_right_after_a_section_change_is_the_last_word_on_the_web_and_on_disk() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_route_order_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state(&root);
+        let port = state.server.start().await.unwrap();
+        let mut cur_seq = http_get_json(port, "/poll?since=-1").await["_seq"].as_u64().unwrap_or(0);
+        let section = |id: &str| json!({
+            "name": id, "edges": [],
+            "stops": [{ "id": id, "name": id, "kind": "collectible", "lat": 0.0, "lng": 0.0 }]
+        });
+        let route = json!({
+            "action": "import",
+            "raw": { "format": "genshin-helper-route", "version": 1, "title": "Order", "map_id": 2,
+                     "sections": [section("a1"), section("a2")] }
+        });
+
+        let (mut late_web, mut late_disk) = (0, 0);
+        for round in 0..40 {
+            state.handle_route_command(&route).unwrap();
+            std::thread::scope(|s| {
+                // What holds the first command back: a slow tracking tick before it announces, or
+                // another user of the route state before it saves.
+                let tick = (round % 2 == 0).then(|| state.tracker.lock().unwrap());
+                let save = (round % 2 == 1).then(|| state.route_state.lock().unwrap());
+                s.spawn(|| state.handle_route_command(&json!({"action": "section", "section_index": 1})));
+                std::thread::sleep(Duration::from_millis(15));
+                s.spawn(|| state.handle_route_command(&json!({"action": "clear"})));
+                std::thread::sleep(Duration::from_millis(15));
+                drop((tick, save));
+            });
+            assert!(!state.has_active_route_doc());
+
+            let batch = http_get_json(port, &format!("/poll?since={cur_seq}&batch=1")).await;
+            let events = batch["events"].as_array().cloned().unwrap_or_else(|| vec![batch.clone()]);
+            cur_seq = events.iter().filter_map(|e| e["_seq"].as_u64()).max().unwrap_or(cur_seq);
+            let last = events.iter().rfind(|e| e["type"] == "ROUTE_UPDATED").expect("route message");
+            late_web += i32::from(last["active"] != json!(false));
+            let saved = load_persisted_route_state(&state.paths.route_state_path());
+            late_disk += i32::from(saved.active_inline_doc.is_some() || saved.active_filename.is_some());
+        }
+        assert_eq!((late_web, late_disk), (0, 0), "stopped route still announced / still saved, of 40");
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn route_prev_and_next_hotkeys_switch_sections_broadcast_and_resist_bounce() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -9520,6 +10830,19 @@ mod tests {
         assert_eq!(st2["title"], "My Custom TSP Route");
         assert_eq!(st2["route_done"], 1);
         assert_eq!(st2["auto_pass_farm"], false, "persisted config auto_pass_farm");
+
+        // A route saved later but never run lists below the one being run.
+        let _ = state2
+            .handle_route_command(&json!({
+                "action": "save",
+                "title": "Newest File Never Run",
+                "doc": imp["document"]
+            }))
+            .expect("save newest");
+        let order = state2
+            .handle_route_command(&json!({ "action": "list_saved" }))
+            .unwrap();
+        assert_eq!(order["routes"][0]["filename"], json!(saved_tsp));
         let ad = state2
             .handle_route_command(&json!({ "action": "set_auto_detour", "enabled": true }))
             .expect("set_auto_detour true");
@@ -9558,6 +10881,75 @@ mod tests {
         state2.guide_fetcher.stop();
         state2.audio.close();
         state2.capturer.close();
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn farm_route_restarts_once_respawned_on_reopen_and_while_the_app_stays_open() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_route_respawn_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_db(&root, None, None, None);
+        let run = |payload: Value| state.handle_route_command(&payload).expect("route command");
+
+        let imported = run(json!({
+            "action": "import_multi",
+            "title": "Artifact Line",
+            "save": true,
+            "silent": true,
+            "items": [{
+                "info": { "name": "Artifact Line", "map_name": "Teyvat" },
+                "positions": [
+                    { "x": -880.0, "y": 2100.0, "type": "target", "action": "investigate" },
+                    { "x": -980.0, "y": 2100.0, "type": "target", "action": "investigate" }
+                ]
+            }]
+        }));
+        let file = imported["saved_filename"].as_str().unwrap().to_owned();
+        let finish_hours_ago = |hours: u64| {
+            {
+                let mut nav = state.nav_controller.lock().unwrap();
+                while let Some(id) = nav.current_target().map(|p| p.id.clone()) {
+                    nav.mark_collected(Some(&id));
+                }
+            }
+            state.persist_active_route_state();
+            let then = current_epoch_ms() - hours * 3_600_000;
+            {
+                let mut nav = state.nav_controller.lock().unwrap();
+                nav.restore_section_completed_at(&BTreeMap::from([(0, then)]));
+            }
+            let mut rs = state.route_state.lock().unwrap();
+            let entry = rs.persisted_state.progress_by_key.get_mut(&file).unwrap();
+            entry.updated_at_ms = then;
+            entry.section_completed_at_ms = BTreeMap::from([(0, then)]);
+        };
+        let done = || run(json!({ "action": "status" }))["route_done"].as_u64().unwrap();
+        let reopen = || run(json!({ "action": "load_saved", "filename": file, "silent": true }));
+
+        finish_hours_ago(11);
+        assert_eq!(reopen()["route_done"], 2, "still on cooldown");
+
+        finish_hours_ago(13);
+        assert_eq!(reopen()["route_done"], 0, "respawned: reopened at 0 %");
+
+        // Still loaded from yesterday, the app was never closed.
+        finish_hours_ago(13);
+        assert_eq!(done(), 2);
+        state.restart_respawned_route_in_game();
+        assert_eq!(done(), 0);
+        let listed = run(json!({ "action": "list_saved" }));
+        assert_eq!(listed["routes"][0]["done_count"], 0, "the restart is saved");
 
         state.nav_hud.close();
         state.hud_toast.close();
@@ -9645,6 +11037,117 @@ mod tests {
 
         let lan = state.build_lan_state_payload();
         assert_eq!(lan["target_pin"]["name"], "精巧な宝箱");
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shrine_of_depths_wire_and_display_names_for_appsample_and_hoyolab() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_shrine_loc_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = make_test_state_with_db(&root, None, None, None);
+        let catalog = HoYoLABLabelCatalog::with_config(gh_net::pin_guide::LabelCatalogConfig {
+            fetch_json: Some(Arc::new(|url| {
+                let (n8, n9) = if url.contains("lang=ru-ru") {
+                    ("Мондштадт", "Ли Юэ")
+                } else {
+                    ("Mondstadt", "Liyue")
+                };
+                Ok(json!({
+                    "retcode": 0,
+                    "data": {
+                        "tree": [{
+                            "id": 186,
+                            "name": "Puzzle Chest",
+                            "children": [
+                                { "id": 8, "name": n8 },
+                                { "id": 9, "name": n9 }
+                            ]
+                        }]
+                    }
+                }))
+            })),
+            ..Default::default()
+        });
+        catalog.fetch_sync(2, Some("en")).expect("seed en labels");
+        catalog.fetch_sync(2, Some("ru")).expect("seed ru labels");
+        Arc::get_mut(&mut state).expect("unique Arc").label_catalog = catalog;
+
+        let as_shrine = NavPin {
+            id: "appsample:50001".to_owned(),
+            map_id: 2,
+            name: "Shrine of Depths".to_owned(),
+            category: "Shrine of Depths".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.resolve_pin_display_name(&as_shrine, "en"),
+            "Shrine of Depths"
+        );
+        let as_wire_en = state.localized_pin_for_wire(&as_shrine, "en");
+        assert_eq!(as_wire_en.name, "Shrine of Depths");
+        assert_eq!(as_wire_en.category, "Shrine of Depths");
+
+        assert_eq!(
+            state.resolve_pin_display_name(&as_shrine, "ru"),
+            "Усыпальница глубин"
+        );
+        let as_wire_ru = state.localized_pin_for_wire(&as_shrine, "ru");
+        assert_eq!(as_wire_ru.name, "Усыпальница глубин");
+        assert_eq!(as_wire_ru.category, "Усыпальница глубин");
+
+        let hoyo8 = NavPin {
+            id: "50001".to_owned(),
+            map_id: 2,
+            name: "Mondstadt".to_owned(),
+            category: "Mondstadt".to_owned(),
+            label_id: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.resolve_pin_display_name(&hoyo8, "en"),
+            "Mondstadt Shrine of Depths"
+        );
+        assert_eq!(
+            state.localized_pin_for_wire(&hoyo8, "en").category,
+            "Mondstadt Shrine of Depths"
+        );
+        assert_eq!(
+            state.resolve_pin_display_name(&hoyo8, "ru"),
+            "Усыпальница глубин Мондштадта"
+        );
+        assert_eq!(
+            state.localized_pin_for_wire(&hoyo8, "ru").category,
+            "Усыпальница глубин Мондштадта"
+        );
+
+        let hoyo9 = NavPin {
+            id: "50002".to_owned(),
+            map_id: 2,
+            name: "Liyue".to_owned(),
+            category: "Liyue".to_owned(),
+            label_id: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.resolve_pin_display_name(&hoyo9, "en"),
+            "Liyue Shrine of Depths"
+        );
+        assert_eq!(
+            state.resolve_pin_display_name(&hoyo9, "ru"),
+            "Усыпальница глубин Ли Юэ"
+        );
 
         state.nav_hud.close();
         state.hud_toast.close();
@@ -10419,6 +11922,7 @@ mod tests {
             Some(db),
             Some(Arc::new(NoPixelsCapturer)),
             None,
+            None,
         );
 
         // 1. No position -> warning flash hud.flash.floor_no_pos.
@@ -10569,6 +12073,379 @@ mod tests {
         let assets = state.live_assets();
         assets.hd_provider.close();
         assets.ug_provider.close();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guide_video_default_off_then_video_first_and_alt_n_steps_to_images_only() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_guide_video_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let state = make_test_state(&root);
+        assert!(!state.is_guide_video_enabled());
+
+        let mut pin = NavPin::new("kongying:999001", "Luxurious Chest", 10.0, 20.0);
+        pin.video_url = "https://www.bilibili.com/video/BV1xx411c7mD?t=42".to_owned();
+        pin.image_url = "https://act-upload.hoyoverse.com/test.png".to_owned();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![pin.clone()], false, None);
+            let _ = nav.select_target(&pin.id);
+        }
+
+        // Default OFF: Alt+H opens image guide only, never activating video.
+        state.handle_nav_guide_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        assert!(!state.nav_hud.is_guide_video_active());
+        state.handle_nav_guide_hotkey(); // zoom (cycle)
+        state.handle_nav_guide_hotkey(); // close
+        assert!(!state.nav_hud.is_guide_open());
+
+        // Turn toggle ON via /set_nav_hud.
+        let res = state
+            .set_nav_hud(&json!({ "nav_hud_guide_video_enabled": true }))
+            .expect("enable guide video");
+        assert_eq!(res["nav_hud_guide_video_enabled"], json!(true));
+        assert!(state.is_guide_video_enabled());
+
+        // Alt+H opens Video FIRST.
+        state.handle_nav_guide_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        assert!(state.nav_hud.is_guide_video_active());
+        let sid = state.guide_video_state.lock().unwrap().active_session_id;
+        assert!(sid > 0);
+
+        // Stale session frame is dropped BEFORE JPEG decode (even invalid bytes!).
+        let stale = state
+            .ingest_guide_video_frame(&json!({ "session_id": sid + 99 }), b"not-a-jpeg")
+            .expect("stale frame handled cleanly");
+        assert_eq!(stale["dropped"], json!("stale_session"));
+
+        // Valid tiny JPEG for active session is accepted.
+        let mut jpeg = Vec::new();
+        {
+            let img = image::RgbImage::from_pixel(32, 18, image::Rgb([40, 120, 200]));
+            let mut cursor = std::io::Cursor::new(&mut jpeg);
+            img.write_to(&mut cursor, image::ImageFormat::Jpeg)
+                .expect("encode jpeg");
+        }
+        let ok = state
+            .ingest_guide_video_frame(
+                &json!({
+                    "session_id": sid,
+                    "t": 42.5,
+                    "dur": 120.0,
+                    "paused": false,
+                    "muted": true,
+                    "state": "playing"
+                }),
+                &jpeg,
+            )
+            .expect("valid jpeg accepted");
+        assert_eq!(ok["ok"], json!(true));
+
+        // Optimistic PlayPause + ToggleMute control clicks do not panic and keep session active.
+        state.handle_guide_video_control_action(GuideVideoControlAction::PlayPause);
+        state.handle_guide_video_control_action(GuideVideoControlAction::ToggleMute);
+        assert!(state.nav_hud.is_guide_video_active());
+
+        // First Alt+N switches cleanly from Video to Official Image Guide (Page 1).
+        state.handle_nav_guide_next_hotkey();
+        assert!(state.nav_hud.is_guide_open());
+        assert!(!state.nav_hud.is_guide_video_active());
+        assert_eq!(state.guide_video_state.lock().unwrap().active_session_id, 0);
+        assert_eq!(
+            state
+                .guide_video_state
+                .lock()
+                .unwrap()
+                .image_only_pin_id
+                .as_deref(),
+            Some("kongying:999001")
+        );
+
+        // Subsequent Alt+N MUST stay in Images-only mode (never looping back to video!).
+        state.handle_nav_guide_next_hotkey();
+        assert!(!state.nav_hud.is_guide_video_active());
+
+        // Clicking `[▶ Video]` pill switches back to video cleanly.
+        state.handle_guide_video_control_action(GuideVideoControlAction::SwitchToVideo);
+        assert!(state.nav_hud.is_guide_video_active());
+
+        // Turning toggle OFF immediately stops active video.
+        let _ = state
+            .set_nav_hud(&json!({ "nav_hud_guide_video_enabled": false }))
+            .expect("disable guide video");
+        assert!(!state.nav_hud.is_guide_video_active());
+        assert_eq!(state.guide_video_state.lock().unwrap().active_session_id, 0);
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guide_video_commands_reach_the_browser_and_failures_fall_back_to_images() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_guide_video_cmd_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let state = make_test_state(&root);
+        state.guide_video_state.lock().unwrap().runtime = Some(tokio::runtime::Handle::current());
+        let port = state.server.start().await.unwrap();
+        let mut seq = http_get_json(port, "/poll?since=-1").await["_seq"].as_u64().unwrap_or(0);
+        async fn next_video_cmd(port: u16, seq: &mut u64) -> Value {
+            loop {
+                let ev = http_get_json(port, &format!("/poll?since={seq}")).await;
+                *seq = ev["_seq"].as_u64().unwrap_or(*seq);
+                if ev["type"] == json!("GUIDE_VIDEO_CMD") {
+                    return ev;
+                }
+                assert_ne!(ev["type"], json!("HEARTBEAT"), "no video command arrived");
+            }
+        }
+
+        let pin = |id: &str, t: u32| {
+            let mut p = NavPin::new(id, "Luxurious Chest", 10.0, 20.0);
+            p.video_url = format!("https://www.bilibili.com/video/BV1xx411c7mD?p=3&t={t}");
+            p
+        };
+        let (a, b) = (pin("kongying:1", 42), pin("kongying:2", 95));
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(vec![a.clone(), b.clone()], false, None);
+            let _ = nav.select_target(&a.id);
+        }
+        let _ = state.mutate_and_save_config(|cfg| {
+            cfg.nav_hud_guide_video_enabled = true;
+            cfg.hoyolab_sync.auto_check_on_startup = false; // no downloads in this test
+        });
+
+        state.handle_nav_guide_hotkey();
+        let ev = next_video_cmd(port, &mut seq).await;
+        assert_eq!((&ev["action"], &ev["start_secs"]), (&json!("open"), &json!(42)));
+        let sid = ev["session_id"].as_u64().unwrap();
+
+        for done in [false, true] {
+            state.handle_guide_video_control_action(GuideVideoControlAction::SeekTo { ms: 90_250, done });
+            let ev = next_video_cmd(port, &mut seq).await;
+            assert_eq!(ev["action"], json!("seek_abs"));
+            assert_eq!((&ev["session_id"], &ev["time_secs"], &ev["final"]), (&json!(sid), &json!(90.25), &json!(done)));
+        }
+        state.handle_guide_video_control_action(GuideVideoControlAction::RestartTimestamp);
+        assert_eq!(next_video_cmd(port, &mut seq).await["time_secs"], json!(42.0));
+        assert_eq!(state.nav_hud.guide_video_time_s(), 42.0);
+
+        // Three pictures, 150 ms between the last two: one stall, seen by nobody but the stats.
+        let picture = json!({ "session_id": sid, "state": "playing", "buf": 41.5, "block": 9.0, "end": 55.0 });
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(32, 18).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        for pause_ms in [30, 30, 150] {
+            tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+            state.ingest_guide_video_frame(&picture, jpeg.get_ref()).unwrap();
+        }
+
+        // "Open in browser" continues where the HUD is.
+        state.nav_hud.mutate_guide_video_state(|v| {
+            v.current_time_s = 61.8;
+            true
+        });
+        state.handle_guide_video_control_action(GuideVideoControlAction::OpenExternal);
+        let ev = next_video_cmd(port, &mut seq).await;
+        assert_eq!(ev["action"], json!("open_external"));
+        assert_eq!(ev["url"], json!("https://www.bilibili.com/video/BV1xx411c7mD?p=3&t=61"));
+
+        // The site refuses the video, the browser may not open it, or nothing ever comes back.
+        for answer in [Some("unavailable"), Some("no_permission"), None] {
+            state.handle_guide_video_control_action(GuideVideoControlAction::SwitchToVideo);
+            let ev = next_video_cmd(port, &mut seq).await;
+            assert_eq!(ev["action"], json!("open"), "{answer:?}");
+            assert!(state.nav_hud.is_guide_video_active());
+            if let Some(answer) = answer {
+                let meta = json!({ "session_id": ev["session_id"], "state": answer });
+                state.ingest_guide_video_frame(&meta, &[]).unwrap();
+            }
+            assert_eq!(next_video_cmd(port, &mut seq).await["action"], json!("close"), "{answer:?}");
+            assert!(!state.nav_hud.is_guide_video_active(), "{answer:?}");
+            assert!(state.nav_hud.is_guide_open(), "the image guide stays: {answer:?}");
+        }
+
+        // Switching the feature on again, as after allowing the sites, retries this pin at once.
+        // (By now the first session is in the stats file.)
+        let raw = std::fs::read(state.paths.cache_dir.join("guide_video_stats.json")).unwrap();
+        let sessions: Vec<Value> = serde_json::from_slice(&raw).unwrap();
+        let first = sessions.iter().find(|s| s["pictures"] == json!(3)).expect("first session");
+        assert_eq!((&first["gaps_over_100ms"], &first["least_buffer_s"]), (&json!(1), &json!(41.5)));
+        // A running ad is not a failure.
+        state.on_guide_video_switched_on();
+        state.sync_guide_video_for_current_target();
+        let ev = next_video_cmd(port, &mut seq).await;
+        let ad = json!({ "session_id": ev["session_id"], "state": "ad" });
+        state.ingest_guide_video_frame(&ad, &[]).unwrap();
+        tokio::time::sleep(GUIDE_VIDEO_PERMISSION_WAIT + GUIDE_VIDEO_START_WAIT * 2).await;
+        assert!(state.nav_hud.is_guide_video_active());
+
+        // Guide closed after watching: the next pin gets ready in the waiting player, once.
+        state.nav_hud.set_guide_open(false, None);
+        state.stop_guide_video(true, true);
+        assert_eq!(next_video_cmd(port, &mut seq).await["action"], json!("close"));
+        let _ = state.nav_controller.lock().unwrap().select_target(&b.id);
+        state.ensure_guide(Some(&b));
+        state.ensure_guide(Some(&b));
+        let ev = next_video_cmd(port, &mut seq).await;
+        assert_eq!((&ev["action"], &ev["start_secs"]), (&json!("preload"), &json!(95)));
+        state.nav_hud.set_guide_open(true, None);
+        state.ensure_guide(Some(&b));
+        assert_eq!(next_video_cmd(port, &mut seq).await["action"], json!("open"));
+
+        // Hotkeys run on plain threads: the video list must load from there too.
+        let map_dir = &state.paths.cache_dir;
+        std::fs::create_dir_all(map_dir).unwrap();
+        let marker = json!({
+            "id": 1, "title": "", "x": 0.0, "y": 0.0, "map_id": 9, "area_code": "",
+            "primary_group": "CommonChest", "all_groups": ["CommonChest"], "item_names": "",
+            "is_underground": false, "video_path": b.video_url
+        });
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        std::fs::write(
+            map_dir.join("crossmap_kongying_ref_v1.json"),
+            json!({ "fetched_at": now, "item_meta": {}, "anchor_markers": [] }).to_string(),
+        )
+        .unwrap();
+        for (name, markers) in [("catalog", json!([marker])), ("video_extra", json!([]))] {
+            std::fs::write(
+                map_dir.join(format!("crossmap_kongying_{name}_map9_v1.json")),
+                json!({ "fetched_at": now, "map_id": 9, "markers": markers }).to_string(),
+            )
+            .unwrap();
+        }
+        let fetching = |st: &AppState| st.guide_video_state.lock().unwrap().kongying_fetching_maps.clone();
+        let _ = state.mutate_and_save_config(|cfg| {
+            cfg.hoyolab_sync.auto_check_on_startup = true;
+            cfg.hoyolab_sync.auto_update_mode = "notify".to_owned();
+        });
+        let from_hotkey = Arc::clone(&state);
+        let started =
+            std::thread::spawn(move || from_hotkey.maybe_spawn_kongying_video_hydration(9))
+                .join()
+                .unwrap();
+        assert!(started, "hydration must start without a Tokio context");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        // Only map 9 has a list on disk: with the guide open, finishing it asks the network for the
+        // guide's own map, and this test must not wait for that.
+        while fetching(&state).contains(&9) {
+            assert!(Instant::now() < deadline, "hydration must finish");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn far_pin_confirm_enforces_min_delay_for_hotkey_and_controller() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_far_confirm_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![
+                    NavPin::new("far_1", "Far Chest 1", -44.0, 0.0),
+                    NavPin::new("far_2", "Far Chest 2", -46.0, 0.0),
+                ],
+                true,
+                None,
+            );
+            let g = nav.compute_guidance(0.0, 0.0, None, 2, None, false, "TRACKING", "");
+            assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("far_1"));
+            assert!(g.target_distance_m.unwrap_or(0.0) > NAV_MARK_CONFIRM_DIST_M);
+        }
+
+        // Press 1 arms confirmation without marking.
+        state.handle_nav_mark_hotkey();
+        assert!(!state.nav_controller.lock().unwrap().collected_ids.contains("far_1"));
+        let armed_at = {
+            let conf = state.nav_mark_confirm.lock().unwrap();
+            assert_eq!(conf.pin_id.as_deref(), Some("far_1"));
+            assert!(conf.until.is_some());
+            conf.armed_at.expect("armed_at must be set")
+        };
+
+        // Immediate press 2 via shared keyboard/controller dispatcher must not confirm or re-arm.
+        dispatch_hotkey_action(&state, "nav_mark");
+        assert!(!state.nav_controller.lock().unwrap().collected_ids.contains("far_1"));
+        assert_eq!(state.nav_mark_confirm.lock().unwrap().armed_at, Some(armed_at));
+
+        // After the minimum read delay, confirming press via shared dispatcher collects the pin.
+        {
+            let now_s = state.nav_controller.lock().unwrap().now_s();
+            let mut conf = state.nav_mark_confirm.lock().unwrap();
+            conf.armed_at = Some(now_s - NAV_MARK_CONFIRM_MIN_DELAY_SECS - 0.05);
+        }
+        dispatch_hotkey_action(&state, "nav_mark");
+        assert!(state.nav_controller.lock().unwrap().collected_ids.contains("far_1"));
+        {
+            let conf = state.nav_mark_confirm.lock().unwrap();
+            assert!(conf.pin_id.is_none());
+            assert!(conf.armed_at.is_none());
+            assert!(conf.until.is_none());
+        }
+
+        // Next far pin: expired confirmation must re-arm instead of collecting.
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let g = nav.compute_guidance(0.0, 0.0, None, 2, None, false, "TRACKING", "");
+            assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("far_2"));
+            assert!(g.target_distance_m.unwrap_or(0.0) > NAV_MARK_CONFIRM_DIST_M);
+        }
+        dispatch_hotkey_action(&state, "nav_mark");
+        assert!(!state.nav_controller.lock().unwrap().collected_ids.contains("far_2"));
+        let prev_until = {
+            let now_s = state.nav_controller.lock().unwrap().now_s();
+            let mut conf = state.nav_mark_confirm.lock().unwrap();
+            conf.until = Some(now_s - 0.1);
+            conf.until.unwrap()
+        };
+        dispatch_hotkey_action(&state, "nav_mark");
+        assert!(!state.nav_controller.lock().unwrap().collected_ids.contains("far_2"));
+        {
+            let conf = state.nav_mark_confirm.lock().unwrap();
+            assert_eq!(conf.pin_id.as_deref(), Some("far_2"));
+            assert!(conf.until.unwrap_or(0.0) > prev_until);
+            assert!(conf.armed_at.is_some());
+        }
+
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

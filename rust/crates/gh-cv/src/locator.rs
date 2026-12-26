@@ -1,6 +1,7 @@
 //! Multi-map landmark graph, Sobel terrain refinement (`WORLD_ANCHOR_Y_OFFSET = -8.5`),
 //! edge compass rejection, and cave alpha-mask matching (`src/locator.py`).
 
+use crate::global_relocator::TeyvatGlobalRelocator;
 use crate::heading360::wrap_angle_360;
 use crate::ops::color::{bgr_px_to_gray, bgr_to_hsv, frame_view_to_bgr};
 #[cfg(test)]
@@ -98,6 +99,8 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "светящиеся проходы",
             "безымянные руины",
             "впадина змея",
+            "层岩巨渊",
+            "地下矿区",
         ],
     ),
     (
@@ -116,6 +119,9 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "ущелье теней",
             "чрево змея",
             "сердце змея",
+            "渊下宫",
+            "大日御舆",
+            "蛇肠之路",
         ],
     ),
     (
@@ -134,6 +140,7 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "ремурия",
             "обветшалый замок",
             "капитолий",
+            "旧日之海",
         ],
     ),
     (
@@ -151,6 +158,7 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "священная гора",
             "алтарь огня",
             "великий вулкан тулан",
+            "远古圣山",
         ],
     ),
     (
@@ -257,6 +265,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "ノストイ",
             "ペトリコール",
             "фонтейн",
+            "枫丹",
             "кур де фонтейн",
             "берилл",
             "белло",
@@ -295,6 +304,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "千尋の砂漠",
             "蒼漠の囿土",
             "сумеру",
+            "须弥",
             "авидья",
             "локапала",
             "ардрави",
@@ -335,6 +345,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "瓊璣野",
             "ли юэ",
             "долина чэньюй",
+            "沉玉谷",
             "чэньюй",
             "долина бишуй",
             "заоблачный предел",
@@ -363,6 +374,8 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "明冠峡谷",
             "мондштадт",
             "драконий хребет",
+            "蒙德",
+            "龙脊雪山",
             "долина ветров",
             "горы буревестника",
             "долина звездопадов",
@@ -387,6 +400,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "セイライ",
             "鶴観",
             "инадзума",
+            "稻妻",
             "наруками",
             "каннадзука",
             "ясиори",
@@ -435,6 +449,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "クァワカン",
             "硫晶",
             "натлан",
+            "纳塔",
             "дети эха",
             "потомки крон",
             "народ родников",
@@ -467,6 +482,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "ヒーシ島",
             "パハ島",
             "нод край",
+            "挪德卡莱",
             "остров лемпо",
             "лемпо",
             "остров хииси",
@@ -538,6 +554,7 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "スネージナヤグラード",
             "снежная",
             "снежноград",
+            "至冬",
             "град снежная",
             "заполярный дворец",
             "заполярный",
@@ -993,6 +1010,8 @@ pub struct MapLocator {
     lazy_terrain_disabled: bool,
     floor_label_index: Mutex<HashMap<(i32, String), String>>,
     ocr: Option<Arc<dyn OcrProvider>>,
+    global_relocator: Option<Arc<TeyvatGlobalRelocator>>,
+    view_sift_fallback: bool,
     tracking: Mutex<TrackingState>,
 }
 
@@ -1666,6 +1685,8 @@ impl MapLocator {
             lazy_terrain_disabled: false,
             floor_label_index: Mutex::new(floor_label_index),
             ocr,
+            global_relocator: None,
+            view_sift_fallback: false,
             tracking: Mutex::new(TrackingState::default()),
         }
     }
@@ -1681,8 +1702,61 @@ impl MapLocator {
             lazy_terrain_disabled: self.lazy_terrain_disabled,
             floor_label_index: Mutex::new(self.shared.initial_floor_label_index.clone()),
             ocr,
+            global_relocator: self.global_relocator.clone(),
+            view_sift_fallback: self.view_sift_fallback,
             tracking: Mutex::new(TrackingState::default()),
         }
+    }
+
+    pub fn set_global_relocator(&mut self, reloc: Option<Arc<TeyvatGlobalRelocator>>) {
+        self.global_relocator = reloc;
+    }
+
+    pub fn with_global_relocator(mut self, reloc: Arc<TeyvatGlobalRelocator>) -> Self {
+        self.global_relocator = Some(reloc);
+        self
+    }
+
+    pub fn set_view_sift_fallback(&mut self, enabled: bool) {
+        self.view_sift_fallback = enabled;
+    }
+
+    pub fn with_view_sift_fallback(mut self, enabled: bool) -> Self {
+        self.view_sift_fallback = enabled;
+        self
+    }
+
+    #[inline]
+    pub fn view_sift_fallback(&self) -> bool {
+        self.view_sift_fallback
+    }
+
+    fn point_in_map_bounds(&self, map_id: i32, wx: f64, wy: f64) -> bool {
+        if !wx.is_finite() || !wy.is_finite() {
+            return false;
+        }
+        if let Some(raster) = self.load_terrain_raster(map_id) {
+            let (rh, rw) = raster.gray.dim();
+            let [tx0, ty0, z, orig_x, orig_y] = raster.meta;
+            let s_src = 2.0f64.powf(z);
+            if s_src.is_finite() && s_src > 0.0 {
+                let x0 = (tx0 * 256.0) / s_src - orig_x;
+                let x1 = (tx0 * 256.0 + rw as f64) / s_src - orig_x;
+                let y0 = (ty0 * 256.0) / s_src - orig_y;
+                let y1 = (ty0 * 256.0 + rh as f64) / s_src - orig_y;
+                return wx >= x0.min(x1)
+                    && wx <= x0.max(x1)
+                    && wy >= y0.min(y1)
+                    && wy <= y0.max(y1);
+            }
+        }
+        if let Some(bb) = self.shared.area_bboxes.get(&(map_id, None)) {
+            return wx >= bb[0] - 512.0
+                && wx <= bb[1] + 512.0
+                && wy >= bb[2] - 512.0
+                && wy <= bb[3] + 512.0;
+        }
+        true
     }
 
     pub fn multimap_db(&self) -> &MultimapDb {
@@ -1962,11 +2036,9 @@ impl MapLocator {
 
     /// Destination line of the open "Teleport Waypoint" panel.
     pub(crate) fn read_teleport_panel_text(&self, frame_bgr: ArrayView3<'_, u8>) -> Option<String> {
-        let (h, w, c) = frame_bgr.dim();
         let ocr = self.ocr.as_ref()?;
-        let (x0, y0, x1, y1) =
-            crate::teleport_select::DESTINATION_LINE.resolve_in_frame(w, h, 2560.0, 1440.0);
-        if c < 3 || y1 <= y0 || x1 <= x0 {
+        let (x0, y0, x1, y1) = crate::teleport_select::destination_line_px(frame_bgr);
+        if frame_bgr.dim().2 < 3 || y1 <= y0 || x1 <= x0 {
             return None;
         }
         let mut buf = FrameBuf::new_zeroed((x1 - x0) as u32, (y1 - y0) as u32, PixelFormat::Bgr8);
@@ -2559,11 +2631,21 @@ impl MapLocator {
         frame_bgr: ArrayView3<'_, u8>,
         hsv_opt: Option<ArrayView3<'_, u8>>,
     ) -> Option<(f64, f64, f64)> {
+        self.detect_player_arrow_sized(frame_bgr, hsv_opt, 1.0)
+    }
+
+    /// `hud_scale`: size of the arrow relative to the keyboard layout.
+    pub(crate) fn detect_player_arrow_sized(
+        &self,
+        frame_bgr: ArrayView3<'_, u8>,
+        hsv_opt: Option<ArrayView3<'_, u8>>,
+        hud_scale: f64,
+    ) -> Option<(f64, f64, f64)> {
         let (h, w, c) = frame_bgr.dim();
         if h == 0 || w == 0 || c < 3 {
             return None;
         }
-        let su = ui_scale_1440(w, h);
+        let su = ui_scale_1440(w, h) * hud_scale;
         let sf = su * su;
         let min_area = 550.0 * sf;
         let max_area = 1650.0 * sf;
@@ -3717,7 +3799,7 @@ impl MapLocator {
         arrow_pos: Option<(f64, f64)>,
         hsv_opt: Option<ArrayView3<'_, u8>>,
     ) -> Vec<(f64, f64, i32)> {
-        self.detect_waypoint_candidates_with_gray(frame_bgr, arrow_pos, hsv_opt, None)
+        self.detect_waypoint_candidates_with_gray(frame_bgr, arrow_pos, hsv_opt, None, 1.0)
     }
 
     fn detect_waypoint_candidates_with_gray(
@@ -3726,6 +3808,7 @@ impl MapLocator {
         arrow_pos: Option<(f64, f64)>,
         hsv_opt: Option<ArrayView3<'_, u8>>,
         gray_opt: Option<ArrayView2<'_, u8>>,
+        hud_scale: f64,
     ) -> Vec<(f64, f64, i32)> {
         let (h, w, c) = frame_bgr.dim();
         if h == 0 || w == 0 || c < 3 {
@@ -3767,7 +3850,7 @@ impl MapLocator {
             }
         }
 
-        let scale_ui = ui_scale_1440(w, h);
+        let scale_ui = ui_scale_1440(w, h) * hud_scale;
         let scale_factor = scale_ui * scale_ui;
         let min_area = 6.0f64.max(14.0 * scale_factor);
         let max_area = 110.0f64.max(1450.0 * scale_factor);
@@ -6726,7 +6809,16 @@ impl MapLocator {
             frame_bgr
         };
         let n_px = h * w;
-        let Some((px, py, angle)) = self.detect_player_arrow(frame_bgr, None) else {
+        let owned_slider;
+        let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
+            Some(s) => Some(s),
+            None => {
+                owned_slider = ZoomSliderDetector::detect_slider(frame_bgr);
+                owned_slider.as_ref()
+            }
+        };
+        let hud_scale = slider_res.map_or(1.0, |s| s.hud_scale(w, h));
+        let Some((px, py, angle)) = self.detect_player_arrow_sized(frame_bgr, None, hud_scale) else {
             if debug {
                 return Some(LocateResult {
                     detected: false,
@@ -6777,14 +6869,6 @@ impl MapLocator {
         };
 
         let layer_info = self.detect_layers_universal(bgr3);
-        let owned_slider;
-        let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
-            Some(s) => Some(s),
-            None => {
-                owned_slider = ZoomSliderDetector::detect_slider(frame_bgr);
-                owned_slider.as_ref()
-            }
-        };
         let zoom_t = slider_res.map(|s| s.ratio_t);
         let known_scale_m2 = ZoomSliderDetector::get_map_scale_for_dims(slider_res, 2, w, h);
 
@@ -6793,6 +6877,7 @@ impl MapLocator {
             Some((px, py)),
             None,
             None,
+            hud_scale,
         );
         if self.db.maps.is_empty() {
             return Some(LocateResult {
@@ -7329,6 +7414,73 @@ impl MapLocator {
             }
         }
 
+        // Case E: Single-extract 480px M-Map 7-Map RootSIFT last-resort fallback (runs strictly
+        // after Case D/D2 so calibrated slider-scale terrain matches are never replaced; recovers
+        // zero-waypoint frames with missing zoom slider or unhinted cross-map transitions).
+        let mut sift_fallback_inliers: Option<usize> = None;
+        if best_candidate_match.is_none()
+            && !is_ug_hint
+            && let Some(reloc) = self.global_relocator.as_ref()
+        {
+            let preferred_mid = target_map_id
+                .filter(|mid| self.db.maps.contains_key(mid))
+                .or_else(|| self.last_map_id().filter(|mid| self.db.maps.contains_key(mid)))
+                .or_else(|| self.db.maps.contains_key(&2).then_some(2));
+            if let Some(m) = reloc.query_mmap_480_across_maps(
+                frame_gray.view(),
+                preferred_mid,
+                &self.shared.map_order,
+            ) && let Some(mdata) = self.db.map(m.map_id)
+            {
+                let slider_scale_ok = ZoomSliderDetector::get_map_scale_for_dims(
+                    slider_res, m.map_id, w, h,
+                )
+                .is_none_or(|exp_s| {
+                    exp_s.is_finite()
+                        && exp_s > 0.0
+                        && (m.scale - exp_s).abs() / exp_s <= 0.25
+                });
+                let mut s_tx = m.tx;
+                let mut s_ty = m.ty;
+                let (tx_ref, ty_ref, terr_ok) = self.refine_transform_with_terrain(
+                    Some(frame_gray.view()),
+                    m.map_id,
+                    m.scale,
+                    s_tx,
+                    s_ty,
+                    12,
+                    false,
+                );
+                if terr_ok {
+                    s_tx = tx_ref;
+                    s_ty = ty_ref;
+                }
+                let terrain_ok = if self.has_terrain_for_map(m.map_id) {
+                    self.score_terrain_alignment_checked(
+                        Some(frame_gray.view()),
+                        m.map_id,
+                        m.scale,
+                        s_tx,
+                        s_ty,
+                        12,
+                    )
+                    .is_some_and(|ts| ts >= WEAK_MATCH_TERRAIN_CHECK_THRESH)
+                        || m.inliers >= 18
+                } else {
+                    m.inliers >= 18
+                };
+                let arrow_wx = m.scale * px + s_tx;
+                let arrow_wy = m.scale * py + s_ty;
+                if slider_scale_ok
+                    && terrain_ok
+                    && self.point_in_map_bounds(m.map_id, arrow_wx, arrow_wy)
+                {
+                    best_candidate_match = Some((mdata, Vec::new(), m.scale, [s_tx, s_ty], 0.0));
+                    sift_fallback_inliers = Some(m.inliers);
+                }
+            }
+        }
+
         if let Some((mdata, inliers, mut scale, mut t_vec, mut rmse)) = best_candidate_match {
             let mut tx = t_vec[0];
             let mut ty = t_vec[1];
@@ -7464,7 +7616,7 @@ impl MapLocator {
                 pixel_y: py,
                 heading: angle,
                 scale: Some(scale),
-                inliers_count: Some(inliers.len()),
+                inliers_count: Some(sift_fallback_inliers.unwrap_or(inliers.len())),
                 rmse: Some(rmse),
                 is_underground: is_ug,
                 in_game_is_underground: Some(layer_info.is_underground),
@@ -10655,6 +10807,43 @@ mod tests {
         }
     }
 
+    /// GitHub issue #13: with a controller the map's own arrow is smaller, and was never found.
+    #[test]
+    fn arrow_size_follows_the_layout_told_by_the_zoom_slider() {
+        let missing = |n: &str| Some(std::path::PathBuf::from(n));
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: missing("missing.json"),
+                terrain_npz_path: missing("missing.npz"),
+                cave_masks_npz_path: missing("missing.npz"),
+                ui_anchors_npz_path: missing("missing.npz"),
+                legacy_underground_db_path: missing("missing.json"),
+            },
+            None,
+        );
+        let mut slider = ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: 0.5,
+            rho: 0.5,
+            scale: 1.0,
+            match_score: 1.0,
+            score: 1.0,
+            ccoeff: 1.0,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        for (x_track, size, found) in [(63.5, 27.0, true), (63.5, 19.5, false), (143.3, 19.5, true)] {
+            let mut img = Array3::<u8>::from_elem((1440, 2560, 3), 90);
+            paint_player_arrow_bgr(&mut img, 1280.0, 720.0, size);
+            slider.x_track = x_track;
+            let got = loc.locate_player(img.view(), false, Some(&slider));
+            assert_eq!(got.is_some_and(|r| r.detected), found, "slider x {x_track}, arrow {size}");
+        }
+    }
+
     #[test]
     fn two_point_prev_bonus_does_not_override_terrain_disagreement() {
         let base = make_temp_dir("2p_prev_bonus");
@@ -13065,6 +13254,19 @@ mod tests {
             ("Древняя Священная гора", 36, None),
             ("Храм пространства", 37, None),
             ("Морозная Луна", 40, None),
+            ("蒙德", 2, Some(1)),
+            ("璃月", 2, Some(2)),
+            ("稻妻", 2, Some(3)),
+            ("须弥", 2, Some(4)),
+            ("枫丹", 2, Some(8)),
+            ("纳塔", 2, Some(11)),
+            ("挪德卡莱", 2, Some(13)),
+            ("至冬", 2, Some(16)),
+            ("渊下宫", 7, None),
+            ("层岩巨渊·地下矿区", 9, None),
+            ("旧日之海", 34, None),
+            ("远古圣山", 36, None),
+            ("霜月", 40, None),
         ] {
             assert_eq!(
                 MapLocator::match_region_keywords(sample),
@@ -13934,5 +14136,128 @@ mod tests {
             assert_eq!(res.group_id, exp_gid, "{fname}: wrong group_id");
             assert_eq!(res.floor_id, exp_fid, "{fname}: wrong floor_id");
         }
+    }
+
+    #[test]
+    fn locate_player_sift_fallback_recovers_zero_waypoint_frame_without_slider() {
+        use crate::global_relocator::{GLOBAL_INDEX_FILENAME, TeyvatGlobalRelocator};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_loc_sift_c3_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut gray = Array2::<u8>::zeros((512, 512));
+        let mut st = 0x1234_5678_9abc_def0_u64;
+        let mut next_u64 = || {
+            st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for y in 0..512 {
+            for x in 0..512 {
+                let xf = x as f64;
+                let yf = y as f64;
+                let base = 115.0
+                    + 45.0 * (xf * 0.043).sin() * (yf * 0.037).cos()
+                    + 35.0 * (xf * 0.11 - yf * 0.09).cos()
+                    + 20.0 * ((xf - 256.0).hypot(yf - 256.0) * 0.14).sin();
+                gray[[y, x]] = base.clamp(15.0, 235.0) as u8;
+            }
+        }
+        for _ in 0..140 {
+            let cx = (next_u64() % 460 + 26) as isize;
+            let cy = (next_u64() % 460 + 26) as isize;
+            let rad = (next_u64() % 9 + 4) as isize;
+            let col = (next_u64() % 180 + 40) as u8;
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    if dx * dx + dy * dy <= rad * rad {
+                        gray[[(cy + dy) as usize, (cx + dx) as usize]] = col;
+                    }
+                }
+            }
+        }
+
+        let npz_path = tmp.join("terrain_n2_v4.npz");
+        let mut npz = NpzArchive::new();
+        npz.insert(
+            "map_2_gray",
+            NpyArray::from_u8(vec![512, 512], gray.iter().copied().collect()).unwrap(),
+        );
+        npz.insert(
+            "map_2_meta",
+            NpyArray::from_i64(vec![5], vec![7, 6, -2, 2000, 2000]).unwrap(),
+        );
+        npz.write_file_atomic(&npz_path).unwrap();
+
+        let db_path = tmp.join("multimap_v4.json");
+        std::fs::write(
+            &db_path,
+            r#"{"version":"4","maps":{"2":{"id":2,"name":"Teyvat","waypoints":[]}}}"#,
+        )
+        .unwrap();
+
+        let absent = tmp.join("__absent__");
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(db_path),
+                terrain_npz_path: Some(npz_path),
+                cave_masks_npz_path: Some(absent.clone()),
+                ui_anchors_npz_path: Some(absent.clone()),
+                legacy_underground_db_path: Some(absent),
+            },
+            None,
+        );
+        let reloc = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            loc.terrain_data(),
+            Some(tmp.join(GLOBAL_INDEX_FILENAME)),
+            false,
+            false,
+        ));
+        loc.set_global_relocator(Some(reloc));
+
+        // 1280x720 zero-waypoint frame WITHOUT zoom slider (flat left border ensures
+        // ZoomSliderDetector returns None so Case D is skipped and Case E SIFT recovers it).
+        let sub = gray.slice(s![110..290, 80..400]);
+        let g_frame = resize_u8(sub, 1280, 720, Interpolation::Linear).unwrap();
+        let mut bgr = Array3::from_shape_fn((720, 1280, 3), |(y, x, _)| {
+            if x < 128 { 0 } else { g_frame[[y, x]] }
+        });
+        paint_player_arrow_bgr(&mut bgr, 640.0, 360.0, 14.0);
+        assert!(
+            ZoomSliderDetector::detect_slider(bgr.view()).is_none(),
+            "synthetic Case E test frame must have no zoom slider"
+        );
+
+        let tx_true = (7.0 * 256.0 + 80.0) * 4.0 - 2000.0 + 0.5;
+        let ty_true = (6.0 * 256.0 + 110.0) * 4.0 - 2000.0 + 0.5;
+        let exp_wx = tx_true + 640.0;
+        let exp_wy = ty_true + 360.0;
+
+        let res = loc
+            .locate_player(bgr.view(), false, None)
+            .expect("expected locate_player Case C3 SIFT fallback result");
+        assert!(res.detected && res.has_world_coords);
+        assert_eq!(res.map_id, Some(2));
+        assert!(res.inliers_count.unwrap_or(0) >= 12);
+        let err = (res.world_x.unwrap() - exp_wx).hypot(res.world_y.unwrap() - exp_wy);
+        assert!(
+            err < 25.0,
+            "arrow pos=({:.1},{:.1}) vs expected ({:.1},{:.1}) err={err:.1}w",
+            res.world_x.unwrap(),
+            res.world_y.unwrap(),
+            exp_wx,
+            exp_wy
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

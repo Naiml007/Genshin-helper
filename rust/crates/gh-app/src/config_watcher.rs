@@ -166,6 +166,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
 
     if new_cfg.minimap_tracking != old_cfg.minimap_tracking {
         if !new_cfg.minimap_tracking {
+            state.stop_guide_video(true, true);
             state.pause_minimap_tracker("disabled");
             state.nav_hud.hide();
             state.hide_radar();
@@ -209,6 +210,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         || new_cfg.nav_hud_custom_pos != old_cfg.nav_hud_custom_pos
         || new_cfg.nav_hud_scale != old_cfg.nav_hud_scale
         || new_cfg.nav_hud_capture_visible != old_cfg.nav_hud_capture_visible
+        || new_cfg.nav_hud_guide_video_enabled != old_cfg.nav_hud_guide_video_enabled
         || new_cfg.nav_hud_guide_zoom_mode != old_cfg.nav_hud_guide_zoom_mode
         || new_cfg.mmap_overlay_mode != old_cfg.mmap_overlay_mode;
     if hud_changed {
@@ -247,6 +249,9 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
                 .set_guide_zoom_mode(&new_cfg.nav_hud_guide_zoom_mode);
         }
         state.sync_toast_top_clearance();
+        if !new_cfg.nav_hud_enabled || !new_cfg.nav_hud_guide_video_enabled {
+            state.stop_guide_video(true, true);
+        }
         if !new_cfg.nav_hud_enabled {
             state.nav_hud.hide();
         }
@@ -264,6 +269,8 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
             "nav_hud_position": new_cfg.nav_hud_position,
             "capture_visible": new_cfg.nav_hud_capture_visible,
             "nav_hud_capture_visible": new_cfg.nav_hud_capture_visible,
+            "guide_video_enabled": new_cfg.nav_hud_guide_video_enabled,
+            "nav_hud_guide_video_enabled": new_cfg.nav_hud_guide_video_enabled,
             "guide_zoom_mode": new_cfg.nav_hud_guide_zoom_mode,
             "nav_hud_guide_zoom_mode": new_cfg.nav_hud_guide_zoom_mode,
             "mmap_overlay_mode": new_cfg.mmap_overlay_mode,
@@ -278,6 +285,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     state
         .config_gen
         .fetch_add(1, std::sync::atomic::Ordering::Release);
+    state.sync_nav_hud_user_enabled();
     state.server.update_config(new_cfg);
 
     if gp_changed {

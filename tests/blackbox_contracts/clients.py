@@ -67,7 +67,13 @@ class HttpClient:
             timeout=self.timeout if timeout is None else float(timeout),
         )
         try:
+            # One write for headers and body, as browsers do. The server answers a forbidden request
+            # after its headers and closes; a body that comes later would wipe out that answer.
+            parts: list[bytes] = []
+            conn.send = parts.append  # type: ignore[method-assign]
             conn.request(method.upper(), path, body=raw_body, headers=req_headers)
+            conn.connect()
+            conn.sock.sendall(b"".join(parts))
             resp = conn.getresponse()
             resp_body = resp.read()
             raw_hdrs = list(resp.getheaders())

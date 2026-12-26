@@ -26,7 +26,7 @@
     <header class="popup-header">
       <div class="brand">
         <span class="brand-icon" aria-hidden="true">
-          <img src="icons/icon128.png" alt="Genshin Helper" width="30" height="30">
+          <img src="icons/icon48.png" alt="Genshin Helper" width="30" height="30">
         </span>
         <h1>Genshin Helper</h1>
         <button id="version-badge" type="button" class="version-badge" aria-expanded="false" data-i18n-title="popup.update.badge_title" title="Kiểm tra cập nhật ứng dụng &amp; dữ liệu bản đồ">
@@ -45,7 +45,7 @@
           <svg class="ui-ico version-badge-ico vico-ready" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path fill-rule="evenodd" d="M8.3 3H15.7L21 8.3V15.7L15.7 21H8.3L3 15.7V8.3ZM16.8 9.2L15.2 7.6L10.6 12.2L8.6 10.2L7.0 11.8L10.6 15.4Z"/>
           </svg>
-          <span class="btn-label">v5.14.0</span>
+          <span class="btn-label">v5.15.0</span>
         </button>
       </div>
 
@@ -56,12 +56,13 @@
           </svg>
           <span class="btn-label" data-i18n="popup.header.guide_btn">Hướng dẫn</span>
         </button>
-        <div id="btn-lang-toggle" class="lang-toggle" role="radiogroup" data-lang="vi" data-i18n-title="popup.lang.toggle_title" data-i18n-aria-label="popup.lang.toggle_title" title="Đổi ngôn ngữ giao diện (Tiếng Việt / English / 日本語 / Русский)">
-          <button type="button" role="radio" aria-checked="true" class="lang-opt is-active" data-lang-opt="vi">VI</button>
-          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="en">EN</button>
-          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="ja">JA</button>
-          <button type="button" role="radio" aria-checked="false" class="lang-opt" data-lang-opt="ru">RU</button>
-        </div>
+        <select id="btn-lang-toggle" class="lang-toggle" data-i18n-title="popup.lang.toggle_title" aria-label="Language">
+          <option value="vi" lang="vi">Tiếng Việt</option>
+          <option value="en" lang="en">English</option>
+          <option value="ja" lang="ja">日本語</option>
+          <option value="ru" lang="ru">Русский</option>
+          <option value="zh-hans" lang="zh-Hans">简体中文</option>
+        </select>
       </div>
     </header>
 
@@ -316,23 +317,40 @@
               </select>
             </div>
 
-            <label class="t3-hud-tray-row hud-cap-row" for="toggle-hud-capture" data-i18n-title="popup.nav_hud.capture_tooltip" title="Khi bật, Mini-HUD xuất hiện trong ảnh chụp / OBS / Share Screen (vẫn tự ẩn khi bạn Alt+Tab sang trình duyệt hoặc app khác đè lên game trên cùng 1 màn hình). Để NVIDIA Alt+F9 quay được overlay: Alt+Z → Cài đặt → Quyền riêng tư → bật Desktop Capture.">
-              <span class="hud-cap-left">
-                <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path fill-rule="evenodd" d="M8.8 4.2H15.2L16.8 6.4H20.2L21.5 7.7V18.5L20.2 19.8H3.8L2.5 18.5V7.7L3.8 6.4H7.2ZM12 8.4A4.6 4.6 0 1 0 16.6 13A4.6 4.6 0 0 0 12 8.4ZM12 10.3L12.8 12.2L14.7 13L12.8 13.8L12 15.7L11.2 13.8L9.3 13L11.2 12.2Z"/>
-                </svg>
-                <span class="hud-cap-title" data-i18n="popup.nav_hud.capture_title">Hiện HUD khi chụp / quay</span>
-                <span class="hud-cap-desc" data-i18n="popup.nav_hud.capture_desc">OBS, Win+Shift+S (ẩn nếu che)</span>
-              </span>
-              <span class="switch switch--sm">
-                <input id="toggle-hud-capture" type="checkbox">
-                <span class="switch-track">
-                  <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
-                  <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
-                  <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+            <div class="t3-hud-tray-row hud-toggle-pair">
+              <label class="hud-cap-row hud-cap-row--half" for="toggle-hud-capture" data-i18n-title="popup.nav_hud.capture_tooltip" title="Khi bật, Mini-HUD xuất hiện trong ảnh chụp / OBS / Share Screen (vẫn tự ẩn khi bạn Alt+Tab sang trình duyệt hoặc app khác đè lên game trên cùng 1 màn hình). Để NVIDIA Alt+F9 quay được overlay: Alt+Z → Cài đặt → Quyền riêng tư → bật Desktop Capture.">
+                <span class="hud-cap-left">
+                  <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M8.8 4.2H15.2L16.8 6.4H20.2L21.5 7.7V18.5L20.2 19.8H3.8L2.5 18.5V7.7L3.8 6.4H7.2ZM12 8.4A4.6 4.6 0 1 0 16.6 13A4.6 4.6 0 0 0 12 8.4ZM12 10.3L12.8 12.2L14.7 13L12.8 13.8L12 15.7L11.2 13.8L9.3 13L11.2 12.2Z"/>
+                  </svg>
+                  <span class="hud-cap-title" data-i18n="popup.nav_hud.capture_title">Hiện HUD khi chụp / quay</span>
                 </span>
-              </span>
-            </label>
+                <span class="switch switch--sm">
+                  <input id="toggle-hud-capture" type="checkbox">
+                  <span class="switch-track">
+                    <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                    <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                    <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                  </span>
+                </span>
+              </label>
+              <label class="hud-cap-row hud-cap-row--half" for="toggle-hud-guide-video" data-i18n-title="popup.nav_hud.guide_video_tooltip" title="Mặc định tắt. Khi bật: Alt+H ưu tiên phát video đã xác thực (nếu ghim có), giữ Alt để bấm điều khiển, Alt+N chuyển về ảnh chuẩn. Dùng 1 trình phát ẩn duy nhất và tự đóng khi ngừng xem.">
+                <span class="hud-cap-left">
+                  <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M4.2 5.4A2.2 2.2 0 0 0 2 7.6V16.4A2.2 2.2 0 0 0 4.2 18.6H19.8A2.2 2.2 0 0 0 22 16.4V7.6A2.2 2.2 0 0 0 19.8 5.4ZM10 8.8L16.2 12L10 15.2Z"/>
+                  </svg>
+                  <span class="hud-cap-title" data-i18n="popup.nav_hud.guide_video_title">Video hướng dẫn</span>
+                </span>
+                <span class="switch switch--sm">
+                  <input id="toggle-hud-guide-video" type="checkbox">
+                  <span class="switch-track">
+                    <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                    <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                    <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                  </span>
+                </span>
+              </label>
+            </div>
           </div>
 
           <div class="t3-pair-row">
@@ -367,7 +385,7 @@
               </div>
             </div>
 
-            <label class="t3-pair-cell" for="toggle-compact-ui" data-i18n-title="popup.compact_ui.tooltip" title="Ẩn thanh tiêu đề/quảng cáo thừa trên HoYoLAB Map và tự thu gọn thanh lọc (giữ an toàn Thám Hiểm Phân Tầng)">
+            <label class="t3-pair-cell" for="toggle-compact-ui" data-i18n-title="popup.compact_ui.tooltip" title="Ẩn thanh tiêu đề và thanh thông báo trên HoYoLAB Map, tự thu gọn thanh lọc (giữ an toàn Thám Hiểm Phân Tầng)">
               <div class="t3-cell-left">
                 <span class="t3-cell-ico" aria-hidden="true">
                   <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -376,7 +394,7 @@
                 </span>
                 <div class="t3-cell-txt">
                   <span class="t3-cell-title" data-i18n="popup.compact_ui.title">Giao diện HoYoLAB gọn</span>
-                  <span class="t3-cell-desc" data-i18n="popup.compact_ui.desc">Ẩn header/banner, thu gọn lọc</span>
+                  <span class="t3-cell-desc" data-i18n="popup.compact_ui.desc">Ẩn tiêu đề, thu gọn lọc</span>
                 </div>
               </div>
               <span class="switch">
@@ -469,6 +487,7 @@
             </button>
           </div>
         </section>
+        <p class="popup-disclaimer" data-i18n="popup.disclaimer">Công cụ không chính thức do người chơi làm, không liên kết với HoYoverse.</p>
       </main>
 
       <!-- TAB 2: TOOLS (Unified 2-Sheet Teyvat Craft v4 Launcher, 0-Scroll) -->
@@ -562,7 +581,6 @@
               <select id="select-export-format" class="select-input select-input--compact tools-wide-select" data-i18n-aria-label="popup.export.format_aria" aria-label="Chọn định dạng bản đồ đích">
                 <option value="kongying" data-i18n="popup.export.fmt_kongying">Kongying Tavern (JSON)</option>
                 <option value="appsample" data-i18n="popup.export.fmt_appsample">Appsample / Overlay (JSON)</option>
-                <option value="genshinmap" data-i18n="popup.export.fmt_genshinmap">genshinmap.github.io (GM_007~)</option>
                 <option value="canonical" data-i18n="popup.export.fmt_canonical">Canonical Backup (JSON)</option>
               </select>
               <button id="btn-export-pins" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain">
@@ -1371,9 +1389,9 @@
       <div class="update-ver-row">
         <div class="update-ver-pair">
           <span class="update-ver-label" data-i18n="popup.update.current_label">Hiện tại</span>
-          <code id="update-ver-current" class="update-ver-code">v5.14.0</code>
+          <code id="update-ver-current" class="update-ver-code">v5.15.0</code>
           <span id="update-ver-arrow" class="update-ver-arrow" hidden>→</span>
-          <code id="update-ver-latest" class="update-ver-code update-ver-code--new" hidden>v5.14.0</code>
+          <code id="update-ver-latest" class="update-ver-code update-ver-code--new" hidden>v5.15.0</code>
         </div>
         <span id="update-sha-pill" class="update-sha-pill" hidden>SHA-256</span>
       </div>

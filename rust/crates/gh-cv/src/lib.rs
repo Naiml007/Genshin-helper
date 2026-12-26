@@ -4,6 +4,7 @@
 
 pub use rayon;
 
+pub mod chat_ui;
 pub mod global_relocator;
 pub mod heading360;
 pub mod image_io;
@@ -12,8 +13,10 @@ pub mod map_state;
 pub mod minimap_clean;
 pub mod minimap_tracker;
 pub mod ops;
+pub mod region_classifier;
 pub mod teleport_select;
 pub mod tile_cache;
+pub mod ug_layered_sift;
 pub mod view_tracker;
 pub mod zoom_slider;
 

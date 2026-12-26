@@ -2,9 +2,9 @@
 //! RootSIFT (`L1 + sqrt`) and quantized `u8` helpers.
 
 use crate::ops::color::frame_view_to_gray_array;
-use crate::ops::filters::gaussian_blur_f32;
-use crate::ops::resize::resize_f32;
-use crate::ops::{CvError, CvResult, FeatureMatcher, Interpolation, KeyPoint};
+use crate::ops::filters::{RowSpans, gaussian_blur_spanned, span_union};
+use crate::ops::resize::resize_f32_2x_linear_spanned;
+use crate::ops::{CvError, CvResult, FeatureMatcher, KeyPoint};
 use gh_core::frame::FrameView;
 use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;
@@ -81,10 +81,24 @@ impl SiftExtractor {
                 *dst = raw as f32 * (1.0 / 255.0);
             }
         }
-        let up2 = resize_f32(base_0.view(), w * 2, h * 2, Interpolation::Linear)?;
+        // Cave floor images are mostly transparent, which is zero here and stays zero in every layer
+        // except near the content, so each layer remembers where its content is.
+        let spans: RowSpans = base_s
+            .chunks_exact(w)
+            .map(|row| {
+                let lo = row.iter().position(|&v| v != 0.0);
+                let hi = row.iter().rposition(|&v| v != 0.0);
+                lo.zip(hi).map_or((0, 0), |(lo, hi)| (lo, hi + 1))
+            })
+            .collect();
+        let up2 = resize_f32_2x_linear_spanned(base_0.view(), &spans);
+        let blur = |(img, spans): &(Array2<f32>, RowSpans), sigma: f64| {
+            let ks = ((sigma * 6.0).ceil() as usize | 1).max(3);
+            gaussian_blur_spanned(img.view(), spans, ks, ks, sigma, sigma)
+        };
         let sig_diff = (self.params.sigma * self.params.sigma - 1.0).max(0.01).sqrt();
-        let k_blur = ((sig_diff * 6.0).ceil() as usize | 1).max(3);
-        let init_img = gaussian_blur_f32(up2.view(), k_blur, k_blur, sig_diff, sig_diff)?;
+        let init_img = blur(&up2, sig_diff)?;
+        drop(up2);
 
         let min_dim = (w * 2).min(h * 2);
         let max_octaves = ((min_dim as f64).log2().floor() as isize - 2).clamp(1, 7) as usize;
@@ -102,13 +116,13 @@ impl SiftExtractor {
         }
 
         let mut init_opt = Some(init_img);
-        let mut gauss_pyr: Vec<Vec<Array2<f32>>> = Vec::with_capacity(max_octaves);
+        let mut gauss_pyr: Vec<Vec<(Array2<f32>, RowSpans)>> = Vec::with_capacity(max_octaves);
         for o in 0..max_octaves {
             let mut oct = Vec::with_capacity(n_gauss_layers);
             if o == 0 {
                 oct.push(init_opt.take().unwrap());
             } else {
-                let prev = &gauss_pyr[o - 1][n_oct_layers];
+                let (prev, prev_spans) = &gauss_pyr[o - 1][n_oct_layers];
                 let (ph, pw) = prev.dim();
                 let nh = ph / 2;
                 let nw = pw / 2;
@@ -118,39 +132,25 @@ impl SiftExtractor {
                 let prev_s = prev.as_slice().expect("contiguous gauss layer");
                 let mut down = Array2::<f32>::zeros((nh, nw));
                 let down_s = down.as_slice_mut().expect("contiguous down");
+                let mut spans = RowSpans::with_capacity(nh);
                 for y in 0..nh {
+                    let (lo, hi) = prev_spans[y * 2];
+                    let (lo, hi) = (lo.div_ceil(2), hi.div_ceil(2).min(nw));
                     let prow = &prev_s[(y * 2) * pw..(y * 2) * pw + pw];
                     let drow = &mut down_s[y * nw..(y + 1) * nw];
-                    for (x, dst) in drow.iter_mut().enumerate() {
-                        *dst = prow[x * 2];
+                    for x in lo..hi {
+                        drow[x] = prow[x * 2];
                     }
+                    spans.push((lo, hi));
                 }
-                oct.push(down);
+                oct.push((down, spans));
             }
             for &sig in sigmas.iter().skip(1) {
-                let ks = ((sig * 6.0).ceil() as usize | 1).max(3);
-                let prev_img = oct.last().unwrap();
-                let blurred = gaussian_blur_f32(prev_img.view(), ks, ks, sig, sig)?;
+                let blurred = blur(oct.last().unwrap(), sig)?;
                 oct.push(blurred);
             }
             gauss_pyr.push(oct);
         }
-
-        // Build DoG pyramid
-        let diff = |a: &Array2<f32>, b: &Array2<f32>| -> Array2<f32> {
-            let v: Vec<f32> = a
-                .as_slice()
-                .expect("contiguous a")
-                .iter()
-                .zip(b.as_slice().expect("contiguous b"))
-                .map(|(&va, &vb)| va - vb)
-                .collect();
-            Array2::from_shape_vec(a.dim(), v).expect("same length")
-        };
-        let dog_pyr: Vec<Vec<Array2<f32>>> = gauss_pyr
-            .iter()
-            .map(|oct| (0..oct.len() - 1).into_par_iter().map(|i| diff(&oct[i + 1], &oct[i])).collect())
-            .collect();
 
         let prelim_thresh = (0.5 * self.params.contrast_threshold / n_oct_layers as f64) as f32;
         let edge_r = self.params.edge_threshold;
@@ -176,39 +176,117 @@ impl SiftExtractor {
         /// Rows searched per task.
         const ROWS_PER_TASK: usize = 48;
         let mut candidates: Vec<RawCandidate> = Vec::new();
-        for (o, dogs) in dog_pyr.iter().enumerate() {
+        for (o, oct) in gauss_pyr.iter().enumerate() {
             let oct_scale = 0.5f64 * (1usize << o) as f64;
-            let (oh, ow) = dogs[0].dim();
+            let (oh, ow) = oct[0].0.dim();
             if oh <= BORDER * 2 || ow <= BORDER * 2 {
                 continue;
             }
-            let dog_slices: Vec<&[f32]> = dogs
+            let layers: Vec<&[f32]> = oct
                 .iter()
-                .map(|d| d.as_slice().expect("contiguous dog"))
+                .map(|(img, _)| img.as_slice().expect("contiguous gauss layer"))
                 .collect();
+            // Difference of Gaussians, worked out where it is read: storing it would take almost as
+            // much memory as the layers themselves.
+            let dog: Vec<Dog<'_>> = layers.windows(2).map(|p| Dog { lower: p[0], upper: p[1] }).collect();
 
-            for layer_init in 1..=n_oct_layers {
-                let prev = dog_slices[layer_init - 1];
-                let curr = dog_slices[layer_init];
-                let next = dog_slices[layer_init + 1];
-                let search_row = |y_init: usize, candidates: &mut Vec<RawCandidate>| {
-                    let row_off = y_init * ow;
-                    for x_init in BORDER..(ow - BORDER) {
-                        let val = curr[row_off + x_init];
-                        if val.abs() <= prelim_thresh {
-                            continue;
-                        }
-                        if !is_extremum_26(prev, curr, next, ow, y_init, x_init, val) {
-                            continue;
-                        }
+            let content = &oct[n_oct_layers + 2].1;
+            // Candidates of the rows `ys`, one list per layer.
+            let search_rows = |ys: std::ops::Range<usize>| -> Vec<Vec<RawCandidate>> {
+                let mut found: Vec<Vec<RawCandidate>> = vec![Vec::new(); n_oct_layers];
+                let (lo, hi) = content[ys.start - 1..=ys.end].iter().fold((0, 0), |a, &b| span_union(a, b));
+                let cols = lo.saturating_sub(1).max(BORDER - 1)..(hi + 1).min(ow - BORDER + 1);
+                if lo >= hi || cols.len() < 3 {
+                    return found;
+                }
+                let mut extrema = ExtremaRows::new(&dog, ow, cols.clone(), ys.start - 1);
+                for y_init in ys {
+                    extrema.advance(y_init + 1);
+                    for layer_init in 1..=n_oct_layers {
+                        let candidates = &mut found[layer_init - 1];
+                        for x_init in extrema.find(layer_init, y_init, prelim_thresh) {
+                            // Subpixel 3D Taylor refinement
+                            let mut x = x_init as isize;
+                            let mut y = y_init as isize;
+                            let mut layer = layer_init as isize;
+                            let mut converged = false;
+                            let mut offset = [0.0f64; 3];
+                            for _ in 0..SIFT_MAX_INTERP_STEPS {
+                                if x < BORDER as isize
+                                    || x >= (ow - BORDER) as isize
+                                    || y < BORDER as isize
+                                    || y >= (oh - BORDER) as isize
+                                    || layer < 1
+                                    || layer > n_oct_layers as isize
+                                {
+                                    break;
+                                }
+                                let ux = x as usize;
+                                let uy = y as usize;
+                                let ul = layer as usize;
+                                let dp = dog[ul - 1];
+                                let dc = dog[ul];
+                                let dn = dog[ul + 1];
+                                let c_row = uy * ow + ux;
+                                let u_row = (uy - 1) * ow + ux;
+                                let d_row = (uy + 1) * ow + ux;
 
-                        // Subpixel 3D Taylor refinement
-                        let mut x = x_init as isize;
-                        let mut y = y_init as isize;
-                        let mut layer = layer_init as isize;
-                        let mut converged = false;
-                        let mut offset = [0.0f64; 3];
-                        for _ in 0..SIFT_MAX_INTERP_STEPS {
+                                let dx = 0.5 * (dc.at(c_row + 1) - dc.at(c_row - 1)) as f64;
+                                let dy = 0.5 * (dc.at(d_row) - dc.at(u_row)) as f64;
+                                let ds = 0.5 * (dn.at(c_row) - dp.at(c_row)) as f64;
+                                let v2 = 2.0 * dc.at(c_row) as f64;
+                                let dxx = dc.at(c_row + 1) as f64 + dc.at(c_row - 1) as f64 - v2;
+                                let dyy = dc.at(d_row) as f64 + dc.at(u_row) as f64 - v2;
+                                let dss = dn.at(c_row) as f64 + dp.at(c_row) as f64 - v2;
+                                let dxy = 0.25
+                                    * (dc.at(d_row + 1) as f64
+                                        - dc.at(d_row - 1) as f64
+                                        - dc.at(u_row + 1) as f64
+                                        + dc.at(u_row - 1) as f64);
+                                let dxs = 0.25
+                                    * (dn.at(c_row + 1) as f64
+                                        - dn.at(c_row - 1) as f64
+                                        - dp.at(c_row + 1) as f64
+                                        + dp.at(c_row - 1) as f64);
+                                let dys = 0.25
+                                    * (dn.at(d_row) as f64
+                                        - dn.at(u_row) as f64
+                                        - dp.at(d_row) as f64
+                                        + dp.at(u_row) as f64);
+
+                                let h_mat = [
+                                    [dxx, dxy, dxs],
+                                    [dxy, dyy, dys],
+                                    [dxs, dys, dss],
+                                ];
+                                let rhs = [-dx, -dy, -ds];
+                                let Some(sol) = solve_3x3(&h_mat, &rhs) else {
+                                    break;
+                                };
+                                offset = sol;
+                                if offset[0].abs() < 0.5
+                                    && offset[1].abs() < 0.5
+                                    && offset[2].abs() < 0.5
+                                {
+                                    converged = true;
+                                    break;
+                                }
+                                if !offset[0].is_finite()
+                                    || !offset[1].is_finite()
+                                    || !offset[2].is_finite()
+                                    || offset[0].abs() > 1e4
+                                    || offset[1].abs() > 1e4
+                                    || offset[2].abs() > 1e4
+                                {
+                                    break;
+                                }
+                                x += offset[0].round() as isize;
+                                y += offset[1].round() as isize;
+                                layer += offset[2].round() as isize;
+                            }
+                            if !converged {
+                                continue;
+                            }
                             if x < BORDER as isize
                                 || x >= (ow - BORDER) as isize
                                 || y < BORDER as isize
@@ -216,161 +294,87 @@ impl SiftExtractor {
                                 || layer < 1
                                 || layer > n_oct_layers as isize
                             {
-                                break;
+                                continue;
                             }
                             let ux = x as usize;
                             let uy = y as usize;
                             let ul = layer as usize;
-                            let dp = dog_slices[ul - 1];
-                            let dc = dog_slices[ul];
-                            let dn = dog_slices[ul + 1];
+                            let dp = dog[ul - 1];
+                            let dc = dog[ul];
+                            let dn = dog[ul + 1];
                             let c_row = uy * ow + ux;
                             let u_row = (uy - 1) * ow + ux;
                             let d_row = (uy + 1) * ow + ux;
 
-                            let dx = 0.5 * (dc[c_row + 1] - dc[c_row - 1]) as f64;
-                            let dy = 0.5 * (dc[d_row] - dc[u_row]) as f64;
-                            let ds = 0.5 * (dn[c_row] - dp[c_row]) as f64;
-                            let v2 = 2.0 * dc[c_row] as f64;
-                            let dxx = dc[c_row + 1] as f64 + dc[c_row - 1] as f64 - v2;
-                            let dyy = dc[d_row] as f64 + dc[u_row] as f64 - v2;
-                            let dss = dn[c_row] as f64 + dp[c_row] as f64 - v2;
-                            let dxy = 0.25
-                                * (dc[d_row + 1] as f64
-                                    - dc[d_row - 1] as f64
-                                    - dc[u_row + 1] as f64
-                                    + dc[u_row - 1] as f64);
-                            let dxs = 0.25
-                                * (dn[c_row + 1] as f64
-                                    - dn[c_row - 1] as f64
-                                    - dp[c_row + 1] as f64
-                                    + dp[c_row - 1] as f64);
-                            let dys = 0.25
-                                * (dn[d_row] as f64
-                                    - dn[u_row] as f64
-                                    - dp[d_row] as f64
-                                    + dp[u_row] as f64);
-
-                            let h_mat = [
-                                [dxx, dxy, dxs],
-                                [dxy, dyy, dys],
-                                [dxs, dys, dss],
-                            ];
-                            let rhs = [-dx, -dy, -ds];
-                            let Some(sol) = solve_3x3(&h_mat, &rhs) else {
-                                break;
-                            };
-                            offset = sol;
-                            if offset[0].abs() < 0.5
-                                && offset[1].abs() < 0.5
-                                && offset[2].abs() < 0.5
-                            {
-                                converged = true;
-                                break;
-                            }
-                            if !offset[0].is_finite()
-                                || !offset[1].is_finite()
-                                || !offset[2].is_finite()
-                                || offset[0].abs() > 1e4
-                                || offset[1].abs() > 1e4
-                                || offset[2].abs() > 1e4
-                            {
-                                break;
-                            }
-                            x += offset[0].round() as isize;
-                            y += offset[1].round() as isize;
-                            layer += offset[2].round() as isize;
-                        }
-                        if !converged {
-                            continue;
-                        }
-                        if x < BORDER as isize
-                            || x >= (ow - BORDER) as isize
-                            || y < BORDER as isize
-                            || y >= (oh - BORDER) as isize
-                            || layer < 1
-                            || layer > n_oct_layers as isize
-                        {
-                            continue;
-                        }
-                        let ux = x as usize;
-                        let uy = y as usize;
-                        let ul = layer as usize;
-                        let dp = dog_slices[ul - 1];
-                        let dc = dog_slices[ul];
-                        let dn = dog_slices[ul + 1];
-                        let c_row = uy * ow + ux;
-                        let u_row = (uy - 1) * ow + ux;
-                        let d_row = (uy + 1) * ow + ux;
-
-                        let dx = 0.5 * (dc[c_row + 1] - dc[c_row - 1]) as f64;
-                        let dy = 0.5 * (dc[d_row] - dc[u_row]) as f64;
-                        let ds = 0.5 * (dn[c_row] - dp[c_row]) as f64;
-                        let contr = dc[c_row] as f64
-                            + 0.5 * (dx * offset[0] + dy * offset[1] + ds * offset[2]);
-                        if contr.abs() * (n_oct_layers as f64) < self.params.contrast_threshold {
-                            continue;
-                        }
-
-                        // Edge response check
-                        let v2 = 2.0 * dc[c_row] as f64;
-                        let dxx = dc[c_row + 1] as f64 + dc[c_row - 1] as f64 - v2;
-                        let dyy = dc[d_row] as f64 + dc[u_row] as f64 - v2;
-                        let dxy = 0.25
-                            * (dc[d_row + 1] as f64
-                                - dc[d_row - 1] as f64
-                                - dc[u_row + 1] as f64
-                                + dc[u_row - 1] as f64);
-                        let tr = dxx + dyy;
-                        let det = dxx * dyy - dxy * dxy;
-                        if det <= 0.0 || tr * tr >= edge_thresh_ratio * det {
-                            continue;
-                        }
-
-                        let fx_img = (x as f64 + offset[0]) * oct_scale;
-                        let fy_img = (y as f64 + offset[1]) * oct_scale;
-                        if let Some(m) = mask {
-                            let mx = (fx_img.round() as isize).clamp(0, w as isize - 1) as usize;
-                            let my = (fy_img.round() as isize).clamp(0, h as isize - 1) as usize;
-                            if m[[my, mx]] == 0 {
+                            let dx = 0.5 * (dc.at(c_row + 1) - dc.at(c_row - 1)) as f64;
+                            let dy = 0.5 * (dc.at(d_row) - dc.at(u_row)) as f64;
+                            let ds = 0.5 * (dn.at(c_row) - dp.at(c_row)) as f64;
+                            let contr = dc.at(c_row) as f64
+                                + 0.5 * (dx * offset[0] + dy * offset[1] + ds * offset[2]);
+                            if contr.abs() * (n_oct_layers as f64) < self.params.contrast_threshold {
                                 continue;
                             }
-                        }
 
-                        let scale_in_oct = self.params.sigma
-                            * 2.0f64.powf((layer as f64 + offset[2]) / n_oct_layers as f64);
-                        candidates.push(RawCandidate {
-                            o,
-                            ul,
-                            x: ux,
-                            y: uy,
-                            off_x: offset[0],
-                            off_y: offset[1],
-                            fx_img: fx_img as f32,
-                            fy_img: fy_img as f32,
-                            scale_in_oct,
-                            kpt_size: (scale_in_oct * oct_scale * 2.0) as f32,
-                            response: contr.abs() as f32,
-                        });
-                    }
-                };
-                let rows: Vec<usize> = (BORDER..(oh - BORDER)).collect();
-                if rows.len() <= ROWS_PER_TASK {
-                    for &y in &rows {
-                        search_row(y, &mut candidates);
-                    }
-                } else {
-                    let found: Vec<Vec<RawCandidate>> = rows
-                        .par_chunks(ROWS_PER_TASK)
-                        .map(|ys| {
-                            let mut out = Vec::new();
-                            for &y in ys {
-                                search_row(y, &mut out);
+                            // Edge response check
+                            let v2 = 2.0 * dc.at(c_row) as f64;
+                            let dxx = dc.at(c_row + 1) as f64 + dc.at(c_row - 1) as f64 - v2;
+                            let dyy = dc.at(d_row) as f64 + dc.at(u_row) as f64 - v2;
+                            let dxy = 0.25
+                                * (dc.at(d_row + 1) as f64
+                                    - dc.at(d_row - 1) as f64
+                                    - dc.at(u_row + 1) as f64
+                                    + dc.at(u_row - 1) as f64);
+                            let tr = dxx + dyy;
+                            let det = dxx * dyy - dxy * dxy;
+                            if det <= 0.0 || tr * tr >= edge_thresh_ratio * det {
+                                continue;
                             }
-                            out
-                        })
-                        .collect();
-                    candidates.extend(found.into_iter().flatten());
+
+                            let fx_img = (x as f64 + offset[0]) * oct_scale;
+                            let fy_img = (y as f64 + offset[1]) * oct_scale;
+                            if let Some(m) = mask {
+                                let mx = (fx_img.round() as isize).clamp(0, w as isize - 1) as usize;
+                                let my = (fy_img.round() as isize).clamp(0, h as isize - 1) as usize;
+                                if m[[my, mx]] == 0 {
+                                    continue;
+                                }
+                            }
+
+                            let scale_in_oct = self.params.sigma
+                                * 2.0f64.powf((layer as f64 + offset[2]) / n_oct_layers as f64);
+                            candidates.push(RawCandidate {
+                                o,
+                                ul,
+                                x: ux,
+                                y: uy,
+                                off_x: offset[0],
+                                off_y: offset[1],
+                                fx_img: fx_img as f32,
+                                fy_img: fy_img as f32,
+                                scale_in_oct,
+                                kpt_size: (scale_in_oct * oct_scale * 2.0) as f32,
+                                response: contr.abs() as f32,
+                            });
+                        }
+                    }
+                }
+                found
+            };
+            let end = oh - BORDER;
+            let tasks = (end - BORDER).div_ceil(ROWS_PER_TASK);
+            let task_rows = |t: usize| {
+                let first = BORDER + t * ROWS_PER_TASK;
+                first..(first + ROWS_PER_TASK).min(end)
+            };
+            let mut found: Vec<Vec<Vec<RawCandidate>>> = if tasks == 1 {
+                vec![search_rows(task_rows(0))]
+            } else {
+                (0..tasks).into_par_iter().map(|t| search_rows(task_rows(t))).collect()
+            };
+            // Layer by layer, top to bottom.
+            for layer in 0..n_oct_layers {
+                for task in &mut found {
+                    candidates.append(&mut task[layer]);
                 }
             }
         }
@@ -392,7 +396,7 @@ impl SiftExtractor {
             .collect();
         let process_candidate = |cand: &RawCandidate| -> Vec<(KeyPoint, [f32; 128])> {
             let grad = grads[cand.o][cand.ul]
-                .get_or_init(|| GradientMap::new(&gauss_pyr[cand.o][cand.ul]));
+                .get_or_init(|| GradientMap::new(&gauss_pyr[cand.o][cand.ul].0));
 
             let hist = calc_orientation_hist(
                 grad,
@@ -490,46 +494,109 @@ impl FeatureMatcher for SiftExtractor {
     }
 }
 
-#[inline]
-fn is_extremum_26(
-    prev: &[f32],
-    curr: &[f32],
-    next: &[f32],
-    ow: usize,
-    y: usize,
-    x: usize,
-    val: f32,
-) -> bool {
-    let r_m1 = (y - 1) * ow + x;
-    let r_0 = y * ow + x;
-    let r_p1 = (y + 1) * ow + x;
-    if val > 0.0 {
-        for r in [r_m1, r_0, r_p1] {
-            for dx in [-1isize, 0, 1] {
-                let idx = (r as isize + dx) as usize;
-                if val <= prev[idx] || val <= next[idx] {
-                    return false;
-                }
-                if (r != r_0 || dx != 0) && val <= curr[idx] {
-                    return false;
-                }
-            }
-        }
-        true
-    } else {
-        for r in [r_m1, r_0, r_p1] {
-            for dx in [-1isize, 0, 1] {
-                let idx = (r as isize + dx) as usize;
-                if val >= prev[idx] || val >= next[idx] {
-                    return false;
-                }
-                if (r != r_0 || dx != 0) && val >= curr[idx] {
-                    return false;
-                }
-            }
-        }
-        true
+/// One difference-of-Gaussians layer: `upper - lower`.
+#[derive(Clone, Copy)]
+struct Dog<'a> {
+    lower: &'a [f32],
+    upper: &'a [f32],
+}
+
+impl Dog<'_> {
+    #[inline]
+    fn at(self, idx: usize) -> f32 {
+        self.upper[idx] - self.lower[idx]
     }
+}
+
+/// The three rows of every DoG layer around the row being searched, limited to `cols`, each with
+/// the largest and smallest of three horizontal neighbours.
+struct ExtremaRows<'a> {
+    dog: &'a [Dog<'a>],
+    ow: usize,
+    cols: std::ops::Range<usize>,
+    /// First row not loaded yet.
+    next: usize,
+    /// `[value, max of 3, min of 3]` rows, see [`Self::at`].
+    buf: Vec<f32>,
+    is_extremum: Vec<u32>,
+}
+
+impl<'a> ExtremaRows<'a> {
+    fn new(dog: &'a [Dog<'a>], ow: usize, cols: std::ops::Range<usize>, first_row: usize) -> Self {
+        let n = cols.len();
+        Self { dog, ow, cols, next: first_row, buf: vec![0.0; dog.len() * 9 * n], is_extremum: vec![0; n] }
+    }
+
+    fn at(n: usize, layer: usize, y: usize, kind: usize) -> std::ops::Range<usize> {
+        let start = (layer * 9 + (y % 3) * 3 + kind) * n;
+        start..start + n
+    }
+
+    /// Loads rows up to and including `last`.
+    fn advance(&mut self, last: usize) {
+        let n = self.cols.len();
+        while self.next <= last {
+            let src = self.next * self.ow + self.cols.start..self.next * self.ow + self.cols.end;
+            for (l, d) in self.dog.iter().enumerate() {
+                let rows = &mut self.buf[Self::at(n, l, self.next, 0).start..][..3 * n];
+                let (v, rest) = rows.split_at_mut(n);
+                let (hi, lo) = rest.split_at_mut(n);
+                for ((v, &u), &w) in v.iter_mut().zip(&d.upper[src.clone()]).zip(&d.lower[src.clone()]) {
+                    *v = u - w;
+                }
+                let (a, b, c) = (&v[..n - 2], &v[1..n - 1], &v[2..]);
+                let (hi, lo) = (&mut hi[1..n - 1], &mut lo[1..n - 1]);
+                for i in 0..n - 2 {
+                    hi[i] = max(max(a[i], b[i]), c[i]);
+                    lo[i] = min(min(a[i], b[i]), c[i]);
+                }
+            }
+            self.next += 1;
+        }
+    }
+
+    /// Columns where `layer` is above `thresh` in magnitude and beyond all 26 neighbours at row `y`.
+    fn find(&mut self, layer: usize, y: usize, thresh: f32) -> impl Iterator<Item = usize> + '_ {
+        let n = self.cols.len();
+        let m = n - 2;
+        let buf = &self.buf;
+        let row = |l: usize, y: usize, kind: usize| &buf[Self::at(n, l, y, kind)][1..][..m];
+        let around = |kind: usize| {
+            [
+                row(layer - 1, y - 1, kind),
+                row(layer - 1, y, kind),
+                row(layer - 1, y + 1, kind),
+                row(layer, y - 1, kind),
+                row(layer, y + 1, kind),
+                row(layer + 1, y - 1, kind),
+                row(layer + 1, y, kind),
+                row(layer + 1, y + 1, kind),
+            ]
+        };
+        let ([h0, h1, h2, h3, h4, h5, h6, h7], [l0, l1, l2, l3, l4, l5, l6, l7]) = (around(1), around(2));
+        let curr = &buf[Self::at(n, layer, y, 0)];
+        let (left, val, right) = (&curr[..m], &curr[1..][..m], &curr[2..][..m]);
+        let flags = &mut self.is_extremum[..m];
+        for i in 0..m {
+            let hi = max(max(max(h0[i], h1[i]), max(h2[i], h3[i])), max(max(h4[i], h5[i]), max(h6[i], h7[i])));
+            let lo = min(min(min(l0[i], l1[i]), min(l2[i], l3[i])), min(min(l4[i], l5[i]), min(l6[i], l7[i])));
+            let (hi, lo) = (max(hi, max(left[i], right[i])), min(lo, min(left[i], right[i])));
+            let v = val[i];
+            flags[i] = u32::from((v > hi) & (v > thresh)) | u32::from((v < lo) & (-v > thresh));
+        }
+        let first = self.cols.start + 1;
+        self.is_extremum[..m].iter().enumerate().filter(|(_, f)| **f != 0).map(move |(i, _)| first + i)
+    }
+}
+
+#[inline]
+fn max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+#[inline]
+fn min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
 }
 
 fn solve_3x3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> Option<[f64; 3]> {
@@ -933,6 +1000,46 @@ mod tests {
         }
         for t in [-7.999_999f32, -1e-9, -0.0, 0.0, 3.5, 7.999_999, 8.0, -8.0, 8.5] {
             assert_eq!(wrap_ori_bin(t).to_bits(), t.rem_euclid(8.0).to_bits(), "t={t}");
+        }
+    }
+
+    #[test]
+    fn extrema_match_a_plain_search_of_all_26_neighbours() {
+        let (h, w) = (40usize, 57usize);
+        // Few distinct values, so ties (which are not extrema) are common.
+        let layers: Vec<Vec<f32>> = (0..6usize)
+            .map(|l| {
+                let mut seed = 0x9e37_79b9u32.wrapping_mul(l as u32 + 1);
+                (0..h * w)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        ((seed >> 16) % 23) as f32 * 0.01
+                    })
+                    .collect()
+            })
+            .collect();
+        let dog: Vec<Dog<'_>> = layers.windows(2).map(|p| Dog { lower: &p[0], upper: &p[1] }).collect();
+        for cols in [4..w - 4, 10..13, 20..41] {
+            let mut rows = ExtremaRows::new(&dog, w, cols.clone(), 4);
+            let mut total = 0;
+            for y in 5..h - 5 {
+                rows.advance(y + 1);
+                for layer in 1..=3 {
+                    let want: Vec<usize> = (cols.start + 1..cols.end - 1)
+                        .filter(|&x| {
+                            let v = dog[layer].at(y * w + x);
+                            let mut around = (0..27).filter(|&i| i != 13).map(|i| {
+                                dog[layer + i / 9 - 1].at((y + i / 3 % 3 - 1) * w + x + i % 3 - 1)
+                            });
+                            v.abs() > 0.05
+                                && if v > 0.0 { around.all(|n| v > n) } else { around.all(|n| v < n) }
+                        })
+                        .collect();
+                    total += want.len();
+                    assert_eq!(rows.find(layer, y, 0.05).collect::<Vec<_>>(), want, "layer {layer} row {y}");
+                }
+            }
+            assert!(total > 0, "no extremum in {cols:?}");
         }
     }
 }

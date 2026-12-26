@@ -54,6 +54,9 @@ def build_firefox_manifest(
         if not isinstance(scripts, list) or not scripts:
             raise ValueError("Firefox manifest requires non-empty background.scripts")
 
+    # Firefox has no offscreen documents: the pin video player runs in the background page there.
+    mf["permissions"] = [p for p in mf.get("permissions", []) if p != "offscreen"]
+
     bss = mf.setdefault("browser_specific_settings", {})
     gecko = bss.setdefault("gecko", {})
     if not gecko.get("id"):

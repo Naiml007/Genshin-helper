@@ -608,6 +608,11 @@ pub fn reveal_path_in_explorer(path: &Path) -> bool {
     let target_str = target.to_string_lossy();
     let clean_str = target_str.strip_prefix(r"\\?\").unwrap_or(&target_str);
 
+    if let Some(desk) = crate::virtual_desktop::active() {
+        desk.on_open(clean_str);
+        return true;
+    }
+
     let win_root = std::env::var_os("SystemRoot")
         .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
     let win_dir = PathBuf::from(win_root);

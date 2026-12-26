@@ -183,13 +183,13 @@ def _build_targets() -> tuple[TargetRule, ...]:
         TargetRule(
             "installer/install_extension.html",
             re.compile(
-                r"(Browser Extension Setup \(v|Cài đặt Browser Extension \(v|ブラウザ拡張機能セットアップ \(v|Настройка расширения \(v|"
-                r"Update Extension \(v|Cập nhật Extension \(v|拡張機能を更新 \(v|Обновить расширение \(v|"
-                r"Updated to v|Đã cập nhật lên v|更新完了: v|Обновлено до v|"
-                r"Updated v\{prev\} → v|Đã cập nhật v\{prev\} → v|更新完了: v\{prev\} → v|Обновлено v\{prev\} → v|"
-                r"GenshinHelper-Firefox-v|switch to v|sẽ lên ngay v|すぐに v|переключится на v)(?P<ver>\d+\.\d+\.\d+)()"
+                r"(Browser Extension Setup \(v|Cài đặt Browser Extension \(v|ブラウザ拡張機能セットアップ \(v|Настройка расширения \(v|浏览器扩展安装 \(v|"
+                r"Update Extension \(v|Cập nhật Extension \(v|拡張機能を更新 \(v|Обновить расширение \(v|更新扩展 \(v|"
+                r"Updated to v|Đã cập nhật lên v|更新完了: v|Обновлено до v|已更新到 v|"
+                r"Updated v\{prev\} → v|Đã cập nhật v\{prev\} → v|更新完了: v\{prev\} → v|Обновлено v\{prev\} → v|已更新 v\{prev\} → v|"
+                r"GenshinHelper-Firefox-v|switch to v|sẽ lên ngay v|すぐに v|переключится на v|立即切换到 v)(?P<ver>\d+\.\d+\.\d+)()"
             ),
-            28,
+            34,
             label="install_extension.html labels",
         ),
         TargetRule(
@@ -245,6 +245,16 @@ def _build_targets() -> tuple[TargetRule, ...]:
             label="README.ru.md release references",
         ),
         TargetRule(
+            "README.zh-Hans.md",
+            re.compile(
+                r'(badge/release-v|alt="版本 v|alt="Genshin-Helper v|下载安装包 v|'
+                r"主要功能（`v|GenshinHelper-Setup-v|GenshinHelper-Firefox-v|默认热键（`v)"
+                r"(?P<ver>\d+\.\d+\.\d+)()"
+            ),
+            9,
+            label="README.zh-Hans.md release references",
+        ),
+        TargetRule(
             ".github/ISSUE_TEMPLATE/01_bug_report_en.yml",
             re.compile(r'(placeholder:\s*"e\.g\.\s*v)(?P<ver>\d+\.\d+\.\d+)(\s*\(Setup EXE\)")'),
             1,
@@ -286,6 +296,7 @@ STRAY_LINE_ALLOWLIST: dict[str, tuple[str, ...]] = {
     "rust/crates/gh-app/src/updater.rs": ("5.8.0", "5.9.0"),
     "rust/crates/gh-net/src/update_check.rs": ("v5.8.0", "v6.0.0"),
     "rust/crates/gh-win32/src/tray.rs": ("v5.8.0",),
+    "tests/player/journeys/popup_update.mjs": ("v9.9.9", "5.14.0"),
 }
 
 

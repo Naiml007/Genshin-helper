@@ -23,14 +23,18 @@
   .dot{width:9px;height:9px;border-radius:50%;background:var(--warn);flex-shrink:0}
   .dot.ok{background:var(--ok)}
   .dot.err{background:var(--err)}
-  .status-txt{font-size:11px;font-weight:600;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:86px}
+  .status-txt{font-size:11px;font-weight:600;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1 1 auto;max-width:86px}
   .map-pill{
-    display:inline-flex;align-items:center;gap:4px;background:#11131a;border:1px solid var(--border);
-    border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;color:var(--fg);
-    max-width:140px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis
+    display:inline-block;background:#11131a;border:1px solid var(--border);
+    border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;color:var(--fg);line-height:1.35;
+    max-width:140px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0
   }
   .controls{display:flex;align-items:center;gap:4px;flex-shrink:0}
   .pill{background:#242A39;border:1px solid var(--border);color:var(--fg);border-radius:8px;min-height:36px;padding:5px 9px;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+  #btnLang{
+    appearance:none;color-scheme:dark;font-family:inherit;padding:5px 22px 5px 8px;
+    background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23D3BC8E' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E") right 6px center / 11px no-repeat #242A39
+  }
   .pill.active{border-color:var(--accent);color:#E4CF9F;background:rgba(211,188,142,.16)}
   .conn-banner{
     display:flex;align-items:center;justify-content:space-between;gap:8px;
@@ -203,7 +207,13 @@
     </div>
     <div class="controls">
       <button id="btnFollow" class="pill active" type="button">Theo dõi</button>
-      <button id="btnLang" class="pill" type="button" aria-label="Language">VI</button>
+      <select id="btnLang" class="pill" aria-label="Language">
+        <option value="vi" lang="vi">Tiếng Việt</option>
+        <option value="en" lang="en">English</option>
+        <option value="ja" lang="ja">日本語</option>
+        <option value="ru" lang="ru">Русский</option>
+        <option value="zh-hans" lang="zh-Hans">简体中文</option>
+      </select>
     </div>
   </header>
 
@@ -325,12 +335,22 @@
       guideLoading:'Загрузка гайда HoYoLAB...', guideEmpty:'Нет фото или заметок сообщества.',
       floorAuto:'Авто', floorPickerTitle:'Выбор этажа', floorNearby:'Рядом', floorAll:'Все этажи', ackOk:'Синхронизировано', ackFail:'Действие не выполнено',
       authExpired:'Сессия LAN истекла — введите PIN снова', retryBtn:'Повторить', reenterPin:'Ввести PIN'
+    },
+    'zh-hans': {
+      connecting:'正在连接...', live:'LAN Live', offline:'正在重新连接...',
+      modeHd:'高清地图', follow:'跟随',
+      floor:'楼层', surface:'地表', target:'目标', none:'无',
+      filter:'筛选', allCats:'全部', undo:'撤销', route:'路线',
+      routeEmpty:'没有已加载的路线', routeSelected:'已切换路段', routeReset:'↺ 重置', routeResetOk:'路线进度已重置到第 1 段',
+      markBtn:'✓ 标记', unmarkBtn:'✕ 取消标记', targetBtn:'◎ 导航', unlockBtn:'✕ 取消导航', unlockShort:'✕ 解锁', unlockedToast:'已取消导航锁定',
+      guideLoading:'正在加载 HoYoLAB 攻略...', guideEmpty:'该点位没有社区攻略图或说明。',
+      floorAuto:'自动', floorPickerTitle:'选择地图楼层', floorNearby:'附近', floorAll:'所有楼层', ackOk:'操作已同步', ackFail:'操作未完成',
+      authExpired:'局域网会话已过期 — 请重新输入 PIN', retryBtn:'重试', reenterPin:'输入 PIN'
     }
   };
 
-  const LANG_ORDER = ['vi', 'en', 'ja', 'ru'];
   const navLang = (navigator.language || '').toLowerCase();
-  let lang = navLang.startsWith('vi') ? 'vi' : (navLang.startsWith('ja') ? 'ja' : (navLang.startsWith('ru') ? 'ru' : 'en'));
+  let lang = navLang.startsWith('vi') ? 'vi' : (navLang.startsWith('ja') ? 'ja' : (navLang.startsWith('ru') ? 'ru' : (/^(zh|chs|chinese|zh-(hans|chs|cn|sg|my)(-.*)?)$/.test(navLang) ? 'zh-hans' : 'en')));
   let follow = true;
   let wsStatus = 'connecting';
   let ws = null;
@@ -439,7 +459,7 @@
     btnFollow.textContent = t('follow');
     btnFollow.classList.toggle('active', follow);
     if (btnCenter) btnCenter.classList.toggle('accent', !follow);
-    btnLang.textContent = lang.toUpperCase();
+    btnLang.value = lang;
     document.documentElement.lang = lang;
     statusText.textContent = t(wsStatus);
     statusDot.className = 'dot ' + (wsStatus === 'live' ? 'ok' : (wsStatus === 'offline' ? 'err' : ''));
@@ -946,12 +966,60 @@
       return [manualFloorOverride];
     }
     if (!state.is_underground) return [];
-    const wantId = state.floor_id != null ? String(state.floor_id) : '';
-    const wantName = String(state.floor_name || '').trim().toLowerCase();
-    const matched = currentMeta.floors.find(f =>
-      (wantId && String(f.floor_id) === wantId) ||
-      (wantName && (String(f.floor_short || '').toLowerCase() === wantName || String(f.floor_name || '').toLowerCase() === wantName))
-    );
+    const wantId = state.floor_id != null && String(state.floor_id).trim() !== ''
+      ? String(state.floor_id).trim()
+      : '';
+    const wantGroup = state.group_id != null && String(state.group_id).trim() !== ''
+      ? String(state.group_id).trim()
+      : '';
+    let matched = null;
+    if (wantId) {
+      if (wantGroup) {
+        matched = currentMeta.floors.find(
+          f => String(f.floor_id) === wantId && String(f.group_id) === wantGroup
+        ) || null;
+      }
+      if (!matched) {
+        matched = currentMeta.floors.find(f => String(f.floor_id) === wantId) || null;
+      }
+    }
+    if (!matched) {
+      const wantName = String(state.floor_name || '').trim().toLowerCase();
+      if (wantName) {
+        const nameHits = currentMeta.floors.filter(
+          f => String(f.floor_short || '').toLowerCase() === wantName
+            || String(f.floor_name || '').toLowerCase() === wantName
+        );
+        if (nameHits.length === 1) {
+          matched = nameHits[0];
+        } else if (nameHits.length > 1) {
+          const pLng = Number(state.lng);
+          const pLat = Number(state.lat);
+          if (Number.isFinite(pLng) && Number.isFinite(pLat)) {
+            let best = null;
+            let bestDist = Infinity;
+            for (const fl of nameHits) {
+              const b = Array.isArray(fl.bounds) && fl.bounds.length >= 4 ? fl.bounds : null;
+              if (!b) continue;
+              const minLng = Math.min(Number(b[0]), Number(b[1]));
+              const maxLng = Math.max(Number(b[0]), Number(b[1]));
+              const minLat = Math.min(Number(b[2]), Number(b[3]));
+              const maxLat = Math.max(Number(b[2]), Number(b[3]));
+              const dx = pLng < minLng ? (minLng - pLng) : (pLng > maxLng ? (pLng - maxLng) : 0);
+              const dy = pLat < minLat ? (minLat - pLat) : (pLat > maxLat ? (pLat - maxLat) : 0);
+              const d = Math.hypot(dx, dy);
+              if (d < bestDist) {
+                bestDist = d;
+                best = fl;
+              }
+            }
+            matched = best || nameHits[0];
+          } else {
+            matched = nameHits[0];
+          }
+        }
+      }
+    }
     return matched ? [matched] : [];
   }
 
@@ -1334,7 +1402,7 @@
           continue;
         }
         const wpFid = wp.point_group && wp.point_group.floor_id ? String(wp.point_group.floor_id) : null;
-        const wpIsUg = Boolean((wp.z_level && wp.z_level !== 0) || (wp.icon_sign && wp.icon_sign !== 0) || wpFid);
+        const wpIsUg = Boolean((wp.z_level && wp.z_level !== 0) || (Number(wp.icon_sign) === 1 || Number(wp.icon_sign) === 3) || wpFid);
         const sameFloor = (!playerUg && (!wpIsUg || !wpFid)) ||(playerUg && wpIsUg && (!wpFid || activeFloorIds.size === 0 || activeFloorIds.has(wpFid)));
         const effSign = wp.icon_sign ? Number(wp.icon_sign) : (wpIsUg && !wp.z_level ? 1 : 0);
         const wpIco = getIconImg(currentMapId, wp.label_id);
@@ -1348,7 +1416,7 @@
       }
       for (const { wp, wx, wy, hitTarget, hitAnchor } of deferredWps) {
         const wpFid = wp.point_group && wp.point_group.floor_id ? String(wp.point_group.floor_id) : null;
-        const wpIsUg = Boolean((wp.z_level && wp.z_level !== 0) || (wp.icon_sign && wp.icon_sign !== 0) || wpFid);
+        const wpIsUg = Boolean((wp.z_level && wp.z_level !== 0) || (Number(wp.icon_sign) === 1 || Number(wp.icon_sign) === 3) || wpFid);
         const effSign = wp.icon_sign ? Number(wp.icon_sign) : (wpIsUg && !wp.z_level ? 1 : 0);
         const wpIco = getIconImg(currentMapId, wp.label_id);
         const hiScale = wpScale * 1.24;
@@ -1712,9 +1780,8 @@
     if (follow && hasFix) { camLat = dispLat; camLng = dispLng; }
     refreshUI();
   });
-  btnLang.addEventListener('click', () => {
-    const idx = LANG_ORDER.indexOf(lang);
-    lang = LANG_ORDER[(idx + 1) % LANG_ORDER.length];
+  btnLang.addEventListener('change', () => {
+    lang = btnLang.value;
     mapMetaCache.delete(currentMapId);
     loadMapMeta(currentMapId);
     refreshUI();
@@ -1974,7 +2041,13 @@
     for (let i = 0; i < rawPins.length; i++) {
       const row = rawPins[i];
       if (!Array.isArray(row) || row.length < 7) continue;
-      const isUg = Boolean(row[7]);
+      const floorId = row[4] != null && String(row[4]).trim() !== '' && String(row[4]).trim() !== '0'
+        ? String(row[4]).trim()
+        : null;
+      const rawIsUg = Boolean(row[7]);
+      const iconSign = row.length > 8 ? Number(row[8] || 0) : (rawIsUg ? 1 : 0);
+      const zLevel = row.length > 9 ? Number(row[9] || 0) : 0;
+      const isUg = (rawIsUg && !floorId && zLevel === 0 && iconSign === 2) ? false : rawIsUg;
       let iconUrl = '';
       if (row.length > 10) {
         if (typeof row[10] === 'number' && row[10] >= 0 && row[10] < iconUrls.length) {
@@ -1989,12 +2062,12 @@
         lng: Number(row[2]),
         labelId: Number(row[3] || 0),
         iconUrl,
-        floorId: row[4] != null && row[4] !== '' ? String(row[4]) : null,
+        floorId,
         marked: Boolean(row[5]),
         name: String(names[row[6]] || ''),
         isUg,
-        iconSign: row.length > 8 ? Number(row[8] || 0) : (isUg ? 1 : 0),
-        zLevel: row.length > 9 ? Number(row[9] || 0) : 0
+        iconSign,
+        zLevel
       };
       nextPins.push(p);
       nextById.set(p.id, p);
