@@ -22,12 +22,12 @@ Manifest V3 extension (`VI | EN | JA | RU | 简`) for **Google Chrome**, **Micro
 ### Firefox (`140+`)
 
 1. **Recommended (Permanent Signed `.xpi`):** Download `GenshinHelper-Firefox-v5.15.0.xpi` from [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and drag it onto Firefox (or open `about:addons` → gear icon → **Install Add-on From File...**). The Windows Setup Installer already registers `com.genshinhelper.host` for Firefox (`genshin-helper@tuanminh26596.github.io`), so the Popup **ON/OFF** button works out of the box.
-2. **Temporary Dev Fallback (`128+`):** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `extension/manifest.json`.
+2. **Temporary Dev Fallback (`128+`):** Run `python scripts/build_firefox_xpi.py --stage-dir scratch/firefox-stage`, then open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `scratch/firefox-stage/manifest.json`.
 3. Open HoYoLAB, AppSample, or Kongying Tavern and pin the extension to your toolbar.
 
 Firefox MV3 treats `host_permissions` as optional. After loading, check the add-on's permissions and allow access to the map sites if sync does not start. `activeTab` is used only for diagnostic viewport capture.
 
-The Firefox add-on ID is `genshin-helper@tuanminh26596.github.io` (declared in `browser_specific_settings.gecko.id`). Firefox uses `background.scripts`; Chromium uses `background.service_worker`, so the same `extension/` directory works in both.
+The Firefox add-on ID is `genshin-helper@tuanminh26596.github.io` (declared in `browser_specific_settings.gecko.id`). `extension/manifest.json` stays Chromium-clean (`background.service_worker` only, with no Chromium manifest warnings), and `scripts/build_firefox_xpi.py` generates Firefox's `background.scripts` manifest when staging or packaging the `.xpi`.
 
 ---
 
@@ -49,9 +49,9 @@ Tiện ích mở rộng Manifest V3 (`VI | EN | JA | RU | 简`) cho **Google Chr
 ### Firefox (`140+`)
 
 1. **Khuyên dùng (Bản `.xpi` đã ký cài cố định):** Tải `GenshinHelper-Firefox-v5.15.0.xpi` từ [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) rồi kéo thả vào Firefox (hoặc mở `about:addons` → biểu tượng bánh răng → **Install Add-on From File...**). Bộ cài Windows đã đăng ký sẵn Native Messaging (`com.genshinhelper.host`) cho Firefox (`genshin-helper@tuanminh26596.github.io`), nên nút **BẬT/TẮT** trong Popup hoạt động ngay.
-2. **Nạp tạm để test/dev (`128+`):** Mở `about:debugging#/runtime/this-firefox`, chọn **Load Temporary Add-on** và trỏ tới `extension/manifest.json`.
+2. **Nạp tạm để test/dev (`128+`):** Chạy `python scripts/build_firefox_xpi.py --stage-dir scratch/firefox-stage`, rồi mở `about:debugging#/runtime/this-firefox`, chọn **Load Temporary Add-on** và trỏ tới `scratch/firefox-stage/manifest.json`.
 3. Mở HoYoLAB, AppSample hoặc Kongying Tavern và ghim extension lên thanh công cụ.
 
 Firefox MV3 xem `host_permissions` là tùy chọn. Sau khi tải extension, kiểm tra quyền của add-on và cho phép truy cập các trang bản đồ nếu đồng bộ không tự chạy. `activeTab` chỉ dùng để chụp viewport chẩn đoán.
 
-Firefox dùng add-on ID `genshin-helper@tuanminh26596.github.io` (khai báo trong `browser_specific_settings.gecko.id`). Firefox dùng `background.scripts`, Chromium dùng `background.service_worker`, nên cùng thư mục `extension/` chạy được trên cả hai.
+Firefox dùng add-on ID `genshin-helper@tuanminh26596.github.io` (khai báo trong `browser_specific_settings.gecko.id`). `extension/manifest.json` giữ sạch cho Chromium (chỉ khai báo `background.service_worker`, không hiện cảnh báo trên Chrome/Edge), còn `scripts/build_firefox_xpi.py` tự tạo `background.scripts` cho Firefox khi đóng gói `.xpi` hoặc xuất thư mục nạp tạm.

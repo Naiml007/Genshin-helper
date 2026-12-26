@@ -808,12 +808,11 @@
       </section>
 
       <section id="firefox-card" class="card" hidden>
-        <h2 id="ff-heading">Firefox Setup (Signed .xpi or Temporary Load)</h2>
+        <h2 id="ff-heading">Firefox Setup (Signed .xpi)</h2>
         <p id="ff-lead" class="update-lead"></p>
         <div class="url-row" style="margin-bottom: 12px;">
           <a id="btn-ff-releases" class="btn btn-primary" href="https://github.com/tuanminh26596/Genshin-helper/releases/latest" target="_blank" rel="noopener noreferrer">Download Signed .xpi (Releases)</a>
           <button class="btn btn-ghost copy-url" data-url="about:addons" type="button">Copy about:addons</button>
-          <button class="btn btn-ghost copy-url" data-url="about:debugging#/runtime/this-firefox" type="button">Copy about:debugging</button>
         </div>
         <div class="steps-two">
           <div class="step">
@@ -823,7 +822,7 @@
           </div>
           <div class="step">
             <div class="step-num">2</div>
-            <h3 id="ff2-title">Temporary Fallback (about:debugging)</h3>
+            <h3 id="ff2-title">Allow Map Sites &amp; Pin Icon</h3>
             <p id="ff2-body"></p>
           </div>
         </div>
@@ -1001,13 +1000,13 @@
           u2b: 'Find the Genshin Helper card and click the circular Reload (↻) icon — or simply close and reopen your browser. The Extension will immediately switch to v5.15.0.',
           updateFootPrefix: 'Never installed the Extension on this browser before? ',
           updateFootBtn: 'Switch to First-Time Install steps',
-          ffHead: 'Firefox Setup (Signed .xpi or Temporary Load)',
+          ffHead: 'Firefox Setup (Signed .xpi)',
           ffLead: 'Firefox Native Messaging host (com.genshinhelper.host) is already registered by Setup so the Power button works automatically after installing the extension.',
           ffReleasesBtn: 'Download Signed .xpi (Releases)',
           ff1t: '1. Permanent Install / Update (.xpi — Firefox 140+)',
           ff1b: 'Download GenshinHelper-Firefox-v5.15.0.xpi from GitHub Releases, then drag it onto Firefox (or open about:addons → gear icon → Install Add-on From File... and pick the .xpi).',
-          ff2t: '2. Temporary Dev Fallback (about:debugging)',
-          ff2b: 'If you prefer loading directly from disk without the .xpi, open about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... and pick manifest.json inside the Extension folder path above.',
+          ff2t: '2. Allow Map Sites & Pin Icon',
+          ff2b: 'Open about:addons → Genshin Helper → Permissions and turn on access for the interactive map sites you use. Then click the puzzle icon (🧩) on the toolbar and pin Genshin Helper.',
           mapsHead: 'Open Any Supported Interactive Map',
           openMap: 'HoYoLAB Interactive Map',
           openAppsample: 'AppSample Map',
@@ -1107,13 +1106,13 @@
           u2b: 'Tìm thẻ Genshin Helper và bấm biểu tượng mũi tên xoay ↻ (Reload) ở góc dưới thẻ — hoặc đơn giản tắt mở lại trình duyệt. Extension sẽ lên ngay v5.15.0.',
           updateFootPrefix: 'Chưa từng cài Extension trên trình duyệt này trước đây? ',
           updateFootBtn: 'Chuyển sang hướng dẫn Cài mới lần đầu',
-          ffHead: 'Cài trên Firefox (1-click bằng .xpi đã ký hoặc nạp tạm)',
+          ffHead: 'Cài trên Firefox (File .xpi đã ký)',
           ffLead: 'Bộ cài Windows đã tự đăng ký Native Messaging cho Firefox (com.genshinhelper.host) nên nút Nguồn (Power) trong Popup hoạt động ngay sau khi cài.',
           ffReleasesBtn: 'Tải file .xpi đã ký (Releases)',
           ff1t: '1. Cài cố định / Cập nhật (.xpi đã ký — Firefox 140+)',
           ff1b: 'Tải file GenshinHelper-Firefox-v5.15.0.xpi từ GitHub Releases rồi kéo thả vào cửa sổ Firefox, hoặc mở about:addons → biểu tượng bánh răng → Install Add-on From File... và chọn file .xpi.',
-          ff2t: '2. Nạp tạm để dùng ngay / dev (about:debugging)',
-          ff2b: 'Nếu chưa tải bản .xpi đã ký, mở about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... và chọn manifest.json trong thư mục Extension ở trên.',
+          ff2t: '2. Cho phép trang bản đồ & ghim biểu tượng',
+          ff2b: 'Mở about:addons → chọn Genshin Helper → mục Quyền (Permissions) và bật cho phép các trang bản đồ bạn dùng. Sau đó bấm biểu tượng mảnh ghép (🧩) trên thanh công cụ để ghim tiện ích.',
           mapsHead: 'Mở Bản đồ Tương tác (Hỗ trợ cả 3 nền tảng)',
           openMap: 'Mở HoYoLAB Interactive Map',
           openAppsample: 'Mở AppSample Map',
@@ -1213,13 +1212,13 @@
           u2b: 'Genshin Helper カードにある丸い再読み込み (↻) アイコンをクリックするか、ブラウザを再起動するとすぐに v5.15.0 に切り替わります。',
           updateFootPrefix: 'このブラウザにまだ拡張機能を入れたことがない場合は？ ',
           updateFootBtn: '新規インストール手順を表示',
-          ffHead: 'Firefox セットアップ (署名済み .xpi / 一時読込)',
+          ffHead: 'Firefox セットアップ (署名済み .xpi)',
           ffLead: 'Firefox 用 Native Messaging (com.genshinhelper.host) はインストーラーで登録済みのため、導入後すぐ電源ボタン連携が自動動作します。',
           ffReleasesBtn: '署名済み .xpi をダウンロード (Releases)',
           ff1t: '1. 通常インストール / 更新 (.xpi — Firefox 140+)',
           ff1b: 'GitHub Releases から GenshinHelper-Firefox-v5.15.0.xpi をダウンロードし、Firefox 画面へドラッグ (または about:addons → 歯車アイコン → ファイルからアドオンをインストール) してください。',
-          ff2t: '2. 一時的な開発読込 (about:debugging)',
-          ff2b: '.xpi を使わずフォルダから直接読み込む場合は、about:debugging#/runtime/this-firefox → この Firefox → 一時的なアドオンを読み込む… から上記拡張フォルダ内の manifest.json を選択してください。',
+          ff2t: '2. マップサイトの許可とピン留め',
+          ff2b: 'about:addons → Genshin Helper → 権限 で利用するマップサイトへのアクセスをオンにします。その後、ツールバーのパズルアイコン (🧩) から Genshin Helper をピン留めしてください。',
           mapsHead: '対応インタラクティブマップを開く',
           openMap: 'HoYoLAB テイワットマップ',
           openAppsample: 'AppSample マップ',
@@ -1319,13 +1318,13 @@
           u2b: 'Найдите карточку Genshin Helper и нажмите круглую стрелку (↻), либо перезапустите браузер — расширение сразу переключится на v5.15.0.',
           updateFootPrefix: 'Никогда не устанавливали расширение в этот браузер? ',
           updateFootBtn: 'Перейти к инструкции первой установки',
-          ffHead: 'Настройка Firefox (подписанный .xpi или временная загрузка)',
+          ffHead: 'Настройка Firefox (подписанный .xpi)',
           ffLead: 'Native Messaging для Firefox (com.genshinhelper.host) уже зарегистрирован установщиком, поэтому кнопка питания в окне расширения работает сразу.',
           ffReleasesBtn: 'Скачать подписанный .xpi (Releases)',
           ff1t: '1. Постоянная установка / обновление (.xpi — Firefox 140+)',
           ff1b: 'Скачайте GenshinHelper-Firefox-v5.15.0.xpi с GitHub Releases и перетащите в окно Firefox (или about:addons → шестерёнка → Установить дополнение из файла...).',
-          ff2t: '2. Временная dev-загрузка (about:debugging)',
-          ff2b: 'Для загрузки прямо с диска без .xpi откройте about:debugging#/runtime/this-firefox → Этот Firefox → Загрузить временное дополнение... и выберите manifest.json в папке расширения.',
+          ff2t: '2. Разрешите доступ к картам и закрепите значок',
+          ff2b: 'Откройте about:addons → Genshin Helper → Разрешения и включите доступ для нужных сайтов карт. Затем нажмите на значок пазла (🧩) на панели и закрепите Genshin Helper.',
           mapsHead: 'Откройте любую поддерживаемую интерактивную карту',
           openMap: 'Интерактивная карта HoYoLAB',
           openAppsample: 'Карта AppSample',
@@ -1425,13 +1424,13 @@
           u2b: '找到 Genshin Helper 卡片并点击圆形的重新加载 (↻) 图标 — 或直接关闭并重新打开浏览器。扩展会立即切换到 v5.15.0。',
           updateFootPrefix: '从未在此浏览器安装过扩展？ ',
           updateFootBtn: '切换到首次安装步骤',
-          ffHead: '安装到 Firefox（已签名 .xpi 或临时加载）',
+          ffHead: '安装到 Firefox（已签名 .xpi）',
           ffLead: '安装程序已为 Firefox 注册 Native Messaging 主机 (com.genshinhelper.host)，安装扩展后电源按钮即可使用。',
           ffReleasesBtn: '下载已签名 .xpi (Releases)',
           ff1t: '1. 永久安装/更新（.xpi — Firefox 140+）',
           ff1b: '从 GitHub Releases 下载 GenshinHelper-Firefox-v5.15.0.xpi，然后拖到 Firefox 窗口（或打开 about:addons → 齿轮图标 → 从文件安装附加组件... 并选择该 .xpi）。',
-          ff2t: '2. 临时加载（开发备用，about:debugging）',
-          ff2b: '如果想不用 .xpi 直接从磁盘加载，请打开 about:debugging#/runtime/this-firefox → 此 Firefox → 临时载入附加组件... 并选择上面扩展文件夹中的 manifest.json。',
+          ff2t: '2. 允许访问地图网站并固定图标',
+          ff2b: '打开 about:addons → Genshin Helper → 权限，开启常用互动地图网站的访问权限。然后点击工具栏上的拼图图标 (🧩)，将 Genshin Helper 固定到工具栏。',
           mapsHead: '打开任一支持的互动地图',
           openMap: 'HoYoLAB 互动地图',
           openAppsample: 'AppSample 地图',
@@ -1575,9 +1574,9 @@
           if (ffCard) ffCard.hidden = false;
           if (updCard) updCard.hidden = true;
           if (freshCard) freshCard.hidden = true;
-          if (pathCard) pathCard.hidden = false;
+          if (pathCard) pathCard.hidden = true;
           if (readyCallout) readyCallout.style.display = 'none';
-          if (pathWrap) pathWrap.hidden = false;
+          if (pathWrap) pathWrap.hidden = true;
           if (pathHead) pathHead.textContent = L.pathHeadFf;
           if (chrUrlWrap) chrUrlWrap.hidden = true;
         } else {
