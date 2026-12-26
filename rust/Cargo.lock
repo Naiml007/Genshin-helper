@@ -860,6 +860,7 @@ name = "gh-net"
 version = "5.15.0"
 dependencies = [
  "axum",
+ "flate2",
  "gh-core",
  "image",
  "rand 0.9.5",

@@ -631,6 +631,179 @@ pub(crate) mod hoyo_pts_stream {
     }
 }
 
+pub(crate) mod http_encoding {
+    use gh_core::{CoreError, CoreResult};
+    use reqwest::header::{CONTENT_ENCODING, HeaderMap};
+    use std::error::Error as StdError;
+    use std::io::{Cursor, Read};
+
+    pub(crate) fn extract_content_encoding(headers: &HeaderMap) -> Option<String> {
+        let mut combined = String::new();
+        for val in headers.get_all(CONTENT_ENCODING) {
+            let Ok(s) = val.to_str() else {
+                continue;
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !combined.is_empty() {
+                combined.push(',');
+            }
+            combined.push_str(trimmed);
+        }
+        if combined.is_empty() {
+            None
+        } else {
+            Some(combined)
+        }
+    }
+
+    pub(crate) fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+        let mut parts = Vec::with_capacity(5);
+        let top = err.to_string();
+        if !top.is_empty() {
+            parts.push(top);
+        }
+        let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+        for _ in 0..4 {
+            let Some(src) = cur else {
+                break;
+            };
+            let msg = src.to_string();
+            if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+                parts.push(msg);
+            }
+            cur = src.source();
+        }
+        parts.join(": ")
+    }
+
+    fn encoding_tokens(content_encoding: Option<&str>) -> Vec<String> {
+        let Some(enc) = content_encoding else {
+            return Vec::new();
+        };
+        enc.split(',')
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty() && t != "identity")
+            .collect()
+    }
+
+    pub(crate) fn is_gzip_encoding(content_encoding: Option<&str>) -> bool {
+        let tokens = encoding_tokens(content_encoding);
+        matches!(tokens.as_slice(), [tok] if tok == "gzip" || tok == "x-gzip")
+    }
+
+    pub(crate) fn decode_response_body_bounded(
+        raw: Vec<u8>,
+        content_encoding: Option<&str>,
+        max_bytes: usize,
+        label: &str,
+    ) -> CoreResult<Vec<u8>> {
+        let tokens = encoding_tokens(content_encoding);
+        match tokens.as_slice() {
+            [] => {
+                if raw.len() > max_bytes {
+                    return Err(CoreError::Sync(format!(
+                        "{label}: response exceeded size cap {max_bytes}"
+                    )));
+                }
+                Ok(raw)
+            }
+            [tok] if tok == "gzip" || tok == "x-gzip" => {
+                if raw.is_empty() {
+                    return Err(CoreError::Sync(format!(
+                        "{label}: empty gzip response body"
+                    )));
+                }
+                let wire_len = raw.len();
+                let decoder = flate2::read::MultiGzDecoder::new(Cursor::new(&raw));
+                let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+                let init_cap = wire_len
+                    .saturating_mul(4)
+                    .min(max_bytes)
+                    .min(2 * 1024 * 1024);
+                let mut out = Vec::with_capacity(init_cap);
+                limited.read_to_end(&mut out).map_err(|e| {
+                    CoreError::Sync(format!(
+                        "{label}: gzip decode failed (wire {wire_len} bytes): {e}"
+                    ))
+                })?;
+                if out.len() > max_bytes {
+                    return Err(CoreError::Sync(format!(
+                        "{label}: decompressed response exceeded size cap {max_bytes}"
+                    )));
+                }
+                Ok(out)
+            }
+            _ => {
+                let enc = content_encoding.unwrap_or("");
+                Err(CoreError::Sync(format!(
+                    "{label}: unsupported Content-Encoding {enc:?}"
+                )))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        }
+
+        #[test]
+        fn decode_handles_identity_gzip_multi_member_and_rejects_bad_inputs() {
+            let plain = b"hello world".to_vec();
+            assert_eq!(
+                decode_response_body_bounded(plain.clone(), None, 64, "t").unwrap(),
+                plain
+            );
+            assert_eq!(
+                decode_response_body_bounded(plain.clone(), Some("identity"), 64, "t").unwrap(),
+                plain
+            );
+            assert!(decode_response_body_bounded(plain.clone(), Some("identity"), 4, "t").is_err());
+
+            let gz = gzip_bytes(b"{\"retcode\":0}");
+            assert!(is_gzip_encoding(Some("gzip")));
+            assert!(is_gzip_encoding(Some(" x-gzip ")));
+            assert!(!is_gzip_encoding(Some("br")));
+            assert_eq!(
+                decode_response_body_bounded(gz.clone(), Some("gzip"), 64, "t").unwrap(),
+                b"{\"retcode\":0}"
+            );
+            assert_eq!(
+                decode_response_body_bounded(gz, Some("x-gzip"), 64, "t").unwrap(),
+                b"{\"retcode\":0}"
+            );
+
+            let mut multi = gzip_bytes(b"{\"a\":1,");
+            multi.extend_from_slice(&gzip_bytes(b"\"b\":2}"));
+            assert_eq!(
+                decode_response_body_bounded(multi, Some("gzip"), 64, "t").unwrap(),
+                b"{\"a\":1,\"b\":2}"
+            );
+
+            assert!(decode_response_body_bounded(Vec::new(), Some("gzip"), 64, "t").is_err());
+            assert!(decode_response_body_bounded(plain, Some("br"), 64, "t").is_err());
+
+            let bomb = gzip_bytes(&vec![b'A'; 128 * 1024]);
+            assert!(bomb.len() < 1024, "wire payload must be tiny");
+            let err = decode_response_body_bounded(bomb, Some("gzip"), 4096, "bomb")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("exceeded size cap"), "unexpected err: {err}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod test_listener_guard_tests {
     use super::assert_test_listener;

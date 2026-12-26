@@ -19,7 +19,7 @@ use gh_core::{CoreError, CoreResult};
 use image::imageops::FilterType;
 use image::{ImageBuffer, ImageReader, Limits, Luma};
 use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use reqwest::redirect;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1291,6 +1291,7 @@ fn build_api_headers(sync_cfg: &HoyolabSyncConfig) -> CoreResult<HeaderMap> {
         .map_err(|e| CoreError::InvalidArgument(format!("invalid rpc_map_version: {e}")))?;
     headers.insert(USER_AGENT, ua);
     headers.insert(HEADER_RPC_MAP_VERSION, ver);
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
     Ok(headers)
 }
 
@@ -1303,6 +1304,7 @@ fn build_bytes_headers(sync_cfg: &HoyolabSyncConfig) -> CoreResult<HeaderMap> {
 }
 
 async fn read_limited_async_body(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    let content_encoding = crate::http_encoding::extract_content_encoding(resp.headers());
     let expected_len = resp.content_length();
     if let Some(cl) = expected_len
         && cl > max_bytes as u64
@@ -1320,7 +1322,11 @@ async fn read_limited_async_body(mut resp: reqwest::Response, max_bytes: usize) 
             }
             Ok(None) => break,
             Err(err) => {
-                eprintln!("[gh-net::hoyolab_sync] response stream error: {err}");
+                eprintln!(
+                    "[gh-net::hoyolab_sync] response stream error after {} bytes: {}",
+                    out.len(),
+                    crate::http_encoding::format_reqwest_error_chain(&err)
+                );
                 return None;
             }
         }
@@ -1334,7 +1340,34 @@ async fn read_limited_async_body(mut resp: reqwest::Response, max_bytes: usize) 
         );
         return None;
     }
-    Some(out)
+    let decoded = if crate::http_encoding::is_gzip_encoding(content_encoding.as_deref())
+        && out.len() >= 64 * 1024
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::http_encoding::decode_response_body_bounded(
+                out,
+                content_encoding.as_deref(),
+                max_bytes,
+                "hoyolab_sync",
+            )
+        })
+        .await
+        .ok()?
+    } else {
+        crate::http_encoding::decode_response_body_bounded(
+            out,
+            content_encoding.as_deref(),
+            max_bytes,
+            "hoyolab_sync",
+        )
+    };
+    match decoded {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            eprintln!("[gh-net::hoyolab_sync] {err}");
+            None
+        }
+    }
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {

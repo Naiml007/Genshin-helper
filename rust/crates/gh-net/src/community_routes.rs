@@ -24,7 +24,10 @@ use gh_core::route_doc::{
     parse_hoyolab_route_share_url,
 };
 use gh_core::{CoreError, CoreResult};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER,
+    USER_AGENT,
+};
 use reqwest::{Url, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -922,6 +925,7 @@ fn read_limited_bytes(resp: reqwest::blocking::Response, limit: usize) -> CoreRe
             resp.status().as_u16()
         )));
     }
+    let content_encoding = crate::http_encoding::extract_content_encoding(resp.headers());
     if let Some(cl) = resp.content_length()
         && cl > limit as u64
     {
@@ -939,7 +943,12 @@ fn read_limited_bytes(resp: reqwest::blocking::Response, limit: usize) -> CoreRe
             "Upstream payload exceeds cap ({limit} bytes)"
         )));
     }
-    Ok(buf)
+    crate::http_encoding::decode_response_body_bounded(
+        buf,
+        content_encoding.as_deref(),
+        limit,
+        "Upstream",
+    )
 }
 
 fn hoyolab_headers(json_body: bool) -> HeaderMap {
@@ -952,6 +961,7 @@ fn hoyolab_headers(json_body: bool) -> HeaderMap {
         HeaderValue::from_static("4.5"),
     );
     h.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    h.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
     if json_body {
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
@@ -5367,16 +5377,42 @@ fn fetch_guide_points_stream_allowed(
     if !is_allowed_community_url(url, allow_loopback) {
         return None;
     }
-    let resp = client.get(url).headers(hoyolab_headers(false)).send().ok()?;
-    let bytes = read_limited_bytes(resp, max_bytes).ok()?;
-    let parsed: StreamedHoyoPoints = serde_json::from_slice(&bytes).ok()?;
-    if let Some(rc) = parsed.retcode
-        && rc != 0
-    {
-        return None;
+    const MAX_ATTEMPTS: usize = 2;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut req = client
+            .get(url)
+            .headers(hoyolab_headers(false))
+            .timeout(Duration::from_secs(60));
+        if attempt > 0 {
+            req = req.header(CONNECTION, HeaderValue::from_static("close"));
+        }
+        if let Ok(resp) = req.send() {
+            let status = resp.status();
+            if !status.is_success() {
+                if status != reqwest::StatusCode::REQUEST_TIMEOUT
+                    && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+                    && !status.is_server_error()
+                {
+                    return None;
+                }
+            } else if let Ok(bytes) = read_limited_bytes(resp, max_bytes)
+                && let Ok(parsed) = serde_json::from_slice::<StreamedHoyoPoints>(&bytes)
+                && parsed.retcode.unwrap_or(0) == 0
+                && let Some(pts) = parsed.point_list
+            {
+                return Some((bytes, pts));
+            }
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            let delay = if cfg!(test) {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_millis(300)
+            };
+            std::thread::sleep(delay);
+        }
     }
-    let pts = parsed.point_list?;
-    Some((bytes, pts))
+    None
 }
 
 fn load_or_build_hoyolab_guide_index(
