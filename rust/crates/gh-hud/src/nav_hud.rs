@@ -5713,6 +5713,9 @@ struct NavHandler {
     frame_pm_rgba: Vec<u8>,
     origin: Instant,
     user_scale_unsaved: bool,
+    /// `(start_w, start_h, start_scale)` captured on the first `on_sizing` event of a drag.
+    resize_anchor: Option<(i32, i32, f64)>,
+    last_presented_size: Option<(i32, i32)>,
 }
 
 impl NavHandler {
@@ -6194,6 +6197,7 @@ impl NavHandler {
             .is_ok()
         {
             self.last_uploaded_sig = Some(sig);
+            self.last_presented_size = Some((w as i32, h as i32));
             let meta = self.renderer.last_meta().clone();
             let stats = self.renderer.stats();
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
@@ -6319,7 +6323,57 @@ impl LayeredHandler for NavHandler {
         self.render_tick(ctx, true);
     }
 
+    /// Edit mode only: dragging an edge or corner resizes the Mini-HUD (and its guide PNG)
+    /// smoothly like the live Radar map, anchored to the drag's starting size and scale.
+    fn on_sizing(&mut self, ctx: &mut LayeredWindowCtx<'_>, window_rect: RectI32) {
+        if window_rect.width <= 0 || window_rect.height <= 0 {
+            return;
+        }
+        let (start_w, start_h, start_scale) = *self.resize_anchor.get_or_insert_with(|| {
+            let cur_scale = self
+                .shared
+                .lock()
+                .expect("nav hud shared lock poisoned")
+                .user_scale;
+            let (pw, ph) = self
+                .last_presented_size
+                .unwrap_or((window_rect.width, window_rect.height));
+            (pw.max(1), ph.max(1), cur_scale)
+        });
+        let rw = f64::from(window_rect.width) / f64::from(start_w);
+        let rh = f64::from(window_rect.height) / f64::from(start_h);
+        // Pick whichever axis moved further from 1.0 so edge and corner drags both feel natural.
+        let ratio = if (rw - 1.0).abs() >= (rh - 1.0).abs() {
+            rw
+        } else {
+            rh
+        };
+        let next = clamp_nav_hud_scale(start_scale * ratio);
+        let changed = {
+            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+            g.edit_started = Instant::now();
+            if (next - g.user_scale).abs() < f64::EPSILON {
+                false
+            } else {
+                g.user_scale = next;
+                g.state_version += 1;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        self.user_scale_unsaved = true;
+        ctx.set_timer(TIMER_USER_SCALE_PERSIST, USER_SCALE_PERSIST_DEBOUNCE_MS);
+        self.render_tick(ctx, true);
+    }
+
     fn on_drag_end(&mut self, ctx: &mut LayeredWindowCtx<'_>, window_rect: RectI32) {
+        if self.resize_anchor.take().is_some() {
+            self.flush_user_scale(ctx);
+            self.render_tick(ctx, true);
+            return;
+        }
         let (ox, oy) = ctx.screen_offset();
         let adj = RectI32 {
             x: window_rect.x - ox,
@@ -6599,6 +6653,8 @@ impl NavMiniHud {
             frame_pm_rgba: Vec::new(),
             origin: Instant::now(),
             user_scale_unsaved: false,
+            resize_anchor: None,
+            last_presented_size: None,
         })
     }
 

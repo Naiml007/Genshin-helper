@@ -1305,6 +1305,15 @@ impl RadarUiState {
     fn hide_clean(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
         self.ensure_anim_timer(ctx, false);
         self.ensure_lease_timer(ctx, false);
+        if let Some(rect) = ctx.end_direct_drag() {
+            if self.pending_persist {
+                ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
+                self.pending_persist = false;
+            }
+            if rect.width > 0 && rect.height > 0 {
+                self.persist_layout(Some(rect));
+            }
+        }
         self.flush_pending_persist(ctx);
         self.live_interaction_rect = None;
         self.last_presented_rect = None;
@@ -1385,7 +1394,7 @@ impl RadarUiState {
     }
 
     fn step_and_render(&mut self, ctx: &mut LayeredWindowCtx<'_>, force_redraw: bool) {
-        let (frame, edit_mode, rel_rect, zoom, base_opacity, want_cap) = {
+        let (frame, edit_mode, mut rel_rect, zoom, base_opacity, want_cap) = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if radar_edit_timed_out(g.edit_mode, g.edit_started.elapsed()) {
                 g.edit_mode = false;
@@ -1409,6 +1418,27 @@ impl RadarUiState {
         };
 
         if ctx.is_edit_mode() != edit_mode {
+            // Ending edit mode mid-drag must not leave a stale drag behind: end it now.
+            if !edit_mode
+                && let Some(rect) = ctx.end_direct_drag()
+            {
+                if self.pending_persist {
+                    ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
+                    self.pending_persist = false;
+                }
+                if rect.width > 0 && rect.height > 0 {
+                    self.persist_layout(Some(rect));
+                    // Refresh snapshot so this frame renders at the final persisted rect.
+                    rel_rect = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .rel_rect;
+                }
+            }
+            if !edit_mode {
+                self.live_interaction_rect = None;
+            }
             ctx.set_edit_mode(edit_mode);
         }
 
@@ -2915,10 +2945,24 @@ impl LayeredHandler for RadarUiState {
                 ctx.kill_timer(TIMER_ID_COALESCE_FLUSH);
                 self.update_coalescer.consume_immediate();
                 let want = self.shared.lock().unwrap_or_else(|e| e.into_inner()).edit_mode;
-                ctx.set_edit_mode(want);
+                // If edit mode is being turned off while a drag/resize is in flight, end the
+                // drag now (clearing host drag state and persisting the final rect) instead of
+                // leaving a stale drag behind on Windows.
+                if !want
+                    && let Some(rect) = ctx.end_direct_drag()
+                {
+                    if self.pending_persist {
+                        ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
+                        self.pending_persist = false;
+                    }
+                    if rect.width > 0 && rect.height > 0 {
+                        self.persist_layout(Some(rect));
+                    }
+                }
                 if !want {
                     self.live_interaction_rect = None;
                 }
+                ctx.set_edit_mode(want);
                 self.step_and_render(ctx, true);
                 Some(0)
             }
