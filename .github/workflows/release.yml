@@ -628,6 +628,4 @@ jobs:
             dist/installer/GenshinHelper-Setup-v*.exe
             dist/installer/GenshinHelper-Firefox-v*-amo-upload.zip
             dist/installer/SHA256SUMS.txt
-            dist/linux/GenshinHelper-linux-x86_64-v*.tar.gz
-            dist/fedora45/genshin-helper-*.rpm
           if-no-files-found: error
