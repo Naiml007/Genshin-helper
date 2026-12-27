@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+wayland-smoke = []
+
 [dependencies]
 gh-core.workspace = true
 tiny-skia.workspace = true

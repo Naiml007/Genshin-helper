@@ -1394,7 +1394,7 @@ impl RadarUiState {
     }
 
     fn step_and_render(&mut self, ctx: &mut LayeredWindowCtx<'_>, force_redraw: bool) {
-        let (frame, edit_mode, rel_rect, zoom, base_opacity, want_cap) = {
+        let (frame, edit_mode, mut rel_rect, zoom, base_opacity, want_cap) = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if radar_edit_timed_out(g.edit_mode, g.edit_started.elapsed()) {
                 g.edit_mode = false;
@@ -1428,6 +1428,12 @@ impl RadarUiState {
                 }
                 if rect.width > 0 && rect.height > 0 {
                     self.persist_layout(Some(rect));
+                    // Refresh snapshot so this frame renders at the final persisted rect.
+                    rel_rect = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .rel_rect;
                 }
             }
             if !edit_mode {

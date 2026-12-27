@@ -1088,7 +1088,7 @@ fn handle_pointer_event<H: LayeredHandler>(
             if !inner.edit_mode.get() {
                 return;
             }
-            if inner.shared.config.resizable && delta != 0 {
+            if delta != 0 {
                 let mut ctx = LayeredWindowCtx { hwnd, inner };
                 handler.on_wheel(&mut ctx, delta, false);
             }
@@ -1929,5 +1929,36 @@ mod tests {
         ctx.set_edit_mode(false);
         handle_pointer_event(&inner, &mut handler, 1, (110, 120), PointerInput::Release);
         assert_eq!(handler.drag_ends, 0, "no active drag means no on_drag_end");
+    }
+
+    #[test]
+    fn non_resizable_hud_receives_wheel_only_in_edit_mode() {
+        #[derive(Default)]
+        struct WheelSpy {
+            deltas: Vec<i16>,
+        }
+        impl LayeredHandler for WheelSpy {
+            fn on_wheel(&mut self, _ctx: &mut LayeredWindowCtx<'_>, delta: i16, _ctrl: bool) {
+                self.deltas.push(delta);
+            }
+        }
+        let inner = make_test_inner(
+            LayeredWindowConfig {
+                resizable: false,
+                ..LayeredWindowConfig::default()
+            },
+            (100, 100),
+            (0, 0),
+        );
+        let mut spy = WheelSpy::default();
+        // Outside edit mode, scroll must be ignored.
+        inner.edit_mode.set(false);
+        handle_pointer_event(&inner, &mut spy, 1, (100, 100), PointerInput::Wheel { delta: 120 });
+        assert!(spy.deltas.is_empty(), "wheel outside edit mode must do nothing");
+        // In edit mode, non-resizable Mini-HUD must receive scroll events for scaling.
+        inner.edit_mode.set(true);
+        handle_pointer_event(&inner, &mut spy, 1, (100, 100), PointerInput::Wheel { delta: 120 });
+        handle_pointer_event(&inner, &mut spy, 1, (100, 100), PointerInput::Wheel { delta: -120 });
+        assert_eq!(spy.deltas, vec![120, -120]);
     }
 }

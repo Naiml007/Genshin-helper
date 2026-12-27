@@ -583,9 +583,9 @@ mod tests {
     }
 
     /// Live Wayland/KWin check (run against a real compositor or `kwin_wayland --virtual`):
-    /// `cargo test --manifest-path rust/Cargo.toml -p gh-hud live_wayland_presenter -- --ignored --nocapture`
+    /// `cargo test --manifest-path rust/Cargo.toml -p gh-hud --features wayland-smoke live_wayland_presenter -- --nocapture`
     #[test]
-    #[ignore]
+    #[cfg(feature = "wayland-smoke")]
     fn live_wayland_presenter_binds_and_presents_on_compositor() {
         let mut presenter = Presenter::connect("genshin-helper-smoke")
             .expect("must connect to Wayland session with wlr-layer-shell");
@@ -674,9 +674,9 @@ mod tests {
     }
 
     /// Connect-only check against the real Wayland seat (never creates or shows any surface):
-    /// `cargo test --manifest-path rust/Cargo.toml -p gh-hud live_wayland_seat_probe -- --ignored --nocapture`
+    /// `cargo test --manifest-path rust/Cargo.toml -p gh-hud --features wayland-smoke live_wayland_seat_probe -- --nocapture`
     #[test]
-    #[ignore]
+    #[cfg(feature = "wayland-smoke")]
     fn live_wayland_seat_probe_binds_relative_pointer() {
         let mut presenter = Presenter::connect("genshin-helper-probe")
             .expect("must connect to Wayland session with wlr-layer-shell");
