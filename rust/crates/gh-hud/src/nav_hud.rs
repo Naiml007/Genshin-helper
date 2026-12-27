@@ -6323,6 +6323,10 @@ impl LayeredHandler for NavHandler {
         self.render_tick(ctx, true);
     }
 
+    fn on_moving(&mut self, ctx: &mut LayeredWindowCtx<'_>, window_rect: RectI32) {
+        let _ = ctx.present_position(window_rect.x, window_rect.y, HOVER_FADE_FULL_ALPHA);
+    }
+
     /// Edit mode only: dragging an edge or corner resizes the Mini-HUD (and its guide PNG)
     /// smoothly like the live Radar map, anchored to the drag's starting size and scale.
     fn on_sizing(&mut self, ctx: &mut LayeredWindowCtx<'_>, window_rect: RectI32) {
@@ -6374,19 +6378,13 @@ impl LayeredHandler for NavHandler {
             self.render_tick(ctx, true);
             return;
         }
-        let (ox, oy) = ctx.screen_offset();
-        let adj = RectI32 {
-            x: window_rect.x - ox,
-            y: window_rect.y - oy,
-            width: window_rect.width,
-            height: window_rect.height,
-        };
+        // Resizable hosts report offset-free rects on both Windows and Linux.
         let screen_dims = WindowFinder::get_screen_dimensions();
         let (win_rect, cb) = {
             let g = self.shared.lock().expect("nav hud shared lock poisoned");
             (g.window_rect, g.on_position_changed.clone())
         };
-        let pos = finish_drag_to_custom(adj, win_rect, screen_dims);
+        let pos = finish_drag_to_custom(window_rect, win_rect, screen_dims);
         {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             g.position_mode = PositionMode::Custom;
@@ -6483,6 +6481,10 @@ impl NavMiniHud {
             initial_capture_visible: config.capture_visible,
             wda_refresh_ms: WDA_REFRESH_MS,
             hover_fade_enabled: true,
+            resizable: true,
+            min_size: (160, 36),
+            max_size: (1920, 1440),
+            resize_border_px: 10,
             ..LayeredWindowConfig::default()
         });
         let shared = Arc::new(Mutex::new(NavHudShared {
