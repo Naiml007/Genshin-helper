@@ -35,7 +35,7 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
 
 [target.'cfg(windows)'.dependencies]

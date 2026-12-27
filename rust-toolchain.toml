@@ -1,0 +1,5 @@
+# Single pinned Rust toolchain for local dev, CI, and release builds.
+# Update intentionally in its own PR so compiler/clippy updates never break builds unexpectedly.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

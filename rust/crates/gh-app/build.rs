@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,6 +12,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     emit_build_stamp(&manifest_dir);
 
+    #[cfg(windows)]
     if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some(OsStr::new("windows")) {
         let mut res = winresource::WindowsResource::new();
 

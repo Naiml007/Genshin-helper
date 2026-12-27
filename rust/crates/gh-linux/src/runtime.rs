@@ -184,8 +184,8 @@ pub fn get_local_time() -> LocalSystemTime {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = libc::time_t::try_from(now.as_secs()).unwrap_or(0);
-    // SAFETY: `localtime_r` writes into the zero-initialised `tm` we own; both pointers are valid.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `tm` is a plain C struct; zeroed bytes are valid before `localtime_r` populates it.
+    let mut tm: libc::tm = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
     let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
     let field = |v: libc::c_int| u16::try_from(v).unwrap_or(0);
     if !ok {
