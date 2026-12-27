@@ -1125,6 +1125,7 @@ fn run_tick_worker_with_scratch(
                     }
                     tr.set_live_clock(p.now_s.is_none());
                     let was_locked = tr.manual_floor_locked();
+                    let heal_before = tr.paimon_heal_count();
                     let pose = tr
                         .step_from_hud(
                             hud_bgra_ref.map(|f| f.as_view()),
@@ -1135,6 +1136,12 @@ fn run_tick_worker_with_scratch(
                             None,
                         )
                         .ok()?;
+                    let heal_after = tr.paimon_heal_count();
+                    if heal_after > heal_before {
+                        tracing::warn!(
+                            "[Paimon] Auto-healed stale/mismatched paimon_tpl.npz from verified live HUD (heal_count={heal_after})"
+                        );
+                    }
                     if was_locked && !tr.manual_floor_locked() {
                         manual_lock_auto_cleared = true;
                     }
@@ -1186,6 +1193,8 @@ fn run_tick_worker_with_scratch(
                             "world_x": pose.world_x,
                             "world_y": pose.world_y,
                             "confidence": (pose.confidence * 1000.0).round() / 1000.0,
+                            "paimon_score": (pose.paimon_score * 1000.0).round() / 1000.0,
+                            "hud_layout": if eff_gp { "gamepad" } else { "desktop" },
                             "is_underground": pose.is_underground,
                             "floor_name": pose.floor_name,
                             "stationary": pose.stationary,

@@ -2452,12 +2452,25 @@ pub struct HybridMinimapTracker {
     paimon_gp_t_zm: Vec<f32>,
     paimon_gp_t_norm: f32,
     paimon_mask_gp_half: Option<Array2<u8>>,
+    paimon_tpl_stats: Option<(f64, f64, f64)>,
+    last_paimon_score: f64,
     paimon_last_xy_1080: Option<(i32, i32, bool, bool)>,
     paimon_check_tick: usize,
     paimon_bootstrap_streak: usize,
+    paimon_bootstrap_prev_crop: Option<Array2<u8>>,
+    paimon_good_hits_session: u32,
+    paimon_heal_streak: u8,
+    paimon_heal_since_ts: Option<f64>,
+    paimon_heal_ref_crop: Option<Array2<u8>>,
+    paimon_heal_ref_world: Option<(f64, f64)>,
+    paimon_heal_moved_frames: u8,
+    paimon_heal_sift_confirmed: bool,
+    paimon_heal_count: u32,
     paimon_missing_streak: u32,
     paimon_hidden_live_streak: u8,
     paimon_hidden_live_since_ts: Option<f64>,
+    paimon_hidden_live_miss_streak: u8,
+    last_tick_gate_held: bool,
 
     layout_cache: HashMap<(u32, u32, bool), UiLayout>,
     hud_frame_size: Option<(u32, u32, bool)>,
@@ -2642,12 +2655,25 @@ impl HybridMinimapTracker {
             paimon_gp_t_zm: Vec::new(),
             paimon_gp_t_norm: 1.0,
             paimon_mask_gp_half: None,
+            paimon_tpl_stats: None,
+            last_paimon_score: 1.0,
             paimon_last_xy_1080: None,
             paimon_check_tick: 0,
             paimon_bootstrap_streak: 0,
+            paimon_bootstrap_prev_crop: None,
+            paimon_good_hits_session: 0,
+            paimon_heal_streak: 0,
+            paimon_heal_since_ts: None,
+            paimon_heal_ref_crop: None,
+            paimon_heal_ref_world: None,
+            paimon_heal_moved_frames: 0,
+            paimon_heal_sift_confirmed: false,
+            paimon_heal_count: 0,
             paimon_missing_streak: 0,
             paimon_hidden_live_streak: 0,
             paimon_hidden_live_since_ts: None,
+            paimon_hidden_live_miss_streak: 0,
+            last_tick_gate_held: false,
             layout_cache: HashMap::new(),
             hud_frame_size: None,
             active_gamepad_hud: false,
@@ -2837,6 +2863,21 @@ impl HybridMinimapTracker {
     }
 
     #[inline]
+    pub fn last_paimon_score(&self) -> f64 {
+        self.last_paimon_score
+    }
+
+    #[inline]
+    pub fn paimon_heal_count(&self) -> u32 {
+        self.paimon_heal_count
+    }
+
+    #[inline]
+    pub fn paimon_tpl_stats(&self) -> Option<(f64, f64, f64)> {
+        self.paimon_tpl_stats
+    }
+
+    #[inline]
     pub fn camera_method(&self) -> FuserSource {
         self.camera_method
     }
@@ -2872,6 +2913,7 @@ impl HybridMinimapTracker {
         let (ht, wt) = tpl_gray.dim();
         if ht == 0 || wt == 0 || tpl_mask.dim() != (ht, wt) {
             self.has_paimon_tpl = false;
+            self.paimon_tpl_stats = None;
             return;
         }
         let g = tpl_gray.as_standard_layout().into_owned();
@@ -2881,17 +2923,23 @@ impl HybridMinimapTracker {
         let m_slice = m.as_slice().expect("contiguous");
         let mut indices = Vec::new();
         let mut t_vals = Vec::new();
+        let mut bright_cnt = 0usize;
         for (idx, (&mv, &gv)) in m_slice.iter().zip(g_slice.iter()).enumerate() {
             if mv > 0 {
                 indices.push(idx);
                 t_vals.push(gv as f32);
+                if gv >= 200 {
+                    bright_cnt += 1;
+                }
             }
         }
         if indices.is_empty() {
             self.has_paimon_tpl = false;
+            self.paimon_tpl_stats = None;
             return;
         }
-        let t_mean = t_vals.iter().map(|&v| v as f64).sum::<f64>() / (t_vals.len() as f64);
+        let t_len = t_vals.len() as f64;
+        let t_mean = t_vals.iter().map(|&v| v as f64).sum::<f64>() / t_len;
         let mut t_zm = Vec::with_capacity(t_vals.len());
         let mut sq_sum = 0.0f64;
         for v in t_vals {
@@ -2899,16 +2947,20 @@ impl HybridMinimapTracker {
             sq_sum += (d as f64) * (d as f64);
             t_zm.push(d);
         }
+        let t_std = (sq_sum / t_len).sqrt();
+        let t_bright_frac = bright_cnt as f64 / t_len;
         let t_norm = (sq_sum.sqrt() as f32) + 1e-6;
 
         let hw_h = (wt / 2).max(12);
         let hh_h = (ht / 2).max(12);
         let Ok(tpl_half) = resize_u8(g.view(), hw_h, hh_h, Interpolation::Area) else {
             self.has_paimon_tpl = false;
+            self.paimon_tpl_stats = None;
             return;
         };
         let Ok(mask_half_raw) = resize_u8(m.view(), hw_h, hh_h, Interpolation::Nearest) else {
             self.has_paimon_tpl = false;
+            self.paimon_tpl_stats = None;
             return;
         };
         let mask_half = mask_half_raw.mapv(|v| if v > 0 { 255u8 } else { 0u8 });
@@ -2970,6 +3022,7 @@ impl HybridMinimapTracker {
         self.paimon_gp_t_zm = gp_t_zm;
         self.paimon_gp_t_norm = gp_t_norm;
         self.paimon_mask_gp_half = Some(paimon_mask_gp_half);
+        self.paimon_tpl_stats = Some((t_mean, t_std, t_bright_frac));
         self.has_paimon_tpl = true;
     }
 
@@ -3003,6 +3056,146 @@ impl HybridMinimapTracker {
         self.init_paimon_matcher(tpl.view(), mask.view());
     }
 
+    fn paimon_ellipse_mask_77x68() -> Array2<u8> {
+        let mut tpl_mask = Array2::<u8>::zeros((77, 68));
+        for y in 0..77 {
+            let dy = (y as f64 - 38.0) / 35.0;
+            for x in 0..68 {
+                let dx = (x as f64 - 33.5) / 30.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    tpl_mask[[y, x]] = 255;
+                }
+            }
+        }
+        tpl_mask
+    }
+
+    fn extract_paimon_crop_77x68(hud_view: FrameView<'_>, lay: &UiLayout) -> Option<Array2<u8>> {
+        let hh = hud_view.height as usize;
+        let hw = hud_view.width as usize;
+        let px = lay.paimon_rect.x.max(0) as usize;
+        let py = lay.paimon_rect.y.max(0) as usize;
+        let pw = lay.paimon_rect.width.max(0) as usize;
+        let ph = lay.paimon_rect.height.max(0) as usize;
+        let x1 = hw.min(px + pw);
+        let y1 = hh.min(py + ph);
+        let cw = x1.saturating_sub(px);
+        let ch = y1.saturating_sub(py);
+        if cw < 16 || ch < 16 {
+            return None;
+        }
+        let crop_owned = crop_frame_view_gray(hud_view, px, py, cw, ch)?;
+        if (ch, cw) == (77, 68) {
+            Some(crop_owned)
+        } else {
+            let interp = if cw > 68 {
+                Interpolation::Area
+            } else {
+                Interpolation::Linear
+            };
+            resize_u8(crop_owned.view(), 68, 77, interp).ok()
+        }
+    }
+
+    /// Returns `(mean, std, bright_frac_ge200, dark_frac_le90)` inside the 77x68 Paimon ellipse mask.
+    fn paimon_crop_masked_stats(crop: ArrayView2<'_, u8>) -> (f64, f64, f64, f64) {
+        let mut sum = 0.0f64;
+        let mut sq_sum = 0.0f64;
+        let mut bright = 0usize;
+        let mut dark = 0usize;
+        let mut count = 0usize;
+        for y in 0..77 {
+            let dy = (y as f64 - 38.0) / 35.0;
+            for x in 0..68 {
+                let dx = (x as f64 - 33.5) / 30.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    let v = crop[[y, x]];
+                    let vf = v as f64;
+                    sum += vf;
+                    sq_sum += vf * vf;
+                    if v >= 200 {
+                        bright += 1;
+                    }
+                    if v <= 90 {
+                        dark += 1;
+                    }
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let n = count as f64;
+        let mean = sum / n;
+        let var = (sq_sum / n - mean * mean).max(0.0);
+        (mean, var.sqrt(), bright as f64 / n, dark as f64 / n)
+    }
+
+    /// Returns `(mad, ncc)` between two 77x68 crops inside the Paimon ellipse mask.
+    fn paimon_crop_masked_similarity(a: ArrayView2<'_, u8>, b: ArrayView2<'_, u8>) -> (f64, f64) {
+        let mut sum_a = 0.0f64;
+        let mut sum_b = 0.0f64;
+        let mut abs_diff = 0.0f64;
+        let mut count = 0usize;
+        for y in 0..77 {
+            let dy = (y as f64 - 38.0) / 35.0;
+            for x in 0..68 {
+                let dx = (x as f64 - 33.5) / 30.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    let av = a[[y, x]] as f64;
+                    let bv = b[[y, x]] as f64;
+                    sum_a += av;
+                    sum_b += bv;
+                    abs_diff += (av - bv).abs();
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return (255.0, 0.0);
+        }
+        let n = count as f64;
+        let ma = sum_a / n;
+        let mb = sum_b / n;
+        let mut dot = 0.0f64;
+        let mut sa = 0.0f64;
+        let mut sb = 0.0f64;
+        for y in 0..77 {
+            let dy = (y as f64 - 38.0) / 35.0;
+            for x in 0..68 {
+                let dx = (x as f64 - 33.5) / 30.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    let da = a[[y, x]] as f64 - ma;
+                    let db = b[[y, x]] as f64 - mb;
+                    dot += da * db;
+                    sa += da * da;
+                    sb += db * db;
+                }
+            }
+        }
+        let denom = (sa.sqrt() + 1e-6) * (sb.sqrt() + 1e-6);
+        (abs_diff / n, dot / denom)
+    }
+
+    fn save_and_init_paimon_template(&mut self, tpl_gray: Array2<u8>) {
+        let tpl_mask = Self::paimon_ellipse_mask_77x68();
+        if let Some(cache_path) = &self.paimon_cache_path {
+            let mut archive = NpzArchive::new();
+            if let (Ok(a_tpl), Ok(a_mask)) = (
+                NpyArray::from_u8(vec![77, 68], tpl_gray.iter().copied().collect()),
+                NpyArray::from_u8(vec![77, 68], tpl_mask.iter().copied().collect()),
+            ) {
+                archive.insert("tpl_gray", a_tpl);
+                archive.insert("mask", a_mask);
+                let _ = archive.write_file_atomic(cache_path);
+            }
+        }
+        self.init_paimon_matcher(tpl_gray.view(), tpl_mask.view());
+        self.paimon_last_xy_1080 = None;
+    }
+
+    #[allow(dead_code)]
     fn try_bootstrap_paimon(&mut self, hud_tl_gray: ArrayView2<'_, u8>, lay: &UiLayout) {
         if self.has_paimon_tpl || self.paimon_cache_path.is_none() {
             return;
@@ -3036,28 +3229,7 @@ impl HybridMinimapTracker {
             };
             r
         };
-        let mut tpl_mask = Array2::<u8>::zeros((77, 68));
-        for y in 0..77 {
-            let dy = (y as f64 - 38.0) / 35.0;
-            for x in 0..68 {
-                let dx = (x as f64 - 33.5) / 30.0;
-                if dx * dx + dy * dy <= 1.0 {
-                    tpl_mask[[y, x]] = 255;
-                }
-            }
-        }
-        if let Some(cache_path) = &self.paimon_cache_path {
-            let mut archive = NpzArchive::new();
-            if let (Ok(a_tpl), Ok(a_mask)) = (
-                NpyArray::from_u8(vec![77, 68], tpl_gray.iter().copied().collect()),
-                NpyArray::from_u8(vec![77, 68], tpl_mask.iter().copied().collect()),
-            ) {
-                archive.insert("tpl_gray", a_tpl);
-                archive.insert("mask", a_mask);
-                let _ = archive.write_file_atomic(cache_path);
-            }
-        }
-        self.init_paimon_matcher(tpl_gray.view(), tpl_mask.view());
+        self.save_and_init_paimon_template(tpl_gray);
     }
 
     fn check_paimon(&mut self, paimon_maybe_gray: Option<ArrayView2<'_, u8>>, ui_scale: f64) -> f64 {
@@ -3265,9 +3437,19 @@ impl HybridMinimapTracker {
             return None;
         }
         let (lx, ly, cached_gp, cached_upper) = self.paimon_last_xy_1080?;
-        if cached_gp != is_gamepad || cached_upper != is_gamepad || lx < 0 || ly < 0 {
+        if cached_gp != is_gamepad || lx < 0 || ly < 0 {
             return None;
         }
+        let (mask_indices, t_zm, t_norm) =
+            if cached_upper && !self.paimon_gp_mask_indices.is_empty() {
+                (
+                    &self.paimon_gp_mask_indices,
+                    &self.paimon_gp_t_zm,
+                    self.paimon_gp_t_norm,
+                )
+            } else {
+                (&self.paimon_mask_indices, &self.paimon_t_zm, self.paimon_t_norm)
+            };
         let vw = hud_view.width as usize;
         let vh = hud_view.height as usize;
         let eff_mw = vw.min(pmx + pmw).saturating_sub(pmx);
@@ -3309,7 +3491,6 @@ impl HybridMinimapTracker {
             resize_u8(sub.view(), tw, th, interp).ok()?
         };
         let gs = g_sub.as_slice().expect("contiguous");
-        let mask_indices = &self.paimon_mask_indices;
         let mut sum_g = 0.0f64;
         for &idx in mask_indices {
             sum_g += gs[idx] as f64;
@@ -3317,14 +3498,19 @@ impl HybridMinimapTracker {
         let mean_g = (sum_g / (mask_indices.len() as f64)) as f32;
         let mut dot = 0.0f64;
         let mut sq_g = 0.0f64;
-        for (&idx, &tv) in mask_indices.iter().zip(self.paimon_t_zm.iter()) {
+        for (&idx, &tv) in mask_indices.iter().zip(t_zm.iter()) {
             let dv = (gs[idx] as f32 - mean_g) as f64;
             dot += dv * (tv as f64);
             sq_g += dv * dv;
         }
         let g_norm = sq_g.sqrt() + 1e-6;
-        let ncc = dot / (g_norm * self.paimon_t_norm as f64);
-        if ncc.is_finite() && ncc >= self.config.paimon_thresh {
+        let ncc = dot / (g_norm * t_norm as f64);
+        let min_score = if cached_upper && !is_gamepad {
+            self.config.paimon_thresh.max(0.68)
+        } else {
+            self.config.paimon_thresh
+        };
+        if ncc.is_finite() && ncc >= min_score {
             self.paimon_check_tick += 1;
             return Some((ncc, Some((lx, ly))));
         }
@@ -3521,11 +3707,18 @@ impl HybridMinimapTracker {
             return false;
         }
         let (border_ok, coh) = self.gate.check_border_stateless(mm_bgr);
-        if !border_ok || coh < PAIMON_LESS_MIN_BORDER_COH {
+        if !border_ok {
             return false;
         }
         let arrow = extract_player_arrow_360(mm_bgr);
-        arrow.heading_deg.is_some() && arrow.confidence >= PAIMON_LESS_MIN_ARROW_CONF
+        if arrow.heading_deg.is_none() {
+            return false;
+        }
+        if coh >= PAIMON_LESS_MIN_BORDER_COH {
+            arrow.confidence >= PAIMON_LESS_MIN_ARROW_CONF
+        } else {
+            coh >= 0.25 && arrow.confidence >= 0.72
+        }
     }
 
     fn compute_pivot_offset_frac(
@@ -3791,8 +3984,17 @@ impl HybridMinimapTracker {
         self.cal_locked = false;
         self.alt_layout_gate_streak = 0;
         self.paimon_missing_streak = 0;
+        self.paimon_bootstrap_prev_crop = None;
+        self.paimon_heal_streak = 0;
+        self.paimon_heal_since_ts = None;
+        self.paimon_heal_ref_crop = None;
+        self.paimon_heal_ref_world = None;
+        self.paimon_heal_moved_frames = 0;
+        self.paimon_heal_sift_confirmed = false;
         self.paimon_hidden_live_streak = 0;
         self.paimon_hidden_live_since_ts = None;
+        self.paimon_hidden_live_miss_streak = 0;
+        self.last_tick_gate_held = false;
         self.gate.reset_keyframe();
         self.clear_phase_keyframe();
         self.clear_unverified_hold();
@@ -3833,6 +4035,7 @@ impl HybridMinimapTracker {
             reloc.warmup_map_async(map_id);
         }
         self.motion_fallback_frames = 0;
+        self.last_tick_gate_held = false;
         self.clear_unverified_hold();
         self.clear_relocating_hold();
         self.clear_phase_keyframe();
@@ -3989,7 +4192,15 @@ impl HybridMinimapTracker {
         if reason != "paimon_hidden" {
             self.paimon_hidden_live_streak = 0;
             self.paimon_hidden_live_since_ts = None;
+            self.paimon_hidden_live_miss_streak = 0;
+            self.paimon_heal_streak = 0;
+            self.paimon_heal_since_ts = None;
+            self.paimon_heal_ref_crop = None;
+            self.paimon_heal_ref_world = None;
+            self.paimon_heal_moved_frames = 0;
+            self.paimon_heal_sift_confirmed = false;
         }
+        self.last_tick_gate_held = false;
         self.sift_interframe_budget = 0;
         self.stationary_settled = true;
         self.cone_sector_ref = None;
@@ -4029,6 +4240,8 @@ impl HybridMinimapTracker {
         self.sift_interframe_budget = 0;
         self.paimon_hidden_live_streak = 0;
         self.paimon_hidden_live_since_ts = None;
+        self.paimon_hidden_live_miss_streak = 0;
+        self.last_tick_gate_held = false;
         self.stationary_settled = true;
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
@@ -9728,6 +9941,7 @@ impl HybridMinimapTracker {
 
         let pm_gray_opt = paimon_maybe.and_then(|v| frame_view_to_gray_or_bgr_gray(v).ok());
         let p_score = self.check_paimon(pm_gray_opt.as_ref().map(|a| a.view()), ui_scale);
+        self.last_paimon_score = p_score;
         if p_score < self.config.paimon_thresh {
             if p_score < 0.25
                 && let Some(mm) = minimap
@@ -9797,12 +10011,13 @@ impl HybridMinimapTracker {
         let mut paimon_phys_xy = pm_res.phys_xy;
         let cur_lim_x = (45.0 * lay.scale_ui).round_ties_even() as i32;
         let cur_lim_y = (25.0 * lay.scale_ui).round_ties_even() as i32;
-        let cur_pos_ok = paimon_phys_xy.is_none_or(|(px, py)| {
+        let mut cur_pos_ok = paimon_phys_xy.is_none_or(|(px, py)| {
             (px - lay.paimon_rect.x).abs() <= cur_lim_x
                 && (py - lay.paimon_rect.y).abs() <= cur_lim_y
         });
 
         // Case A (post-bootstrap): auto-detect Desktop <-> Gamepad HUD switches from Paimon ROI.
+        let mut case_a_switched = false;
         if self.has_paimon_tpl && (p_score < self.config.paimon_thresh || !cur_pos_ok) {
             let should_probe_alt = self.paimon_missing_streak < PAIMON_MISSING_ALT_PROBE_INITIAL
                 || self
@@ -9827,20 +10042,149 @@ impl HybridMinimapTracker {
                         && (!cur_pos_ok || alt_res.score >= p_score + 0.12)
                         && pos_ok
                     {
-                        self.reset_layout_tracking_state(frame_w, frame_h, alt_gp);
-                        self.paimon_last_xy_1080 =
-                            alt_res.sc_meta.map(|(lx, ly, um)| (lx, ly, alt_gp, um));
-                        cur_gp = alt_gp;
-                        lay = lay_alt;
-                        p_score = alt_res.score;
-                        paimon_phys_xy = alt_res.phys_xy;
+                        let mut vetoed = false;
+                        if !cur_gp && alt_gp && !gamepad_mode {
+                            let (_, cur_bgr) = crop_frame_view_gray_and_bgr(
+                                hud_view,
+                                lay.minimap_rect.x.max(0) as usize,
+                                lay.minimap_rect.y.max(0) as usize,
+                                lay.minimap_rect.width.max(0) as usize,
+                                lay.minimap_rect.height.max(0) as usize,
+                            );
+                            let (_, alt_bgr) = crop_frame_view_gray_and_bgr(
+                                hud_view,
+                                lay_alt.minimap_rect.x.max(0) as usize,
+                                lay_alt.minimap_rect.y.max(0) as usize,
+                                lay_alt.minimap_rect.width.max(0) as usize,
+                                lay_alt.minimap_rect.height.max(0) as usize,
+                            );
+                            let cur_arrow = cur_bgr
+                                .as_ref()
+                                .map(|b| extract_player_arrow_360(b.view()));
+                            let alt_arrow = alt_bgr
+                                .as_ref()
+                                .map(|b| extract_player_arrow_360(b.view()));
+                            let cur_border = cur_bgr
+                                .as_ref()
+                                .map(|b| self.gate.check_border_stateless(b.view()));
+                            let alt_border = alt_bgr
+                                .as_ref()
+                                .map(|b| self.gate.check_border_stateless(b.view()));
+                            let cur_has_arrow = cur_arrow
+                                .is_some_and(|a| a.heading_deg.is_some());
+                            let alt_has_arrow = alt_arrow
+                                .is_some_and(|a| a.heading_deg.is_some() && a.confidence >= 0.55);
+                            let cur_conf = cur_arrow.map_or(0.0, |a| a.confidence);
+                            let alt_conf = alt_arrow.map_or(0.0, |a| a.confidence);
+                            let cur_border_ok = cur_border.is_some_and(|(ok, _)| ok);
+                            let alt_border_ok = alt_border.is_some_and(|(ok, _)| ok);
+                            let cur_dominates_arrow = cur_has_arrow
+                                && ((cur_conf >= 0.60 && !alt_has_arrow)
+                                    || (cur_conf >= 0.75 && cur_conf >= alt_conf + 0.20));
+                            if cur_dominates_arrow || (cur_border_ok && !alt_border_ok) {
+                                vetoed = true;
+                            }
+                        }
+                        if !vetoed {
+                            self.reset_layout_tracking_state(frame_w, frame_h, alt_gp);
+                            self.paimon_last_xy_1080 =
+                                alt_res.sc_meta.map(|(lx, ly, um)| (lx, ly, alt_gp, um));
+                            cur_gp = alt_gp;
+                            lay = lay_alt;
+                            p_score = alt_res.score;
+                            paimon_phys_xy = alt_res.phys_xy;
+                            cur_pos_ok = true;
+                            case_a_switched = true;
+                        }
                     }
                 }
             }
+        }
+
+        // Stuck-in-Gamepad escape (post-bootstrap): when cached Paimon template fails in Gamepad
+        // layout and the user is on Desktop HUD without hud_safe_area, escape back to Desktop
+        // once Desktop minimap border + cyan arrow hold across 2 frames.
+        if self.has_paimon_tpl
+            && !case_a_switched
+            && cur_gp
+            && !gamepad_mode
+            && (p_score < self.config.paimon_thresh || !cur_pos_ok)
+        {
+            let mut escape_desk = None;
+            if let Ok(lay_desk) = self.get_layout(frame_w, frame_h, false)
+                && lay_desk.minimap_rect.x >= 0
+                && lay_desk.minimap_rect.y >= 0
+                && (lay_desk.minimap_rect.x + lay_desk.minimap_rect.width) <= hud_hw as i32
+                && (lay_desk.minimap_rect.y + lay_desk.minimap_rect.height) <= hud_hh as i32
+            {
+                let (_, cur_bgr) = crop_frame_view_gray_and_bgr(
+                    hud_view,
+                    lay.minimap_rect.x.max(0) as usize,
+                    lay.minimap_rect.y.max(0) as usize,
+                    lay.minimap_rect.width.max(0) as usize,
+                    lay.minimap_rect.height.max(0) as usize,
+                );
+                let (_, alt_bgr) = crop_frame_view_gray_and_bgr(
+                    hud_view,
+                    lay_desk.minimap_rect.x.max(0) as usize,
+                    lay_desk.minimap_rect.y.max(0) as usize,
+                    lay_desk.minimap_rect.width.max(0) as usize,
+                    lay_desk.minimap_rect.height.max(0) as usize,
+                );
+                let cur_arrow = cur_bgr
+                    .as_ref()
+                    .map(|b| extract_player_arrow_360(b.view()));
+                let alt_arrow = alt_bgr
+                    .as_ref()
+                    .map(|b| extract_player_arrow_360(b.view()));
+                let (cur_border_ok, cur_coh) = cur_bgr
+                    .as_ref()
+                    .map_or((false, 0.0), |b| self.gate.check_border_stateless(b.view()));
+                let alt_coh = alt_bgr
+                    .as_ref()
+                    .map_or(0.0, |b| self.gate.check_border_stateless(b.view()).1);
+                let cur_conf = cur_arrow.map_or(0.0, |a| a.confidence);
+                let alt_conf = alt_arrow.map_or(0.0, |a| a.confidence);
+                let cur_weak = cur_conf < 0.55 || (!cur_border_ok && alt_conf >= cur_conf + 0.20);
+                let alt_strong = alt_arrow
+                    .is_some_and(|a| a.heading_deg.is_some() && a.confidence >= 0.65);
+                if cur_weak && alt_strong && alt_coh >= 0.25 && (alt_coh > cur_coh + 0.08 || alt_conf >= 0.72)
+                {
+                    escape_desk = Some(lay_desk);
+                }
+            }
+            if let Some(lay_desk) = escape_desk {
+                self.alt_layout_gate_streak = self.alt_layout_gate_streak.saturating_add(1);
+                if self.alt_layout_gate_streak >= 2 {
+                    self.reset_layout_tracking_state(frame_w, frame_h, false);
+                    cur_gp = false;
+                    lay = lay_desk;
+                    let desk_res = self.check_paimon_for_mode(hud_view, &lay, false, true);
+                    p_score = desk_res.score;
+                    paimon_phys_xy = desk_res.phys_xy;
+                    let dlx = (45.0 * lay.scale_ui).round_ties_even() as i32;
+                    let dly = (25.0 * lay.scale_ui).round_ties_even() as i32;
+                    cur_pos_ok = paimon_phys_xy.is_none_or(|(px, py)| {
+                        (px - lay.paimon_rect.x).abs() <= dlx
+                            && (py - lay.paimon_rect.y).abs() <= dly
+                    });
+                }
+            } else {
+                self.alt_layout_gate_streak = 0;
+            }
+        }
+
+        self.last_paimon_score = p_score;
+        if self.has_paimon_tpl {
             if p_score >= self.config.paimon_thresh && cur_pos_ok {
                 self.paimon_missing_streak = 0;
                 self.paimon_hidden_live_streak = 0;
                 self.paimon_hidden_live_since_ts = None;
+                self.paimon_hidden_live_miss_streak = 0;
+                if p_score >= 0.72 {
+                    self.paimon_good_hits_session =
+                        self.paimon_good_hits_session.saturating_add(1);
+                }
             } else {
                 self.paimon_missing_streak = self.paimon_missing_streak.saturating_add(1);
             }
@@ -9848,6 +10192,7 @@ impl HybridMinimapTracker {
             self.paimon_missing_streak = 0;
             self.paimon_hidden_live_streak = 0;
             self.paimon_hidden_live_since_ts = None;
+            self.paimon_hidden_live_miss_streak = 0;
         }
 
         if self.has_paimon_tpl
@@ -9894,7 +10239,7 @@ impl HybridMinimapTracker {
         let (mm_gray_dims, mm_bgr_dims) =
             crop_frame_view_gray_and_bgr_into(hud_view, cx, cy, mw, mh, &mut mm_g_buf, &mut mm_b_buf);
 
-        let step_res: CvResult<(MinimapPose, bool)> = (|| {
+        let step_res: CvResult<(MinimapPose, bool, bool)> = (|| {
             let mm_gray_opt = mm_gray_dims.and_then(|(gh, gw)| {
                 ArrayView2::from_shape((gh, gw), &mm_g_buf[..gh * gw]).ok()
             });
@@ -9902,6 +10247,7 @@ impl HybridMinimapTracker {
                 ArrayView3::from_shape((bh, bw, bc), &mm_b_buf[..bh * bw * bc]).ok()
             });
 
+            let mut paimon_less_active = false;
             if self.has_paimon_tpl && p_score < self.config.paimon_thresh {
                 let is_blank = mm_gray_opt.is_some_and(is_strided_blank_or_flash_gray);
                 if is_blank {
@@ -9912,25 +10258,40 @@ impl HybridMinimapTracker {
                     self.arrived_somewhere = true;
                     self.paimon_hidden_live_streak = 0;
                     self.paimon_hidden_live_since_ts = None;
-                    return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false));
+                    self.paimon_hidden_live_miss_streak = 0;
+                    return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false, false));
                 }
                 self.blank_since_ts = None;
                 let live_mm = mm_bgr_opt
                     .is_some_and(|bgr| self.is_live_minimap_without_paimon(bgr));
                 if live_mm {
+                    self.paimon_hidden_live_miss_streak = 0;
                     let since = *self.paimon_hidden_live_since_ts.get_or_insert(ts);
                     self.paimon_hidden_live_streak = self.paimon_hidden_live_streak.saturating_add(1);
                     if self.paimon_hidden_live_streak < PAIMON_LESS_MIN_STREAK
                         || (ts - since) < PAIMON_LESS_MIN_DURATION_S
                     {
-                        return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false));
+                        return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false, false));
                     }
-                    // Sustained genuine minimap without Paimon icon (e.g., playable-Paimon quest UI):
-                    // fall through to step_core instead of staying stuck in paimon_pause.
+                    // Sustained genuine minimap without Paimon icon (e.g., playable-Paimon quest UI
+                    // or stale/poisoned cache): fall through to step_core instead of staying stuck.
+                    paimon_less_active = true;
                 } else {
+                    let sustained_live = self.paimon_hidden_live_streak >= PAIMON_LESS_MIN_STREAK
+                        && self
+                            .paimon_hidden_live_since_ts
+                            .is_some_and(|s| ts - s >= PAIMON_LESS_MIN_DURATION_S);
+                    let cyan_present = mm_bgr_opt
+                        .is_some_and(|bgr| Self::center_cyan_arrow_frac(bgr) >= 0.03);
+                    if sustained_live && cyan_present && self.paimon_hidden_live_miss_streak < 2 {
+                        self.paimon_hidden_live_miss_streak =
+                            self.paimon_hidden_live_miss_streak.saturating_add(1);
+                        return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false, false));
+                    }
                     self.paimon_hidden_live_streak = 0;
                     self.paimon_hidden_live_since_ts = None;
-                    return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false));
+                    self.paimon_hidden_live_miss_streak = 0;
+                    return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false, false));
                 }
             }
 
@@ -9942,6 +10303,58 @@ impl HybridMinimapTracker {
                 underground_overlay,
             )?;
 
+            // Post-step_core stuck-in-Gamepad escape: covers poisoned crops that spuriously score
+            // >= paimon_thresh while Gamepad minimap rect lacks a circular border or arrow.
+            if self.has_paimon_tpl && cur_gp && !gamepad_mode {
+                if matches!(pose.match_method.as_str(), "gate_hold" | "gate_rejected") {
+                    let (cur_border_ok, cur_coh) = mm_bgr_opt
+                        .map_or((false, 0.0), |b| self.gate.check_border_stateless(b));
+                    let cur_conf = mm_bgr_opt
+                        .map_or(0.0, |b| extract_player_arrow_360(b).confidence);
+                    let mut escape_desk = None;
+                    if !cur_border_ok
+                        && cur_conf < 0.55
+                        && let Ok(lay_desk) = self.get_layout(frame_w, frame_h, false)
+                        && lay_desk.minimap_rect.x >= 0
+                        && lay_desk.minimap_rect.y >= 0
+                        && (lay_desk.minimap_rect.x + lay_desk.minimap_rect.width) <= hud_hw as i32
+                        && (lay_desk.minimap_rect.y + lay_desk.minimap_rect.height) <= hud_hh as i32
+                    {
+                        let (_, alt_bgr) = crop_frame_view_gray_and_bgr(
+                            hud_view,
+                            lay_desk.minimap_rect.x.max(0) as usize,
+                            lay_desk.minimap_rect.y.max(0) as usize,
+                            lay_desk.minimap_rect.width.max(0) as usize,
+                            lay_desk.minimap_rect.height.max(0) as usize,
+                        );
+                        if let Some(ref ab) = alt_bgr {
+                            let (alt_border_ok, alt_coh) =
+                                self.gate.check_border_stateless(ab.view());
+                            let alt_arrow = extract_player_arrow_360(ab.view());
+                            if alt_border_ok
+                                && alt_arrow.heading_deg.is_some()
+                                && alt_arrow.confidence >= 0.75
+                                && alt_coh >= cur_coh + 0.08
+                            {
+                                escape_desk = Some(lay_desk);
+                            }
+                        }
+                    }
+                    if let Some(lay_desk) = escape_desk {
+                        self.alt_layout_gate_streak =
+                            self.alt_layout_gate_streak.saturating_add(1);
+                        if self.alt_layout_gate_streak >= 3 {
+                            self.reset_layout_tracking_state(frame_w, frame_h, false);
+                            lay = lay_desk;
+                        }
+                    } else {
+                        self.alt_layout_gate_streak = 0;
+                    }
+                } else {
+                    self.alt_layout_gate_streak = 0;
+                }
+            }
+
             // Case B (pre-bootstrap): probe alternate layout's minimap ring + centered cyan arrow.
             if !self.has_paimon_tpl {
                 if self.fsm.state != TrackerState::Tracking && pose.state != TrackerState::Tracking {
@@ -9951,6 +10364,8 @@ impl HybridMinimapTracker {
                     });
                     let cur_cyan = mm_bgr_opt
                         .map_or(0.0, Self::center_cyan_arrow_frac);
+                    let cur_coh = mm_bgr_opt
+                        .map_or(0.0, |b| self.gate.check_border_stateless(b).1);
                     let border_ok_for_switch = pose.match_method == "gate_rejected" || cur_cyan < 0.03;
 
                     let alt_gp = !cur_gp;
@@ -9969,16 +10384,20 @@ impl HybridMinimapTracker {
                         let amh = lay_alt.minimap_rect.height.max(0) as usize;
                         let (alt_gray_opt, alt_bgr_opt) =
                             crop_frame_view_gray_and_bgr(hud_view, amx, amy, amw, amh);
-                        if let Some(ref alt_bgr) = alt_bgr_opt
-                            && self.gate.check_border_stateless(alt_bgr.view()).0
-                        {
-                            let alt_arrow = extract_player_arrow_360(alt_bgr.view());
-                            let alt_cyan = Self::center_cyan_arrow_frac(alt_bgr.view());
-                            let alt_has_arrow = (alt_arrow.heading_deg.is_some()
-                                && alt_arrow.confidence >= 0.55)
-                                || ((0.06..=0.35).contains(&alt_cyan) && alt_cyan >= cur_cyan + 0.08);
-                            if alt_has_arrow {
-                                alt_matched = Some((lay_alt, amx, amy, amw, amh, alt_gray_opt, alt_bgr_opt));
+                        if let Some(ref alt_bgr) = alt_bgr_opt {
+                            let (alt_border_ok, alt_coh) =
+                                self.gate.check_border_stateless(alt_bgr.view());
+                            if alt_border_ok && alt_coh >= cur_coh + 0.08 {
+                                let alt_arrow = extract_player_arrow_360(alt_bgr.view());
+                                let alt_cyan = Self::center_cyan_arrow_frac(alt_bgr.view());
+                                let alt_has_arrow = (alt_arrow.heading_deg.is_some()
+                                    && alt_arrow.confidence >= 0.55)
+                                    || ((0.06..=0.35).contains(&alt_cyan)
+                                        && alt_cyan >= cur_cyan + 0.08);
+                                if alt_has_arrow {
+                                    alt_matched =
+                                        Some((lay_alt, amx, amy, amw, amh, alt_gray_opt, alt_bgr_opt));
+                                }
                             }
                         }
                     }
@@ -10012,26 +10431,145 @@ impl HybridMinimapTracker {
                 }
             }
 
-            Ok((pose, true))
+            Ok((pose, true, paimon_less_active))
         })();
 
         self.scratch_mm_gray = mm_g_buf;
         self.scratch_mm_bgr = mm_b_buf;
-        let (pose, run_bootstrap) = step_res?;
+        let (pose, run_bootstrap, paimon_less_active) = step_res?;
         if !run_bootstrap {
             return Ok(pose);
         }
 
         if !self.has_paimon_tpl && self.paimon_cache_path.is_some() {
-            if pose.state == TrackerState::Tracking && pose.sift_inliers >= 12 {
-                self.paimon_bootstrap_streak += 1;
-                if self.paimon_bootstrap_streak >= 3
-                    && let Some(hud_gray) = crop_frame_view_gray(hud_view, 0, 0, hud_hw, hud_hh)
-                {
-                    self.try_bootstrap_paimon(hud_gray.view(), &lay);
+            let mut bootstrap_layout_ok = true;
+            if lay.is_gamepad && !gamepad_mode {
+                let (_, cur_bgr) = crop_frame_view_gray_and_bgr(
+                    hud_view,
+                    lay.minimap_rect.x.max(0) as usize,
+                    lay.minimap_rect.y.max(0) as usize,
+                    lay.minimap_rect.width.max(0) as usize,
+                    lay.minimap_rect.height.max(0) as usize,
+                );
+                let cur_border_ok = cur_bgr
+                    .as_ref()
+                    .is_some_and(|b| self.gate.check_border_stateless(b.view()).0);
+                let cur_has_arrow = cur_bgr.as_ref().is_some_and(|b| {
+                    let a = extract_player_arrow_360(b.view());
+                    a.heading_deg.is_some() && a.confidence >= 0.55
+                });
+                let desk_has_arrow = self
+                    .get_layout(frame_w, frame_h, false)
+                    .ok()
+                    .and_then(|ld| {
+                        crop_frame_view_gray_and_bgr(
+                            hud_view,
+                            ld.minimap_rect.x.max(0) as usize,
+                            ld.minimap_rect.y.max(0) as usize,
+                            ld.minimap_rect.width.max(0) as usize,
+                            ld.minimap_rect.height.max(0) as usize,
+                        )
+                        .1
+                    })
+                    .is_some_and(|b| {
+                        let a = extract_player_arrow_360(b.view());
+                        a.heading_deg.is_some() && a.confidence >= 0.60
+                    });
+                if !cur_border_ok || (desk_has_arrow && !cur_has_arrow) {
+                    bootstrap_layout_ok = false;
+                }
+            }
+            if bootstrap_layout_ok
+                && pose.state == TrackerState::Tracking
+                && pose.sift_inliers >= 12
+                && let Some(crop) = Self::extract_paimon_crop_77x68(hud_view, &lay)
+                && Self::paimon_crop_masked_stats(crop.view()).1 >= 20.0
+            {
+                let unstable = self.paimon_bootstrap_prev_crop.as_ref().is_some_and(|prev| {
+                    let (mad, ncc) = Self::paimon_crop_masked_similarity(prev.view(), crop.view());
+                    mad > 16.0 && ncc < 0.85
+                });
+                if unstable {
+                    self.paimon_bootstrap_streak = 1;
+                    self.paimon_bootstrap_prev_crop = Some(crop);
+                } else {
+                    self.paimon_bootstrap_streak += 1;
+                    self.paimon_bootstrap_prev_crop = Some(crop);
+                    if self.paimon_bootstrap_streak >= 3
+                        && let Some(final_crop) = self.paimon_bootstrap_prev_crop.take()
+                    {
+                        self.save_and_init_paimon_template(final_crop);
+                        self.paimon_good_hits_session = 0;
+                    }
                 }
             } else {
                 self.paimon_bootstrap_streak = 0;
+                self.paimon_bootstrap_prev_crop = None;
+            }
+        } else if self.has_paimon_tpl
+            && paimon_less_active
+            && self.paimon_cache_path.is_some()
+            && self.paimon_good_hits_session < 2
+            && pose.state == TrackerState::Tracking
+            && matches!(
+                pose.match_method.as_str(),
+                "hd_sift" | "hd_sift_reacquire" | "hd_sobel_fast" | "hd_sobel" | "stationary_skip"
+            )
+            && (!lay.is_gamepad || gamepad_mode)
+            && let Some(crop) = Self::extract_paimon_crop_77x68(hud_view, &lay)
+        {
+            let (_mean, std, bright_frac, dark_frac) = Self::paimon_crop_masked_stats(crop.view());
+            if std >= 30.0 && bright_frac >= 0.18 && dark_frac >= 0.06 {
+                let mut reset_heal = true;
+                if let Some(ref ref_crop) = self.paimon_heal_ref_crop {
+                    let (mad, ncc) =
+                        Self::paimon_crop_masked_similarity(ref_crop.view(), crop.view());
+                    if ncc >= 0.90 || mad <= 10.0 {
+                        reset_heal = false;
+                        self.paimon_heal_streak = self.paimon_heal_streak.saturating_add(1);
+                        if pose.sift_inliers >= 12 {
+                            self.paimon_heal_sift_confirmed = true;
+                        }
+                        if let Some((wx, wy)) = pose.world_x.zip(pose.world_y) {
+                            if let Some((rx, ry)) = self.paimon_heal_ref_world {
+                                if (wx - rx).hypot(wy - ry) >= 3.0 {
+                                    self.paimon_heal_moved_frames =
+                                        self.paimon_heal_moved_frames.saturating_add(1);
+                                    self.paimon_heal_ref_world = Some((wx, wy));
+                                }
+                            } else {
+                                self.paimon_heal_ref_world = Some((wx, wy));
+                            }
+                        }
+                    }
+                }
+                if reset_heal {
+                    self.paimon_heal_ref_crop = Some(crop.clone());
+                    self.paimon_heal_since_ts = Some(ts);
+                    self.paimon_heal_ref_world = pose.world_x.zip(pose.world_y);
+                    self.paimon_heal_streak = 1;
+                    self.paimon_heal_moved_frames = 0;
+                    self.paimon_heal_sift_confirmed = pose.sift_inliers >= 12;
+                }
+                let elapsed = self.paimon_heal_since_ts.map_or(0.0, |s| ts - s);
+                if self.paimon_heal_sift_confirmed
+                    && ((self.paimon_heal_streak >= 8
+                        && elapsed >= 2.0
+                        && self.paimon_heal_moved_frames >= 2)
+                        || (self.paimon_heal_streak >= 16 && elapsed >= 5.0))
+                {
+                    self.save_and_init_paimon_template(crop);
+                    self.paimon_heal_count = self.paimon_heal_count.saturating_add(1);
+                    self.paimon_heal_streak = 0;
+                    self.paimon_heal_since_ts = None;
+                    self.paimon_heal_ref_crop = None;
+                    self.paimon_heal_ref_world = None;
+                    self.paimon_heal_moved_frames = 0;
+                    self.paimon_heal_sift_confirmed = false;
+                    self.paimon_hidden_live_streak = 0;
+                    self.paimon_hidden_live_since_ts = None;
+                    self.paimon_hidden_live_miss_streak = 0;
+                }
             }
         }
         Ok(pose)
@@ -10085,6 +10623,7 @@ impl HybridMinimapTracker {
         if self.fsm.state != TrackerState::Tracking
             || self.pause_start_ts.is_some()
             || self.long_pause_pending
+            || self.last_tick_gate_held
         {
             return None;
         }
@@ -10108,6 +10647,7 @@ impl HybridMinimapTracker {
         if self.fsm.state != TrackerState::Tracking
             || self.pause_start_ts.is_some()
             || self.long_pause_pending
+            || self.last_tick_gate_held
         {
             return None;
         }
@@ -10216,6 +10756,7 @@ impl HybridMinimapTracker {
                     self.gate.reset_keyframe();
                 }
                 self.fsm.touch_stationary(ts)?;
+                self.last_tick_gate_held = true;
                 return Ok(self.build_pose(
                     ts,
                     true,
@@ -10226,6 +10767,7 @@ impl HybridMinimapTracker {
                     0,
                 ));
             }
+            self.last_tick_gate_held = false;
             self.gate.reset_keyframe();
             self.motion_fallback_frames = 0;
             let (_, _, reason) = self.fsm.update(
@@ -10247,6 +10789,7 @@ impl HybridMinimapTracker {
             ));
         }
 
+        self.last_tick_gate_held = false;
         let mm_gray = mm_gray_opt.expect("valid gate implies non-empty minimap");
         if self.anchored_while_map_m_open {
             self.anchored_while_map_m_open = false;
@@ -18901,5 +19444,588 @@ mod tests {
             .map(|p| p.0)
             .or_else(|| tracker.other_map_tried.iter().next().copied());
         assert_eq!(looked_at, Some(2));
+    }
+
+    fn make_textured_terrain_cache(tmp_dir: &std::path::Path) -> Arc<LruTerrainTileCache> {
+        let mut canvas = Array2::<u8>::zeros((1024, 1024));
+        let mut st = 0x5555_1234_9999_0001u64;
+        let mut next = || {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            st >> 32
+        };
+        for y in 0..1024 {
+            for x in 0..1024 {
+                let xf = x as f64;
+                let yf = y as f64;
+                let v = 115.0
+                    + 35.0 * (xf * 0.17).sin() * (yf * 0.13).cos()
+                    + 30.0 * (xf * 0.31 - yf * 0.27).cos()
+                    + 25.0 * ((xf * 0.07).sin() + (yf * 0.09).cos());
+                canvas[[y, x]] = v.clamp(20.0, 230.0) as u8;
+            }
+        }
+        for _ in 0..1800 {
+            let cx = (next() % 980 + 22) as i32;
+            let cy = (next() % 980 + 22) as i32;
+            let r = (next() % 4 + 1) as i32;
+            let col = if (next() & 1) == 0 {
+                (next() % 40 + 200) as u8
+            } else {
+                (next() % 40 + 15) as u8
+            };
+            draw_filled_circle_u8(&mut canvas, cx, cy, r, col);
+        }
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: canvas,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp_dir.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        )
+    }
+
+    fn draw_cyan_player_arrow(mm_bgr: &mut Array3<u8>) {
+        use crate::ops::{Point2i, morph::draw_filled_convex_poly_u8};
+        let (mh, mw, _) = mm_bgr.dim();
+        let c = mw as f64 * 0.5;
+        let cy = mh as f64 * 0.5;
+        let su = mw as f64 / 212.0;
+        let nose = Point2i {
+            x: c.round() as i32,
+            y: (cy - 13.0 * su).round() as i32,
+        };
+        let w_left = Point2i {
+            x: (c - 8.5 * su).round() as i32,
+            y: (cy + 9.0 * su).round() as i32,
+        };
+        let notch = Point2i {
+            x: c.round() as i32,
+            y: (cy + 4.0 * su).round() as i32,
+        };
+        let w_right = Point2i {
+            x: (c + 8.5 * su).round() as i32,
+            y: (cy + 9.0 * su).round() as i32,
+        };
+        let mut mask = Array2::<u8>::zeros((mh, mw));
+        draw_filled_convex_poly_u8(&mut mask, &[nose, w_left, notch], 255);
+        draw_filled_convex_poly_u8(&mut mask, &[nose, notch, w_right], 255);
+        for y in 0..mh {
+            for x in 0..mw {
+                if mask[[y, x]] > 0 {
+                    mm_bgr[[y, x, 0]] = 255;
+                    mm_bgr[[y, x, 1]] = 240;
+                    mm_bgr[[y, x, 2]] = 0;
+                }
+            }
+        }
+    }
+
+    fn make_bimodal_paimon_badge_bgr() -> Array3<u8> {
+        let mut bgr = Array3::<u8>::from_elem((77, 68, 3), 30u8);
+        for y in 0..77usize {
+            for x in 0..68usize {
+                let dx = (x as f64 - 33.5) / 24.0;
+                let dy = (y as f64 - 38.0) / 26.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    // Bright hair/face (>200)
+                    let mut v = 242u8;
+                    // Asymmetric dark crown/star/eyes (<=90) for crisp NCC and bimodal stats
+                    let star = (x as f64 - 28.0).abs() + (y as f64 - 24.0).abs() < 6.0;
+                    let eye = ((x as f64 - 26.0).powi(2) + (y as f64 - 44.0).powi(2)) < 18.0;
+                    let scarf = y > 58 && x < 42;
+                    let bang = ((x as f64 - 55.0).powi(2) + (y as f64 - 16.0).powi(2)) < 56.0;
+                    if star || eye || scarf {
+                        v = 40;
+                    } else if bang {
+                        v = 110;
+                    }
+                    bgr[[y, x, 0]] = v;
+                    bgr[[y, x, 1]] = v;
+                    bgr[[y, x, 2]] = v;
+                }
+            }
+        }
+        bgr
+    }
+
+    #[test]
+    fn paimon_cached_hit_works_for_gamepad_upper_mask_and_desktop_fallback() {
+        use gh_core::ui_layout::compute_tracker_hud_crop_union;
+
+        let tmp = TempDirGuard::new("gh_mt_paimon_cached_upper");
+        let paimon_path = tmp.0.join("paimon_tpl.npz");
+        let cache = make_textured_terrain_cache(&tmp.0);
+        let mut tracker = HybridMinimapTracker::new(
+            cache,
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap()
+        .with_paimon_cache_path(paimon_path);
+
+        let (badge, _) = make_synthetic_badge_bgr_and_mask();
+        let lay_desk = compute_ui_layout(1920, 1080, false).unwrap();
+        let lay_gp = compute_ui_layout(1920, 1080, true).unwrap();
+        let (hud_w, hud_h) = compute_tracker_hud_crop_union(1920, 1080).unwrap();
+
+        let (mut t, wx0, wy0) = (10.0, 1024.0, 1024.0);
+        tracker
+            .set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t))
+            .unwrap();
+
+        let paint = |tr: &HybridMinimapTracker, is_gp: bool, occlude_bottom: bool, step: usize| {
+            let lay = if is_gp { lay_gp } else { lay_desk };
+            let mw = lay.minimap_rect.width as usize;
+            let (patch_opt, _) = tr.tile_cache.extract_local_patch(
+                2,
+                wx0 + step as f64 * 12.0,
+                wy0 + step as f64 * 8.0,
+                180.0,
+                mw as f64 / 360.0,
+            );
+            let mm_sq = resize_u8(patch_opt.unwrap().view(), mw, mw, Interpolation::Linear).unwrap();
+            let mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+            let mut hud = Array3::<u8>::from_elem((hud_h as usize, hud_w as usize, 3), 24);
+            let (mx, my) = (lay.minimap_rect.x as usize, lay.minimap_rect.y as usize);
+            hud.slice_mut(s![my..my + mw, mx..mx + mw, ..]).assign(&mm_bgr);
+            let (pw, ph) = (lay.paimon_rect.width as usize, lay.paimon_rect.height as usize);
+            let mut scaled = if (ph, pw) == (77, 68) {
+                badge.clone()
+            } else {
+                resize_u8_hwc(badge.view(), pw, ph, Interpolation::Area).unwrap()
+            };
+            if occlude_bottom {
+                let start_y = (ph * 78) / 100;
+                for y in start_y..ph {
+                    for x in (pw / 5)..((pw * 4) / 5) {
+                        scaled[[y, x, 0]] = 18;
+                        scaled[[y, x, 1]] = 20;
+                        scaled[[y, x, 2]] = 22;
+                    }
+                }
+            }
+            let (px, py) = (lay.paimon_rect.x as usize, lay.paimon_rect.y as usize);
+            hud.slice_mut(s![py..py + ph, px..px + pw, ..]).assign(&scaled);
+            hud
+        };
+
+        for i in 1..=5 {
+            t += 0.2;
+            let hud = paint(&tracker, false, false, i);
+            let _ = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+        }
+        assert!(tracker.has_paimon_tpl());
+
+        t += 0.2;
+        let hud_gp = paint(&tracker, true, true, 6);
+        let pose_gp = tracker
+            .step_from_hud_array3(Some(hud_gp.view()), 1920, 1080, Some(t), false, None)
+            .unwrap();
+        assert!(tracker.active_gamepad_hud());
+        assert_ne!(pose_gp.match_method, "paimon_pause");
+        let fv_gp = FrameView {
+            width: hud_w as u32,
+            height: hud_h as u32,
+            stride: hud_w as usize * 3,
+            format: PixelFormat::Bgr8,
+            data: hud_gp.as_slice().unwrap(),
+        };
+        assert!(
+            tracker.paimon_badge_visible(fv_gp, 1920, 1080, false),
+            "cached upper-mask Gamepad hit must confirm paimon_badge_visible"
+        );
+
+        // Now verify Desktop upper-mask fallback also passes paimon_badge_visible.
+        let mut tpl_with_gp_badge = bgr_to_gray(badge.view()).unwrap();
+        for y in ((77 * 73) / 100)..77 {
+            for x in 10..58 {
+                tpl_with_gp_badge[[y, x]] = 250;
+            }
+        }
+        let tpl_mask = HybridMinimapTracker::paimon_ellipse_mask_77x68();
+        let mut tr_desk = HybridMinimapTracker::new(
+            make_empty_cache(&tmp.0),
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap()
+        .with_paimon_template_gray(tpl_with_gp_badge.view(), tpl_mask.view());
+        tr_desk.hud_frame_size = Some((1920, 1080, false));
+        tr_desk.active_gamepad_hud = false;
+        tr_desk.last_gamepad_hint = Some(false);
+        let hud_desk_clean = paint(&tracker, false, false, 7);
+        let fv_desk = FrameView {
+            width: hud_w as u32,
+            height: hud_h as u32,
+            stride: hud_w as usize * 3,
+            format: PixelFormat::Bgr8,
+            data: hud_desk_clean.as_slice().unwrap(),
+        };
+        let desk_chk = tr_desk.check_paimon_for_mode(fv_desk, &lay_desk, false, true);
+        assert!(
+            desk_chk.score >= 0.68 && desk_chk.sc_meta.is_some_and(|(_, _, um)| um),
+            "precondition: Desktop clean badge should match via upper-mask fallback, got {desk_chk:?}"
+        );
+        assert!(
+            tr_desk.paimon_badge_visible(fv_desk, 1920, 1080, false),
+            "cached Desktop upper-mask fallback must confirm paimon_badge_visible"
+        );
+    }
+
+    #[test]
+    fn bootstrap_rejects_unstable_paimon_crop_and_accepts_static_badge() {
+        let tmp = TempDirGuard::new("gh_mt_paimon_unstable_boot");
+        let paimon_path = tmp.0.join("paimon_tpl.npz");
+        let cache = make_textured_terrain_cache(&tmp.0);
+        let mut tracker = HybridMinimapTracker::new(
+            cache,
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap()
+        .with_paimon_cache_path(paimon_path.clone());
+
+        let (badge, _) = make_synthetic_badge_bgr_and_mask();
+        let lay = compute_ui_layout(1920, 1080, false).unwrap();
+        let (mut t, wx0, wy0) = (10.0, 1024.0, 1024.0);
+        tracker
+            .set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t))
+            .unwrap();
+        let hud_w = (lay.minimap_rect.x + lay.minimap_rect.width + 48) as usize;
+        let hud_h = (lay.minimap_rect.y + lay.minimap_rect.height + 28) as usize;
+
+        let make_frame = |tr: &HybridMinimapTracker, step: usize, patch_fn: &dyn Fn(usize, usize) -> u8| {
+            let (patch_opt, _) = tr.tile_cache.extract_local_patch(
+                2,
+                wx0 + step as f64 * 10.0,
+                wy0 + step as f64 * 6.0,
+                180.0,
+                218.0 / 360.0,
+            );
+            let mm_sq = resize_u8(patch_opt.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+            let mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+            let mut hud = Array3::<u8>::from_elem((hud_h, hud_w, 3), 24);
+            let (mx, my) = (lay.minimap_rect.x as usize, lay.minimap_rect.y as usize);
+            hud.slice_mut(s![my..my + 218, mx..mx + 218, ..]).assign(&mm_bgr);
+            let (px, py) = (lay.paimon_rect.x as usize, lay.paimon_rect.y as usize);
+            for y in 0..77 {
+                for x in 0..68 {
+                    let v = patch_fn(x, y);
+                    hud[[py + y, px + x, 0]] = v;
+                    hud[[py + y, px + x, 1]] = v;
+                    hud[[py + y, px + x, 2]] = v;
+                }
+            }
+            hud
+        };
+
+        // 5 frames with changing high-contrast stripes in paimon_rect must NOT bootstrap.
+        for i in 1..=5 {
+            t += 0.2;
+            let hud = make_frame(&tracker, i, &|x, y| {
+                if ((x + y + i * 19) / 10) % 2 == 0 {
+                    235
+                } else {
+                    25
+                }
+            });
+            let _ = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+        }
+        assert!(!tracker.has_paimon_tpl(), "unstable crop must not bootstrap");
+        assert!(!paimon_path.is_file());
+
+        // 3 static frames with real-like badge must bootstrap cleanly.
+        for i in 6..=8 {
+            t += 0.2;
+            let (patch_opt, _) = tracker.tile_cache.extract_local_patch(
+                2,
+                wx0 + i as f64 * 10.0,
+                wy0 + i as f64 * 6.0,
+                180.0,
+                218.0 / 360.0,
+            );
+            let mm_sq = resize_u8(patch_opt.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+            let mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+            let mut hud = Array3::<u8>::from_elem((hud_h, hud_w, 3), 24);
+            let (mx, my) = (lay.minimap_rect.x as usize, lay.minimap_rect.y as usize);
+            hud.slice_mut(s![my..my + 218, mx..mx + 218, ..]).assign(&mm_bgr);
+            let (px, py) = (lay.paimon_rect.x as usize, lay.paimon_rect.y as usize);
+            hud.slice_mut(s![py..py + 77, px..px + 68, ..]).assign(&badge);
+            let _ = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+        }
+        assert!(tracker.has_paimon_tpl(), "static badge must bootstrap");
+        assert!(paimon_path.is_file());
+    }
+
+    #[test]
+    fn poisoned_paimon_template_escapes_gamepad_and_auto_heals_on_desktop() {
+        use gh_core::ui_layout::compute_tracker_hud_crop_union;
+
+        let tmp = TempDirGuard::new("gh_mt_paimon_heal");
+        let paimon_path = tmp.0.join("paimon_tpl.npz");
+        let mut poison = Array2::<u8>::zeros((77, 68));
+        for y in 0..77 {
+            for x in 0..68 {
+                poison[[y, x]] = (((x * 13 + y * 29) % 211) + 20) as u8;
+            }
+        }
+        let mask = HybridMinimapTracker::paimon_ellipse_mask_77x68();
+        {
+            let mut archive = NpzArchive::new();
+            archive
+                .insert(
+                    "tpl_gray",
+                    NpyArray::from_u8(vec![77, 68], poison.iter().copied().collect()).unwrap(),
+                );
+            archive
+                .insert(
+                    "mask",
+                    NpyArray::from_u8(vec![77, 68], mask.iter().copied().collect()).unwrap(),
+                );
+            archive.write_file_atomic(&paimon_path).unwrap();
+        }
+
+        let cache = make_textured_terrain_cache(&tmp.0);
+        let mut tracker = HybridMinimapTracker::new(
+            cache,
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap()
+        .with_paimon_cache_path(paimon_path);
+        assert!(tracker.has_paimon_tpl());
+
+        let lay_desk = compute_ui_layout(1920, 1080, false).unwrap();
+        let (hud_w, hud_h) = compute_tracker_hud_crop_union(1920, 1080).unwrap();
+        let badge = make_bimodal_paimon_badge_bgr();
+
+        let (mut t, wx0, wy0) = (10.0, 1024.0, 1024.0);
+        tracker
+            .set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t))
+            .unwrap();
+        // Force tracker into stuck Gamepad layout even though user has Desktop HUD.
+        tracker.reset_layout_tracking_state(1920, 1080, true);
+        tracker.last_gamepad_hint = Some(false);
+
+        let paint_desk = |tr: &HybridMinimapTracker, step: usize| {
+            let (patch_opt, _) = tr.tile_cache.extract_local_patch(
+                2,
+                wx0 + step as f64 * 8.0,
+                wy0 + step as f64 * 5.0,
+                180.0,
+                218.0 / 360.0,
+            );
+            let mm_sq = resize_u8(patch_opt.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+            let mut mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+            draw_cyan_player_arrow(&mut mm_bgr);
+            let mut hud = Array3::<u8>::from_elem((hud_h as usize, hud_w as usize, 3), 24);
+            let (mx, my) = (lay_desk.minimap_rect.x as usize, lay_desk.minimap_rect.y as usize);
+            hud.slice_mut(s![my..my + 218, mx..mx + 218, ..]).assign(&mm_bgr);
+            let (px, py) = (lay_desk.paimon_rect.x as usize, lay_desk.paimon_rect.y as usize);
+            hud.slice_mut(s![py..py + 77, px..px + 68, ..]).assign(&badge);
+            hud
+        };
+
+        // First 2 frames must escape stuck Gamepad -> Desktop.
+        for i in 1..=2 {
+            t += 0.1;
+            let hud = paint_desk(&tracker, i);
+            let _ = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+        }
+        assert!(
+            !tracker.active_gamepad_hud(),
+            "tracker must escape stuck Gamepad layout when Desktop minimap + cyan arrow hold"
+        );
+
+        // Next frames run through Paimon-less rescue (frames 1..=5 pause, frame 6+ track),
+        // then auto-heal poisoned paimon_tpl.npz once >= 8 moving frames and >= 2.0s pass.
+        for i in 3..=25 {
+            t += 0.3;
+            let hud = paint_desk(&tracker, i);
+            let pose = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+            if i == 25 {
+                assert_eq!(pose.state, TrackerState::Tracking);
+                assert_ne!(pose.match_method, "paimon_pause");
+            }
+        }
+        assert_eq!(tracker.paimon_heal_count(), 1, "poisoned template must auto-heal once");
+        assert!(tracker.paimon_tpl_stats().is_some());
+
+        t += 0.3;
+        let hud_final = paint_desk(&tracker, 26);
+        let pose_final = tracker
+            .step_from_hud_array3(Some(hud_final.view()), 1920, 1080, Some(t), false, None)
+            .unwrap();
+        assert_eq!(pose_final.state, TrackerState::Tracking);
+        assert!(
+            tracker.last_paimon_score() >= 0.90,
+            "expected healed Paimon score >= 0.90, got {}",
+            tracker.last_paimon_score()
+        );
+        let fv = FrameView {
+            width: hud_w as u32,
+            height: hud_h as u32,
+            stride: hud_w as usize * 3,
+            format: PixelFormat::Bgr8,
+            data: hud_final.as_slice().unwrap(),
+        };
+        assert!(tracker.paimon_badge_visible(fv, 1920, 1080, false));
+    }
+
+    #[test]
+    fn paimon_less_survives_single_frame_glitch_without_resetting_hysteresis() {
+        let tmp = TempDirGuard::new("gh_mt_paimon_less_glitch");
+        let paimon_path = tmp.0.join("paimon_tpl.npz");
+        let cache = make_textured_terrain_cache(&tmp.0);
+        let mut tracker = HybridMinimapTracker::new(
+            cache,
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap()
+        .with_paimon_cache_path(paimon_path);
+
+        let (badge, _) = make_synthetic_badge_bgr_and_mask();
+        let lay = compute_ui_layout(1920, 1080, false).unwrap();
+        let (mut t, wx0, wy0) = (10.0, 1024.0, 1024.0);
+        tracker
+            .set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t))
+            .unwrap();
+        let hud_w = (lay.minimap_rect.x + lay.minimap_rect.width + 48) as usize;
+        let hud_h = (lay.minimap_rect.y + lay.minimap_rect.height + 28) as usize;
+
+        let paint = |tr: &HybridMinimapTracker, step: usize, with_paimon: bool, glitch_arrow: bool| {
+            let (patch_opt, _) = tr.tile_cache.extract_local_patch(
+                2,
+                wx0 + step as f64 * 4.0,
+                wy0 + step as f64 * 3.0,
+                180.0,
+                218.0 / 360.0,
+            );
+            let mm_sq = resize_u8(patch_opt.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+            let mut mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+            if glitch_arrow {
+                // Symmetric cyan square at center keeps cyan_frac >= 0.03 but breaks arrow heading.
+                for y in 101..117 {
+                    for x in 101..117 {
+                        mm_bgr[[y, x, 0]] = 250;
+                        mm_bgr[[y, x, 1]] = 235;
+                        mm_bgr[[y, x, 2]] = 10;
+                    }
+                }
+            } else {
+                draw_cyan_player_arrow(&mut mm_bgr);
+            }
+            let mut hud = Array3::<u8>::from_elem((hud_h, hud_w, 3), 24);
+            let (mx, my) = (lay.minimap_rect.x as usize, lay.minimap_rect.y as usize);
+            hud.slice_mut(s![my..my + 218, mx..mx + 218, ..]).assign(&mm_bgr);
+            if with_paimon {
+                let (px, py) = (lay.paimon_rect.x as usize, lay.paimon_rect.y as usize);
+                hud.slice_mut(s![py..py + 77, px..px + 68, ..]).assign(&badge);
+            }
+            hud
+        };
+
+        for i in 1..=5 {
+            t += 0.2;
+            let hud = paint(&tracker, i, true, false);
+            let _ = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+        }
+        assert!(tracker.has_paimon_tpl());
+
+        // Sustain Paimon-less rescue (6 frames * 0.06s = 0.36s >= 0.25s).
+        for f in 1..=6 {
+            t += 0.06;
+            let hud = paint(&tracker, 5 + f, false, false);
+            let pose = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+            if f == 6 {
+                assert_ne!(pose.match_method, "paimon_pause");
+            }
+        }
+
+        // Single glitch frame pauses without resetting hysteresis.
+        t += 0.06;
+        let hud_glitch = paint(&tracker, 12, false, true);
+        let glitch_pose = tracker
+            .step_from_hud_array3(Some(hud_glitch.view()), 1920, 1080, Some(t), false, None)
+            .unwrap();
+        assert_eq!(glitch_pose.match_method, "paimon_pause");
+
+        // Next clean frame resumes immediately without waiting 5 more frames.
+        t += 0.06;
+        let hud_ok = paint(&tracker, 13, false, false);
+        let ok_pose = tracker
+            .step_from_hud_array3(Some(hud_ok.view()), 1920, 1080, Some(t), false, None)
+            .unwrap();
+        assert_eq!(ok_pose.state, TrackerState::Tracking);
+        assert_ne!(ok_pose.match_method, "paimon_pause");
+    }
+
+    #[test]
+    fn step_headings_only_skipped_while_gate_held() {
+        let tmp = TempDirGuard::new("gh_mt_headings_gate_hold");
+        let cache = make_textured_terrain_cache(&tmp.0);
+        let cfg = MinimapTrackerConfig {
+            hold_on_phase_exhausted: true,
+            ..MinimapTrackerConfig::production_defaults()
+        };
+        let mut tracker = HybridMinimapTracker::new(cache, cfg).unwrap();
+        let (mut t, wx0, wy0) = (10.0, 1024.0, 1024.0);
+        tracker
+            .set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t))
+            .unwrap();
+
+        let (patch_opt, _) =
+            tracker
+                .tile_cache
+                .extract_local_patch(2, wx0 + 8.0, wy0 + 4.0, 180.0, 218.0 / 360.0);
+        let mm_sq = resize_u8(patch_opt.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+        let mut mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+        draw_cyan_player_arrow(&mut mm_bgr);
+
+        t += 0.1;
+        let p_ok = tracker.step_array3(Some(mm_bgr.view()), Some(t), None).unwrap();
+        assert_eq!(p_ok.state, TrackerState::Tracking);
+
+        // Blank frame triggers gate_hold -> step_headings_only must skip.
+        t += 0.1;
+        let blank = Array3::<u8>::from_elem((218, 218, 3), 20);
+        let p_hold = tracker.step_array3(Some(blank.view()), Some(t), None).unwrap();
+        assert_eq!(p_hold.match_method, "gate_hold");
+        assert!(
+            tracker
+                .step_headings_only_array3(Some(mm_bgr.view()), Some(t + 0.02))
+                .is_none(),
+            "step_headings_only must return None while last tick was gate_hold"
+        );
+
+        // Once a valid frame clears gate_hold, step_headings_only is eligible again.
+        t += 0.1;
+        let p_back = tracker.step_array3(Some(mm_bgr.view()), Some(t), None).unwrap();
+        assert_ne!(p_back.match_method, "gate_hold");
+        assert!(!tracker.last_tick_gate_held);
     }
 }

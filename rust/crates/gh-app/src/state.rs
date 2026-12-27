@@ -6026,6 +6026,13 @@ impl AppState {
                             "matcher_calls": tr.matcher_calls(),
                             "stationary_skips": tr.stationary_skips(),
                             "last_match_ms": (tr.last_match_ms() * 100.0).round() / 100.0,
+                            "last_paimon_score": (tr.last_paimon_score() * 1000.0).round() / 1000.0,
+                            "paimon_heal_count": tr.paimon_heal_count(),
+                            "paimon_tpl_stats": tr.paimon_tpl_stats().map(|(m, s, b)| json!([
+                                (m * 10.0).round() / 10.0,
+                                (s * 10.0).round() / 10.0,
+                                (b * 1000.0).round() / 1000.0,
+                            ])),
                         });
                         (paimon, reloc, tj)
                     })
