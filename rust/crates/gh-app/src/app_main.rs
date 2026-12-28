@@ -729,8 +729,9 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         local_filters: Mutex::new(local_filters_init),
         sync_journal: Mutex::new(sync_journal_init),
         local_pin_feed: Mutex::new(crate::state::LocalPinFeedCache::default()),
-        control_center: Arc::new(gh_hud::control_center::ControlCenterHandle::new()),
-        cc_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        world_map: Arc::new(gh_hud::world_map::WorldMapHandle::new()),
+        wm_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        wm_selected_pin_id: Mutex::new(None),
         live_assets: Arc::new(RwLock::new(crate::state::LiveMapAssets {
             locator: Some(locator),
             maps_db: Arc::clone(&maps_db),
@@ -762,11 +763,11 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         state.apply_radar_enabled(true);
     }
     state.sync_toast_top_clearance();
-    let st_cc_diag = Arc::clone(&state);
+    let st_wm_diag = Arc::clone(&state);
     state
         .diagnostics
         .set_native_ui_png_provider(Some(Arc::new(move || {
-            st_cc_diag.control_center.snapshot_png_bytes()
+            st_wm_diag.world_map.snapshot_png_bytes()
         })));
     let state_for_lan = Arc::clone(&state);
     lan_companion.set_on_client_message(Some(Arc::new(move |msg| {
@@ -1027,7 +1028,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     // Optional System Tray
     let tray_callbacks = {
         let st_toggle = Arc::clone(&state);
-        let st_cc = Arc::clone(&state);
+        let st_wm = Arc::clone(&state);
         let st_map = Arc::clone(&state);
         let st_hud = Arc::clone(&state);
         let st_radar = Arc::clone(&state);
@@ -1051,8 +1052,8 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
                     false,
                 );
             })),
-            on_open_control_center: Some(Arc::new(move || {
-                st_cc.open_control_center();
+            on_open_world_map: Some(Arc::new(move || {
+                st_wm.open_world_map();
             })),
             on_open_map: Some(Arc::new(move || {
                 let prov = st_map.server.active_provider();
@@ -1349,7 +1350,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
 
     state.updater.cancel_download();
     state.shutdown_radar();
-    state.close_control_center();
+    state.close_world_map();
     state.mmap_overlay.close();
     state.nav_hud.close();
     state.hud_toast.close();

@@ -968,8 +968,9 @@ fn build_offline_replay_state_with_ocr_cache(
         local_filters: Mutex::new(gh_core::local_pins::LocalFilterState::default()),
         sync_journal: Mutex::new(gh_core::sync_journal::SyncJournalStore::new()),
         local_pin_feed: Mutex::new(gh_app::state::LocalPinFeedCache::default()),
-        control_center: Arc::new(gh_hud::control_center::ControlCenterHandle::new()),
-        cc_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        world_map: Arc::new(gh_hud::world_map::WorldMapHandle::new()),
+        wm_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        wm_selected_pin_id: Mutex::new(None),
         live_assets: Arc::new(std::sync::RwLock::new(gh_app::state::LiveMapAssets {
             locator: Some(Arc::clone(&stack.locator)),
             maps_db: stack.maps_db,

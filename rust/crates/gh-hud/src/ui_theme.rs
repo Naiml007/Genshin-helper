@@ -1,5 +1,5 @@
 //! Teyvat Craft v4 palette, embedded assets, and crisp `tiny-skia` vector primitives
-//! shared by the pure-Rust Control Center window (zero GPU, zero WebView2).
+//! shared by the pure-Rust Native World Map window (zero GPU, zero WebView2).
 
 use image::imageops::FilterType;
 use tiny_skia::{
@@ -31,10 +31,10 @@ pub const AMBER_STANDBY: [u8; 4] = [0xE0, 0xAB, 0x58, 0xFF];
 pub const CRIMSON_OFFLINE: [u8; 4] = [0xEE, 0x82, 0x7D, 0xFF];
 
 const BACKDROP_WEBP: &[u8] =
-    include_bytes!("../../../../../extension/icons/backdrop_nebula_dark.webp");
-const EMBLEM_PNG: &[u8] = include_bytes!("../../../../../assets/icons/app_compass_origin.png");
+    include_bytes!("../../../../extension/icons/backdrop_nebula_dark.webp");
+const EMBLEM_PNG: &[u8] = include_bytes!("../../../../assets/icons/app_compass_origin.png");
 
-/// Cached scaled bitmaps owned solely while the Control Center window is open.
+/// Cached scaled bitmaps owned solely while the Native World Map window is open.
 pub struct ThemeAssets {
     backdrop_raw: Option<image::RgbaImage>,
     emblem_raw: Option<image::RgbaImage>,
@@ -139,6 +139,15 @@ fn rgba_image_to_pixmap(img: &image::RgbaImage) -> Option<Pixmap> {
         )?;
     }
     Some(pix)
+}
+
+/// Converts tiny-skia premultiplied RGBA8 into Windows premultiplied BGRA8.
+pub fn rgba_to_bgra_premul(rgba: &[u8]) -> Vec<u8> {
+    let mut bgra = rgba.to_vec();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    bgra
 }
 
 #[inline]
@@ -280,7 +289,7 @@ pub fn draw_filigree_frame(pm: &mut PixmapMut<'_>, w: f32, h: f32, dpi: f32) {
     draw_line(pm, w - c_in, h - c_in, w - c_in, h - c_in - len, sw, col);
 }
 
-/// Subtle 0.06-opacity Constellation Rosette watermark centered behind the workspace.
+/// Subtle 0.06-opacity Constellation Rosette watermark centered behind panels.
 pub fn draw_rosette_watermark(pm: &mut PixmapMut<'_>, cx: f32, cy: f32, radius: f32, dpi: f32) {
     let col = [0xD3, 0xBC, 0x8E, 0x12]; // ~0.07 subtle glint
     stroke_circle(pm, cx, cy, radius, 1.0 * dpi, col);
@@ -453,4 +462,42 @@ pub fn draw_scrollbar(
     let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
     let thumb_y = track_y + (track_h - thumb_h) * ratio;
     fill_rounded_rect(pm, track_x, thumb_y, track_w, thumb_h, track_w * 0.5, [0xD3, 0xBC, 0x8E, 0xAA]);
+}
+
+/// Minimal vector gear icon (`⚙`) drawn cleanly in `tiny-skia` (avoids OS emoji font fallback).
+pub fn draw_gear_icon(pm: &mut PixmapMut<'_>, cx: f32, cy: f32, r: f32, color: [u8; 4], dpi: f32) {
+    let teeth = 8;
+    let mut pb = PathBuilder::new();
+    for i in 0..(teeth * 2) {
+        let ang = (i as f32) * std::f32::consts::PI / teeth as f32;
+        let rr = if i % 2 == 0 { r } else { r * 0.72 };
+        let px = cx + ang.cos() * rr;
+        let py = cy + ang.sin() * rr;
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let stroke = Stroke {
+            width: 1.3 * dpi,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pm.stroke_path(&path, &solid_paint(color), &stroke, Transform::identity(), None);
+    }
+    stroke_circle(pm, cx, cy, r * 0.34, 1.3 * dpi, color);
+}
+
+/// Minimal vector reticle / center-on-player icon (`◎`).
+pub fn draw_recenter_icon(pm: &mut PixmapMut<'_>, cx: f32, cy: f32, r: f32, color: [u8; 4], dpi: f32) {
+    stroke_circle(pm, cx, cy, r * 0.62, 1.4 * dpi, color);
+    draw_circle(pm, cx, cy, r * 0.22, color);
+    let sw = 1.3 * dpi;
+    draw_line(pm, cx, cy - r, cx, cy - r * 0.72, sw, color);
+    draw_line(pm, cx, cy + r * 0.72, cx, cy + r, sw, color);
+    draw_line(pm, cx - r, cy, cx - r * 0.72, cy, sw, color);
+    draw_line(pm, cx + r * 0.72, cy, cx + r, cy, sw, color);
 }

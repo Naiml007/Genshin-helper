@@ -2361,8 +2361,20 @@ fn apply_tick_output_inner(
                             pose.camera_heading.or(eff_heading),
                             eff_is_ug,
                             eff_floor_id,
-                            eff_floor_name,
+                            eff_floor_name.clone(),
                             cfg_snap.nav_hud_capture_visible && !ctx.session_rec_active,
+                        );
+                    }
+                    if emit_ui && state.world_map.is_open() && (pose.lat.is_some() || use_fallback) {
+                        state.push_world_map_player(
+                            eff_map_id,
+                            eff_lng,
+                            eff_lat,
+                            pose.body_heading.or(eff_heading),
+                            pose.camera_heading.or(eff_heading),
+                            eff_is_ug,
+                            eff_floor_id,
+                            eff_floor_name,
                         );
                     }
                 }

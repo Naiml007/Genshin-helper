@@ -1612,7 +1612,7 @@ impl Host {
         let t = &self.tray;
         let cb = match action {
             "toggle_engine" => &t.on_toggle_engine,
-            "open_control_center" => &t.on_open_control_center,
+            "open_world_map" => &t.on_open_world_map,
             "open_map" => &t.on_open_map,
             "toggle_mini_hud" => &t.on_toggle_mini_hud,
             "toggle_radar" => &t.on_toggle_radar,
@@ -1924,30 +1924,52 @@ impl Host {
                 "text": self.read_text(text("surface").ok_or("read needs surface")?, text("lang").unwrap_or("en-US"))?
             })),
             "tray" => self.tray(text("action").ok_or("tray needs action")?),
-            "ui_click" => {
-                let lx = cmd.get("x").and_then(Value::as_f64).ok_or("ui_click needs x")? as f32;
-                let ly = cmd.get("y").and_then(Value::as_f64).ok_or("ui_click needs y")? as f32;
-                let hit = self.state.control_center.virtual_click(lx, ly);
-                Ok(json!({ "hit": hit, "perf": self.state.control_center.perf_snapshot() }))
+            "wm_click" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).ok_or("wm_click needs x")? as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).ok_or("wm_click needs y")? as f32;
+                let hit = self.state.world_map.virtual_click(lx, ly);
+                Ok(json!({ "hit": hit, "state": self.state.world_map.ui_state_json() }))
             }
-            "ui_type" => {
-                let txt = text("text").ok_or("ui_type needs text")?;
-                self.state.control_center.virtual_type(txt);
-                Ok(json!({ "ok": true }))
+            "wm_type" => {
+                let txt = text("text").ok_or("wm_type needs text")?;
+                self.state.world_map.virtual_type(txt);
+                Ok(self.state.world_map.ui_state_json())
             }
-            "ui_scroll" => {
+            "wm_scroll" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).unwrap_or(180.0) as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).unwrap_or(360.0) as f32;
                 let delta = cmd.get("delta").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                self.state.control_center.virtual_scroll(delta);
-                Ok(json!({ "ok": true }))
+                self.state.world_map.virtual_scroll(lx, ly, delta);
+                Ok(self.state.world_map.ui_state_json())
             }
-            "ui_close" => {
-                self.state.close_control_center();
-                Ok(json!({ "perf": self.state.control_center.perf_snapshot() }))
+            "wm_drag" => {
+                let x0 = cmd.get("x0").and_then(Value::as_f64).ok_or("wm_drag needs x0")? as f32;
+                let y0 = cmd.get("y0").and_then(Value::as_f64).ok_or("wm_drag needs y0")? as f32;
+                let x1 = cmd.get("x1").and_then(Value::as_f64).ok_or("wm_drag needs x1")? as f32;
+                let y1 = cmd.get("y1").and_then(Value::as_f64).ok_or("wm_drag needs y1")? as f32;
+                self.state.world_map.virtual_drag(x0, y0, x1, y1);
+                Ok(self.state.world_map.ui_state_json())
             }
-            "ui_state" => {
+            "wm_zoom" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).unwrap_or(560.0) as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).unwrap_or(370.0) as f32;
+                let delta = cmd.get("delta").and_then(Value::as_f64).unwrap_or(0.35);
+                self.state.world_map.virtual_zoom(lx, ly, delta);
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_key" => {
+                let key = text("key").ok_or("wm_key needs key")?;
+                self.state.world_map.virtual_key(key);
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_close" => {
+                self.state.close_world_map();
+                Ok(self.state.world_map.ui_state_json())
+            }
+            "wm_state" => {
                 let hits: Vec<Value> = self
                     .state
-                    .control_center
+                    .world_map
                     .hits_snapshot()
                     .into_iter()
                     .map(|h| {
@@ -1960,10 +1982,11 @@ impl Host {
                         })
                     })
                     .collect();
-                Ok(json!({
-                    "perf": self.state.control_center.perf_snapshot(),
-                    "hits": hits,
-                }))
+                let mut st = self.state.world_map.ui_state_json();
+                if let Some(obj) = st.as_object_mut() {
+                    obj.insert("hits".to_owned(), Value::Array(hits));
+                }
+                Ok(st)
             }
             "quit" => {
                 let _ = self.state.stop_tx.send(true);
@@ -1980,7 +2003,7 @@ fn short_name(class_name: &str) -> &'static str {
         "GenshinHelperNavMiniHud" => "nav_hud",
         "GenshinHelperHudToast" => "toast",
         "GenshinHelperRadarMap" => "radar",
-        "GenshinHelperControlCenter" => "control_center",
+        "GenshinHelperWorldMap" => "world_map",
         "GHMMapGuide" => "mmap_guide",
         _ => "other",
     }

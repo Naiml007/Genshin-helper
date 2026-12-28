@@ -129,7 +129,7 @@
     "lan:GET /ws/": {"tests": ["rust:gh-net::lan_http_auth_rate_limit_precedence_and_ws_lifecycle", "blackbox:test_05_ws_wrong_token_handshake_returns_403"], "level": "part", "hand_checks": []},
     "lan:GET /ws/{*token}": {"tests": ["blackbox:test_06_lan_ws_handshake_initial_state_and_ping_pong"], "level": "part", "hand_checks": []},
     "tray:on_toggle_engine": {"tests": [], "level": "none", "hand_checks": ["untested_app", "tray_icon"]},
-    "tray:on_open_control_center": {"tests": ["journey:no-browser-ui"], "level": "e2e", "hand_checks": []},
+    "tray:on_open_world_map": {"tests": ["journey:no-browser-map"], "level": "e2e", "hand_checks": []},
     "tray:on_open_map": {"tests": [], "level": "none", "hand_checks": ["untested_app", "tray_icon"]},
     "tray:on_toggle_mini_hud": {"tests": [], "level": "none", "hand_checks": ["untested_app", "tray_icon"]},
     "tray:on_toggle_radar": {"tests": [], "level": "none", "hand_checks": ["untested_app", "tray_icon"]},

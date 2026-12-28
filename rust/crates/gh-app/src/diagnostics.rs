@@ -1958,7 +1958,7 @@ impl DiagnosticManager {
             });
         }
 
-        // Save 02_native_ui.png when the pure-Rust Control Center window is open (No-Browser mode).
+        // Save 02_native_ui.png when the unified pure-Rust Native World Map window is open (No-Browser mode).
         let mut native_ui_written = false;
         let mut native_ui_capture_meta = json!({"included": false});
         if let Some(provider) = self
@@ -1974,7 +1974,7 @@ impl DiagnosticManager {
             native_ui_written = true;
             native_ui_capture_meta = json!({
                 "included": true,
-                "source": "native_control_center",
+                "source": "native_world_map",
                 "width": nw,
                 "height": nh,
             });
@@ -2978,7 +2978,7 @@ mod tests {
             .capture_and_create_bundle_with_zip(
                 Some(RectI32 { x: 0, y: 0, width: 1280, height: 720 }),
                 None,
-                "control_center",
+                "world_map",
                 "native ui check",
                 true,
                 None,
@@ -2993,6 +2993,7 @@ mod tests {
         assert!(ui_dir.join("02_native_ui.png").is_file());
         let ui_rep: Value = serde_json::from_str(&std::fs::read_to_string(ui_dir.join("03_report.json")).unwrap()).unwrap();
         assert_eq!(ui_rep["native_ui_capture"]["included"], Value::Bool(true));
+        assert_eq!(ui_rep["native_ui_capture"]["source"], json!("native_world_map"));
         let zfile = std::fs::File::open(mgr.diagnostics_root().join(format!("{ui_folder}.zip"))).unwrap();
         let mut zarch = zip::ZipArchive::new(zfile).unwrap();
         assert!(zarch.by_name(&format!("{ui_folder}/02_native_ui.png")).is_ok());
@@ -3002,7 +3003,7 @@ mod tests {
             .capture_and_create_bundle_with_zip(
                 Some(RectI32 { x: 0, y: 0, width: 1280, height: 720 }),
                 None,
-                "control_center",
+                "world_map",
                 "closed ui check",
                 true,
                 None,

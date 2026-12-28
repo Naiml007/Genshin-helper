@@ -377,8 +377,8 @@ enum Cmd {
         out: Option<PathBuf>,
     },
 
-    /// Render Control Center screenshots across 5 languages x 2 DPIs and all 4 tabs (dev-only).
-    RenderControlCenter {
+    /// Render unified HoYoLAB-style Native World Map screenshots across 5 languages x 2 DPIs (dev-only).
+    RenderWorldMap {
         /// Output directory for PNG screenshots.
         #[arg(long)]
         out: PathBuf,
@@ -758,88 +758,89 @@ fn main() {
                 }
             }
         }
-        Cmd::RenderControlCenter { out } => {
+        Cmd::RenderWorldMap { out } => {
             if let Err(err) = std::fs::create_dir_all(&out) {
-                eprintln!("[gh-sim render-control-center] ERROR: {err}");
+                eprintln!("[gh-sim render-world-map] ERROR: {err}");
                 std::process::exit(2);
             }
-            let mut tr = gh_hud::fonts::HudFonts::new();
-            let mut assets = gh_hud::control_center::theme::ThemeAssets::new();
             let mut count = 0usize;
-            for lang in ["vi", "en", "ja", "ru", "zh-hans"] {
-                let snap = gh_hud::control_center::sample_snapshot(lang);
-                for dpi in [1.0f32, 1.5f32] {
-                    let ui = gh_hud::control_center::ControlCenterUiState::default();
-                    let dpi_tag = (dpi * 100.0).round() as u32;
-                    let fname = format!("{lang}_{dpi_tag}_pins.png");
-                    let rendered = gh_hud::control_center::render_control_center(
-                        &snap,
-                        &ui,
-                        dpi,
-                        &mut tr,
-                        &mut assets,
-                    );
-                    match rendered.and_then(|o| {
-                        o.pixmap
-                            .encode_png()
-                            .map_err(|e| gh_hud::HudError::PngEncode(e.to_string()))
-                    }) {
-                        Ok(bytes) => {
-                            if let Err(e) = std::fs::write(out.join(&fname), bytes) {
-                                eprintln!("[gh-sim render-control-center] write {fname}: {e}");
-                                std::process::exit(2);
-                            }
-                            count += 1;
-                        }
-                        Err(e) => {
-                            eprintln!("[gh-sim render-control-center] render {fname}: {e}");
+            let mut write_shot = |fname: &str,
+                                  snap: &gh_hud::world_map::WorldMapSnapshot,
+                                  ui: &gh_hud::world_map::WorldMapUiState,
+                                  w: f32,
+                                  h: f32,
+                                  dpi: f32| {
+                match gh_hud::world_map::render_world_map_png(snap, ui, w, h, dpi, None) {
+                    Ok(bytes) => {
+                        if let Err(e) = std::fs::write(out.join(fname), bytes) {
+                            eprintln!("[gh-sim render-world-map] write {fname}: {e}");
                             std::process::exit(2);
                         }
+                        count += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("[gh-sim render-world-map] render {fname}: {e}");
+                        std::process::exit(2);
                     }
                 }
+            };
+            let dw = gh_hud::world_map::DEFAULT_WM_W;
+            let dh = gh_hud::world_map::DEFAULT_WM_H;
+            for lang in ["vi", "en", "ja", "ru", "zh-hans"] {
+                let snap = gh_hud::world_map::sample_snapshot(lang, false);
+                let mut ui = gh_hud::world_map::WorldMapUiState::default();
+                ui.sync_to_player(&snap, true);
+                write_shot(&format!("{lang}_100_map.png"), &snap, &ui, dw, dh, 1.0);
+
+                let snap_pin = gh_hud::world_map::sample_snapshot(lang, true);
+                let mut ui_pin = gh_hud::world_map::WorldMapUiState::default();
+                ui_pin.sync_to_player(&snap_pin, true);
+                ui_pin.selected_pin_id = Some("900101".to_owned());
+                ui_pin.right_drawer =
+                    gh_hud::world_map::RightDrawerMode::PinDetail("900101".to_owned());
+                write_shot(&format!("{lang}_100_pin_drawer.png"), &snap_pin, &ui_pin, dw, dh, 1.0);
             }
             for lang in ["vi", "en"] {
-                let snap = gh_hud::control_center::sample_snapshot(lang);
+                let snap = gh_hud::world_map::sample_snapshot(lang, false);
                 for (tab, slug) in [
-                    (gh_hud::control_center::ControlCenterTab::Control, "control"),
-                    (gh_hud::control_center::ControlCenterTab::Hotkeys, "hotkeys"),
-                    (gh_hud::control_center::ControlCenterTab::RoutesDiag, "routes_diag"),
+                    (gh_hud::world_map::SettingsTab::Control, "control"),
+                    (gh_hud::world_map::SettingsTab::Hotkeys, "hotkeys"),
+                    (gh_hud::world_map::SettingsTab::RoutesDiag, "routes"),
                 ] {
-                    for dpi in [1.0f32, 1.5f32] {
-                        let ui = gh_hud::control_center::ControlCenterUiState {
-                            active_tab: tab,
-                            ..Default::default()
-                        };
-                        let dpi_tag = (dpi * 100.0).round() as u32;
-                        let fname = format!("{lang}_{dpi_tag}_{slug}.png");
-                        match gh_hud::control_center::render_control_center(
-                            &snap,
-                            &ui,
-                            dpi,
-                            &mut tr,
-                            &mut assets,
-                        )
-                        .and_then(|o| {
-                            o.pixmap
-                                .encode_png()
-                                .map_err(|e| gh_hud::HudError::PngEncode(e.to_string()))
-                        }) {
-                            Ok(bytes) => {
-                                if let Err(e) = std::fs::write(out.join(&fname), bytes) {
-                                    eprintln!("[gh-sim render-control-center] write {fname}: {e}");
-                                    std::process::exit(2);
-                                }
-                                count += 1;
-                            }
-                            Err(e) => {
-                                eprintln!("[gh-sim render-control-center] render {fname}: {e}");
-                                std::process::exit(2);
-                            }
-                        }
-                    }
+                    let mut ui = gh_hud::world_map::WorldMapUiState::default();
+                    ui.sync_to_player(&snap, true);
+                    ui.right_drawer = gh_hud::world_map::RightDrawerMode::Settings(tab);
+                    write_shot(&format!("{lang}_100_settings_{slug}.png"), &snap, &ui, dw, dh, 1.0);
                 }
             }
-            println!("[gh-sim render-control-center] wrote {count} PNGs to {}", out.display());
+            let snap_vi = gh_hud::world_map::sample_snapshot("vi", false);
+            let mut ui_col = gh_hud::world_map::WorldMapUiState::default();
+            ui_col.sync_to_player(&snap_vi, true);
+            ui_col.sidebar_collapsed = true;
+            ui_col.follow_player = false;
+            write_shot("vi_100_collapsed.png", &snap_vi, &ui_col, dw, dh, 1.0);
+
+            let mut ui_150_vi = gh_hud::world_map::WorldMapUiState::default();
+            ui_150_vi.sync_to_player(&snap_vi, true);
+            write_shot("vi_150_map.png", &snap_vi, &ui_150_vi, dw, dh, 1.5);
+
+            let snap_zh = gh_hud::world_map::sample_snapshot("zh-hans", false);
+            let mut ui_150_zh = gh_hud::world_map::WorldMapUiState::default();
+            ui_150_zh.sync_to_player(&snap_zh, true);
+            write_shot("zh-hans_150_map.png", &snap_zh, &ui_150_zh, dw, dh, 1.5);
+
+            let snap_en = gh_hud::world_map::sample_snapshot("en", false);
+            let mut ui_min = gh_hud::world_map::WorldMapUiState::default();
+            ui_min.sync_to_player(&snap_en, true);
+            write_shot(
+                "en_100_map_min.png",
+                &snap_en,
+                &ui_min,
+                gh_hud::world_map::MIN_WM_W,
+                gh_hud::world_map::MIN_WM_H,
+                1.0,
+            );
+            println!("[gh-sim render-world-map] wrote {count} PNGs to {}", out.display());
         }
         Cmd::Frames {
             dir,

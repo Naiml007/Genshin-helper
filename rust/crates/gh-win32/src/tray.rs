@@ -42,7 +42,7 @@ pub const ID_STOP_SESSION_REC: u32 = 1009;
 pub const ID_STATUS_HEADER: u32 = 1010;
 pub const ID_TOGGLE_MINI_HUD: u32 = 1011;
 pub const ID_TOGGLE_RADAR: u32 = 1012;
-pub const ID_OPEN_CONTROL_CENTER: u32 = 1013;
+pub const ID_OPEN_WORLD_MAP: u32 = 1013;
 pub const ID_LANG_VI: u32 = 1020;
 pub const ID_LANG_EN: u32 = 1021;
 pub const ID_LANG_JA: u32 = 1022;
@@ -334,8 +334,8 @@ pub fn build_menu_items_full(st: &TrayMenuState<'_>) -> Vec<TrayMenuItem> {
         TrayMenuItem::sep(),
         TrayMenuItem::item(ID_TOGGLE_ENGINE, toggle_label),
         TrayMenuItem::item(
-            ID_OPEN_CONTROL_CENTER,
-            t_lang("tray.menu.open_control_center", st.lang, &[]),
+            ID_OPEN_WORLD_MAP,
+            t_lang("tray.menu.open_world_map", st.lang, &[]),
         ),
         TrayMenuItem::item(ID_OPEN_MAP, t_lang("tray.menu.open_map", st.lang, &[])),
         TrayMenuItem::item(
@@ -473,7 +473,7 @@ pub type TrayLangCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 #[derive(Default, Clone)]
 pub struct TrayCallbacks {
     pub on_toggle_engine: Option<TrayCallback>,
-    pub on_open_control_center: Option<TrayCallback>,
+    pub on_open_world_map: Option<TrayCallback>,
     pub on_open_map: Option<TrayCallback>,
     pub on_toggle_mini_hud: Option<TrayCallback>,
     pub on_toggle_radar: Option<TrayCallback>,
@@ -847,7 +847,7 @@ unsafe extern "system" fn tray_wnd_proc(
             } else if event == WM_LBUTTONDBLCLK {
                 let cb = shared
                     .callbacks
-                    .on_open_control_center
+                    .on_open_world_map
                     .as_ref()
                     .or(shared.callbacks.on_open_map.as_ref());
                 TrayShared::dispatch_cb(cb);
@@ -860,8 +860,8 @@ unsafe extern "system" fn tray_wnd_proc(
                 ID_TOGGLE_ENGINE => {
                     TrayShared::dispatch_cb(shared.callbacks.on_toggle_engine.as_ref());
                 }
-                ID_OPEN_CONTROL_CENTER => {
-                    TrayShared::dispatch_cb(shared.callbacks.on_open_control_center.as_ref());
+                ID_OPEN_WORLD_MAP => {
+                    TrayShared::dispatch_cb(shared.callbacks.on_open_world_map.as_ref());
                 }
                 ID_OPEN_MAP => {
                     TrayShared::dispatch_cb(shared.callbacks.on_open_map.as_ref());
@@ -1357,7 +1357,7 @@ mod tests {
             assert!(active_items.iter().any(|i| i.cmd_id == ID_CHECK_UPDATE));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_SUPPORT));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_QUIT));
-            assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_CONTROL_CENTER));
+            assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_WORLD_MAP));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_MAP));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_LAUNCH_BORDERLESS));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_DIAG));

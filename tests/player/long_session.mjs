@@ -346,13 +346,17 @@ async function doActions(w, kind, routeFile) {
 }
 
 async function doActionsNoBrowser(w) {
-  await w.app.send('tray', { action: 'open_control_center' });
-  const st = await w.app.send('ui_state');
-  for (const target of ['Tab(Control)', 'Tab(Hotkeys)', 'Tab(RoutesDiag)', 'Tab(Pins)']) {
-    const hit = (st.hits || []).find((h) => h.target === target);
-    if (hit) await w.app.send('ui_click', { x: hit.x + hit.w * 0.5, y: hit.y + hit.h * 0.5 });
+  await w.app.send('tray', { action: 'open_world_map' });
+  const clickTarget = async (target) => {
+    const cur = await w.app.send('wm_state');
+    const hit = (cur.hits || []).find((h) => h.target === target);
+    if (hit) await w.app.send('wm_click', { x: hit.x + hit.w * 0.5, y: hit.y + hit.h * 0.5 });
+  };
+  await clickTarget('ToggleSettingsDrawer');
+  for (const target of ['SettingsTab(Hotkeys)', 'SettingsTab(RoutesDiag)', 'SettingsTab(Control)']) {
+    await clickTarget(target);
   }
-  await w.app.send('ui_close');
+  await w.app.send('wm_close');
   await w.app.press('alt+`');
   await untilSurface(w.app, 'radar', (s) => Boolean(s), 3000, 'radar ON').catch((err) => { void err; });
   await w.app.press('alt+`');
@@ -488,10 +492,13 @@ async function main() {
       const finalUndone = await waitUntil(() => w.account.markedIds(2).length === 0, 6000, 60);
       check('mark and undo still work after all 18 sessions', finalMarked && finalUndone, { finalMarked, finalUndone });
     } else {
-      const uiAfter = await w.app.send('ui_state');
-      check('Control Center torn down cleanly after all 18 sessions',
-        uiAfter.perf?.window_open === false && Number(uiAfter.perf?.surface_bytes || 0) === 0,
-        uiAfter.perf);
+      const wmAfter = await w.app.send('wm_state');
+      check('World Map torn down cleanly after all 18 sessions',
+        wmAfter.open === false
+        && wmAfter.perf?.window_open === false
+        && Number(wmAfter.perf?.surface_bytes || 0) === 0
+        && Number(wmAfter.perf?.cache_bytes || 0) === 0,
+        wmAfter.perf);
     }
     check('app stayed alive without restart', w.app.exitCode === undefined, { exitCode: w.app.exitCode });
 

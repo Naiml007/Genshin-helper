@@ -973,8 +973,9 @@ pub struct AppState {
     pub local_filters: Mutex<LocalFilterState>,
     pub sync_journal: Mutex<SyncJournalStore>,
     pub local_pin_feed: Mutex<LocalPinFeedCache>,
-    pub control_center: Arc<gh_hud::control_center::ControlCenterHandle>,
-    pub cc_selected_map_id: std::sync::atomic::AtomicI32,
+    pub world_map: Arc<gh_hud::world_map::WorldMapHandle>,
+    pub wm_selected_map_id: std::sync::atomic::AtomicI32,
+    pub wm_selected_pin_id: Mutex<Option<String>>,
     pub live_assets: Arc<RwLock<LiveMapAssets>>,
     pub affine_registry: PerMapAffineRegistry,
     pub minimap_recorder: Mutex<Option<Arc<MinimapRecorder>>>,
@@ -6217,6 +6218,8 @@ impl AppState {
             None => Value::Null,
         };
 
+        let native_ui_perf = serde_json::to_value(self.world_map.perf_snapshot())
+            .unwrap_or_else(|_| json!({}));
         json!({
             "uptime_sec": self.start_instant.elapsed().as_secs(),
             "elevated_self": gh_win32::game_settings::is_process_elevated(),
@@ -6247,7 +6250,7 @@ impl AppState {
             "provider_and_overlays": provider_and_overlays,
             "local_pin_store": self.local_pin_store_diag_json(),
             "sync_journal": self.sync_journal_diag_json(),
-            "native_ui_perf": self.control_center.perf_snapshot(),
+            "native_ui_perf": native_ui_perf,
             "previous_session": self.previous_session.clone().unwrap_or(Value::Null),
             "contended_locks": contended_locks,
             "runtime_timeline": self.event_ring.snapshot(),
@@ -7682,6 +7685,7 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner())
                 .journal_gen += 1;
             self.set_radar_pin_marked(map_id, pin_id, action == PinOpAction::Mark);
+            self.refresh_world_map_if_open();
             let kind = match action {
                 PinOpAction::Mark => "queued_mark",
                 PinOpAction::Unmark => "queued_unmark",
@@ -8164,83 +8168,153 @@ impl AppState {
         }
     }
 
-    pub fn open_control_center(self: &Arc<Self>) {
-        let sel_map = self.cc_selected_map_id.load(Ordering::Acquire).max(2);
-        let snap = self.build_control_center_snapshot(sel_map);
-        let st = Arc::clone(self);
-        self.control_center.open(
-            snap,
-            Some(Arc::new(move |action| {
-                st.handle_control_center_action(action);
-            })),
-        );
-        self.refresh_control_center_if_open();
+    pub fn last_diag_bundle_name(&self) -> Option<String> {
+        let entries = std::fs::read_dir(&self.paths.diagnostics_dir).ok()?;
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                (n.starts_with("diag_") && !n.ends_with(".zip") && e.path().is_dir()).then_some(n)
+            })
+            .collect();
+        names.sort();
+        names.pop()
     }
 
-    pub fn close_control_center(&self) {
-        self.control_center.close();
-    }
-
-    pub fn refresh_control_center_if_open(&self) {
-        if !self.control_center.is_open() {
-            return;
-        }
-        let sel_map = self.cc_selected_map_id.load(Ordering::Acquire).max(2);
-        let snap = self.build_control_center_snapshot(sel_map);
-        self.control_center.update_snapshot(snap);
-    }
-
-    pub fn build_control_center_snapshot(
-        &self,
-        selected_map_id: i32,
-    ) -> gh_hud::control_center::ControlCenterSnapshot {
-        use gh_hud::control_center::{
-            ControlCenterSnapshot, HotkeyRow, MapChoice, PinCategoryGroup, PinCategoryItem,
+    pub fn open_world_map(self: &Arc<Self>) {
+        let cur_mid = {
+            let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            gs.last_pos
+                .as_ref()
+                .and_then(|p| p.get("map_id").and_then(Value::as_i64))
+                .map(|v| v as i32)
+                .filter(|&m| LocalCatalogManager::is_allowed_map_id(m))
+                .unwrap_or_else(|| self.wm_selected_map_id.load(Ordering::Acquire).max(2))
         };
-        let cfg = self
-            .config
-            .read()
+        self.wm_selected_map_id.store(cur_mid, Ordering::Release);
+        let _ = self.local_catalog.load_or_build_from_disk(cur_mid);
+        let sel_pin = self
+            .wm_selected_pin_id
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let lang = cfg.language.clone();
-        let map_id = if LocalCatalogManager::is_allowed_map_id(selected_map_id) {
-            selected_map_id
+        let snap = self.build_world_map_snapshot(cur_mid, sel_pin.as_deref());
+        let assets: Arc<dyn gh_hud::RadarAssetSource> = Arc::new(AppRadarAssetSource {
+            live_assets: Arc::clone(&self.live_assets),
+            icon_cache: self.pin_icon_cache.clone(),
+        });
+        let st = Arc::clone(self);
+        self.world_map.open(
+            snap,
+            assets,
+            Some(Arc::new(move |action| {
+                st.handle_world_map_action(action);
+            })),
+        );
+    }
+
+    pub fn close_world_map(&self) {
+        self.world_map.close();
+        *self
+            .wm_selected_pin_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn refresh_world_map_if_open(&self) {
+        if !self.world_map.is_open() {
+            return;
+        }
+        let map_id = self.wm_selected_map_id.load(Ordering::Acquire).max(2);
+        let sel_pin = self
+            .wm_selected_pin_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let snap = self.build_world_map_snapshot(map_id, sel_pin.as_deref());
+        self.world_map.update_snapshot(snap);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_world_map_player(
+        &self,
+        map_id: i32,
+        wx: f64,
+        wy: f64,
+        body_deg: Option<f64>,
+        cam_deg: Option<f64>,
+        is_ug: bool,
+        floor_id: Option<i32>,
+        floor_short: String,
+    ) {
+        self.world_map
+            .update_player(map_id, wx, wy, body_deg, cam_deg, is_ug, floor_id, floor_short);
+    }
+
+    pub fn build_world_map_snapshot(
+        &self,
+        viewed_map_id: i32,
+        selected_pin_id: Option<&str>,
+    ) -> gh_hud::world_map::WorldMapSnapshot {
+        use gh_hud::world_map::{
+            HotkeyRow, MAX_WORLD_MAP_VISIBLE_PINS, MapChoice, PinCategoryGroup, PinCategoryItem,
+            WorldMapPinDetail, WorldMapSnapshot,
+        };
+
+        let map_id = if LocalCatalogManager::is_allowed_map_id(viewed_map_id) {
+            viewed_map_id
         } else {
             2
         };
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let lang = cfg.language;
+        let engine_active = self.engine_active.load(Ordering::Acquire);
+        let pin_source_mode = self.pin_source_mode();
 
-        let (coords_text, floor_badge, current_map_id) = {
+        let (player_map_id, player_pos, player_body_deg, player_cam_deg, player_ug, player_fid, player_fshort) = {
             let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref lp) = gs.last_pos {
-                let lat = lp.get("world_y").and_then(Value::as_f64).unwrap_or(0.0);
-                let lng = lp.get("world_x").and_then(Value::as_f64).unwrap_or(0.0);
+                let lat = lp.get("world_y").and_then(Value::as_f64);
+                let lng = lp.get("world_x").and_then(Value::as_f64);
                 let mid = lp.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32;
-                let fl = lp
+                let bh = lp.get("body_heading").and_then(Value::as_f64);
+                let ch = lp.get("camera_heading").and_then(Value::as_f64);
+                let ug = lp.get("is_underground").and_then(Value::as_bool).unwrap_or(false);
+                let fid = lp.get("floor_id").and_then(Value::as_i64).map(|v| v as i32);
+                let fshort = lp
                     .get("floor_name")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("G")
+                    .unwrap_or("")
                     .to_owned();
-                (format!("({lat:.0}, {lng:.0})"), fl, mid)
+                (mid, lng.zip(lat), bh, ch, ug, fid, fshort)
             } else {
-                ("—".to_owned(), "G".to_owned(), 2)
+                (2, None, None, None, false, None, String::new())
             }
         };
 
-        let current_map_name = self.localized_map_name(current_map_id, "", &lang);
+        let current_map_name = self.localized_map_name(map_id, "", &lang);
         let loaded_idx = self.local_catalog.get_loaded_index(map_id);
         let loaded_tree = self.local_catalog.get_loaded_tree(map_id);
         let catalog_available = loaded_idx.is_some() || loaded_tree.is_some();
         let pin_index_bytes = self.local_catalog.loaded_pin_index_bytes();
 
+        let (active_labels, presets, show_marked) = {
+            let f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+            let names: Vec<String> = f
+                .presets
+                .iter()
+                .filter(|p| p.map_id == map_id)
+                .map(|p| p.name.clone())
+                .collect();
+            (f.active_labels(map_id), names, f.show_marked_on_radar)
+        };
         let (
             sync_provider,
             sync_account_badge,
             sync_baseline_count,
+            effective_marked,
             sync_pending_ops,
             sync_mismatch,
-            sync_flush_policy,
-            effective_marked,
         ) = {
             let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
             let acct = j.active_account().clone();
@@ -8258,31 +8332,14 @@ impl AppState {
             } else {
                 acct.account_hash.clone()
             };
+            let pending = sum.get("pending_ops").and_then(Value::as_u64).unwrap_or(0) as usize;
             let mismatch = sum
                 .get("flush_policy")
                 .and_then(|v| v.get("kind"))
                 .and_then(Value::as_str)
                 == Some("blocked_account_mismatch");
-            let policy = sum
-                .get("flush_policy")
-                .and_then(|v| v.get("kind"))
-                .and_then(Value::as_str)
-                .unwrap_or("nothing_to_flush")
-                .to_owned();
-            let pending = sum.get("pending_ops").and_then(Value::as_u64).unwrap_or(0) as usize;
             let baseline = marked.len();
-            (prov, badge, baseline, pending, mismatch, policy, marked)
-        };
-
-        let (active_labels, presets, show_marked_on_radar) = {
-            let f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
-            let names: Vec<String> = f
-                .presets
-                .iter()
-                .filter(|p| p.map_id == map_id)
-                .map(|p| p.name.clone())
-                .collect();
-            (f.active_labels(map_id), names, f.show_marked_on_radar)
+            (prov, badge, baseline, marked, pending, mismatch)
         };
 
         let mut collected_by_label: std::collections::HashMap<u32, u32> =
@@ -8339,6 +8396,122 @@ impl AppState {
             }
         }
 
+        let mut raw_pins: Vec<RadarPin> = Vec::new();
+        if let Some(ref idx) = loaded_idx
+            && !active_labels.is_empty()
+        {
+            for cp in idx.query_rect(
+                -32_000.0,
+                32_000.0,
+                -32_000.0,
+                32_000.0,
+                &active_labels,
+                MAX_WORLD_MAP_VISIBLE_PINS,
+            ) {
+                let pid_str = cp.id.to_string();
+                let marked = effective_marked.contains(&pid_str);
+                if marked && !show_marked {
+                    continue;
+                }
+                let cat_name = loaded_tree
+                    .as_ref()
+                    .and_then(|t| t.lookup_name(cp.label_id))
+                    .unwrap_or("")
+                    .to_owned();
+                let icon_url = loaded_tree
+                    .as_ref()
+                    .and_then(|t| t.lookup_icon_url(cp.label_id))
+                    .map(str::to_owned);
+                raw_pins.push(RadarPin {
+                    id: pid_str,
+                    lat: f64::from(cp.lat),
+                    lng: f64::from(cp.lng),
+                    label_id: cp.label_id as i32,
+                    icon_url,
+                    floor_id: (cp.floor_id != 0).then(|| cp.floor_id.to_string()),
+                    marked,
+                    is_underground: cp.is_underground(),
+                    icon_sign: i32::from(cp.icon_sign()),
+                    z_level: i32::from(cp.z_level()),
+                    category: cat_name,
+                });
+            }
+        }
+        // Fallback: if no local pins selected yet, mirror live browser radar pins for this map.
+        if raw_pins.is_empty()
+            && let Some((rmid, ref rpins)) = *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner())
+            && rmid == map_id
+        {
+            raw_pins = rpins.iter().take(MAX_WORLD_MAP_VISIBLE_PINS).cloned().collect();
+        }
+        let pins_arc = Arc::new(raw_pins);
+        let (overlay, locked_id) = {
+            let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            let ov = build_radar_route_overlay(&mut nav, map_id, &pins_arc);
+            let lid = nav.locked_target_pin().map(|p| p.id.clone());
+            (ov, lid)
+        };
+        let route_legs = Arc::new(overlay.route_legs.unwrap_or_default());
+
+        let selected_pin_detail = selected_pin_id.and_then(|pid| {
+            let cp = loaded_idx
+                .as_ref()
+                .and_then(|i| pid.parse::<u64>().ok().and_then(|id| i.get_by_id(id)));
+            let rp = pins_arc.iter().find(|p| p.id == pid);
+            let (lat, lng, label_id, is_ug, fid_str, marked, cat) = if let Some(c) = cp {
+                let name = loaded_tree
+                    .as_ref()
+                    .and_then(|t| t.lookup_name(c.label_id))
+                    .unwrap_or("")
+                    .to_owned();
+                (
+                    f64::from(c.lat),
+                    f64::from(c.lng),
+                    c.label_id as i32,
+                    c.is_underground(),
+                    if c.floor_id != 0 { c.floor_id.to_string() } else { String::new() },
+                    effective_marked.contains(pid),
+                    name,
+                )
+            } else {
+                let r = rp?;
+                (
+                    r.lat,
+                    r.lng,
+                    r.label_id,
+                    r.is_underground,
+                    r.floor_id.clone().unwrap_or_default(),
+                    r.marked,
+                    r.category.clone(),
+                )
+            };
+            let title = if cat.is_empty() {
+                format!("#{pid}")
+            } else {
+                format!("{cat} #{pid}")
+            };
+            let cached_guide = self.guide_fetcher.get_cached(pid, Some(&lang));
+            let loading = self.guide_fetcher.is_loading(pid, Some(&lang));
+            Some(WorldMapPinDetail {
+                pin_id: pid.to_owned(),
+                map_id,
+                label_id,
+                title,
+                category: cat,
+                lat,
+                lng,
+                is_underground: is_ug,
+                floor_name: fid_str,
+                marked,
+                locked: locked_id.as_deref() == Some(pid),
+                guide_loading: loading && cached_guide.is_none(),
+                guide_text: cached_guide.as_ref().map(|g| g.description.clone()).unwrap_or_default(),
+                guide_image_bytes: cached_guide.as_ref().and_then(|g| g.image_bytes.clone()),
+                guide_video_url: cached_guide.as_ref().and_then(|g| g.video_url.clone()),
+                guide_suggestion: cached_guide.as_ref().and_then(|g| g.suggestion),
+            })
+        });
+
         let maps: Vec<MapChoice> = [
             (2, "Teyvat"),
             (7, "Enk."),
@@ -8349,14 +8522,15 @@ impl AppState {
             (40, "Nod-K."),
         ]
         .into_iter()
-        .map(|(mid, short)| MapChoice {
-            map_id: mid,
-            label: short.to_owned(),
-            cached: self
-                .paths
-                .cache_dir
-                .join(format!("crossmap_hoyo_pts_map{mid}_v1.json"))
-                .is_file(),
+        .map(|(id, lbl)| MapChoice {
+            map_id: id,
+            label: lbl.to_owned(),
+            cached: self.local_catalog.get_loaded_index(id).is_some()
+                || self
+                    .paths
+                    .cache_dir
+                    .join(format!("crossmap_hoyo_pts_map{id}_v1.json"))
+                    .is_file(),
         })
         .collect();
 
@@ -8398,11 +8572,7 @@ impl AppState {
             let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((doc, sec_idx)) = nav.active_route_doc() {
                 let sec_cnt = doc.sections.len();
-                let total = doc
-                    .sections
-                    .iter()
-                    .map(|s| s.stops.len())
-                    .sum::<usize>();
+                let total = doc.sections.iter().map(|s| s.stops.len()).sum::<usize>();
                 let done = doc
                     .sections
                     .iter()
@@ -8420,33 +8590,61 @@ impl AppState {
             .take(6)
             .map(|r| (r.filename, r.title))
             .collect();
-        let last_diag_folder = self
-            .last_diag_bundle_name()
-            .filter(|s| !s.is_empty());
+        let last_diag_folder = self.last_diag_bundle_name().filter(|s| !s.is_empty());
 
-        ControlCenterSnapshot {
+        let available_floors: Vec<(i32, String)> = {
+            let db = self.maps_db();
+            let mut seen = std::collections::BTreeMap::new();
+            for rec in db.floor_overlays_for_map(map_id) {
+                if rec.floor_id != 0 {
+                    let lbl = if !rec.floor_name.trim().is_empty() {
+                        rec.floor_name
+                            .chars()
+                            .take(4)
+                            .collect::<String>()
+                    } else {
+                        format!("F{}", rec.floor_id)
+                    };
+                    seen.entry(rec.floor_id).or_insert(lbl);
+                }
+            }
+            seen.into_iter().take(6).collect()
+        };
+
+        WorldMapSnapshot {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             lang,
-            engine_active: self.engine_active.load(Ordering::Acquire),
-            pin_source_mode: self.pin_source_mode().to_owned(),
-            current_map_id,
+            engine_active,
+            pin_source_mode: pin_source_mode.to_owned(),
+            viewed_map_id: map_id,
             current_map_name,
-            coords_text,
-            floor_badge,
-            sync_provider,
-            sync_account_badge,
-            sync_baseline_count,
-            sync_pending_ops,
-            sync_mismatch,
-            sync_flush_policy,
             maps,
-            selected_map_id: map_id,
             catalog_loading: false,
             catalog_available,
             pin_index_bytes,
             groups,
             presets,
-            show_marked_on_radar,
+            show_marked,
+            player_map_id,
+            player_pos,
+            player_body_deg,
+            player_cam_deg,
+            player_is_underground: player_ug,
+            player_floor_id: player_fid,
+            player_floor_short: player_fshort,
+            available_floors,
+            pins: overlay.pins,
+            excluded_ids: overlay.excluded_ids,
+            focus_keys: overlay.focus_keys,
+            target: overlay.target,
+            route_anchor: overlay.route_anchor,
+            route_legs,
+            selected_pin_detail,
+            sync_provider,
+            sync_account_badge,
+            sync_baseline_count,
+            sync_pending_ops,
+            sync_mismatch,
             no_browser_fallback_enabled: cfg.no_browser_fallback_enabled,
             auto_sync_m: cfg.auto_sync_m,
             minimap_tracking_enabled: cfg.minimap_tracking,
@@ -8472,59 +8670,145 @@ impl AppState {
         }
     }
 
-    fn last_diag_bundle_name(&self) -> Option<String> {
-        let entries = std::fs::read_dir(&self.paths.diagnostics_dir).ok()?;
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let n = e.file_name().to_string_lossy().into_owned();
-                (n.starts_with("diag_") && !n.ends_with(".zip") && e.path().is_dir()).then_some(n)
-            })
-            .collect();
-        names.sort();
-        names.pop()
-    }
-
-    pub fn handle_control_center_action(
+    pub fn handle_world_map_action(
         self: &Arc<Self>,
-        action: gh_hud::control_center::ControlCenterAction,
+        action: gh_hud::world_map::WorldMapAction,
     ) {
-        use gh_hud::control_center::ControlCenterAction;
+        use gh_hud::world_map::WorldMapAction;
         match action {
-            ControlCenterAction::SetLanguage(lang) => {
-                let _ = self.set_language(&lang);
-            }
-            ControlCenterAction::SetEngineActive(on) => {
-                self.set_engine_active(on);
-                self.server.broadcast(
-                    json!({"type": "ENGINE_STATE_UPDATED", "engine_active": on}),
-                    false,
-                    false,
-                );
-            }
-            ControlCenterAction::QuitApp => {
-                self.close_control_center();
-                let _ = self.stop_tx.send(true);
-                return;
-            }
-            ControlCenterAction::OpenWebMap => {
-                let url = match self.server.active_provider().as_str() {
-                    "kongying" => "https://v3.yuanshen.site/",
-                    "appsample" => "https://genshin-impact-map.appsample.com/",
-                    _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",
-                };
-                crate::app_main::open_shell_target(url);
-            }
-            ControlCenterAction::SwitchToGame => {
-                self.handle_switch_hotkey();
-            }
-            ControlCenterAction::SelectMap(mid) => {
+            WorldMapAction::SelectMap(mid) => {
                 if LocalCatalogManager::is_allowed_map_id(mid) {
-                    self.cc_selected_map_id.store(mid, Ordering::Release);
+                    self.wm_selected_map_id.store(mid, Ordering::Release);
+                    *self
+                        .wm_selected_pin_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
                     let _ = self.local_catalog.load_or_build_from_disk(mid);
                 }
             }
-            ControlCenterAction::ToggleLabel { map_id, label_id } => {
+            WorldMapAction::SelectPin { map_id, pin_id } => {
+                if !LocalCatalogManager::is_allowed_map_id(map_id) || validate_pin_id(&pin_id).is_err() {
+                    return;
+                }
+                *self
+                    .wm_selected_pin_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(pin_id.clone());
+                let lang = self.config.read().unwrap_or_else(|e| e.into_inner()).language.clone();
+                if self.guide_fetcher.get_cached(&pin_id, Some(&lang)).is_none()
+                    && PinGuideFetcher::is_fetchable_id(&pin_id)
+                {
+                    let st = Arc::clone(self);
+                    let _ = self.guide_fetcher.request(
+                        &pin_id,
+                        map_id,
+                        move |_guide| {
+                            st.refresh_world_map_if_open();
+                        },
+                        Some(&lang),
+                    );
+                }
+            }
+            WorldMapAction::ClearSelection => {
+                *self
+                    .wm_selected_pin_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            WorldMapAction::TogglePinMark { map_id, pin_id } => {
+                if !LocalCatalogManager::is_allowed_map_id(map_id) || validate_pin_id(&pin_id).is_err() {
+                    return;
+                }
+                let currently_marked = self
+                    .sync_journal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_effectively_marked(map_id, &pin_id);
+                let op = if currently_marked {
+                    PinOpAction::Unmark
+                } else {
+                    PinOpAction::Mark
+                };
+                self.record_local_journal_op(map_id, &pin_id, op);
+                {
+                    let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                    if op == PinOpAction::Mark {
+                        nav.mark_collected(Some(&pin_id));
+                    } else {
+                        nav.rollback_collected(&pin_id);
+                    }
+                }
+                self.audio.play(if op == PinOpAction::Mark { "success" } else { "info" }, false);
+            }
+            WorldMapAction::TogglePinLock { map_id, pin_id } => {
+                if !LocalCatalogManager::is_allowed_map_id(map_id) || validate_pin_id(&pin_id).is_err() {
+                    return;
+                }
+                let already_locked = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .locked_target_pin()
+                    .is_some_and(|p| p.id == pin_id);
+                if already_locked {
+                    self.nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_target_lock();
+                } else {
+                    let loaded_idx = self.local_catalog.get_loaded_index(map_id);
+                    let loaded_tree = self.local_catalog.get_loaded_tree(map_id);
+                    let cp_opt = loaded_idx
+                        .as_ref()
+                        .and_then(|i| pin_id.parse::<u64>().ok().and_then(|id| i.get_by_id(id)));
+                    if let Some(cp) = cp_opt {
+                        let cat = loaded_tree
+                            .as_ref()
+                            .and_then(|t| t.lookup_name(cp.label_id))
+                            .unwrap_or("")
+                            .to_owned();
+                        let np = NavPin {
+                            id: pin_id.clone(),
+                            map_id,
+                            lat: f64::from(cp.lat),
+                            lng: f64::from(cp.lng),
+                            name: if cat.is_empty() {
+                                format!("#{pin_id}")
+                            } else {
+                                cat.clone()
+                            },
+                            label_id: Some(i64::from(cp.label_id)),
+                            floor_id: (cp.floor_id != 0).then(|| cp.floor_id.to_string()),
+                            is_underground: cp.is_underground(),
+                            category: cat,
+                            ..Default::default()
+                        };
+                        let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                        nav.lock_target_pin(np);
+                    }
+                }
+            }
+            WorldMapAction::NextPinSuggestion { map_id: _, pin_id } => {
+                if validate_pin_id(&pin_id).is_err() {
+                    return;
+                }
+                let lang = self.config.read().unwrap_or_else(|e| e.into_inner()).language.clone();
+                let st = Arc::clone(self);
+                let _ = self.guide_fetcher.next_community_suggestion(
+                    &pin_id,
+                    move |_guide| {
+                        st.refresh_world_map_if_open();
+                    },
+                    Some(&lang),
+                );
+            }
+            WorldMapAction::OpenGuideVideo(url) => {
+                if let Some(safe_url) = safe_verified_guide_video_url(&url) {
+                    crate::app_main::open_shell_target(&safe_url);
+                }
+                return;
+            }
+            WorldMapAction::ToggleLabel { map_id, label_id } => {
                 if LocalCatalogManager::is_allowed_map_id(map_id) && label_id > 0 {
                     let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
                     let mut cur = f.active_labels(map_id);
@@ -8556,7 +8840,7 @@ impl AppState {
                     }
                 }
             }
-            ControlCenterAction::ClearFilters { map_id } => {
+            WorldMapAction::ClearFilters { map_id } => {
                 if LocalCatalogManager::is_allowed_map_id(map_id) {
                     let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = f.set_active_labels(map_id, std::collections::BTreeSet::new());
@@ -8568,7 +8852,7 @@ impl AppState {
                         .filter_gen += 1;
                 }
             }
-            ControlCenterAction::ToggleShowMarked => {
+            WorldMapAction::ToggleShowMarked => {
                 let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
                 f.show_marked_on_radar = !f.show_marked_on_radar;
                 let _ = f.save_atomic(&self.paths.local_filters_path());
@@ -8578,7 +8862,7 @@ impl AppState {
                     .unwrap_or_else(|e| e.into_inner())
                     .filter_gen += 1;
             }
-            ControlCenterAction::SavePreset { map_id, name } => {
+            WorldMapAction::SavePreset { map_id, name } => {
                 let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
                 let labels = f.active_labels(map_id);
                 f.presets.push(gh_core::local_pins::FilterPreset {
@@ -8589,7 +8873,7 @@ impl AppState {
                 f.sanitize();
                 let _ = f.save_atomic(&self.paths.local_filters_path());
             }
-            ControlCenterAction::ApplyPreset { map_id, name } => {
+            WorldMapAction::ApplyPreset { map_id, name } => {
                 let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(p) = f
                     .presets
@@ -8606,36 +8890,63 @@ impl AppState {
                         .filter_gen += 1;
                 }
             }
-            ControlCenterAction::DownloadCatalog { map_id } => {
+            WorldMapAction::DownloadCatalog { map_id } => {
                 let st = Arc::clone(self);
                 let _ = std::thread::Builder::new()
-                    .name("gh-cc-download-cat".to_owned())
+                    .name("gh-wm-download-cat".to_owned())
                     .spawn(move || {
                         let _ = st.local_catalog.load_or_build_from_disk(map_id);
-                        st.refresh_control_center_if_open();
+                        st.refresh_world_map_if_open();
                     });
             }
-            ControlCenterAction::ToggleNoBrowserFallback => {
+            WorldMapAction::SetLanguage(lang) => {
+                let _ = self.set_language(&lang);
+            }
+            WorldMapAction::SetEngineActive(on) => {
+                self.set_engine_active(on);
+                self.server.broadcast(
+                    json!({"type": "ENGINE_STATE_UPDATED", "engine_active": on}),
+                    false,
+                    false,
+                );
+            }
+            WorldMapAction::QuitApp => {
+                self.close_world_map();
+                let _ = self.stop_tx.send(true);
+                return;
+            }
+            WorldMapAction::OpenWebMap => {
+                let url = match self.server.active_provider().as_str() {
+                    "kongying" => "https://v3.yuanshen.site/",
+                    "appsample" => "https://genshin-impact-map.appsample.com/",
+                    _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",
+                };
+                crate::app_main::open_shell_target(url);
+            }
+            WorldMapAction::SwitchToGame => {
+                self.handle_switch_hotkey();
+            }
+            WorldMapAction::ToggleNoBrowserFallback => {
                 let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
                 cfg.no_browser_fallback_enabled = !cfg.no_browser_fallback_enabled;
                 let _ = self.save_config_locked(&cfg);
             }
-            ControlCenterAction::ToggleAutoSync => {
+            WorldMapAction::ToggleAutoSync => {
                 let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
                 cfg.auto_sync_m = !cfg.auto_sync_m;
                 let _ = self.save_config_locked(&cfg);
             }
-            ControlCenterAction::ToggleMinimap360 => {
+            WorldMapAction::ToggleMinimap360 => {
                 let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
                 cfg.minimap_tracking = !cfg.minimap_tracking;
                 let _ = self.save_config_locked(&cfg);
             }
-            ControlCenterAction::ToggleMiniHud => {
+            WorldMapAction::ToggleMiniHud => {
                 let next = !self.config.read().unwrap_or_else(|e| e.into_inner()).nav_hud_enabled;
                 let _ = self.set_nav_hud(&json!({ "enabled": next }));
                 self.refresh_tray_state();
             }
-            ControlCenterAction::CycleHudPosition => {
+            WorldMapAction::CycleHudPosition => {
                 let cur = self
                     .config
                     .read()
@@ -8647,12 +8958,12 @@ impl AppState {
                 let next = modes[(idx + 1) % modes.len()];
                 let _ = self.set_nav_hud(&json!({ "position": next }));
             }
-            ControlCenterAction::ToggleGuideCard => {
+            WorldMapAction::ToggleGuideCard => {
                 let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
                 cfg.nav_hud_guide_video_enabled = !cfg.nav_hud_guide_video_enabled;
                 let _ = self.save_config_locked(&cfg);
             }
-            ControlCenterAction::ToggleCaptureVisible => {
+            WorldMapAction::ToggleCaptureVisible => {
                 let next = !self
                     .config
                     .read()
@@ -8660,15 +8971,15 @@ impl AppState {
                     .nav_hud_capture_visible;
                 let _ = self.set_nav_hud(&json!({ "capture_visible": next }));
             }
-            ControlCenterAction::ToggleLiveRadar => {
+            WorldMapAction::ToggleLiveRadar => {
                 self.handle_radar_toggle_hotkey();
                 self.refresh_tray_state();
             }
-            ControlCenterAction::ResetLayout => {
+            WorldMapAction::ResetLayout => {
                 let _ = self.set_nav_hud(&json!({ "reset_position": true }));
                 let _ = self.set_radar(&json!({ "reset_rect": true }));
             }
-            ControlCenterAction::ToggleAudioMaster => {
+            WorldMapAction::ToggleAudioMaster => {
                 let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
                 cfg.audio_enabled = !cfg.audio_enabled;
                 let en = cfg.audio_enabled;
@@ -8678,7 +8989,7 @@ impl AppState {
                 self.audio.set_enabled(en);
                 self.audio.set_volume(vol);
             }
-            ControlCenterAction::SetAudioVolume(vol) => {
+            WorldMapAction::SetAudioVolume(vol) => {
                 let clamped = vol.clamp(0, 100);
                 let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
                 cfg.audio_volume = clamped;
@@ -8686,10 +8997,10 @@ impl AppState {
                 drop(cfg);
                 self.audio.set_volume(clamped);
             }
-            ControlCenterAction::TestSound => {
+            WorldMapAction::TestSound => {
                 self.audio.play("success", true);
             }
-            ControlCenterAction::ToggleAudioCue(cue) => {
+            WorldMapAction::ToggleAudioCue(cue) => {
                 let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
                 match cue {
                     "success" => cfg.audio_cues.pin_mark = !cfg.audio_cues.pin_mark,
@@ -8700,10 +9011,10 @@ impl AppState {
                 }
                 let _ = self.save_config_locked(&cfg);
             }
-            ControlCenterAction::SetHotkey { action, binding } => {
+            WorldMapAction::SetHotkey { action, binding } => {
                 let _ = self.set_hotkeys(&json!({ action: binding }));
             }
-            ControlCenterAction::ResetHotkeys => {
+            WorldMapAction::ResetHotkeys => {
                 let defaults = AppConfig::default();
                 let mut obj = serde_json::Map::new();
                 for act in gh_net::sync_server::HOTKEY_ACTIONS {
@@ -8711,19 +9022,19 @@ impl AppState {
                 }
                 let _ = self.set_hotkeys(&Value::Object(obj));
             }
-            ControlCenterAction::RoutePrev => {
+            WorldMapAction::RoutePrev => {
                 self.handle_route_prev_hotkey();
             }
-            ControlCenterAction::RouteNext => {
+            WorldMapAction::RouteNext => {
                 self.handle_route_next_hotkey();
             }
-            ControlCenterAction::RouteClear => {
+            WorldMapAction::RouteClear => {
                 self.handle_route_stop_hotkey();
             }
-            ControlCenterAction::LoadSavedRoute(id) => {
+            WorldMapAction::LoadSavedRoute(id) => {
                 let _ = self.handle_route_command(&json!({ "action": "load", "id": id }));
             }
-            ControlCenterAction::ClearPendingSync => {
+            WorldMapAction::ClearPendingSync => {
                 let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
                 j.clear_pending_ops();
                 let _ = j.save_atomic(&self.paths.sync_journal_path());
@@ -8733,11 +9044,11 @@ impl AppState {
                     .unwrap_or_else(|e| e.into_inner())
                     .journal_gen += 1;
             }
-            ControlCenterAction::DiagCapture { note } => {
+            WorldMapAction::DiagCapture { note } => {
                 let _ = self.diagnostics.capture_and_create_bundle_with_zip(
                     None,
                     None,
-                    "control_center",
+                    "world_map",
                     &note,
                     true,
                     None,
@@ -8747,11 +9058,11 @@ impl AppState {
                     false,
                 );
             }
-            ControlCenterAction::DiagSaveZip { note } => {
+            WorldMapAction::DiagSaveZip { note } => {
                 let _ = self.diagnostics.capture_and_create_bundle_with_zip(
                     None,
                     None,
-                    "control_center",
+                    "world_map",
                     &note,
                     true,
                     None,
@@ -8761,16 +9072,16 @@ impl AppState {
                     true,
                 );
             }
-            ControlCenterAction::DiagOpenFolder => {
+            WorldMapAction::DiagOpenFolder => {
                 let _ = std::fs::create_dir_all(&self.paths.diagnostics_dir);
                 crate::app_main::open_shell_target(&self.paths.diagnostics_dir.to_string_lossy());
             }
-            ControlCenterAction::CloseWindow => {
-                self.close_control_center();
+            WorldMapAction::Closed => {
+                self.close_world_map();
                 return;
             }
         }
-        self.refresh_control_center_if_open();
+        self.refresh_world_map_if_open();
     }
 
     /// Pre-warms overlapping underground floor PNGs asynchronously around `(world_x, world_y)`
@@ -9352,8 +9663,9 @@ fn make_test_state_full(
                 .unwrap_or_else(|_| SyncJournalStore::new()),
         ),
         local_pin_feed: Mutex::new(LocalPinFeedCache::default()),
-        control_center: Arc::new(gh_hud::control_center::ControlCenterHandle::new()),
-        cc_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        world_map: Arc::new(gh_hud::world_map::WorldMapHandle::new()),
+        wm_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        wm_selected_pin_id: Mutex::new(None),
         live_assets: Arc::new(RwLock::new(LiveMapAssets {
             locator: None,
             maps_db,
@@ -9478,6 +9790,13 @@ pub(crate) struct RadarRouteOverlayData {
 /// - When an active `RouteDocument` matches `map_id`, emits section-colored `RadarRouteLeg`s
 ///   (identical edges & colors to M-Map), merges missing uncollected `Collectible` stops into
 ///   the pin list, and surfaces the active section's suggested `anchor_teleport` waypoint highlight.
+///
+/// Validates and canonicalizes a guide video URL before handing it to the OS shell.
+/// Rejects `javascript:`, `file://`, `http://`, credentials, custom ports, and untrusted hosts.
+pub(crate) fn safe_verified_guide_video_url(raw: &str) -> Option<String> {
+    gh_net::guide_video::parse_verified_video_url(raw).map(|v| v.canonical_url)
+}
+
 pub(crate) fn build_radar_route_overlay(
     nav: &mut NavigationController,
     map_id: i32,
@@ -13856,6 +14175,17 @@ mod tests {
         state.audio.close();
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_map_open_video_rejects_unsafe_urls() {
+        assert!(safe_verified_guide_video_url("javascript:alert(1)").is_none());
+        assert!(safe_verified_guide_video_url("file:///C:/Windows/System32/cmd.exe").is_none());
+        assert!(safe_verified_guide_video_url("http://youtu.be/AbCdEf01234").is_none());
+        assert!(safe_verified_guide_video_url("https://evil.example/watch?v=AbCdEf01234").is_none());
+        assert!(safe_verified_guide_video_url("cmd.exe /c calc").is_none());
+        let ok = safe_verified_guide_video_url("https://youtu.be/AbCdEf01234?t=12");
+        assert!(ok.is_some());
     }
 
     #[test]
