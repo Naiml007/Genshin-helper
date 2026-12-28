@@ -775,6 +775,17 @@ struct PaimonModeCheck {
     sc_meta: Option<(i32, i32, bool)>,
 }
 
+/// Verified cached-location Paimon probe hit returned by [`HybridMinimapTracker::paimon_badge_probe`],
+/// allowing callers to pass the hit into [`HybridMinimapTracker::step_from_hud_with_paimon_hit`]
+/// without repeating the NCC check on the same HUD crop.
+#[derive(Debug, Clone, Copy)]
+pub struct PaimonProbeHit {
+    pub score: f64,
+    pub phys_xy: Option<(i32, i32)>,
+    pub sc_meta: Option<(i32, i32, bool)>,
+    pub is_gamepad: bool,
+}
+
 #[inline]
 fn mean_std_u64(sum: u64, sum_sq: u64, count: usize) -> (f64, f64) {
     if count == 0 {
@@ -2455,6 +2466,8 @@ pub struct HybridMinimapTracker {
     paimon_tpl_stats: Option<(f64, f64, f64)>,
     last_paimon_score: f64,
     paimon_last_xy_1080: Option<(i32, i32, bool, bool)>,
+    fast_center_prev: Vec<u8>,
+    fast_center_dims: (usize, usize),
     paimon_check_tick: usize,
     paimon_bootstrap_streak: usize,
     paimon_bootstrap_ref_crop: Option<Array2<u8>>,
@@ -2663,6 +2676,8 @@ impl HybridMinimapTracker {
             paimon_tpl_stats: None,
             last_paimon_score: 1.0,
             paimon_last_xy_1080: None,
+            fast_center_prev: Vec::new(),
+            fast_center_dims: (0, 0),
             paimon_check_tick: 0,
             paimon_bootstrap_streak: 0,
             paimon_bootstrap_ref_crop: None,
@@ -3527,6 +3542,47 @@ impl HybridMinimapTracker {
         None
     }
 
+    /// Returns verified Paimon badge metadata if the badge sits at its last known spot in this
+    /// HUD crop for the current layout. Leaves tracking state untouched.
+    pub fn paimon_badge_probe(
+        &mut self,
+        hud: FrameView<'_>,
+        frame_w: u32,
+        frame_h: u32,
+        gamepad_mode: bool,
+    ) -> Option<PaimonProbeHit> {
+        let gp = self.active_gamepad_hud;
+        if !self.has_paimon_tpl
+            || self.last_gamepad_hint != Some(gamepad_mode)
+            || self.hud_frame_size != Some((frame_w, frame_h, gp))
+        {
+            return None;
+        }
+        let Ok(lay) = self.get_layout(frame_w, frame_h, gp) else {
+            return None;
+        };
+        let (rect, eff_scale) =
+            Self::paimon_search_area(&lay, gp, hud.width as usize, hud.height as usize);
+        let (score, hit_xy) = self.try_paimon_cached_hit_from_hud(hud, rect, eff_scale, gp)?;
+        if score < self.config.paimon_thresh {
+            return None;
+        }
+        let [pmx, pmy, _, _] = rect;
+        let phys_xy = hit_xy.map(|(lx, ly)| {
+            (
+                pmx as i32 + (lx as f64 * eff_scale).round_ties_even() as i32,
+                pmy as i32 + (ly as f64 * eff_scale).round_ties_even() as i32,
+            )
+        });
+        let sc_meta = hit_xy.map(|(lx, ly)| (lx, ly, gp));
+        Some(PaimonProbeHit {
+            score,
+            phys_xy,
+            sc_meta,
+            is_gamepad: gp,
+        })
+    }
+
     /// `true` if the Paimon badge sits at its last known spot in this HUD crop, for the layout the
     /// tracker is using now. `false` means "not confirmed", not "absent"; tracking state is untouched.
     ///
@@ -3538,20 +3594,8 @@ impl HybridMinimapTracker {
         frame_h: u32,
         gamepad_mode: bool,
     ) -> bool {
-        let gp = self.active_gamepad_hud;
-        if !self.has_paimon_tpl
-            || self.last_gamepad_hint != Some(gamepad_mode)
-            || self.hud_frame_size != Some((frame_w, frame_h, gp))
-        {
-            return false;
-        }
-        let Ok(lay) = self.get_layout(frame_w, frame_h, gp) else {
-            return false;
-        };
-        let (rect, eff_scale) =
-            Self::paimon_search_area(&lay, gp, hud.width as usize, hud.height as usize);
-        self.try_paimon_cached_hit_from_hud(hud, rect, eff_scale, gp)
-            .is_some_and(|(score, _)| score >= self.config.paimon_thresh)
+        self.paimon_badge_probe(hud, frame_w, frame_h, gamepad_mode)
+            .is_some()
     }
 
     /// Physical `[x, y, w, h]` of the badge search region and the scale of the badge in it.
@@ -4060,6 +4104,8 @@ impl HybridMinimapTracker {
         self.cone_sector_prev = None;
         self.cone_static_streak = 0;
         self.pending_body_heading = None;
+        self.fast_center_prev.clear();
+        self.fast_center_dims = (0, 0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4260,6 +4306,8 @@ impl HybridMinimapTracker {
         self.cone_sector_prev = None;
         self.cone_static_streak = 0;
         self.pending_body_heading = None;
+        self.fast_center_prev.clear();
+        self.fast_center_dims = (0, 0);
         self.clear_unverified_hold();
         self.clear_relocating_hold();
         self.clear_phase_keyframe();
@@ -4307,6 +4355,8 @@ impl HybridMinimapTracker {
         self.cone_sector_prev = None;
         self.cone_static_streak = 0;
         self.pending_body_heading = None;
+        self.fast_center_prev.clear();
+        self.fast_center_dims = (0, 0);
         self.clear_unverified_hold();
         self.clear_relocating_hold();
         self.clear_phase_keyframe();
@@ -10030,6 +10080,30 @@ impl HybridMinimapTracker {
         gamepad_mode: bool,
         underground_overlay: Option<UndergroundOverlayInput<'_>>,
     ) -> CvResult<MinimapPose> {
+        self.step_from_hud_with_paimon_hit(
+            hud_tl,
+            frame_w,
+            frame_h,
+            now,
+            gamepad_mode,
+            underground_overlay,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_from_hud_with_paimon_hit(
+        &mut self,
+        hud_tl: Option<FrameView<'_>>,
+        frame_w: u32,
+        frame_h: u32,
+        now: Option<f64>,
+        gamepad_mode: bool,
+        underground_overlay: Option<UndergroundOverlayInput<'_>>,
+        paimon_hit: Option<PaimonProbeHit>,
+    ) -> CvResult<MinimapPose> {
+        self.fast_center_prev.clear();
+        self.fast_center_dims = (0, 0);
         let ts = self.resolve_timestamp(now);
         self.last_timestamp = ts;
 
@@ -10059,7 +10133,14 @@ impl HybridMinimapTracker {
         let hud_hw = hud_view.width as usize;
         let hud_hh = hud_view.height as usize;
 
-        let pm_res = self.check_paimon_for_mode(hud_view, &lay, cur_gp, true);
+        let pm_res = match paimon_hit {
+            Some(hit) if self.has_paimon_tpl && hit.is_gamepad == cur_gp => PaimonModeCheck {
+                score: hit.score,
+                phys_xy: hit.phys_xy,
+                sc_meta: hit.sc_meta,
+            },
+            _ => self.check_paimon_for_mode(hud_view, &lay, cur_gp, true),
+        };
         let mut p_score = pm_res.score;
         let mut paimon_phys_xy = pm_res.phys_xy;
         let cur_lim_x = (45.0 * lay.scale_ui).round_ties_even() as i32;
@@ -10801,7 +10882,75 @@ impl HybridMinimapTracker {
         }
         let ts = self.resolve_timestamp(now);
         self.last_timestamp = ts;
-        self.update_headings_from_color(Some(arr), f64::INFINITY, f64::INFINITY, f64::INFINITY, ts);
+        let mut center_diff = f64::INFINITY;
+        let y0 = (0.4 * h as f64).round_ties_even() as usize;
+        let y1 = (0.6 * h as f64).round_ties_even() as usize;
+        let x0 = (0.4 * w as f64).round_ties_even() as usize;
+        let x1 = (0.6 * w as f64).round_ties_even() as usize;
+        if y1 > y0 && x1 > x0 && y1 <= h && x1 <= w {
+            let sw = (x1 - x0).div_ceil(2);
+            let sh = (y1 - y0).div_ceil(2);
+            let sample_len = sw * sh;
+            let same_dims = self.fast_center_dims == (w, h)
+                && self.fast_center_prev.len() == sample_len;
+            if same_dims {
+                let mut diff_sum = 0u64;
+                let mut idx = 0usize;
+                for y in (y0..y1).step_by(2) {
+                    let row = arr.index_axis(ndarray::Axis(0), y);
+                    if let Some(rs) = row.as_slice() {
+                        for x in (x0..x1).step_by(2) {
+                            let off = x * c;
+                            let g = ((u16::from(rs[off])
+                                + u16::from(rs[off + 1])
+                                + u16::from(rs[off + 2]))
+                                / 3) as u8;
+                            diff_sum += u64::from(g.abs_diff(self.fast_center_prev[idx]));
+                            idx += 1;
+                        }
+                    } else {
+                        for x in (x0..x1).step_by(2) {
+                            let g = ((u16::from(row[[x, 0]])
+                                + u16::from(row[[x, 1]])
+                                + u16::from(row[[x, 2]]))
+                                / 3) as u8;
+                            diff_sum += u64::from(g.abs_diff(self.fast_center_prev[idx]));
+                            idx += 1;
+                        }
+                    }
+                }
+                if sample_len > 0 {
+                    center_diff = diff_sum as f64 / sample_len as f64;
+                }
+            }
+            if !same_dims || center_diff >= self.config.arrow_gate_change_diff {
+                self.fast_center_prev.clear();
+                self.fast_center_prev.reserve(sample_len);
+                for y in (y0..y1).step_by(2) {
+                    let row = arr.index_axis(ndarray::Axis(0), y);
+                    if let Some(rs) = row.as_slice() {
+                        for x in (x0..x1).step_by(2) {
+                            let off = x * c;
+                            let g = ((u16::from(rs[off])
+                                + u16::from(rs[off + 1])
+                                + u16::from(rs[off + 2]))
+                                / 3) as u8;
+                            self.fast_center_prev.push(g);
+                        }
+                    } else {
+                        for x in (x0..x1).step_by(2) {
+                            let g = ((u16::from(row[[x, 0]])
+                                + u16::from(row[[x, 1]])
+                                + u16::from(row[[x, 2]]))
+                                / 3) as u8;
+                            self.fast_center_prev.push(g);
+                        }
+                    }
+                }
+                self.fast_center_dims = (w, h);
+            }
+        }
+        self.update_headings_from_color(Some(arr), f64::INFINITY, f64::INFINITY, center_diff, ts);
         Some(self.build_pose(ts, true, "heading_fast", None, false, 1.0, 0))
     }
 

@@ -958,8 +958,9 @@ impl UgLayeredSiftCache {
         if missing.is_empty() {
             return true;
         }
-        let threads = rayon::current_num_threads();
+        let threads = (rayon::current_num_threads() / 2).max(1);
         let job = std::thread::Builder::new().name("gh-ug-floors".to_owned()).spawn(move || {
+            gh_core::apply_worker_priority(gh_core::WorkerPriority::Lowest);
             let build = || {
                 missing
                     .into_iter()
@@ -967,7 +968,11 @@ impl UgLayeredSiftCache {
                     .collect()
             };
             // Not in the shared pool: the tracker's short jobs would queue behind these long ones.
-            match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .start_handler(|_| gh_core::apply_worker_priority(gh_core::WorkerPriority::Lowest))
+                .build()
+            {
                 Ok(pool) => pool.install(build),
                 Err(_) => build(),
             }

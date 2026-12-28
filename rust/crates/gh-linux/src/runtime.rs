@@ -33,6 +33,9 @@ pub fn is_audio_muted_env() -> bool {
     )
 }
 
+/// No-op thread priority hook mirroring `gh-win32::runtime::set_current_thread_priority`.
+pub fn set_current_thread_priority(_prio: gh_core::WorkerPriority) {}
+
 /// Windows needs a high-resolution timer period; Linux timers are already fine-grained.
 #[derive(Debug, Default)]
 pub struct HighResTimer {

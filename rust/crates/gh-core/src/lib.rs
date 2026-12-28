@@ -53,6 +53,28 @@ pub const WM_APP_CAPTURE_AFFINITY: u32 = 0x8015;
 pub const WDA_NONE: u32 = 0x00;
 pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
 
+/// Priority tier applied to background worker threads so CV/network tasks never starve the game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPriority {
+    Normal,
+    BelowNormal,
+    Lowest,
+}
+
+static THREAD_PRIORITY_HOOK: std::sync::OnceLock<fn(WorkerPriority)> = std::sync::OnceLock::new();
+
+/// Registers the platform-specific thread priority hook (called once by `gh-app` at startup).
+pub fn register_thread_priority_hook(hook: fn(WorkerPriority)) {
+    let _ = THREAD_PRIORITY_HOOK.set(hook);
+}
+
+/// Applies `prio` to the calling thread when a platform hook is registered (no-op otherwise).
+pub fn apply_worker_priority(prio: WorkerPriority) {
+    if let Some(hook) = THREAD_PRIORITY_HOOK.get() {
+        hook(prio);
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("I/O error: {0}")]

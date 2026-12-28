@@ -223,13 +223,20 @@ impl ShiftEstimator {
 
     fn ensure_pool(&mut self) {
         if self.use_dedicated_pool && self.pool.is_none() {
+            let n = rayon::current_num_threads().clamp(1, TRACKER_THREADS);
             let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(TRACKER_THREADS)
+                .num_threads(n)
                 .thread_name(|i| format!("gh-view-track-{i}"))
+                .start_handler(|_| {
+                    gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal)
+                })
                 .build()
                 .unwrap_or_else(|_| {
                     rayon::ThreadPoolBuilder::new()
                         .num_threads(1)
+                        .start_handler(|_| {
+                            gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal)
+                        })
                         .build()
                         .expect("single-thread rayon pool")
                 });

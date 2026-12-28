@@ -221,18 +221,31 @@ pub fn run_from_cli() {
     run(CliArgs::parse(), RunOverrides::default());
 }
 
+/// Scales the global CV rayon worker count by logical CPUs so weak machines keep cores free for the game.
+pub fn compute_cv_rayon_threads(logical_cpus: usize) -> usize {
+    match logical_cpus {
+        0..=2 => 1,
+        3..=6 => 2,
+        7..=12 => 3,
+        _ => 4,
+    }
+}
+
 pub fn run(args: CliArgs, overrides: RunOverrides) {
+    gh_core::register_thread_priority_hook(gh_win32::runtime::set_current_thread_priority);
     let rayon_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4))
-        .unwrap_or(2);
+        .map(|n| compute_cv_rayon_threads(n.get()))
+        .unwrap_or(1);
     let _ = gh_cv::rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
         .thread_name(|i| format!("gh-cv-rayon-{i}"))
+        .start_handler(|_| gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal))
         .build_global();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(16)
+        .on_thread_start(|| gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal))
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -1175,6 +1188,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         let _ = std::thread::Builder::new()
             .name("gh-startup-update".to_owned())
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::Lowest);
                 st_map_up.updater.record_map_data_phase("checking", None);
                 let runner = HoyolabSyncClient::new();
                 match check_and_apply_startup_update(&runner, &paths_up, &sync_up, &local_vers) {
@@ -1777,6 +1791,18 @@ mod tests {
         assert!(cache.get_valid(101, 1001, t0 + Duration::from_secs(13)).is_none());
         assert!(cache.get_valid(102, 1002, t0 + Duration::from_secs(13)).is_some());
         assert!(cache.get_valid(103, 1003, t0 + Duration::from_secs(13)).is_some());
+    }
+
+    #[test]
+    fn compute_cv_rayon_threads_scales_conservatively_for_weak_cpus() {
+        assert_eq!(compute_cv_rayon_threads(1), 1);
+        assert_eq!(compute_cv_rayon_threads(2), 1);
+        assert_eq!(compute_cv_rayon_threads(4), 2);
+        assert_eq!(compute_cv_rayon_threads(6), 2);
+        assert_eq!(compute_cv_rayon_threads(8), 3);
+        assert_eq!(compute_cv_rayon_threads(12), 3);
+        assert_eq!(compute_cv_rayon_threads(16), 4);
+        assert_eq!(compute_cv_rayon_threads(24), 4);
     }
 
     #[test]

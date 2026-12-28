@@ -5,8 +5,24 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+};
 use windows::core::PCWSTR;
+
+/// Adjusts the calling thread's Win32 scheduling priority so background work yields to the game.
+pub fn set_current_thread_priority(prio: gh_core::WorkerPriority) {
+    let win_prio = match prio {
+        gh_core::WorkerPriority::Normal => THREAD_PRIORITY_NORMAL,
+        gh_core::WorkerPriority::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
+        gh_core::WorkerPriority::Lowest => THREAD_PRIORITY_LOWEST,
+    };
+    // SAFETY: `GetCurrentThread` returns a pseudo-handle valid for the calling thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), win_prio);
+    }
+}
 
 /// Idempotent RAII guard around `winmm::timeBeginPeriod(1)` / `timeEndPeriod(1)`
 /// matching `main.py::_HighResTimer`.

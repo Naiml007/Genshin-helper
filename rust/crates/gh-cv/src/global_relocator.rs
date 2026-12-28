@@ -877,6 +877,7 @@ impl TeyvatGlobalRelocator {
         let spawn_res = std::thread::Builder::new()
             .name("gh-region-clf-warmup".to_owned())
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::Lowest);
                 let _guard = RegionWarmupGuard(Arc::clone(&inner));
                 let _ = ensure_region_classifier_ready_inner(&inner);
             });
@@ -1222,6 +1223,7 @@ impl TeyvatGlobalRelocator {
         let spawn_res = std::thread::Builder::new()
             .name(format!("gh-submap-reloc-m{map_id}"))
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::Lowest);
                 let _guard = SubmapWarmupGuard(Arc::clone(&slot_bg));
                 let _ = ensure_submap_ready(&slot_bg);
             });
@@ -1276,6 +1278,7 @@ impl TeyvatGlobalRelocator {
         let spawn_res = std::thread::Builder::new()
             .name("gh-global-relocator-warmup".to_owned())
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::Lowest);
                 let _guard = WarmupGuard(Arc::clone(&inner));
                 let _t0 = Instant::now();
                 let _ = ensure_ready_inner(&inner);

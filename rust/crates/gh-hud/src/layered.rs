@@ -25,9 +25,6 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_MENU, VK_RBUTTON,
 };
@@ -70,8 +67,8 @@ pub const TIMER_ID_ALT_INTERACT: usize = 107;
 pub const ALT_INTERACT_POLL_MS: u32 = 12;
 pub const WM_APP_HOST_HOVER_CFG: u32 = WM_APP + 0x7E;
 pub(crate) const WM_APP_HOST_CLOSE: u32 = WM_APP + 0x7F; // 0x807F, reserved away from 0x8001..=0x8015
-pub const HOVER_FADE_IDLE_TICK_MS: u32 = 25;
-pub const HOVER_FADE_ANIM_TICK_MS: u32 = 12;
+pub const HOVER_FADE_IDLE_TICK_MS: u32 = 80;
+pub const HOVER_FADE_ANIM_TICK_MS: u32 = 16;
 pub const HOVER_FADE_TICK_MS: u32 = HOVER_FADE_IDLE_TICK_MS;
 pub const HOVER_FADE_STEP_ALPHA: u8 = 32;
 pub const HOVER_FADE_OUT_TAU_S: f32 = 0.045;
@@ -2488,14 +2485,7 @@ impl LayeredWindowHost {
             let thread_name = self.shared.config.thread_name.to_owned();
             let handle = thread::Builder::new()
                 .name(thread_name)
-                .spawn(move || {
-                    // A few ms of drawing at a time that must not wait while a game uses every core.
-                    // SAFETY: Pseudo-handle of the current thread.
-                    unsafe {
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                    }
-                    Self::ui_thread_main(shared, make_handler)
-                })
+                .spawn(move || Self::ui_thread_main(shared, make_handler))
                 .ok()?;
             *thread_guard = Some(handle);
         }

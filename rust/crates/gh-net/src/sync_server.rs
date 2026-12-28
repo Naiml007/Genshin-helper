@@ -718,6 +718,16 @@ fn any_tab_visible_at(tabs: &HashMap<String, TabVisibility>, now: Instant, ttl_s
         .any(|t| t.visible && now.saturating_duration_since(t.ts).as_secs_f64() <= ttl_s)
 }
 
+/// `true` when at least one tab reported visibility (visible or hidden) within `ttl_s` before `now`.
+fn has_reported_tab_visibility_at(
+    tabs: &HashMap<String, TabVisibility>,
+    now: Instant,
+    ttl_s: f64,
+) -> bool {
+    tabs.values()
+        .any(|t| now.saturating_duration_since(t.ts).as_secs_f64() <= ttl_s)
+}
+
 #[derive(Clone)]
 pub struct SyncServer {
     inner: Arc<SyncInner>,
@@ -939,6 +949,16 @@ impl SyncServer {
             .lock()
             .expect("tab_visibility lock poisoned");
         any_tab_visible_at(&tabs, Instant::now(), TAB_VISIBLE_TTL_SECS)
+    }
+
+    /// Whether any map tab sent a fresh visibility report recently (visible or hidden).
+    pub fn has_reported_tab_visibility(&self) -> bool {
+        let tabs = self
+            .inner
+            .tab_visibility
+            .lock()
+            .expect("tab_visibility lock poisoned");
+        has_reported_tab_visibility_at(&tabs, Instant::now(), TAB_VISIBLE_TTL_SECS * 2.0)
     }
 
     pub fn broadcast(&self, message: Value, feedback_handled: bool, ephemeral: bool) -> u64 {

@@ -1600,6 +1600,11 @@ pub fn refresh_exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
     } else {
         gh_core::WDA_NONE
     };
+    let mut current = 0u32;
+    // SAFETY: `target` is valid and `current` points to a stack `u32`; skip redundant DWM calls.
+    if unsafe { GetWindowDisplayAffinity(target, &mut current).is_ok() } && current == affinity {
+        return true;
+    }
     // SAFETY: `target` is a valid HWND and `affinity` is a valid `WDA_*` flag.
     unsafe { SetWindowDisplayAffinity(target, WINDOW_DISPLAY_AFFINITY(affinity)).is_ok() }
 }

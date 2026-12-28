@@ -51,6 +51,16 @@ pub const TIMER_ID_RADAR_ANIM: usize = 301;
 pub const TIMER_ID_RADAR_LEASE: usize = 302;
 pub const TIMER_ID_RADAR_PERSIST: usize = 303;
 
+/// Adaptive Radar timer interval capping software render duty cycle to <= 25% of one core.
+#[inline]
+pub fn adaptive_radar_tick_ms(ewma_render_ms: f64) -> u32 {
+    if !ewma_render_ms.is_finite() || ewma_render_ms <= 4.0 {
+        RADAR_ANIM_TICK_MS
+    } else {
+        (ewma_render_ms * 4.0).round().clamp(16.0, 50.0) as u32
+    }
+}
+
 pub const RADAR_ANIM_TICK_MS: u32 = 16;
 pub const RADAR_LEASE_MS: u64 = 400;
 /// Lease window granted by [`RadarMapController::renew_lease`] while the game stays visible
@@ -999,6 +1009,8 @@ struct RadarUiState {
     last_map_id: Option<i32>,
     last_anim_ts: Option<Instant>,
     anim_timer_active: bool,
+    anim_tick_ms: u32,
+    ewma_render_ms: f64,
     lease_timer_active: bool,
     pending_persist: bool,
     last_presented_rect: Option<RectI32>,
@@ -1252,12 +1264,15 @@ impl RadarUiState {
     }
 
     fn ensure_anim_timer(&mut self, ctx: &LayeredWindowCtx<'_>, want: bool) {
-        if want && !self.anim_timer_active {
-            ctx.set_timer(TIMER_ID_RADAR_ANIM, RADAR_ANIM_TICK_MS);
+        let target_ms = adaptive_radar_tick_ms(self.ewma_render_ms);
+        if want && (!self.anim_timer_active || self.anim_tick_ms != target_ms) {
+            ctx.set_timer(TIMER_ID_RADAR_ANIM, target_ms);
             self.anim_timer_active = true;
+            self.anim_tick_ms = target_ms;
         } else if !want && self.anim_timer_active {
             ctx.kill_timer(TIMER_ID_RADAR_ANIM);
             self.anim_timer_active = false;
+            self.anim_tick_ms = 0;
             self.last_anim_ts = None;
         }
     }
@@ -1533,6 +1548,7 @@ impl RadarUiState {
             || self.last_rendered_sig != Some(frame_sig);
 
         if need_draw {
+            let t_render = Instant::now();
             self.render_frame_into_pixmap(
                 w,
                 h,
@@ -1562,6 +1578,12 @@ impl RadarUiState {
                 self.last_presented_rect = Some(rect);
                 self.last_presented_alpha = Some(base_alpha);
                 self.last_rendered_sig = Some(frame_sig);
+            }
+            let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+            if self.ewma_render_ms <= 0.0 {
+                self.ewma_render_ms = render_ms;
+            } else {
+                self.ewma_render_ms = self.ewma_render_ms * 0.75 + render_ms * 0.25;
             }
         } else if ctx.is_visible()
             && self.last_presented_alpha != Some(base_alpha)
@@ -3103,6 +3125,7 @@ impl RadarMapController {
         let decode_handle = thread::Builder::new()
             .name("GH_RadarDecode".to_owned())
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
                 let is_stale = |req_view_gen: u64, req_map: Option<i32>| -> bool {
                     let cur_gen = active_gen_dec.load(Ordering::Acquire);
                     if req_view_gen < cur_gen {
@@ -3255,6 +3278,8 @@ impl RadarMapController {
             last_map_id: None,
             last_anim_ts: None,
             anim_timer_active: false,
+            anim_tick_ms: 0,
+            ewma_render_ms: 0.0,
             lease_timer_active: false,
             pending_persist: false,
             last_presented_rect: None,
@@ -3723,6 +3748,8 @@ impl HeadlessRadarRenderer {
             last_map_id: None,
             last_anim_ts: None,
             anim_timer_active: false,
+            anim_tick_ms: 0,
+            ewma_render_ms: 0.0,
             lease_timer_active: false,
             pending_persist: false,
             last_presented_rect: None,
@@ -7234,5 +7261,16 @@ mod tests {
         assert!(!ctrl.renew_lease());
         assert!(!ctrl.has_live_scene());
         ctrl.close();
+    }
+
+    #[test]
+    fn adaptive_radar_tick_ms_keeps_60fps_when_fast_and_caps_weak_cpu_load() {
+        assert_eq!(adaptive_radar_tick_ms(0.0), RADAR_ANIM_TICK_MS);
+        assert_eq!(adaptive_radar_tick_ms(3.5), RADAR_ANIM_TICK_MS);
+        assert_eq!(adaptive_radar_tick_ms(4.0), RADAR_ANIM_TICK_MS);
+        assert_eq!(adaptive_radar_tick_ms(6.0), 24);
+        assert_eq!(adaptive_radar_tick_ms(10.0), 40);
+        assert_eq!(adaptive_radar_tick_ms(20.0), 50);
+        assert_eq!(adaptive_radar_tick_ms(f64::NAN), RADAR_ANIM_TICK_MS);
     }
 }

@@ -95,6 +95,7 @@
     const smoothAnim = {
         rafId: null,
         lastTs: 0,
+        lastPanTs: 0,
         activeCtx: null,
         curLat: null,
         curLng: null,
@@ -2591,6 +2592,7 @@
             smoothAnim.rafId = null;
         }
         smoothAnim.lastTs = 0;
+        smoothAnim.lastPanTs = 0;
     }
 
     function _applyRenderedPose(lat, lng, dir, hasCam, rot) {
@@ -2675,7 +2677,12 @@
             const finalLat = panErr < 0.15 ? smoothAnim.tgtLat : nextPanLat;
             const finalLng = panErr < 0.15 ? smoothAnim.tgtLng : nextPanLng;
             const moveStep = Math.hypot(finalLat - baseLat, finalLng - baseLng);
-            if (moveStep >= 0.05 || (panErr < 0.15 && Math.hypot(finalLat - baseLat, finalLng - baseLng) > 0.01)) {
+            const MIN_PAN_INTERVAL_MS = 75;
+            const MIN_PAN_MOVE_STEP = 1.2;
+            const settlingFinal = panErr < 0.15 && Math.hypot(finalLat - baseLat, finalLng - baseLng) > 0.01;
+            const panIntervalOk = (ts - (smoothAnim.lastPanTs || 0)) >= MIN_PAN_INTERVAL_MS;
+            if (settlingFinal || (panIntervalOk && moveStep >= MIN_PAN_MOVE_STEP)) {
+                smoothAnim.lastPanTs = ts;
                 smoothAnim.panLat = finalLat;
                 smoothAnim.panLng = finalLng;
                 const zoom = (typeof smoothAnim.panZoom === 'number' && Number.isFinite(smoothAnim.panZoom))
@@ -4677,8 +4684,11 @@
         const gisVm = resolveGisVm(ctx);
         const activeInfo = gisVm && gisVm.$store && gisVm.$store.state ? gisVm.$store.state.layeredExplorationInfo : null;
         const hasCanvasLayer = Boolean(gisVm && gisVm.canvasLayeredImageLayer);
-        const elevatorEl = document.querySelector('#underground-elevator, .underground-elevator');
-        const inLayer = Boolean(activeInfo || hasCanvasLayer || (elevatorEl && elevatorEl.offsetWidth > 0));
+        let inLayer = Boolean(activeInfo || hasCanvasLayer);
+        if (!inLayer && !document.hidden) {
+            const elevatorEl = document.querySelector('#underground-elevator, .underground-elevator');
+            inLayer = Boolean(elevatorEl && elevatorEl.offsetWidth > 0);
+        }
         const rawActiveFloorId = (activeInfo && activeInfo.activeFloorId !== undefined && activeInfo.activeFloorId !== null)
             ? Number(activeInfo.activeFloorId)
             : NaN;
@@ -4796,12 +4806,12 @@
             bindDragUnpinListeners(ctx);
             const targetMapId = data.map_id ? parseInt(data.map_id, 10) : 2;
             if (targetMapId !== getCurrentWebMapId()) {
-                if (typeof syncTargetReticleOverlay === 'function') {
+                if (!document.hidden && typeof syncTargetReticleOverlay === 'function') {
                     syncTargetReticleOverlay(ctx);
                 }
                 return;
             }
-            if (typeof activeNavTarget !== 'undefined' && activeNavTarget && typeof syncTargetReticleOverlay === 'function') {
+            if (!document.hidden && typeof activeNavTarget !== 'undefined' && activeNavTarget && typeof syncTargetReticleOverlay === 'function') {
                 syncTargetReticleOverlay(ctx);
             }
 

@@ -1468,6 +1468,7 @@
   const smoothAnim = {
     rafId: null,
     lastTs: 0,
+    lastPanTs: 0,
     ctx: null,
     curLat: null,
     curLng: null,
@@ -2745,6 +2746,7 @@
       smoothAnim.rafId = null;
     }
     smoothAnim.lastTs = 0;
+    smoothAnim.lastPanTs = 0;
   }
 
   function applyPlayerMarkerPose(ll, dir, hasFov, rot) {
@@ -2830,7 +2832,11 @@
       panErr = Math.hypot(smoothAnim.tgtLat - nLat, smoothAnim.tgtLng - nLng);
       const fLat = panErr < posEps ? smoothAnim.tgtLat : nLat;
       const fLng = panErr < posEps ? smoothAnim.tgtLng : nLng;
-      if (Math.hypot(fLat - baseLat, fLng - baseLng) >= posEps * 0.25) {
+      const moveDist = Math.hypot(fLat - baseLat, fLng - baseLng);
+      const settlingFinal = panErr < posEps && moveDist > posEps * 0.05;
+      const panIntervalOk = (ts - (smoothAnim.lastPanTs || 0)) >= 75;
+      if (settlingFinal || (panIntervalOk && moveDist >= posEps * 0.25)) {
+        smoothAnim.lastPanTs = ts;
         smoothAnim.panLat = fLat;
         smoothAnim.panLng = fLng;
         if (typeof map.panTo === 'function') {

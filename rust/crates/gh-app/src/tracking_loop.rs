@@ -77,6 +77,92 @@ fn lost_loop_interval_s(lost_for_s: f64, full_step_s: f64, compute_s: f64) -> f6
     }
 }
 
+/// Gates 60 Hz heading-only captures to active in-game HUD/Radar consumers with recent motion
+/// and enough capture headroom that heading-only ticks fit below `full_step_s`.
+#[inline]
+fn should_capture_heading_fast(
+    base_ok: bool,
+    has_live_heading_consumer: bool,
+    heading_idle_streak: usize,
+    capture_floor_s: f64,
+    full_step_s: f64,
+) -> bool {
+    base_ok
+        && has_live_heading_consumer
+        && heading_idle_streak < 6
+        && capture_floor_s < full_step_s
+}
+
+/// Effective live minimap loop interval factoring in capture duty cycle, consumer gating, and
+/// extended pause/loss backoff while preserving deterministic recording cadence.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn effective_minimap_interval_s(
+    session_rec_active: bool,
+    recorder_active: bool,
+    paused_streak: usize,
+    lost_for_s: Option<f64>,
+    full_step_s: f64,
+    compute_s: f64,
+    capture_floor_s: f64,
+    heading_fast_enabled: bool,
+) -> f64 {
+    if session_rec_active || recorder_active {
+        return minimap_loop_target_interval_s(session_rec_active, paused_streak);
+    }
+    if let Some(lf) = lost_for_s {
+        let base = lost_loop_interval_s(lf, full_step_s, compute_s);
+        let extended = if lf >= 8.0 {
+            base.max(0.250)
+        } else if lf >= 5.0 {
+            base.max(0.150)
+        } else {
+            base
+        };
+        return extended.max(capture_floor_s);
+    }
+    if paused_streak >= 16 {
+        return 0.100_f64.max(capture_floor_s * 1.5).min(0.200);
+    }
+    if paused_streak >= 3 {
+        return MINIMAP_PAUSED_TICK_S.max(capture_floor_s);
+    }
+    if !heading_fast_enabled {
+        return full_step_s.max(capture_floor_s);
+    }
+    MINIMAP_TICK_S.max(capture_floor_s)
+}
+
+/// `(min_interval_s, min_move_world, min_angle_deg)` for `MINIMAP_POSITION` broadcasts.
+/// Explicitly hidden web map tabs drop to low-rate position-only updates while keeping instant
+/// space changes and immediate wake-on-focus.
+#[inline]
+fn minimap_bcast_thresholds(web_tab_hidden: bool) -> (f64, f64, f64) {
+    if web_tab_hidden {
+        (0.40, 4.0, f64::INFINITY)
+    } else {
+        (0.05, 0.8, 2.0)
+    }
+}
+
+#[inline]
+fn hud_dist_key(distance_m: f64) -> i64 {
+    if distance_m <= 25.0 {
+        (distance_m * 4.0).round() as i64
+    } else {
+        (distance_m * 2.0).round() as i64
+    }
+}
+
+#[inline]
+fn hud_delta_key(distance_m: f64, delta_deg: Option<f64>) -> Option<i64> {
+    if distance_m <= 25.0 {
+        delta_deg.map(|d| d.round() as i64)
+    } else {
+        delta_deg.map(|d| (d / 2.0).round() as i64)
+    }
+}
+
 #[inline]
 fn angle_diff_deg(a: Option<f64>, b: Option<f64>) -> f64 {
     match (a, b) {
@@ -126,8 +212,8 @@ fn resolve_minimap_area(
 struct HudSig {
     state: NavState,
     target_id: Option<String>,
-    dist_tenth: Option<i64>,
-    delta_tenth: Option<i64>,
+    dist_key: Option<i64>,
+    delta_key: Option<i64>,
     floor_mismatch: bool,
     route_target_name: String,
     route_step: Option<usize>,
@@ -170,8 +256,8 @@ impl HudSig {
             .unwrap_or("");
         self.state == guidance.state
             && self.target_id.as_deref() == target_id
-            && self.dist_tenth == Some((guidance.distance_m * 10.0).round() as i64)
-            && self.delta_tenth == guidance.delta_deg.map(|d| (d * 10.0).round() as i64)
+            && self.dist_key == Some(hud_dist_key(guidance.distance_m))
+            && self.delta_key == hud_delta_key(guidance.distance_m, guidance.delta_deg)
             && self.floor_mismatch == guidance.floor_mismatch
             && self.route_target_name == guidance.route_target_name
             && self.route_step == guidance.route_step
@@ -308,6 +394,8 @@ pub enum PendingLocateKind {
     PendingVerify,
 }
 
+type CachedWorkArea = (RectI32, (i32, i32, i32, i32));
+
 /// Persistent cross-tick state shared between live `run_tracking_loop` and deterministic `gh-sim`.
 #[derive(Default)]
 pub struct LoopRuntimeState {
@@ -333,6 +421,8 @@ pub struct LoopRuntimeState {
     map_m_synced_chimed: bool,
     /// Map the web page was last sent to, by an M sync or by following the player.
     web_map_id: Option<i32>,
+    last_work_area: Option<CachedWorkArea>,
+    last_web_tab_visible: bool,
 }
 
 impl LoopRuntimeState {
@@ -825,6 +915,7 @@ fn run_tick_worker_with_scratch(
             && rx_rect.width > 0
             && rx_rect.height > 0
         {
+            let t_cap = Instant::now();
             let got_fast = state.capturer.capture_region_bgra_into(
                 cl + rx_rect.x,
                 ct + rx_rect.y,
@@ -832,6 +923,7 @@ fn run_tick_worker_with_scratch(
                 rx_rect.height,
                 &mut scratch.mm_fast,
             );
+            scratch.capture_ms += t_cap.elapsed().as_secs_f64() * 1000.0;
             let now = resolve_tick_ts(state, p.now_s);
             let fast_pose = {
                 let mut tr_guard = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
@@ -899,6 +991,7 @@ fn run_tick_worker_with_scratch(
         // capture and its template search are not needed.
         let mut hud_ok = false;
         let mut hud_captured = false;
+        let mut paimon_hit = None;
         if let Some((hud_w, hud_h)) = hud_size
             && !capture_session_frame
         {
@@ -911,20 +1004,22 @@ fn run_tick_worker_with_scratch(
             scratch.capture_ms += t_cap.elapsed().as_secs_f64() * 1000.0;
             hud_captured = true;
         }
-        let map_ruled_out = hud_ok
-            && state
+        if hud_ok {
+            paimon_hit = state
                 .tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_mut()
-                .is_some_and(|(tr, _)| {
-                    tr.paimon_badge_visible(
+                .and_then(|(tr, _)| {
+                    tr.paimon_badge_probe(
                         scratch.hud_bgra.as_view(),
                         cw as u32,
                         ch as u32,
                         gamepad_safe,
                     )
                 });
+        }
+        let map_ruled_out = paimon_hit.is_some();
         let probe_wanted = !map_ruled_out && pr.width > 0 && pr.height > 0;
         let mut got_roi = false;
         if probe_wanted {
@@ -970,8 +1065,10 @@ fn run_tick_worker_with_scratch(
             if do_auto_sync {
                 let mut mmap_buf = recycled_mmap
                     .unwrap_or_else(|| FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8));
+                let t_cap = Instant::now();
                 let (frame_opt, overlay_capture_safe) =
                     capture_map_frame_into(state, &p, &mut mmap_buf);
+                scratch.capture_ms += t_cap.elapsed().as_secs_f64() * 1000.0;
                 let Some(frame) = frame_opt else {
                     return TickOutput {
                         mode: TickMode::MapM,
@@ -1127,13 +1224,18 @@ fn run_tick_worker_with_scratch(
                     let was_locked = tr.manual_floor_locked();
                     let heal_before = tr.paimon_heal_count();
                     let pose = tr
-                        .step_from_hud(
+                        .step_from_hud_with_paimon_hit(
                             hud_bgra_ref.map(|f| f.as_view()),
                             cw as u32,
                             ch as u32,
                             Some(ts),
                             gamepad_safe,
                             None,
+                            if capture_session_frame {
+                                None
+                            } else {
+                                paimon_hit
+                            },
                         )
                         .ok()?;
                     let heal_after = tr.paimon_heal_count();
@@ -1250,7 +1352,9 @@ fn run_tick_worker_with_scratch(
     state.pause_minimap_tracker_at(open_ts, "map_m_open");
     let mut mmap_buf =
         recycled_mmap.unwrap_or_else(|| FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8));
+    let t_cap = Instant::now();
     let (frame_opt, overlay_capture_safe) = capture_map_frame_into(state, &p, &mut mmap_buf);
+    scratch.capture_ms += t_cap.elapsed().as_secs_f64() * 1000.0;
     let Some(frame) = frame_opt else {
         return TickOutput {
             mode: TickMode::MapM,
@@ -1889,23 +1993,39 @@ fn apply_tick_output_inner(
                             || prev.is_underground != eff_ug
                             || prev.floor_id != eff_fid
                     });
+                    let web_tab_visible = !emit_ui
+                        || !state.server.has_active_client(5.0)
+                        || !state.server.has_reported_tab_visibility()
+                        || state.server.any_map_tab_visible();
+                    let visibility_woke = web_tab_visible && !rt.last_web_tab_visible;
+                    rt.last_web_tab_visible = web_tab_visible;
+                    let (min_interval_s, min_move_world, min_angle_deg) =
+                        minimap_bcast_thresholds(!web_tab_visible);
                     let rate_ok = if should_bc_pos {
                         space_changed
-                            || rt.last_mm_pos_bcast_ts.is_none_or(|t0| (now_ts - t0) >= 0.05)
+                            || visibility_woke
+                            || rt
+                                .last_mm_pos_bcast_ts
+                                .is_none_or(|t0| (now_ts - t0) >= min_interval_s)
                     } else {
-                        rt.last_mm_bcast_ts.is_none_or(|t0| (now_ts - t0) >= 0.05)
+                        web_tab_visible
+                            && rt
+                                .last_mm_bcast_ts
+                                .is_none_or(|t0| (now_ts - t0) >= min_interval_s)
                     };
                     if rate_ok {
-                        let should_send = if !should_bc_pos && allow_heading_only {
+                        let should_send = if visibility_woke {
+                            true
+                        } else if !should_bc_pos && allow_heading_only {
                             rt.last_mm_bcast_state.as_ref().is_some_and(|prev| {
-                                angle_diff_deg(heading_val, prev.heading) >= 2.0
-                                    || angle_diff_deg(cam_val, prev.camera_heading) >= 2.0
+                                angle_diff_deg(heading_val, prev.heading) >= min_angle_deg
+                                    || angle_diff_deg(cam_val, prev.camera_heading) >= min_angle_deg
                             })
                         } else if let Some(ref prev) = rt.last_mm_bcast_state {
                             space_changed
-                                || (eff_lat - prev.lat).hypot(eff_lng - prev.lng) >= 0.8
-                                || angle_diff_deg(heading_val, prev.heading) >= 2.0
-                                || angle_diff_deg(cam_val, prev.camera_heading) >= 2.0
+                                || (eff_lat - prev.lat).hypot(eff_lng - prev.lng) >= min_move_world
+                                || angle_diff_deg(heading_val, prev.heading) >= min_angle_deg
+                                || angle_diff_deg(cam_val, prev.camera_heading) >= min_angle_deg
                         } else {
                             true
                         };
@@ -2214,6 +2334,7 @@ fn apply_tick_output_inner(
                                 state,
                                 &mut rt.nav_hud_visible,
                                 &mut rt.last_hud_sig,
+                                &mut rt.last_work_area,
                                 guidance,
                                 game_rect,
                                 &cfg_snap.nav_hud_position,
@@ -2285,6 +2406,7 @@ fn apply_tick_output_inner(
                             state,
                             &mut rt.nav_hud_visible,
                             &mut rt.last_hud_sig,
+                            &mut rt.last_work_area,
                             guidance,
                             game_rect,
                             &cfg_snap.nav_hud_position,
@@ -2370,6 +2492,7 @@ fn update_nav_hud_if_changed(
     state: &AppState,
     nav_hud_visible: &mut bool,
     last_hud_sig: &mut Option<HudSig>,
+    last_work_area: &mut Option<CachedWorkArea>,
     guidance: gh_core::nav_controller::NavGuidance,
     game_rect: RectI32,
     position: &str,
@@ -2396,8 +2519,8 @@ fn update_nav_hud_if_changed(
     let sig = HudSig {
         state: guidance.state,
         target_id: guidance.target.as_ref().map(|t| t.id.clone()),
-        dist_tenth: Some((guidance.distance_m * 10.0).round() as i64),
-        delta_tenth: guidance.delta_deg.map(|d| (d * 10.0).round() as i64),
+        dist_key: Some(hud_dist_key(guidance.distance_m)),
+        delta_key: hud_delta_key(guidance.distance_m, guidance.delta_deg),
         floor_mismatch: guidance.floor_mismatch,
         route_target_name: guidance.route_target_name.clone(),
         route_step: guidance.route_step,
@@ -2424,10 +2547,17 @@ fn update_nav_hud_if_changed(
             .unwrap_or_default(),
     };
 
-    let wa = query_monitor_work_area(
-        game_rect.x + game_rect.width / 2,
-        game_rect.y + game_rect.height / 2,
-    );
+    let wa = match *last_work_area {
+        Some((cached_rect, cached_wa)) if cached_rect == game_rect => cached_wa,
+        _ => {
+            let fresh = query_monitor_work_area(
+                game_rect.x + game_rect.width / 2,
+                game_rect.y + game_rect.height / 2,
+            );
+            *last_work_area = Some((game_rect, fresh));
+            fresh
+        }
+    };
     if state.nav_hud.update(
         guidance,
         Some(game_rect),
@@ -2478,6 +2608,7 @@ impl TrackingWorker {
         let handle = std::thread::Builder::new()
             .name("gh-track-worker".to_owned())
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
                 let mut scratch = TickCaptureScratch::default();
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
@@ -2597,11 +2728,14 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let mut was_game_fg = false;
     let mut was_paused_or_cutscene = false;
     let mut paused_minimap_streak: usize = 0;
+    let mut heading_idle_streak: usize = 0;
+    let mut last_heading_sample: (Option<f64>, Option<f64>) = (None, None);
     let mut lost_since: Option<Instant> = None;
     let mut last_res: Option<(i32, i32)> = None;
     let mut uipi_checked_hwnd: Option<isize> = None;
     let mut last_full_step_mono: Option<Instant> = None;
     let mut step_pacer = AdaptiveStepPacer::default();
+    let mut capture_pacer = CapturePacer::default();
     let mut cached_win_info: Option<(isize, i32, i32, i32, i32)> = None;
     let mut cached_win_mono: Option<Instant> = None;
     let mut in_standby = false;
@@ -2621,15 +2755,18 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let mut rate_minimap_full: usize = 0;
     let mut rate_minimap_fast: usize = 0;
     let mut rate_work_ms: Vec<f64> = Vec::new();
+    let mut rate_cap_ms: Vec<f64> = Vec::new();
 
     let reset_rate_window = |start: &mut Option<Instant>,
                              full: &mut usize,
                              fast: &mut usize,
-                             work: &mut Vec<f64>| {
+                             work: &mut Vec<f64>,
+                             cap: &mut Vec<f64>| {
         *start = None;
         *full = 0;
         *fast = 0;
         work.clear();
+        cap.clear();
     };
 
     let mut hide_mmap_overlay = || {
@@ -2663,6 +2800,10 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                     .reset();
                 rt.reset_bcast_and_verify();
                 paused_minimap_streak = 0;
+                heading_idle_streak = 0;
+                last_heading_sample = (None, None);
+                step_pacer.reset();
+                capture_pacer.reset();
                 uipi_checked_hwnd = None;
                 state.pause_minimap_tracker("standby");
                 state.hotkey_mgr.set_chat_ui_open(false);
@@ -2691,6 +2832,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                     &mut rate_minimap_full,
                     &mut rate_minimap_fast,
                     &mut rate_work_ms,
+                    &mut rate_cap_ms,
                 );
                 in_standby = true;
             }
@@ -2758,6 +2900,10 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 .reset();
             rt.reset_bcast_and_verify();
             paused_minimap_streak = 0;
+            heading_idle_streak = 0;
+            last_heading_sample = (None, None);
+            step_pacer.reset();
+            capture_pacer.reset();
             state.pause_minimap_tracker("window_lost");
             state.hotkey_mgr.set_chat_ui_open(false);
             rt.hide_nav_hud(&state, true);
@@ -2785,6 +2931,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_full,
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
+                &mut rate_cap_ms,
             );
             if sleep_or_shutdown(Duration::from_millis(800), &mut shutdown_rx).await {
                 break;
@@ -2843,8 +2990,12 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_full,
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
+                &mut rate_cap_ms,
             );
             step_pacer.reset();
+            capture_pacer.reset();
+            heading_idle_streak = 0;
+            last_heading_sample = (None, None);
             if sleep_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await {
                 break;
             }
@@ -2938,8 +3089,12 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_full,
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
+                &mut rate_cap_ms,
             );
             step_pacer.reset();
+            capture_pacer.reset();
+            heading_idle_streak = 0;
+            last_heading_sample = (None, None);
             if sleep_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await {
                 break;
             }
@@ -2993,8 +3148,12 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 &mut rate_minimap_full,
                 &mut rate_minimap_fast,
                 &mut rate_work_ms,
+                &mut rate_cap_ms,
             );
             step_pacer.reset();
+            capture_pacer.reset();
+            heading_idle_streak = 0;
+            last_heading_sample = (None, None);
             let mut hud_hwnds: Vec<isize> = state.nav_hud.hwnd().into_iter().collect();
             hud_hwnds.extend(state.mmap_overlay.hwnds());
             if state.is_radar_active()
@@ -3068,15 +3227,35 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             state.mmap_overlay.set_capture_visible(false);
             state.hud_toast.set_capture_visible(false);
         }
-        let full_step_budget_s = step_pacer.target_full_step_s(recorder_active || want_session_frame);
-        let heading_fast_ok = should_run_heading_fast(
+        let det_rec = recorder_active || want_session_frame;
+        let capture_floor_s = capture_pacer.capture_floor_s(det_rec);
+        let full_step_budget_s = step_pacer.target_full_step_s(det_rec);
+        let effective_full_step_s = if det_rec {
+            full_step_budget_s
+        } else {
+            full_step_budget_s.max(capture_floor_s)
+        };
+        let has_live_heading_consumer = (cfg_snap.nav_hud_enabled
+            && state.nav_hud.is_user_enabled())
+            || state.is_radar_active();
+        let base_fast_ok = should_run_heading_fast(
             in_closed_state,
             minimap_active,
             rt.last_pose_tracking(),
             last_full_step_mono,
             tick_start,
-            recorder_active || want_session_frame,
-            full_step_budget_s,
+            det_rec,
+            effective_full_step_s,
+        );
+        let heading_fast_enabled = has_live_heading_consumer
+            && heading_idle_streak < 6
+            && capture_floor_s < effective_full_step_s;
+        let heading_fast_ok = should_capture_heading_fast(
+            base_fast_ok,
+            has_live_heading_consumer,
+            heading_idle_streak,
+            capture_floor_s,
+            effective_full_step_s,
         );
         let do_auto_sync = want_mmap_probe;
         let guide_map = if !in_closed_state && route_needs_mmap {
@@ -3191,29 +3370,60 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             TickMode::Minimap => {
                 let work_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
                 last_full_step_mono = Some(Instant::now());
-                if !recorder_active && !want_session_frame {
+                if !det_rec {
                     step_pacer.record_full_step_ms(work_ms, work_ms - capture_ms);
+                    capture_pacer.record_capture_ms(capture_ms);
+                }
+                if let Some(ref pose) = tick_out.pose {
+                    let cur_h = (pose.camera_heading, pose.body_heading);
+                    let h_moved = angle_diff_deg(cur_h.0, last_heading_sample.0) >= 1.5
+                        || angle_diff_deg(cur_h.1, last_heading_sample.1) >= 1.5;
+                    last_heading_sample = cur_h;
+                    if pose.stationary && !h_moved {
+                        heading_idle_streak = heading_idle_streak.saturating_add(1);
+                    } else {
+                        heading_idle_streak = 0;
+                    }
                 }
                 if rate_win_start.is_none() {
                     rate_win_start = Some(tick_start);
                 }
                 rate_minimap_full += 1;
                 rate_work_ms.push(work_ms);
+                rate_cap_ms.push(capture_ms);
             }
             TickMode::MinimapFast => {
+                if !det_rec {
+                    capture_pacer.record_capture_ms(capture_ms);
+                }
+                if let Some(ref pose) = tick_out.pose {
+                    let cur_h = (pose.camera_heading, pose.body_heading);
+                    let h_moved = angle_diff_deg(cur_h.0, last_heading_sample.0) >= 1.5
+                        || angle_diff_deg(cur_h.1, last_heading_sample.1) >= 1.5;
+                    last_heading_sample = cur_h;
+                    if pose.stationary && !h_moved {
+                        heading_idle_streak = heading_idle_streak.saturating_add(1);
+                    } else {
+                        heading_idle_streak = 0;
+                    }
+                }
                 if rate_win_start.is_none() {
                     rate_win_start = Some(tick_start);
                 }
                 rate_minimap_fast += 1;
                 rate_work_ms.push(tick_start.elapsed().as_secs_f64() * 1000.0);
+                rate_cap_ms.push(capture_ms);
             }
             _ => {
                 step_pacer.reset();
+                heading_idle_streak = 0;
+                last_heading_sample = (None, None);
                 reset_rate_window(
                     &mut rate_win_start,
                     &mut rate_minimap_full,
                     &mut rate_minimap_fast,
                     &mut rate_work_ms,
+                    &mut rate_cap_ms,
                 );
             }
         }
@@ -3230,12 +3440,24 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                         .min((rate_work_ms.len() - 1) as f64)
                         as usize;
                     let p90 = rate_work_ms[p90_idx];
+                    let (cap_med, cap_p90) = if !rate_cap_ms.is_empty() {
+                        rate_cap_ms.sort_by(f64::total_cmp);
+                        let cm = rate_cap_ms[rate_cap_ms.len() / 2];
+                        let ci = ((rate_cap_ms.len() as f64) * 0.9)
+                            .floor()
+                            .min((rate_cap_ms.len() - 1) as f64)
+                            as usize;
+                        (cm, rate_cap_ms[ci])
+                    } else {
+                        (0.0, 0.0)
+                    };
                     tracing::info!(
-                        "[Loop] minimap {:.1} Hz (heading fast {:.0}%, full {:.1} Hz), tick work med {med:.1} ms / p90 {p90:.1} ms, step_budget={:.0}ms",
+                        "[Loop] minimap {:.1} Hz (heading fast {:.0}%, full {:.1} Hz), tick work med {med:.1} ms / p90 {p90:.1} ms, cap med {cap_med:.1} / p90 {cap_p90:.1} ms, step_budget={:.0}ms, cap_floor={:.0}ms",
                         n_ticks as f64 / elapsed_s,
                         (rate_minimap_fast as f64 / n_ticks as f64) * 100.0,
                         rate_minimap_full as f64 / elapsed_s,
                         step_pacer.target_full_step_s(false) * 1000.0,
+                        capture_pacer.capture_floor_s(false) * 1000.0,
                     );
                 }
                 reset_rate_window(
@@ -3243,6 +3465,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                     &mut rate_minimap_full,
                     &mut rate_minimap_fast,
                     &mut rate_work_ms,
+                    &mut rate_cap_ms,
                 );
             }
         }
@@ -3294,6 +3517,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 )
             });
         let cap_path_for_perf = tick_out.session_capture_path;
+        let last_overlay_capture_safe = tick_out.overlay_capture_safe;
         if rec_tick_mode == TickMode::MapM || locate_res.is_some() {
             mmap_overlay_dirty.store(true, Ordering::Relaxed);
         }
@@ -3395,7 +3619,12 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         hires_timer.set(live_minimap || guiding_mmap);
 
         let sleep_dur = if guiding_mmap {
-            let rem = MMAP_GUIDE_TICK_S - tick_start.elapsed().as_secs_f64();
+            let target_s = capture_pacer.mmap_guide_target_s(
+                session_rec_active || recorder_active,
+                last_overlay_capture_safe,
+                capture_ms,
+            );
+            let rem = target_s - tick_start.elapsed().as_secs_f64();
             if rem > 0.001 {
                 Duration::from_secs_f64(rem)
             } else {
@@ -3405,14 +3634,16 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             Duration::from_millis(25)
         } else if live_minimap {
             let elapsed = tick_start.elapsed().as_secs_f64();
-            let target_s = match lost_since {
-                Some(t0) if !session_rec_active && !recorder_active => lost_loop_interval_s(
-                    t0.elapsed().as_secs_f64(),
-                    full_step_budget_s,
-                    elapsed - capture_ms / 1000.0,
-                ),
-                _ => minimap_loop_target_interval_s(session_rec_active, paused_minimap_streak),
-            };
+            let target_s = effective_minimap_interval_s(
+                session_rec_active,
+                recorder_active,
+                paused_minimap_streak,
+                lost_since.map(|t0| t0.elapsed().as_secs_f64()),
+                effective_full_step_s,
+                elapsed - capture_ms / 1000.0,
+                capture_floor_s,
+                heading_fast_enabled,
+            );
             let rem = target_s - elapsed;
             if rem > 0.001 {
                 Duration::from_secs_f64(rem)
@@ -3456,6 +3687,57 @@ impl PacingTier {
             Self::Eco1 => 0.067,
             Self::Eco2 => 0.100,
         }
+    }
+}
+
+/// Tracks EWMA screen-capture latency to keep synchronous GDI `BitBlt` duty cycle <= 25%.
+#[derive(Debug, Clone, Default)]
+struct CapturePacer {
+    ewma_capture_ms: Option<f64>,
+}
+
+impl CapturePacer {
+    const EWMA_ALPHA: f64 = 0.2;
+
+    fn reset(&mut self) {
+        self.ewma_capture_ms = None;
+    }
+
+    fn record_capture_ms(&mut self, capture_ms: f64) {
+        if !capture_ms.is_finite() || capture_ms <= 0.0 {
+            return;
+        }
+        self.ewma_capture_ms = Some(match self.ewma_capture_ms {
+            Some(prev) => prev * (1.0 - Self::EWMA_ALPHA) + capture_ms * Self::EWMA_ALPHA,
+            None => capture_ms,
+        });
+    }
+
+    fn capture_floor_s(&self, deterministic_recording: bool) -> f64 {
+        if deterministic_recording {
+            return MINIMAP_TICK_S;
+        }
+        match self.ewma_capture_ms {
+            Some(ms) if ms >= 4.0 => ((ms / 1000.0) * 4.0).clamp(MINIMAP_TICK_S, 0.100),
+            _ => MINIMAP_TICK_S,
+        }
+    }
+
+    fn mmap_guide_target_s(
+        &self,
+        deterministic_recording: bool,
+        overlay_capture_safe: bool,
+        last_capture_ms: f64,
+    ) -> f64 {
+        if deterministic_recording || overlay_capture_safe {
+            return MMAP_GUIDE_TICK_S;
+        }
+        let ms = if last_capture_ms.is_finite() {
+            last_capture_ms.max(0.0)
+        } else {
+            0.0
+        };
+        MMAP_GUIDE_TICK_S.max((ms / 1000.0) * 2.5).min(0.100)
     }
 }
 
@@ -3660,6 +3942,100 @@ mod tests {
         assert_eq!(lost_loop_interval_s(2.0, 0.05, 0.02), 0.05);
         // On a machine where one search outlasts the pace, a third of the time stays idle.
         assert!((lost_loop_interval_s(9.0, 0.10, 0.12) - 0.18).abs() < 1e-9);
+    }
+
+    #[test]
+    fn capture_pacer_caps_bitblt_duty_cycle_and_preserves_recording_and_wgc() {
+        let mut p = CapturePacer::default();
+        assert_eq!(p.capture_floor_s(false), MINIMAP_TICK_S);
+        // Zero/non-finite samples ignored.
+        p.record_capture_ms(0.0);
+        p.record_capture_ms(f64::NAN);
+        assert_eq!(p.capture_floor_s(false), MINIMAP_TICK_S);
+
+        // Fast capture (< 4 ms) stays at 60 Hz.
+        for _ in 0..10 {
+            p.record_capture_ms(3.0);
+        }
+        assert_eq!(p.capture_floor_s(false), MINIMAP_TICK_S);
+
+        // 5.5 ms capture -> 22 ms floor (~45 Hz).
+        for _ in 0..30 {
+            p.record_capture_ms(5.5);
+        }
+        assert!((p.capture_floor_s(false) - 0.022).abs() < 1e-3);
+
+        // 20 ms capture -> 80 ms floor; >= 25 ms clamps to 100 ms.
+        for _ in 0..40 {
+            p.record_capture_ms(20.0);
+        }
+        assert!((p.capture_floor_s(false) - 0.080).abs() < 1e-3);
+        for _ in 0..40 {
+            p.record_capture_ms(40.0);
+        }
+        assert!((p.capture_floor_s(false) - 0.100).abs() < 1e-9);
+        assert_eq!(p.capture_floor_s(true), MINIMAP_TICK_S);
+
+        // M-Map guide target keeps 60 Hz for recording / WGC, backs off on slow GDI BitBlt.
+        assert_eq!(p.mmap_guide_target_s(true, false, 40.0), MMAP_GUIDE_TICK_S);
+        assert_eq!(p.mmap_guide_target_s(false, true, 40.0), MMAP_GUIDE_TICK_S);
+        assert!((p.mmap_guide_target_s(false, false, 18.0) - 0.045).abs() < 1e-9);
+        assert!((p.mmap_guide_target_s(false, false, 60.0) - 0.100).abs() < 1e-9);
+
+        p.reset();
+        assert_eq!(p.capture_floor_s(false), MINIMAP_TICK_S);
+    }
+
+    #[test]
+    fn heading_fast_consumer_idle_and_capture_floor_gates() {
+        assert!(should_capture_heading_fast(true, true, 0, MINIMAP_TICK_S, 0.05));
+        assert!(should_capture_heading_fast(true, true, 5, MINIMAP_TICK_S, 0.05));
+        assert!(!should_capture_heading_fast(false, true, 0, MINIMAP_TICK_S, 0.05));
+        assert!(!should_capture_heading_fast(true, false, 0, MINIMAP_TICK_S, 0.05));
+        assert!(!should_capture_heading_fast(true, true, 6, MINIMAP_TICK_S, 0.05));
+        assert!(!should_capture_heading_fast(true, true, 0, 0.05, 0.05));
+        assert!(!should_capture_heading_fast(true, true, 0, 0.08, 0.05));
+    }
+
+    #[test]
+    fn effective_minimap_interval_backs_off_when_lost_paused_or_capture_slow() {
+        // Recording pins to minimap_loop_target_interval_s.
+        assert_eq!(
+            effective_minimap_interval_s(true, false, 20, Some(10.0), 0.05, 0.02, 0.10, false),
+            MINIMAP_TICK_S
+        );
+        // Active with heading fast & fast capture stays 60 Hz.
+        assert_eq!(
+            effective_minimap_interval_s(false, false, 0, None, 0.05, 0.01, MINIMAP_TICK_S, true),
+            MINIMAP_TICK_S
+        );
+        // Without heading fast, sleeps for full_step_s.
+        assert_eq!(
+            effective_minimap_interval_s(false, false, 0, None, 0.05, 0.01, 0.022, false),
+            0.05
+        );
+        // Extended paused streak (>= 16) drops to >= 100 ms.
+        assert!((effective_minimap_interval_s(false, false, 16, None, 0.05, 0.01, 0.02, true) - 0.100).abs() < 1e-9);
+        assert!((effective_minimap_interval_s(false, false, 16, None, 0.05, 0.01, 0.10, true) - 0.150).abs() < 1e-9);
+        // Extended lost eases to 150 ms (>=5s) then 250 ms (>=8s).
+        assert!((effective_minimap_interval_s(false, false, 0, Some(5.0), 0.05, 0.02, 0.02, true) - 0.150).abs() < 1e-9);
+        assert!((effective_minimap_interval_s(false, false, 0, Some(8.0), 0.05, 0.02, 0.02, true) - 0.250).abs() < 1e-9);
+    }
+
+    #[test]
+    fn minimap_bcast_thresholds_and_hud_quantization_reduce_idle_wakeups() {
+        assert_eq!(minimap_bcast_thresholds(false), (0.05, 0.8, 2.0));
+        let (interval, move_w, ang) = minimap_bcast_thresholds(true);
+        assert!((interval - 0.40).abs() < 1e-9);
+        assert!((move_w - 4.0).abs() < 1e-9);
+        assert!(ang.is_infinite());
+
+        // Radar mode (<= 25 m): 0.25 m / 1 deg.
+        assert_eq!(hud_dist_key(10.0), hud_dist_key(10.1));
+        assert_eq!(hud_delta_key(10.0, Some(12.2)), hud_delta_key(10.0, Some(12.4)));
+        // Compass needle mode (> 25 m): 0.5 m / 2 deg.
+        assert_eq!(hud_dist_key(40.0), hud_dist_key(40.2));
+        assert_eq!(hud_delta_key(40.0, Some(20.0)), hud_delta_key(40.0, Some(20.8)));
     }
 
     #[test]
