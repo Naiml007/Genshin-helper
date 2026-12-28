@@ -961,6 +961,13 @@ fn build_offline_replay_state_with_ocr_cache(
         guide_video_state: Mutex::new(gh_app::state::GuideVideoRuntimeState::default()),
         kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog: offline_catalog,
+        local_catalog: Arc::new(gh_net::local_catalog::LocalCatalogManager::new(
+            paths.cache_dir.clone(),
+            true,
+        )),
+        local_filters: Mutex::new(gh_core::local_pins::LocalFilterState::default()),
+        sync_journal: Mutex::new(gh_core::sync_journal::SyncJournalStore::new()),
+        local_pin_feed: Mutex::new(gh_app::state::LocalPinFeedCache::default()),
         live_assets: Arc::new(std::sync::RwLock::new(gh_app::state::LiveMapAssets {
             locator: Some(Arc::clone(&stack.locator)),
             maps_db: stack.maps_db,

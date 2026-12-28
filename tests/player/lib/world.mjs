@@ -146,12 +146,19 @@ export class World {
    * @param {'auto'|'full'} [o.frames] 'full' decodes full game frames via ffmpeg from the start
    * @param {boolean} [o.reducedMotion] false lets the page play normal CSS animations (default true)
    * @param {boolean} [o.fresh]      true runs with no cached indices/tiles/overlays and default config
+   * @param {boolean} [o.browser]    false skips launching Chromium & the extension link (No-Browser mode)
    */
-  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false, extDir = join(ROOT, 'extension') }) {
+  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false, browser = true, extDir = join(ROOT, 'extension') }) {
     const w = new World();
     w.offline = Boolean(offline);
     try {
       w.app = await App.start({ session, config, env, frames, fresh });
+      if (!browser) {
+        w.link = null;
+        w.chrome = null;
+        w.page = null;
+        return w;
+      }
       w.link = await startLink(w.app);
       w.chrome = await launchChromium({
         extDir, lang, reducedMotion,

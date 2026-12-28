@@ -2052,6 +2052,10 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
             any(handle_route).layer(DefaultBodyLimit::max(LARGE_HTTP_BODY_BYTES)),
         )
         .route(
+            "/local_sync",
+            any(handle_local_sync).layer(DefaultBodyLimit::max(LARGE_HTTP_BODY_BYTES)),
+        )
+        .route(
             "/plan_tsp_route",
             any(handle_plan_tsp_route).layer(DefaultBodyLimit::max(MEDIUM_HTTP_BODY_BYTES)),
         )
@@ -2309,7 +2313,7 @@ fn is_map_tab_route_allowed(path: &str, method: &Method, is_options: bool, acrm:
     };
     match path {
         "/status" | "/poll" => check_method(true, false),
-        "/route" => check_method(true, true),
+        "/route" | "/local_sync" => check_method(true, true),
         "/report_state"
         | "/tab_visibility"
         | "/nearby_pins"
@@ -2326,7 +2330,7 @@ fn is_map_tab_route_allowed(path: &str, method: &Method, is_options: bool, acrm:
 }
 
 fn is_privileged_no_origin_route(path: &str, method: &Method) -> bool {
-    if path == "/app_update" && *method == Method::GET {
+    if (path == "/app_update" || path == "/local_sync") && *method == Method::GET {
         return false;
     }
     matches!(
@@ -2334,6 +2338,7 @@ fn is_privileged_no_origin_route(path: &str, method: &Method) -> bool {
         "/wish_url"
             | "/launch_borderless"
             | "/app_update"
+            | "/local_sync"
             | "/lan_companion"
             | "/remap_external_hotkey"
             | "/restore_external_hotkey"
@@ -2556,7 +2561,7 @@ fn is_read_only_route(path: &str) -> bool {
 fn is_dual_method_route(path: &str) -> bool {
     matches!(
         path,
-        "/route" | "/app_update" | "/cross_map_import_history"
+        "/route" | "/local_sync" | "/app_update" | "/cross_map_import_history"
     )
 }
 
@@ -2567,7 +2572,7 @@ fn is_dual_method_route(path: &str) -> bool {
 fn is_cross_account_read_route(path: &str) -> bool {
     matches!(
         path,
-        "/status" | "/poll" | "/route" | "/app_update" | "/gamepad/record/status"
+        "/status" | "/poll" | "/route" | "/local_sync" | "/app_update" | "/gamepad/record/status"
     )
 }
 
@@ -2822,7 +2827,11 @@ async fn cors_pna_middleware(
     let is_options = method == Method::OPTIONS;
     let is_sensitive_no_store = matches!(
         path.as_str(),
-        "/wish_url" | "/internal/firefox_token" | "/lan_companion" | "/cross_map_import_history"
+        "/wish_url"
+            | "/internal/firefox_token"
+            | "/lan_companion"
+            | "/cross_map_import_history"
+            | "/local_sync"
     );
 
     let has_peer_inspector = inner.peer_inspector.is_some();
@@ -6350,6 +6359,142 @@ async fn handle_lan_companion(
     resp_map.insert("ok".to_owned(), Value::Bool(true));
     resp_map.insert("running".to_owned(), Value::Bool(info.is_running));
     json_response(StatusCode::OK, &Value::Object(resp_map))
+}
+
+async fn handle_local_sync(
+    State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    let caller_is_map_tab = is_map_tab_caller(&headers);
+    let (method_str, req_val) = if method == Method::GET {
+        ("GET", Value::Object(Map::new()))
+    } else {
+        let Ok(Value::Object(mut req)) = serde_json::from_slice::<Value>(&body) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": "Invalid JSON object"}),
+            );
+        };
+        let action = req
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let Some(action) = action else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": "Explicit local_sync action is required"}),
+            );
+        };
+        let is_cloud_sync_action = matches!(
+            action.as_str(),
+            "ingest_snapshot" | "claim_flush_batch" | "ack_flush_batch"
+        );
+        if caller_is_map_tab && !is_cloud_sync_action {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                &json!({"ok": false, "error": "Action is forbidden from map tabs"}),
+            );
+        }
+        if !is_cloud_sync_action && !matches!(action.as_str(), "set_filters" | "catalog_status") {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": "Unsupported local_sync action"}),
+            );
+        }
+        if is_cloud_sync_action {
+            mark_client_poll(&inner);
+            if caller_is_map_tab || req.contains_key("tab_id") {
+                let tab_id_opt = if req.get("tab_id").is_some_and(|v| !v.is_string()) {
+                    Some("")
+                } else {
+                    req.get("tab_id").and_then(Value::as_str)
+                };
+                let req_prov = req
+                    .get("provider_id")
+                    .or_else(|| req.get("provider"))
+                    .and_then(Value::as_str);
+                let visible = req.get("tab_visible").and_then(Value::as_bool);
+                let focused = req.get("tab_focused").and_then(Value::as_bool);
+                let user_initiated = req
+                    .get("user_initiated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !inner.claim_or_check_pin_owner_with_tier(
+                    tab_id_opt,
+                    req_prov,
+                    visible,
+                    focused,
+                    user_initiated,
+                    Instant::now(),
+                    caller_is_map_tab,
+                ) {
+                    return json_response(
+                        StatusCode::OK,
+                        &json!({
+                            "ok": true,
+                            "ignored_secondary_client": true,
+                            "is_owner": false,
+                            "active_provider": inner.current_provider(),
+                        }),
+                    );
+                }
+            }
+            if let Some((owner, _)) = inner.current_owner_snapshot(Instant::now()) {
+                req.insert("_active_owner_tab_id".to_owned(), Value::String(owner));
+            }
+        }
+        if caller_is_map_tab {
+            req.insert("_caller_is_map_tab".to_owned(), Value::Bool(true));
+        }
+        req.insert("action".to_owned(), Value::String(action));
+        ("POST", Value::Object(req))
+    };
+
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    let Some(cb) = cb_opt else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"ok": false, "error": "local_sync unavailable"}),
+        );
+    };
+    let res = match tokio::task::spawn_blocking(move || cb.on_local_sync(method_str, &req_val)).await
+    {
+        Ok(r) => r,
+        Err(e) => Err(CoreError::Sync(e.to_string())),
+    };
+    match res {
+        Ok(val) => {
+            let mut map = match val {
+                Value::Object(m) => m,
+                other => {
+                    let mut m = Map::new();
+                    m.insert("data".to_owned(), other);
+                    m
+                }
+            };
+            map.entry("ok".to_owned()).or_insert(Value::Bool(true));
+            json_response(StatusCode::OK, &Value::Object(map))
+        }
+        Err(e) => {
+            let msg = sanitize_http_error_message(&e.to_string());
+            let status = if matches!(
+                msg.as_str(),
+                "account_mismatch" | "confirmation_required" | "lease_owner_mismatch"
+            ) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_response(status, &json!({"ok": false, "error": msg}))
+        }
+    }
 }
 
 async fn handle_lan_pins(
@@ -11106,6 +11251,136 @@ mod tests {
             res_keep["audio_cues"],
             json!({"map_sync": false, "pin_mark": true, "nav": true, "alerts": true})
         );
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_sync_route_enforces_methods_map_tab_gate_owner_and_no_store() {
+        struct LocalSyncMock;
+        impl ServerCallbacks for LocalSyncMock {
+            fn get_status_overrides(&self) -> Value { json!({}) }
+            fn on_engine_state_change(&self, active: bool) -> CoreResult<bool> { Ok(active) }
+            fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_action_feedback(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_quick_switch(&self) -> CoreResult<String> { Ok("none".into()) }
+            fn on_shutdown(&self) {}
+            fn on_set_hotkeys(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_language(&self, _l: &str) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_minimap_tracking(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_set_nav_hud(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_audio(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_nearby_pins(&self, _p: &Value) -> CoreResult<usize> { Ok(0) }
+            fn on_nav_command(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_plan_tsp_route(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_lan_companion(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_launch_borderless(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_cross_map_export(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_local_sync(&self, method: &str, payload: &Value) -> CoreResult<Value> {
+                Ok(json!({ "method": method, "action": payload.get("action"), "owner": payload.get("_active_owner_tab_id") }))
+            }
+        }
+
+        assert!(is_dual_method_route("/local_sync"));
+        assert!(is_cross_account_read_route("/local_sync"));
+        assert!(!is_privileged_no_origin_route("/local_sync", &Method::GET));
+        assert!(is_privileged_no_origin_route("/local_sync", &Method::POST));
+        assert!(is_map_tab_route_allowed("/local_sync", &Method::GET, false, None));
+        assert!(is_map_tab_route_allowed("/local_sync", &Method::POST, false, None));
+
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            callbacks: Some(Arc::new(LocalSyncMock)),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+        let ext_origin = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
+
+        // GET succeeds with Cache-Control: no-store and does NOT mark browser client active.
+        let r_get = cli
+            .get(format!("{base}/local_sync"))
+            .header("Origin", &ext_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_get.status(), 200);
+        assert!(
+            r_get
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.contains("no-store"))
+        );
+        assert!(!srv.has_active_client(10.0));
+
+        // DELETE rejected with 403.
+        assert_eq!(
+            cli.delete(format!("{base}/local_sync"))
+                .header("Origin", &ext_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        // Map tab CANNOT mutate local filters.
+        assert_eq!(
+            cli.post(format!("{base}/local_sync"))
+                .header("Origin", &ext_origin)
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({"action": "set_filters", "map_id": 2, "label_ids": [5]}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        // Map tab ingest_snapshot succeeds and claims owner; secondary tab is ignored.
+        let r1: Value = cli
+            .post(format!("{base}/local_sync"))
+            .header("Origin", &ext_origin)
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "ingest_snapshot",
+                "tab_id": "tab_a",
+                "provider": "hoyolab",
+                "tab_visible": true,
+                "tab_focused": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["owner"], "tab_a");
+        assert!(srv.has_active_client(10.0));
+
+        let r2: Value = cli
+            .post(format!("{base}/local_sync"))
+            .header("Origin", &ext_origin)
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "claim_flush_batch",
+                "tab_id": "tab_b",
+                "provider": "hoyolab",
+                "tab_visible": false,
+                "tab_focused": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r2["ignored_secondary_client"], true);
 
         srv.stop().await;
     }

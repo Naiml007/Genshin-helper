@@ -13,6 +13,7 @@ pub mod gamepad;
 pub mod i18n;
 #[cfg(target_os = "linux")]
 pub mod linux_procnet;
+pub mod local_pins;
 pub mod map_bridge;
 pub mod multimap;
 pub mod nav_controller;
@@ -22,6 +23,7 @@ pub mod protocol;
 pub mod provenance;
 pub mod route_doc;
 pub mod sha256;
+pub mod sync_journal;
 pub mod traits;
 pub mod tsp_route;
 pub mod ui_layout;

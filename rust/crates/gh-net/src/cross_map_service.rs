@@ -309,6 +309,21 @@ async fn fetch_hoyolab_map_points_cached(
     .await
 }
 
+/// Reuses the hardened cross-map HoYoLAB public static fetcher (gzip bounds, host redirect
+/// allowlist, retries, atomic cache writes) to populate `crossmap_hoyo_pts_map{id}_v1.json` and
+/// `crossmap_hoyo_tree_map{id}_v1.json` for pure-Rust No-Browser mode.
+pub(crate) fn ensure_hoyolab_cache_blocking(cache_dir: &Path, map_id: i64) -> CoreResult<()> {
+    let client = build_http_client()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CoreError::Sync(format!("local catalog runtime init failed: {e}")))?;
+    rt.block_on(async {
+        let _ = fetch_hoyolab_map_points_cached(&client, cache_dir, map_id).await?;
+        Ok(())
+    })
+}
+
 async fn fetch_hoyolab_map_points_from_base(
     client: &Client,
     cache_dir: &Path,

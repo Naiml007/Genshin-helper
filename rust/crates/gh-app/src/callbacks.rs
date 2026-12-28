@@ -558,6 +558,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 "nav_hud_guide_video_enabled".into(),
                 Value::Bool(self.state.is_guide_video_enabled()),
             );
+            m.insert("local_sync".into(), self.state.local_sync_status_json());
             if let Some(ref prefs) = self.state.game_display_prefs {
                 m.insert(
                     "game_display_prefs".into(),
@@ -852,6 +853,10 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_guide_video_frame(&self, meta: &Value, jpeg_bytes: &[u8]) -> CoreResult<Value> {
         self.state.ingest_guide_video_frame(meta, jpeg_bytes)
+    }
+
+    fn on_local_sync(&self, method: &str, payload: &Value) -> CoreResult<Value> {
+        self.state.handle_local_sync_command(method, payload)
     }
 
     fn on_set_radar(&self, payload: &Value) -> CoreResult<Value> {

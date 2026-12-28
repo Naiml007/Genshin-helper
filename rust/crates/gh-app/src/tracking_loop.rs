@@ -2214,6 +2214,7 @@ fn apply_tick_output_inner(
                     }
 
                     let cur_lang = get_language();
+                    state.refresh_local_pins_if_needed(eff_map_id, eff_lat, eff_lng);
                     if eff_is_ug && eff_floor_id.is_some_and(|f| f > 0) {
                         eff_floor_name = state
                             .localize_floor(
@@ -2320,7 +2321,10 @@ fn apply_tick_output_inner(
                                 && guidance.target.is_none()
                                 && !guidance.is_route_mode
                             {
-                                let idle_hint = if !state.server.has_active_client(5.0) {
+                                let idle_hint = if !state.server.has_active_client(5.0)
+                                    && !(state.pin_source_mode() == "no_browser_local"
+                                        && state.local_catalog.get_loaded_index(eff_map_id).is_some())
+                                {
                                     t_lang("hud.idle.connect_map", Some(&cur_lang), &[])
                                 } else {
                                     t_lang("hud.idle.enable_filters", Some(&cur_lang), &[])

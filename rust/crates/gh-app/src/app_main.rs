@@ -645,6 +645,24 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         }),
     );
 
+    let (sync_journal_init, journal_src) =
+        gh_core::sync_journal::SyncJournalStore::load_with_backup(&paths.sync_journal_path())
+            .unwrap_or_else(|_| {
+                (
+                    gh_core::sync_journal::SyncJournalStore::new(),
+                    gh_core::sync_journal::JournalLoadSource::Fresh,
+                )
+            });
+    if journal_src == gh_core::sync_journal::JournalLoadSource::BackupRecovered {
+        event_ring.record(0.0, "sync_journal", "backup_recovered");
+    }
+    let local_filters_init =
+        gh_core::local_pins::LocalFilterState::load_or_default(&paths.local_filters_path());
+    let local_catalog = Arc::new(gh_net::local_catalog::LocalCatalogManager::new(
+        paths.cache_dir.clone(),
+        false,
+    ));
+
     let state = Arc::new(AppState {
         paths: paths.clone(),
         config_path: config_path.clone(),
@@ -707,6 +725,10 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         }),
         kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog,
+        local_catalog,
+        local_filters: Mutex::new(local_filters_init),
+        sync_journal: Mutex::new(sync_journal_init),
+        local_pin_feed: Mutex::new(crate::state::LocalPinFeedCache::default()),
         live_assets: Arc::new(RwLock::new(crate::state::LiveMapAssets {
             locator: Some(locator),
             maps_db: Arc::clone(&maps_db),

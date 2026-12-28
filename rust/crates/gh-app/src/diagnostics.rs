@@ -139,6 +139,7 @@ fn is_allowed_diagnostic_entry(rel_name: &str) -> bool {
         rel_name,
         "01_game.png"
             | "02_browser.png"
+            | "02_native_ui.png"
             | "03_report.json"
             | "04_cv_annotated.png"
             | "05_user_note.txt"
@@ -2100,6 +2101,9 @@ impl DiagnosticManager {
             "process_resources": env_h.get("process_resources").cloned().unwrap_or(Value::Null),
             "tracking_perf": env_h.get("tracking_perf").cloned().unwrap_or(Value::Null),
             "provider_and_overlays": env_h.get("provider_and_overlays").cloned().unwrap_or(Value::Null),
+            "local_pin_store": env_h.get("local_pin_store").cloned().unwrap_or_else(|| json!({})),
+            "sync_journal": env_h.get("sync_journal").cloned().unwrap_or_else(|| json!({})),
+            "native_ui_perf": env_h.get("native_ui_perf").cloned().unwrap_or_else(|| json!({})),
             "previous_session": env_h.get("previous_session").cloned().unwrap_or(Value::Null),
             "contended_locks": env_h.get("contended_locks").cloned().unwrap_or_else(|| json!([])),
             "runtime_timeline": runtime_timeline,
@@ -2179,7 +2183,7 @@ impl DiagnosticManager {
         });
 
         let mut report_data = json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "timestamp": iso_ts,
             "trigger_source": trigger_clean,
             "category": category_clean,
@@ -2873,7 +2877,7 @@ mod tests {
 
         let report_raw = std::fs::read_to_string(bdir.join("03_report.json")).unwrap();
         let report: Value = serde_json::from_str(&report_raw).unwrap();
-        assert_eq!(report["schema_version"], json!(2));
+        assert_eq!(report["schema_version"], json!(3));
         assert!(report["system"].get("executable").is_none());
         assert_eq!(report["system"]["exe_name"], json!("GenshinHelper.exe"));
         assert!(report["display"]["monitor_count"].as_u64().unwrap_or(0) >= 1);

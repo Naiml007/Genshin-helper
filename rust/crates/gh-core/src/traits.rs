@@ -192,4 +192,7 @@ pub trait ServerCallbacks: Send + Sync {
     fn on_guide_video_frame(&self, _meta: &Value, _jpeg_bytes: &[u8]) -> CoreResult<Value> {
         Ok(serde_json::json!({"ok": false, "error": "guide_video_unconfigured"}))
     }
+    fn on_local_sync(&self, _method: &str, _payload: &Value) -> CoreResult<Value> {
+        Ok(serde_json::json!({"ok": false, "error": "local_sync_unconfigured"}))
+    }
 }

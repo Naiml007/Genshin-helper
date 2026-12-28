@@ -452,6 +452,9 @@ pub struct AppConfig {
     /// Opt-in: automatically steer to an uncollected same-floor off-route pin within 15m while
     /// walking along a route (cleared back to route after marking or walking away).
     pub route_auto_detour_nearby: bool,
+    /// When no browser map tab is connected, fall back to the local pure-Rust pin store + SyncJournal.
+    #[serde(default = "default_true")]
+    pub no_browser_fallback_enabled: bool,
     pub gamepad: GamepadConfig,
     pub hoyolab_sync: HoyolabSyncConfig,
     pub instructions: String,
@@ -506,6 +509,7 @@ impl Default for AppConfig {
             auto_check_app_updates: cfg!(windows),
             route_auto_pass_farm: true,
             route_auto_detour_nearby: false,
+            no_browser_fallback_enabled: true,
             gamepad: GamepadConfig::default(),
             hoyolab_sync: HoyolabSyncConfig::default(),
             instructions: DEFAULT_INSTRUCTIONS_VI.to_owned(),
@@ -678,6 +682,10 @@ impl AppConfig {
             parse_bool_or(map.get("route_auto_pass"), cfg.route_auto_pass_farm);
         cfg.route_auto_detour_nearby =
             parse_bool_or(map.get("route_auto_detour_nearby"), cfg.route_auto_detour_nearby);
+        cfg.no_browser_fallback_enabled = parse_bool_or(
+            map.get("no_browser_fallback_enabled"),
+            cfg.no_browser_fallback_enabled,
+        );
 
         if let Some(gp_obj) = map.get("gamepad").and_then(Value::as_object) {
             cfg.gamepad = GamepadConfig::from_json_map(gp_obj);
