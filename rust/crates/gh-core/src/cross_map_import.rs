@@ -1087,6 +1087,53 @@ pub fn match_hoyolab_map_to_appsample(
     }
 }
 
+/// HoYoLAB <-> Miyoushe: both use the same pin ids, so nothing is matched by position. Ids the target
+/// map does not have are reported, never written.
+pub fn match_official_map_by_id(
+    map_id: i64,
+    source_ids: &HashSet<i64>,
+    target_pts: &[HoyolabPointLite],
+    already_marked: &HashSet<i64>,
+) -> MapImportPlan {
+    let on_target: HashMap<i64, &HoyolabPointLite> = target_pts.iter().map(|p| (p.id, p)).collect();
+    let mut plan = MapImportPlan {
+        map_id,
+        map_name: hoyolab_map_display_name(map_id).to_owned(),
+        source_count: source_ids.len(),
+        calibrated_anchors: 0,
+        rmse_px: 0.0,
+        already_marked_count: 0,
+        exact_ids: Vec::new(),
+        high_ids: Vec::new(),
+        medium_ids: Vec::new(),
+        ambiguous_ids: Vec::new(),
+        unmatched_count: 0,
+        category_counts: BTreeMap::new(),
+        sample_unmatched: Vec::new(),
+    };
+    for &id in source_ids.iter().collect::<BTreeSet<_>>() {
+        let Some(p) = on_target.get(&id) else {
+            plan.unmatched_count += 1;
+            if plan.sample_unmatched.len() < 15 {
+                plan.sample_unmatched.push(UnmatchedSample {
+                    source_id: id,
+                    label: format!("#{id}"),
+                    reason: "not_found_on_target".to_owned(),
+                });
+            }
+            continue;
+        };
+        let bucket = bucket_for_hoyolab_label(p.label_id, p.is_puzzle_chest);
+        *plan.category_counts.entry(bucket.to_owned()).or_insert(0) += 1;
+        if already_marked.contains(&id) {
+            plan.already_marked_count += 1;
+        } else {
+            plan.exact_ids.push(id);
+        }
+    }
+    plan
+}
+
 /// Reverse-match HoYoLAB marked pins -> Appsample v5 IDs (or exact `(lng, lat)` fallback when
 /// no live Appsample catalog is provided). Fixes the previous `No calibrated affine` export error.
 pub fn export_hoyolab_to_appsample_v5(

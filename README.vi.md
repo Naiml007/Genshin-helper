@@ -49,7 +49,7 @@
 | **Phân biệt `M` đồng bộ vs `Alt+F` đánh dấu** | [▶ Vì sao `M` chỉ khớp vị trí + AppSample tự bỏ qua ghim NPC](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-sync) |
 | **Mini-HUD, Thẻ ảnh & Live Radar 60 fps** | [▶ Bật `Alt+H` ảnh gợi ý, Radar (+2.8× zoom) & mẹo Borderless](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hud-radar) |
 | **Chạy Route & Phủ Tuyến lên Map (`M`)** | [▶ Trung tâm Route 4 Tab, `#gh-route-drawer`, Filter-OFF `Alt+F` & `Alt+V`](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-routes) · [Tạo & Xuất `.ghroute.json`](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-route-export) |
-| **Đồng bộ 6 chiều & Cầu nguyện Paimon.moe** | [▶ Chuyển ghim (`HoYoLAB ↔ AppSample ↔ Kongying`) + Nhập Wish 1 chạm](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-crossmap) |
+| **Đồng bộ 12 chiều & Cầu nguyện Paimon.moe** | [▶ Chuyển ghim (`HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying`) + Nhập Wish 1 chạm](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-crossmap) |
 | **16 Phím tắt, Tay cầm & Báo lỗi `.zip`** | [▶ Đổi phím / Bộ an toàn Tay cầm + Chụp `Alt+F12` sạch UID](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hotkeys) |
 
 ---
@@ -58,11 +58,12 @@
 
 ## Bản đồ được hỗ trợ
 
-**Genshin-Helper** chạy trực tiếp trên **cả 3 trang bản đồ tương tác phổ biến nhất** — kèm công cụ **Đồng bộ Tiến độ Đa bản đồ 6 chiều** (`HoYoLAB ↔ AppSample ↔ Kongying`) có **Hoàn tác 1-click** ngay trong **Extension Popup → Tab 2 (Công cụ)**:
+**Genshin-Helper** chạy trực tiếp trên **cả 4 trang bản đồ tương tác phổ biến nhất** — kèm công cụ **Đồng bộ Tiến độ Đa bản đồ 12 chiều** (`HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying`) có **Hoàn tác 1-click** ngay trong **Extension Popup → Tab 2 (Công cụ)**:
 
-| Bản đồ tương tác | Đồng bộ Live 60 Hz & Radar | Tuyến đường có sẵn (Routes) | Đánh dấu & Thẻ hướng dẫn (`Alt+F` / `Alt+H` / `Alt+N`) | Đồng bộ tiến độ 6 chiều |
+| Bản đồ tương tác | Đồng bộ Live 60 Hz & Radar | Tuyến đường có sẵn (Routes) | Đánh dấu & Thẻ hướng dẫn (`Alt+F` / `Alt+H` / `Alt+N`) | Đồng bộ tiến độ 12 chiều |
 | --- | :---: | :---: | :---: | :---: |
 | [**HoYoLAB Interactive Map**](https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2) | ✅ Đầy đủ | ✅ Đầy đủ | ✅ Chính chủ + Cộng đồng | ✅ Nguồn & Đích |
+| [**Miyoushe Map (米游社)**](https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2) *(Trung Quốc)* | ✅ Đầy đủ | ✅ Đầy đủ | ✅ Chính chủ (tiếng Trung) + Cộng đồng | ✅ Nguồn & Đích |
 | [**AppSample Genshin Map**](https://genshin-impact-map.appsample.com/#/) | ✅ Đầy đủ | ✅ Route tích hợp sẵn | ✅ Tự đồng bộ + Bình luận | ✅ Nguồn & Đích |
 | [**Kongying Tavern v3**](https://v3.yuanshen.site/#/) *(yuanshen.site)* | ✅ Đầy đủ | ➖ Theo Web Map | ✅ Tự đồng bộ + Ảnh | ✅ Nguồn & Đích |
 
@@ -77,7 +78,7 @@
 - **Đa bản đồ 60 Hz (`VI / EN / JA / RU / 简`), Thần Điện Không Gian & Khóa tầng:** Đồng bộ HoYoLAB, AppSample & Kongying (gồm cả Thần Điện Không Gian / Map 37) kèm tên ghim đủ 5 ngôn ngữ, bám 60 fps mượt + HDR, tự khôi phục dữ liệu bản đồ, nhận nơi dịch chuyển ngay khi chọn trên `M` (web chuyển map trong lúc tải) và **`Alt + B`** / **`Shift + Chuột phải`** để khóa tầng hang ngầm.
 - **Chế độ Tập trung động (`★` gắn sao) & Live Radar 4K (``Alt + ` ``):** Gắn sao `★` cạnh loại ghim ngay trong bảng lọc web để Mini-HUD & Radar chỉ dẫn tới mục tiêu đã chọn (ghim khác vẫn rẽ nhanh bằng `Alt + V`); Radar 60 fps mặc định TẮT (`0%` tải), scale sắc nét 4K/HiDPI, viền tương phản tuyết, icon chính chủ và phủ tuyến lên bản đồ `M`.
 - **Video hướng dẫn ngay trong game (`Alt + H`, tự chọn bật):** Xem cách lấy rương hay giải câu đố ngay trên Mini-HUD: video chỉ phát đúng đoạn của ghim bạn đang tới rồi lặp lại; giữ `Alt` để tạm dừng, tua hoặc bật tiếng (video lấy từ bình luận AppSample và Kongying).
-- **Trung tâm Route (16 gói Thần Đồng & Tìm theo nhân vật), Đồng bộ 6 chiều & Paimon.moe:** 16 gói Thần Đồng & vật phẩm hiến tế tự sắp đường ngắn nhất (tự bỏ qua ghim đã nhặt, xem trước Mặt đất/Hang ngầm), kho BetterGI mở rộng (Nấu ăn, Gỗ, Câu cá + 6 gói tuyển chọn), tìm theo tên nhân vật (`Furina`, `Mavuika`, `Neuvillette`…), phân trang, tới điểm farm là tự tính xong, chặng đã hồi sinh tự chạy lại từ đầu (`12h`/`24h`/`48h`/`72h`), đồng bộ 6 chiều (+ Overwolf Travel Guide `.ldb`/`.log`/`.json`), xuất toàn bộ ghim tự tạo trên HoYoLAB / AppSample (`.ghpins.json`) và nhập Wish không cần PowerShell.
+- **Trung tâm Route (16 gói Thần Đồng & Tìm theo nhân vật), Đồng bộ 12 chiều & Paimon.moe:** 16 gói Thần Đồng & vật phẩm hiến tế tự sắp đường ngắn nhất (tự bỏ qua ghim đã nhặt, xem trước Mặt đất/Hang ngầm), kho BetterGI mở rộng (Nấu ăn, Gỗ, Câu cá + 6 gói tuyển chọn), tìm theo tên nhân vật (`Furina`, `Mavuika`, `Neuvillette`…), phân trang, tới điểm farm là tự tính xong, chặng đã hồi sinh tự chạy lại từ đầu (`12h`/`24h`/`48h`/`72h`), đồng bộ 12 chiều (+ Overwolf Travel Guide `.ldb`/`.log`/`.json`), xuất toàn bộ ghim tự tạo trên HoYoLAB / AppSample (`.ghpins.json`) và nhập Wish không cần PowerShell.
 - **Control Center, Khay hệ thống tối (Dark Tray), Toast bảo mật OBS & Tay cầm:** Popup không cuộn mới (menu thả xuống để chọn ngôn ngữ, tự động lưu cả phím bàn phím & tay cầm), menu chuột trái Khay hệ thống tối (bật/tắt HUD/Radar, đổi ngôn ngữ, tiến độ tải update), Toast tuân theo công tắc OBS + `Esc` thoát chỉnh bố cục `Alt + F3`, lăn chuột đổi cỡ Mini-HUD (80–200%), xem trước vùng cắt Minimap trong Báo lỗi và hỗ trợ `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
 - **LAN Companion (`:8766`), Firefox `.xpi` đã ký & Tự cập nhật SHA-256:** Bản đồ điện thoại qua QR với tự gửi PIN 6 số, chọn tầng bottom-sheet & thanh thao tác ngón cái, gói `.xpi` ký bởi Mozilla, xác thực `SHA256SUMS.txt` + GitHub provenance và chạy nền không hiện UAC.
 
@@ -114,7 +115,7 @@
 2. **Nạp Extension (Chỉ làm 1 lần):** Bộ cài tự mở trang hướng dẫn sau khi xong:
    - **Chrome / Edge / Brave:** Mở `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn đúng **thư mục `extension`** trong thư mục cài (`C:\Program Files\Genshin Helper\extension`, KHÔNG chọn `manifest.json`) → ghim icon lên thanh trình duyệt.
    - **Firefox 140+:** Kéo thả file **`GenshinHelper-Firefox-v5.15.1.xpi`** đã được Mozilla ký từ Releases vào Firefox / `about:addons`.
-3. **Mở Map & kiểm tra `ON`:** Mở **HoYoLAB**, **AppSample** hoặc **Kongying v3** (`F5` nếu mở sẵn) và kiểm tra Popup hiện **`ON`** xanh lá.
+3. **Mở Map & kiểm tra `ON`:** Mở **HoYoLAB**, **Miyoushe (Trung Quốc)**, **AppSample** hoặc **Kongying v3** (`F5` nếu mở sẵn) và kiểm tra Popup hiện **`ON`** xanh lá.
 4. **Không viền + bấm `M`:** Đặt game ở **Không viền (Borderless)** *(hoặc bấm **Mở Borderless** trong Tab Công cụ)* → nhấn **`M`** một lần (~1s) → bắt đầu thám hiểm! *(Cập nhật bản mới: chạy đè Setup EXE rồi bấm **Tải lại ↻** trên `chrome://extensions`.)*
 
 <details>
@@ -226,7 +227,7 @@ Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực ti�
 |  Genshin-Helper Thuần Rust (x64) | <====================================> | Chrome / Edge / Brave / Firefox (140+)  |
 |  GenshinHelper.exe (0 DLL ngoài) |  Ring buffer /poll?since=<seq> lossless|  Extension (MV3 + Firefox .xpi đã ký)   |
 |  - Chụp WGC HDR / GDI SRCCOPY    |                                        |  - Cầu nối HoYoLAB, AppSample, Kongying |
-|  - Định vị Map M & Minimap Rust  |        Native Messaging (stdio)        |  - Đồng bộ tiến độ 6 chiều & Hoàn tác   |
+|  - Định vị Map M & Minimap Rust  |        Native Messaging (stdio)        |  - Đồng bộ tiến độ 12 chiều & Hoàn tác  |
 |  - Mini-HUD, Live Radar & Map M  | <------------------------------------> |  - Đồng bộ nền không giảm nhịp & Export |
 |  - Cache cục bộ (%LOCALAPPDATA%) |   GenshinHelperHost.exe (ID cố định)   +-----------------------------------------+
 +----------------------------------+

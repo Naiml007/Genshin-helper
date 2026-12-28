@@ -98,6 +98,7 @@ export async function run(w, t) {
     for (const [prov, url] of [
       ['kongying', 'https://v3.yuanshen.site/'],
       ['appsample', 'https://genshin-impact-map.appsample.com/'],
+      ['miyoushe', 'https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2'],
       ['hoyolab', 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2'],
     ]) {
       popup = await openConnected(w);

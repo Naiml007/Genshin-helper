@@ -832,6 +832,7 @@
         <h2 id="maps-heading">Open Any Supported Interactive Map</h2>
         <div class="url-row" style="margin-top: 4px;">
           <a id="btn-open-map" class="btn btn-success" href="https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer">Open HoYoLAB Interactive Map</a>
+          <a id="btn-open-miyoushe" class="btn btn-success" href="https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer">Open Miyoushe Map (CN)</a>
           <a id="btn-open-appsample" class="btn btn-amber" href="https://genshin-impact-map.appsample.com/#/" target="_blank" rel="noopener noreferrer">Open AppSample Map</a>
           <a id="btn-open-kongying" class="btn btn-purple" href="https://v3.yuanshen.site/#/" target="_blank" rel="noopener noreferrer">Open Kongying Tavern v3</a>
         </div>
@@ -1009,6 +1010,7 @@
           ff2b: 'Open about:addons → Genshin Helper → Permissions and turn on access for the interactive map sites you use. Then click the puzzle icon (🧩) on the toolbar and pin Genshin Helper.',
           mapsHead: 'Open Any Supported Interactive Map',
           openMap: 'HoYoLAB Interactive Map',
+          openMiyoushe: 'Miyoushe Map (CN)',
           openAppsample: 'AppSample Map',
           openKongying: 'Kongying Tavern v3',
           mapsNote: 'Need to migrate marked pins between maps? Open the Extension Popup → Tab 2 (Tools) → Cross-Map Progress Sync (supports 6-way sync across HoYoLAB ↔ AppSample ↔ Kongying with 1-click Undo).',
@@ -1115,6 +1117,7 @@
           ff2b: 'Mở about:addons → chọn Genshin Helper → mục Quyền (Permissions) và bật cho phép các trang bản đồ bạn dùng. Sau đó bấm biểu tượng mảnh ghép (🧩) trên thanh công cụ để ghim tiện ích.',
           mapsHead: 'Mở Bản đồ Tương tác (Hỗ trợ cả 3 nền tảng)',
           openMap: 'Mở HoYoLAB Interactive Map',
+          openMiyoushe: 'Mở Miyoushe Map (Trung Quốc)',
           openAppsample: 'Mở AppSample Map',
           openKongying: 'Mở Kongying Tavern v3',
           mapsNote: 'Muốn chuyển ghim đã nhặt giữa các web? Mở Extension Popup → Tab 2 (Công cụ) → Đồng bộ tiến độ đa bản đồ (hỗ trợ 6 chiều HoYoLAB ↔ AppSample ↔ Kongying kèm Hoàn tác 1-click).',
@@ -1221,6 +1224,7 @@
           ff2b: 'about:addons → Genshin Helper → 権限 で利用するマップサイトへのアクセスをオンにします。その後、ツールバーのパズルアイコン (🧩) から Genshin Helper をピン留めしてください。',
           mapsHead: '対応インタラクティブマップを開く',
           openMap: 'HoYoLAB テイワットマップ',
+          openMiyoushe: 'Miyoushe マップ（中国版）',
           openAppsample: 'AppSample マップ',
           openKongying: 'Kongying Tavern v3',
           mapsNote: '別マップの標記済みピンを移行したい場合は、拡張機能ポップアップ → Tab 2 (ツール) →「マップ間進捗同期」(HoYoLAB ↔ AppSample ↔ Kongying 6方向・1クリック復元対応) をご利用ください。',
@@ -1327,6 +1331,7 @@
           ff2b: 'Откройте about:addons → Genshin Helper → Разрешения и включите доступ для нужных сайтов карт. Затем нажмите на значок пазла (🧩) на панели и закрепите Genshin Helper.',
           mapsHead: 'Откройте любую поддерживаемую интерактивную карту',
           openMap: 'Интерактивная карта HoYoLAB',
+          openMiyoushe: 'Карта Miyoushe (Китай)',
           openAppsample: 'Карта AppSample',
           openKongying: 'Kongying Tavern v3',
           mapsNote: 'Нужно перенести отметки между картами? Откройте окно расширения → Утилиты → Межкарточная синхронизация (6 направлений HoYoLAB ↔ AppSample ↔ Kongying с откатом в 1 клик).',
@@ -1433,6 +1438,7 @@
           ff2b: '打开 about:addons → Genshin Helper → 权限，开启常用互动地图网站的访问权限。然后点击工具栏上的拼图图标 (🧩)，将 Genshin Helper 固定到工具栏。',
           mapsHead: '打开任一支持的互动地图',
           openMap: 'HoYoLAB 互动地图',
+          openMiyoushe: '米游社大地图',
           openAppsample: 'AppSample 地图',
           openKongying: '空荧酒馆 v3',
           mapsNote: '需要在地图之间迁移已标记点位？打开扩展弹窗 → 第 2 个标签（工具）→ 跨地图进度同步（支持 HoYoLAB ↔ AppSample ↔ 空荧酒馆 6 个方向，可一键撤销）。',
@@ -1654,6 +1660,7 @@
         document.getElementById('ff2-body').textContent = L.ff2b;
         document.getElementById('maps-heading').textContent = L.mapsHead;
         document.getElementById('btn-open-map').textContent = L.openMap;
+        document.getElementById('btn-open-miyoushe').textContent = L.openMiyoushe;
         document.getElementById('btn-open-appsample').textContent = L.openAppsample;
         document.getElementById('btn-open-kongying').textContent = L.openKongying;
         document.getElementById('maps-note').textContent = L.mapsNote;

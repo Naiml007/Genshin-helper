@@ -18,7 +18,7 @@ Genshin Helper is an open-source (MIT) Windows desktop companion app + browser e
    - `data_collection_permissions`: `required: ["none"]` — the extension does not collect, track, or transmit telemetry, analytics, credentials, or personal data to any remote server.
 
 3. Why `"world": "MAIN"` content scripts are required (`route_hook.js`, `i18n.js`, `coord_transform.js`, `provider_runtime.js`, `page_main.js`):
-   - Supported interactive map SPAs (`act.hoyolab.com`, `v3.yuanshen.site`, `genshin-impact-map.appsample.com`) hold their Leaflet `map` instance, custom map tile projections, Vue/Redux filter state, and route-planning state inside page JS objects that are inaccessible from an isolated content script world.
+   - Supported interactive map SPAs (`act.hoyolab.com`, `act.mihoyo.com`, `v3.yuanshen.site`, `genshin-impact-map.appsample.com`) hold their Leaflet `map` instance, custom map tile projections, Vue/Redux filter state, and route-planning state inside page JS objects that are inaccessible from an isolated content script world.
    - Injecting `world: "MAIN"` scripts strictly on those 3 interactive map hosts lets the extension pan/center the page's Leaflet map, read active filter categories, and trigger native in-page marker state toggles on hotkey commands while communicating with the extension background script via `window.postMessage` proxied through `content_bridge.js`.
 
 4. Why `activeTab`, `tabs`, `scripting`, `alarms`, and `storage` are required:

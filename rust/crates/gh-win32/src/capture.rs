@@ -2473,6 +2473,28 @@ mod tests {
             Some(BrowserMatch::Specific)
         );
 
+        // Active provider = Miyoushe -> its own tab wins over a HoYoLAB one, and miHoYo's wiki
+        // ("...-观测枢-原神wiki") is not a map.
+        let chrome_cn = "提瓦特大地图 - 观测枢 - Google Chrome";
+        let wiki = "旅行者创作平台-观测枢-原神wiki - Google Chrome";
+        let class = "Chrome_WidgetWin_1";
+        assert_eq!(
+            classify_browser_window_for_provider(chrome_cn, class, "chrome.exe", Some("miyoushe"), true),
+            Some(BrowserMatch::PreferredProvider)
+        );
+        assert_eq!(
+            classify_browser_window_for_provider(chrome_hl, class, "chrome.exe", Some("miyoushe"), true),
+            Some(BrowserMatch::Specific)
+        );
+        assert_eq!(
+            classify_browser_window_for_provider(chrome_cn, class, "chrome.exe", Some("hoyolab"), true),
+            Some(BrowserMatch::Specific)
+        );
+        assert_eq!(
+            classify_browser_window_for_provider(wiki, class, "chrome.exe", Some("miyoushe"), true),
+            None
+        );
+
         // Active provider = HoYoLAB -> Chrome gets PreferredProvider
         assert_eq!(
             classify_browser_window_for_provider(chrome_hl, "Chrome_WidgetWin_1", "chrome.exe", Some("hoyolab"), true),
