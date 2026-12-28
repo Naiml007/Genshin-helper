@@ -973,6 +973,8 @@ pub struct AppState {
     pub local_filters: Mutex<LocalFilterState>,
     pub sync_journal: Mutex<SyncJournalStore>,
     pub local_pin_feed: Mutex<LocalPinFeedCache>,
+    pub control_center: Arc<gh_hud::control_center::ControlCenterHandle>,
+    pub cc_selected_map_id: std::sync::atomic::AtomicI32,
     pub live_assets: Arc<RwLock<LiveMapAssets>>,
     pub affine_registry: PerMapAffineRegistry,
     pub minimap_recorder: Mutex<Option<Arc<MinimapRecorder>>>,
@@ -6245,12 +6247,7 @@ impl AppState {
             "provider_and_overlays": provider_and_overlays,
             "local_pin_store": self.local_pin_store_diag_json(),
             "sync_journal": self.sync_journal_diag_json(),
-            "native_ui_perf": {
-                "window_open": false,
-                "pin_index_bytes": self.local_catalog.loaded_pin_index_bytes(),
-                "tile_lru_bytes": 0,
-                "icon_lru_bytes": 0,
-            },
+            "native_ui_perf": self.control_center.perf_snapshot(),
             "previous_session": self.previous_session.clone().unwrap_or(Value::Null),
             "contended_locks": contended_locks,
             "runtime_timeline": self.event_ring.snapshot(),
@@ -8167,6 +8164,615 @@ impl AppState {
         }
     }
 
+    pub fn open_control_center(self: &Arc<Self>) {
+        let sel_map = self.cc_selected_map_id.load(Ordering::Acquire).max(2);
+        let snap = self.build_control_center_snapshot(sel_map);
+        let st = Arc::clone(self);
+        self.control_center.open(
+            snap,
+            Some(Arc::new(move |action| {
+                st.handle_control_center_action(action);
+            })),
+        );
+        self.refresh_control_center_if_open();
+    }
+
+    pub fn close_control_center(&self) {
+        self.control_center.close();
+    }
+
+    pub fn refresh_control_center_if_open(&self) {
+        if !self.control_center.is_open() {
+            return;
+        }
+        let sel_map = self.cc_selected_map_id.load(Ordering::Acquire).max(2);
+        let snap = self.build_control_center_snapshot(sel_map);
+        self.control_center.update_snapshot(snap);
+    }
+
+    pub fn build_control_center_snapshot(
+        &self,
+        selected_map_id: i32,
+    ) -> gh_hud::control_center::ControlCenterSnapshot {
+        use gh_hud::control_center::{
+            ControlCenterSnapshot, HotkeyRow, MapChoice, PinCategoryGroup, PinCategoryItem,
+        };
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let lang = cfg.language.clone();
+        let map_id = if LocalCatalogManager::is_allowed_map_id(selected_map_id) {
+            selected_map_id
+        } else {
+            2
+        };
+
+        let (coords_text, floor_badge, current_map_id) = {
+            let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref lp) = gs.last_pos {
+                let lat = lp.get("world_y").and_then(Value::as_f64).unwrap_or(0.0);
+                let lng = lp.get("world_x").and_then(Value::as_f64).unwrap_or(0.0);
+                let mid = lp.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32;
+                let fl = lp
+                    .get("floor_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("G")
+                    .to_owned();
+                (format!("({lat:.0}, {lng:.0})"), fl, mid)
+            } else {
+                ("—".to_owned(), "G".to_owned(), 2)
+            }
+        };
+
+        let current_map_name = self.localized_map_name(current_map_id, "", &lang);
+        let loaded_idx = self.local_catalog.get_loaded_index(map_id);
+        let loaded_tree = self.local_catalog.get_loaded_tree(map_id);
+        let catalog_available = loaded_idx.is_some() || loaded_tree.is_some();
+        let pin_index_bytes = self.local_catalog.loaded_pin_index_bytes();
+
+        let (
+            sync_provider,
+            sync_account_badge,
+            sync_baseline_count,
+            sync_pending_ops,
+            sync_mismatch,
+            sync_flush_policy,
+            effective_marked,
+        ) = {
+            let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+            let acct = j.active_account().clone();
+            let marked = j.effective_marked_set(&acct, map_id);
+            let sum = j.diagnostics_summary(Self::current_epoch_ms());
+            let prov = acct.provider.as_str().to_owned();
+            let badge = if prov == "offline" || acct.account_hash == "local" {
+                format!("{prov}:local")
+            } else if acct.account_hash.len() > 14 {
+                format!(
+                    "{}…{}",
+                    &acct.account_hash[..acct.account_hash.len().min(12)],
+                    &acct.account_hash[acct.account_hash.len() - 4..]
+                )
+            } else {
+                acct.account_hash.clone()
+            };
+            let mismatch = sum
+                .get("flush_policy")
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str)
+                == Some("blocked_account_mismatch");
+            let policy = sum
+                .get("flush_policy")
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("nothing_to_flush")
+                .to_owned();
+            let pending = sum.get("pending_ops").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let baseline = marked.len();
+            (prov, badge, baseline, pending, mismatch, policy, marked)
+        };
+
+        let (active_labels, presets, show_marked_on_radar) = {
+            let f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+            let names: Vec<String> = f
+                .presets
+                .iter()
+                .filter(|p| p.map_id == map_id)
+                .map(|p| p.name.clone())
+                .collect();
+            (f.active_labels(map_id), names, f.show_marked_on_radar)
+        };
+
+        let mut collected_by_label: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        if let Some(ref idx) = loaded_idx {
+            for pid_str in &effective_marked {
+                if let Ok(pid) = pid_str.parse::<u64>()
+                    && let Some(pin) = idx.get_by_id(pid)
+                {
+                    *collected_by_label.entry(pin.label_id).or_insert(0) += 1;
+                }
+            }
+        }
+        let label_counts = loaded_idx.as_ref().map(|i| i.label_counts());
+        let mut groups = Vec::new();
+        if let Some(ref tree) = loaded_tree {
+            for root in &tree.roots {
+                let mut items = Vec::new();
+                if root.children.is_empty() {
+                    let tot = label_counts
+                        .and_then(|m| m.get(&root.id).copied())
+                        .unwrap_or(0);
+                    items.push(PinCategoryItem {
+                        label_id: root.id,
+                        name: root.name.clone(),
+                        total_count: tot,
+                        collected_count: collected_by_label.get(&root.id).copied().unwrap_or(0),
+                        selected: active_labels.contains(&root.id),
+                    });
+                } else {
+                    for child in &root.children {
+                        let tot = label_counts
+                            .and_then(|m| m.get(&child.id).copied())
+                            .unwrap_or(0);
+                        items.push(PinCategoryItem {
+                            label_id: child.id,
+                            name: child.name.clone(),
+                            total_count: tot,
+                            collected_count: collected_by_label
+                                .get(&child.id)
+                                .copied()
+                                .unwrap_or(0),
+                            selected: active_labels.contains(&child.id),
+                        });
+                    }
+                }
+                if !items.is_empty() {
+                    groups.push(PinCategoryGroup {
+                        group_id: root.id,
+                        name: root.name.clone(),
+                        items,
+                    });
+                }
+            }
+        }
+
+        let maps: Vec<MapChoice> = [
+            (2, "Teyvat"),
+            (7, "Enk."),
+            (9, "Chasm"),
+            (34, "Sea"),
+            (36, "Chenyu"),
+            (37, "Natlan"),
+            (40, "Nod-K."),
+        ]
+        .into_iter()
+        .map(|(mid, short)| MapChoice {
+            map_id: mid,
+            label: short.to_owned(),
+            cached: self
+                .paths
+                .cache_dir
+                .join(format!("crossmap_hoyo_pts_map{mid}_v1.json"))
+                .is_file(),
+        })
+        .collect();
+
+        let hk_actions = [
+            ("nav_mark", "Mark pin"),
+            ("nav_undo", "Undo mark"),
+            ("nav_next", "Next / lock"),
+            ("nav_guide", "Guide card"),
+            ("nav_toggle", "Mini-HUD"),
+            ("radar_toggle", "Radar map"),
+            ("nav_unlock", "Unlock pin"),
+            ("nav_layout", "Edit layout"),
+            ("route_prev", "Route prev"),
+            ("route_next", "Route next"),
+            ("trigger_sync", "Sync M-map"),
+            ("quick_switch", "Switch win"),
+            ("debug_capture", "Capture diag"),
+            ("nav_floor", "Floor cycle"),
+        ];
+        let hotkeys: Vec<HotkeyRow> = hk_actions
+            .iter()
+            .map(|(act, lbl)| {
+                let binding = self.hotkey_mgr.get_hotkey_str(act);
+                let sev = if matches!(*act, "nav_unlock" | "nav_layout" | "route_prev" | "route_next") {
+                    "info"
+                } else {
+                    "ok"
+                };
+                HotkeyRow {
+                    action: (*act).to_owned(),
+                    label: (*lbl).to_owned(),
+                    binding,
+                    severity: sev.to_owned(),
+                }
+            })
+            .collect();
+
+        let (active_route_title, route_section_idx, route_section_count, route_done, route_total) = {
+            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((doc, sec_idx)) = nav.active_route_doc() {
+                let sec_cnt = doc.sections.len();
+                let total = doc
+                    .sections
+                    .iter()
+                    .map(|s| s.stops.len())
+                    .sum::<usize>();
+                let done = doc
+                    .sections
+                    .iter()
+                    .flat_map(|s| s.stops.iter())
+                    .filter(|st| nav.collected_ids.contains(&st.id))
+                    .count();
+                (Some(doc.title.clone()), sec_idx, sec_cnt, done, total)
+            } else {
+                (None, 0, 0, 0, 0)
+            }
+        };
+        let saved_routes = list_saved_routes(&self.paths.routes_dir())
+            .unwrap_or_default()
+            .into_iter()
+            .take(6)
+            .map(|r| (r.filename, r.title))
+            .collect();
+        let last_diag_folder = self
+            .last_diag_bundle_name()
+            .filter(|s| !s.is_empty());
+
+        ControlCenterSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            lang,
+            engine_active: self.engine_active.load(Ordering::Acquire),
+            pin_source_mode: self.pin_source_mode().to_owned(),
+            current_map_id,
+            current_map_name,
+            coords_text,
+            floor_badge,
+            sync_provider,
+            sync_account_badge,
+            sync_baseline_count,
+            sync_pending_ops,
+            sync_mismatch,
+            sync_flush_policy,
+            maps,
+            selected_map_id: map_id,
+            catalog_loading: false,
+            catalog_available,
+            pin_index_bytes,
+            groups,
+            presets,
+            show_marked_on_radar,
+            no_browser_fallback_enabled: cfg.no_browser_fallback_enabled,
+            auto_sync_m: cfg.auto_sync_m,
+            minimap_tracking_enabled: cfg.minimap_tracking,
+            nav_hud_enabled: cfg.nav_hud_enabled,
+            nav_hud_position: cfg.nav_hud_position,
+            guide_enabled: cfg.nav_hud_guide_video_enabled,
+            capture_visible: cfg.nav_hud_capture_visible,
+            radar_enabled: cfg.radar_enabled,
+            audio_enabled: cfg.audio_enabled,
+            audio_volume: cfg.audio_volume,
+            cue_success: cfg.audio_cues.pin_mark,
+            cue_info: cfg.audio_cues.map_sync,
+            cue_warning: cfg.audio_cues.alerts,
+            cue_arrive: cfg.audio_cues.nav,
+            hotkeys,
+            active_route_title,
+            route_section_idx,
+            route_section_count,
+            route_done,
+            route_total,
+            saved_routes,
+            last_diag_folder,
+        }
+    }
+
+    fn last_diag_bundle_name(&self) -> Option<String> {
+        let entries = std::fs::read_dir(&self.paths.diagnostics_dir).ok()?;
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                (n.starts_with("diag_") && !n.ends_with(".zip") && e.path().is_dir()).then_some(n)
+            })
+            .collect();
+        names.sort();
+        names.pop()
+    }
+
+    pub fn handle_control_center_action(
+        self: &Arc<Self>,
+        action: gh_hud::control_center::ControlCenterAction,
+    ) {
+        use gh_hud::control_center::ControlCenterAction;
+        match action {
+            ControlCenterAction::SetLanguage(lang) => {
+                let _ = self.set_language(&lang);
+            }
+            ControlCenterAction::SetEngineActive(on) => {
+                self.set_engine_active(on);
+                self.server.broadcast(
+                    json!({"type": "ENGINE_STATE_UPDATED", "engine_active": on}),
+                    false,
+                    false,
+                );
+            }
+            ControlCenterAction::QuitApp => {
+                self.close_control_center();
+                let _ = self.stop_tx.send(true);
+                return;
+            }
+            ControlCenterAction::OpenWebMap => {
+                let url = match self.server.active_provider().as_str() {
+                    "kongying" => "https://v3.yuanshen.site/",
+                    "appsample" => "https://genshin-impact-map.appsample.com/",
+                    _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",
+                };
+                crate::app_main::open_shell_target(url);
+            }
+            ControlCenterAction::SwitchToGame => {
+                self.handle_switch_hotkey();
+            }
+            ControlCenterAction::SelectMap(mid) => {
+                if LocalCatalogManager::is_allowed_map_id(mid) {
+                    self.cc_selected_map_id.store(mid, Ordering::Release);
+                    let _ = self.local_catalog.load_or_build_from_disk(mid);
+                }
+            }
+            ControlCenterAction::ToggleLabel { map_id, label_id } => {
+                if LocalCatalogManager::is_allowed_map_id(map_id) && label_id > 0 {
+                    let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cur = f.active_labels(map_id);
+                    if !cur.remove(&label_id) {
+                        cur.insert(label_id);
+                    }
+                    let _ = f.set_active_labels(map_id, cur);
+                    let _ = f.save_atomic(&self.paths.local_filters_path());
+                    drop(f);
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                    let (lat, lng, cur_mid) = {
+                        let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+                        gs.last_pos
+                            .as_ref()
+                            .map(|p| {
+                                (
+                                    p.get("world_y").and_then(Value::as_f64).unwrap_or(0.0),
+                                    p.get("world_x").and_then(Value::as_f64).unwrap_or(0.0),
+                                    p.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32,
+                                )
+                            })
+                            .unwrap_or((0.0, 0.0, 2))
+                    };
+                    if cur_mid == map_id && (lat != 0.0 || lng != 0.0) {
+                        self.refresh_local_pins_if_needed(map_id, lat, lng);
+                    }
+                }
+            }
+            ControlCenterAction::ClearFilters { map_id } => {
+                if LocalCatalogManager::is_allowed_map_id(map_id) {
+                    let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = f.set_active_labels(map_id, std::collections::BTreeSet::new());
+                    let _ = f.save_atomic(&self.paths.local_filters_path());
+                    drop(f);
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                }
+            }
+            ControlCenterAction::ToggleShowMarked => {
+                let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                f.show_marked_on_radar = !f.show_marked_on_radar;
+                let _ = f.save_atomic(&self.paths.local_filters_path());
+                drop(f);
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .filter_gen += 1;
+            }
+            ControlCenterAction::SavePreset { map_id, name } => {
+                let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                let labels = f.active_labels(map_id);
+                f.presets.push(gh_core::local_pins::FilterPreset {
+                    name,
+                    map_id,
+                    label_ids: labels,
+                });
+                f.sanitize();
+                let _ = f.save_atomic(&self.paths.local_filters_path());
+            }
+            ControlCenterAction::ApplyPreset { map_id, name } => {
+                let mut f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = f
+                    .presets
+                    .iter()
+                    .find(|p| p.map_id == map_id && p.name == name)
+                    .cloned()
+                {
+                    let _ = f.set_active_labels(map_id, p.label_ids);
+                    let _ = f.save_atomic(&self.paths.local_filters_path());
+                    drop(f);
+                    self.local_pin_feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .filter_gen += 1;
+                }
+            }
+            ControlCenterAction::DownloadCatalog { map_id } => {
+                let st = Arc::clone(self);
+                let _ = std::thread::Builder::new()
+                    .name("gh-cc-download-cat".to_owned())
+                    .spawn(move || {
+                        let _ = st.local_catalog.load_or_build_from_disk(map_id);
+                        st.refresh_control_center_if_open();
+                    });
+            }
+            ControlCenterAction::ToggleNoBrowserFallback => {
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                cfg.no_browser_fallback_enabled = !cfg.no_browser_fallback_enabled;
+                let _ = self.save_config_locked(&cfg);
+            }
+            ControlCenterAction::ToggleAutoSync => {
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                cfg.auto_sync_m = !cfg.auto_sync_m;
+                let _ = self.save_config_locked(&cfg);
+            }
+            ControlCenterAction::ToggleMinimap360 => {
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                cfg.minimap_tracking = !cfg.minimap_tracking;
+                let _ = self.save_config_locked(&cfg);
+            }
+            ControlCenterAction::ToggleMiniHud => {
+                let next = !self.config.read().unwrap_or_else(|e| e.into_inner()).nav_hud_enabled;
+                let _ = self.set_nav_hud(&json!({ "enabled": next }));
+                self.refresh_tray_state();
+            }
+            ControlCenterAction::CycleHudPosition => {
+                let cur = self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .nav_hud_position
+                    .clone();
+                let modes = gh_hud::POSITION_MODES;
+                let idx = modes.iter().position(|m| *m == cur.as_str()).unwrap_or(0);
+                let next = modes[(idx + 1) % modes.len()];
+                let _ = self.set_nav_hud(&json!({ "position": next }));
+            }
+            ControlCenterAction::ToggleGuideCard => {
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                cfg.nav_hud_guide_video_enabled = !cfg.nav_hud_guide_video_enabled;
+                let _ = self.save_config_locked(&cfg);
+            }
+            ControlCenterAction::ToggleCaptureVisible => {
+                let next = !self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .nav_hud_capture_visible;
+                let _ = self.set_nav_hud(&json!({ "capture_visible": next }));
+            }
+            ControlCenterAction::ToggleLiveRadar => {
+                self.handle_radar_toggle_hotkey();
+                self.refresh_tray_state();
+            }
+            ControlCenterAction::ResetLayout => {
+                let _ = self.set_nav_hud(&json!({ "reset_position": true }));
+                let _ = self.set_radar(&json!({ "reset_rect": true }));
+            }
+            ControlCenterAction::ToggleAudioMaster => {
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                cfg.audio_enabled = !cfg.audio_enabled;
+                let en = cfg.audio_enabled;
+                let vol = cfg.audio_volume;
+                let _ = self.save_config_locked(&cfg);
+                drop(cfg);
+                self.audio.set_enabled(en);
+                self.audio.set_volume(vol);
+            }
+            ControlCenterAction::SetAudioVolume(vol) => {
+                let clamped = vol.clamp(0, 100);
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                cfg.audio_volume = clamped;
+                let _ = self.save_config_locked(&cfg);
+                drop(cfg);
+                self.audio.set_volume(clamped);
+            }
+            ControlCenterAction::TestSound => {
+                self.audio.play("success", true);
+            }
+            ControlCenterAction::ToggleAudioCue(cue) => {
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+                match cue {
+                    "success" => cfg.audio_cues.pin_mark = !cfg.audio_cues.pin_mark,
+                    "info" => cfg.audio_cues.map_sync = !cfg.audio_cues.map_sync,
+                    "warning" => cfg.audio_cues.alerts = !cfg.audio_cues.alerts,
+                    "arrive" => cfg.audio_cues.nav = !cfg.audio_cues.nav,
+                    _ => {}
+                }
+                let _ = self.save_config_locked(&cfg);
+            }
+            ControlCenterAction::SetHotkey { action, binding } => {
+                let _ = self.set_hotkeys(&json!({ action: binding }));
+            }
+            ControlCenterAction::ResetHotkeys => {
+                let defaults = AppConfig::default();
+                let mut obj = serde_json::Map::new();
+                for act in gh_net::sync_server::HOTKEY_ACTIONS {
+                    obj.insert(act.to_owned(), Value::String(get_hotkey_field(&defaults, act)));
+                }
+                let _ = self.set_hotkeys(&Value::Object(obj));
+            }
+            ControlCenterAction::RoutePrev => {
+                self.handle_route_prev_hotkey();
+            }
+            ControlCenterAction::RouteNext => {
+                self.handle_route_next_hotkey();
+            }
+            ControlCenterAction::RouteClear => {
+                self.handle_route_stop_hotkey();
+            }
+            ControlCenterAction::LoadSavedRoute(id) => {
+                let _ = self.handle_route_command(&json!({ "action": "load", "id": id }));
+            }
+            ControlCenterAction::ClearPendingSync => {
+                let mut j = self.sync_journal.lock().unwrap_or_else(|e| e.into_inner());
+                j.clear_pending_ops();
+                let _ = j.save_atomic(&self.paths.sync_journal_path());
+                drop(j);
+                self.local_pin_feed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .journal_gen += 1;
+            }
+            ControlCenterAction::DiagCapture { note } => {
+                let _ = self.diagnostics.capture_and_create_bundle_with_zip(
+                    None,
+                    None,
+                    "control_center",
+                    &note,
+                    true,
+                    None,
+                    "no_browser_ui",
+                    None,
+                    None,
+                    false,
+                );
+            }
+            ControlCenterAction::DiagSaveZip { note } => {
+                let _ = self.diagnostics.capture_and_create_bundle_with_zip(
+                    None,
+                    None,
+                    "control_center",
+                    &note,
+                    true,
+                    None,
+                    "no_browser_ui",
+                    None,
+                    None,
+                    true,
+                );
+            }
+            ControlCenterAction::DiagOpenFolder => {
+                let _ = std::fs::create_dir_all(&self.paths.diagnostics_dir);
+                crate::app_main::open_shell_target(&self.paths.diagnostics_dir.to_string_lossy());
+            }
+            ControlCenterAction::CloseWindow => {
+                self.close_control_center();
+                return;
+            }
+        }
+        self.refresh_control_center_if_open();
+    }
+
     /// Pre-warms overlapping underground floor PNGs asynchronously around `(world_x, world_y)`
     /// regardless of whether Radar is active so post-M-Map/manual floor checks have overlays ready.
     pub fn prefetch_underground_overlays_around(&self, map_id: i32, world_x: f64, world_y: f64) {
@@ -8746,6 +9352,8 @@ fn make_test_state_full(
                 .unwrap_or_else(|_| SyncJournalStore::new()),
         ),
         local_pin_feed: Mutex::new(LocalPinFeedCache::default()),
+        control_center: Arc::new(gh_hud::control_center::ControlCenterHandle::new()),
+        cc_selected_map_id: std::sync::atomic::AtomicI32::new(2),
         live_assets: Arc::new(RwLock::new(LiveMapAssets {
             locator: None,
             maps_db,

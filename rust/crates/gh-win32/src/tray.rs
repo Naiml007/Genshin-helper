@@ -42,6 +42,7 @@ pub const ID_STOP_SESSION_REC: u32 = 1009;
 pub const ID_STATUS_HEADER: u32 = 1010;
 pub const ID_TOGGLE_MINI_HUD: u32 = 1011;
 pub const ID_TOGGLE_RADAR: u32 = 1012;
+pub const ID_OPEN_CONTROL_CENTER: u32 = 1013;
 pub const ID_LANG_VI: u32 = 1020;
 pub const ID_LANG_EN: u32 = 1021;
 pub const ID_LANG_JA: u32 = 1022;
@@ -332,6 +333,10 @@ pub fn build_menu_items_full(st: &TrayMenuState<'_>) -> Vec<TrayMenuItem> {
         },
         TrayMenuItem::sep(),
         TrayMenuItem::item(ID_TOGGLE_ENGINE, toggle_label),
+        TrayMenuItem::item(
+            ID_OPEN_CONTROL_CENTER,
+            t_lang("tray.menu.open_control_center", st.lang, &[]),
+        ),
         TrayMenuItem::item(ID_OPEN_MAP, t_lang("tray.menu.open_map", st.lang, &[])),
         TrayMenuItem::item(
             ID_LAUNCH_BORDERLESS,
@@ -468,6 +473,7 @@ pub type TrayLangCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 #[derive(Default, Clone)]
 pub struct TrayCallbacks {
     pub on_toggle_engine: Option<TrayCallback>,
+    pub on_open_control_center: Option<TrayCallback>,
     pub on_open_map: Option<TrayCallback>,
     pub on_toggle_mini_hud: Option<TrayCallback>,
     pub on_toggle_radar: Option<TrayCallback>,
@@ -839,7 +845,12 @@ unsafe extern "system" fn tray_wnd_proc(
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP || event == WM_CONTEXTMENU {
                 shared.show_context_menu(hwnd);
             } else if event == WM_LBUTTONDBLCLK {
-                TrayShared::dispatch_cb(shared.callbacks.on_open_map.as_ref());
+                let cb = shared
+                    .callbacks
+                    .on_open_control_center
+                    .as_ref()
+                    .or(shared.callbacks.on_open_map.as_ref());
+                TrayShared::dispatch_cb(cb);
             }
             LRESULT(0)
         }
@@ -848,6 +859,9 @@ unsafe extern "system" fn tray_wnd_proc(
             match cmd_id {
                 ID_TOGGLE_ENGINE => {
                     TrayShared::dispatch_cb(shared.callbacks.on_toggle_engine.as_ref());
+                }
+                ID_OPEN_CONTROL_CENTER => {
+                    TrayShared::dispatch_cb(shared.callbacks.on_open_control_center.as_ref());
                 }
                 ID_OPEN_MAP => {
                     TrayShared::dispatch_cb(shared.callbacks.on_open_map.as_ref());
@@ -1311,8 +1325,8 @@ mod tests {
             let active_items = build_menu_items(true, lang);
             let paused_items = build_menu_items(false, lang);
 
-            assert_eq!(active_items.len(), 17);
-            assert_eq!(paused_items.len(), 17);
+            assert_eq!(active_items.len(), 18);
+            assert_eq!(paused_items.len(), 18);
 
             assert_eq!(active_items[0].cmd_id, ID_STATUS_HEADER);
             assert!(active_items[0].is_disabled);
@@ -1329,7 +1343,7 @@ mod tests {
                 .enumerate()
                 .filter_map(|(i, it)| it.is_separator.then_some(i))
                 .collect();
-            assert_eq!(seps, vec![1, 5, 9, 12, 15]);
+            assert_eq!(seps, vec![1, 6, 10, 13, 16]);
 
             let hud_it = active_items.iter().find(|i| i.cmd_id == ID_TOGGLE_MINI_HUD).unwrap();
             assert!(hud_it.is_checked);
@@ -1343,6 +1357,7 @@ mod tests {
             assert!(active_items.iter().any(|i| i.cmd_id == ID_CHECK_UPDATE));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_SUPPORT));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_QUIT));
+            assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_CONTROL_CENTER));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_MAP));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_LAUNCH_BORDERLESS));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_DIAG));

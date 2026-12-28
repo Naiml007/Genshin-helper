@@ -1442,6 +1442,8 @@ fn write_bundle_zip(bundle_dir: &Path, zip_path: &Path, folder_name: &str) -> Co
     Ok(size)
 }
 
+pub type NativeUiPngProvider = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
 pub struct DiagnosticManager {
     paths: AppPaths,
     capturer: Arc<dyn FrameCapturer>,
@@ -1454,6 +1456,7 @@ pub struct DiagnosticManager {
     log_buffer: Option<LogRingBuffer>,
     minimap_ring: Option<MinimapPreLostRingBuffer>,
     event_ring: Option<RuntimeEventRing>,
+    native_ui_png_provider: Mutex<Option<NativeUiPngProvider>>,
     fonts: Mutex<Option<HudFonts>>,
 }
 
@@ -1479,6 +1482,7 @@ impl DiagnosticManager {
             log_buffer: None,
             minimap_ring: None,
             event_ring: None,
+            native_ui_png_provider: Mutex::new(None),
             fonts: Mutex::new(None),
         }
     }
@@ -1505,6 +1509,13 @@ impl DiagnosticManager {
 
     pub fn set_locator(&self, locator: Option<Arc<MapLocator>>) {
         *self.locator.write().unwrap_or_else(|e| e.into_inner()) = locator;
+    }
+
+    pub fn set_native_ui_png_provider(&self, provider: Option<NativeUiPngProvider>) {
+        *self
+            .native_ui_png_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = provider;
     }
 
     pub fn diagnostics_root(&self) -> &Path {
@@ -1947,6 +1958,28 @@ impl DiagnosticManager {
             });
         }
 
+        // Save 02_native_ui.png when the pure-Rust Control Center window is open (No-Browser mode).
+        let mut native_ui_written = false;
+        let mut native_ui_capture_meta = json!({"included": false});
+        if let Some(provider) = self
+            .native_ui_png_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            && let Some(png_bytes) = provider()
+            && png_bytes.len() <= MAX_BROWSER_PNG_BYTES
+            && let Some((nw, nh)) = parse_png_dimensions(&png_bytes)
+            && write_bytes_atomic(&bundle_dir.join("02_native_ui.png"), &png_bytes).is_ok()
+        {
+            native_ui_written = true;
+            native_ui_capture_meta = json!({
+                "included": true,
+                "source": "native_control_center",
+                "width": nw,
+                "height": nh,
+            });
+        }
+
         // Step 3: Run CV localization on UNREDACTED game_frame
         let cv_telemetry: Value = if let Some(gf) = game_frame {
             let loc_opt = self.locator.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2193,6 +2226,7 @@ impl DiagnosticManager {
             "game_env": game_env,
             "display": display_topo,
             "browser_capture": browser_capture_meta,
+            "native_ui_capture": native_ui_capture_meta,
             "browser_state_from_web": browser_state,
             "extension_info": extension_info.unwrap_or_else(|| json!({})),
             "cv_telemetry": cv_telemetry,
@@ -2211,6 +2245,9 @@ impl DiagnosticManager {
         }
         if browser_written {
             files_list.push("02_browser.png".to_owned());
+        }
+        if native_ui_written {
+            files_list.push("02_native_ui.png".to_owned());
         }
         if report_written {
             files_list.push("03_report.json".to_owned());
@@ -2926,6 +2963,57 @@ mod tests {
         assert_eq!(upd["ok"], Value::Bool(true));
         let note_txt = std::fs::read_to_string(bdir.join("05_user_note.txt")).unwrap();
         assert_eq!(note_txt.trim(), "Cập nhật tiếng Việt mới");
+
+        // Verify 02_native_ui.png written & archived when native_ui_png_provider returns a PNG,
+        // and omitted when provider returns None.
+        let test_png_1x1: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x60, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0xA5, 0xF6,
+            0x45, 0x40, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        mgr.set_native_ui_png_provider(Some(Arc::new(move || Some(test_png_1x1.clone()))));
+        let res_ui = mgr
+            .capture_and_create_bundle_with_zip(
+                Some(RectI32 { x: 0, y: 0, width: 1280, height: 720 }),
+                None,
+                "control_center",
+                "native ui check",
+                true,
+                None,
+                "no_browser_ui",
+                None,
+                None,
+                true,
+            )
+            .expect("capture with native ui");
+        let ui_folder = res_ui["folder_name"].as_str().unwrap();
+        let ui_dir = mgr.diagnostics_root().join(ui_folder);
+        assert!(ui_dir.join("02_native_ui.png").is_file());
+        let ui_rep: Value = serde_json::from_str(&std::fs::read_to_string(ui_dir.join("03_report.json")).unwrap()).unwrap();
+        assert_eq!(ui_rep["native_ui_capture"]["included"], Value::Bool(true));
+        let zfile = std::fs::File::open(mgr.diagnostics_root().join(format!("{ui_folder}.zip"))).unwrap();
+        let mut zarch = zip::ZipArchive::new(zfile).unwrap();
+        assert!(zarch.by_name(&format!("{ui_folder}/02_native_ui.png")).is_ok());
+
+        mgr.set_native_ui_png_provider(Some(Arc::new(|| None)));
+        let res_no_ui = mgr
+            .capture_and_create_bundle_with_zip(
+                Some(RectI32 { x: 0, y: 0, width: 1280, height: 720 }),
+                None,
+                "control_center",
+                "closed ui check",
+                true,
+                None,
+                "no_browser_ui",
+                None,
+                None,
+                false,
+            )
+            .expect("capture without native ui");
+        let no_ui_folder = res_no_ui["folder_name"].as_str().unwrap();
+        assert!(!mgr.diagnostics_root().join(no_ui_folder).join("02_native_ui.png").exists());
 
         // Attach browser PNG -> updates 02_browser.png, 03_report.json, and .zip
         let fake_png = make_minimal_png_bytes(1920, 1080);

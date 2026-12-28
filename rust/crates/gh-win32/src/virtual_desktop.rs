@@ -465,4 +465,18 @@ impl VirtualDesktop {
             self.emit(DesktopEvent::SurfaceHidden { name });
         }
     }
+
+    /// Removes a closed window's virtual surface completely so tests can confirm teardown.
+    pub fn on_destroy(&self, hwnd: isize) {
+        let hidden = {
+            let mut s = self.lock();
+            s.surfaces
+                .remove(&hwnd)
+                .filter(|surf| surf.visible)
+                .map(|surf| surf.name)
+        };
+        if let Some(name) = hidden {
+            self.emit(DesktopEvent::SurfaceHidden { name });
+        }
+    }
 }

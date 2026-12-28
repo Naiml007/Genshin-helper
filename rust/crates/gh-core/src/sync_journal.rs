@@ -338,6 +338,16 @@ impl SyncJournalStore {
         self.ops.iter().filter(|op| &op.account == account).count()
     }
 
+    /// Discards all pending (queued/in-flight/retryable) ops and clears any active flush lease.
+    pub fn clear_pending_ops(&mut self) -> usize {
+        let removed = self.ops.len();
+        self.ops.clear();
+        self.active_lease = None;
+        self.effective_cache.clear();
+        self.last_error_code = None;
+        removed
+    }
+
     fn invalidate_cache(&mut self, account: &AccountKey, map_id: i32) {
         self.effective_cache.remove(&(account.storage_key(), map_id));
     }

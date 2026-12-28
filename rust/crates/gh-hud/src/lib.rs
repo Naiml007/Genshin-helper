@@ -7,6 +7,7 @@
 #[cfg(target_os = "linux")]
 extern crate gh_linux as gh_win32;
 
+pub mod control_center;
 pub mod diag_annotate;
 pub mod fonts;
 #[cfg_attr(not(windows), path = "layered_linux.rs")]

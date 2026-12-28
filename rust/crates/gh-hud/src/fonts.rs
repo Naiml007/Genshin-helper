@@ -343,6 +343,22 @@ impl HudFonts {
         }
     }
 
+    pub fn ensure_sc_fonts_for_lang(&mut self, lang: &str) {
+        if lang == "zh-hans" && !self.sc_loaded {
+            self.ensure_cjk_fonts("中", true);
+        }
+    }
+
+    pub fn sc_sans_family(&self) -> Option<&'static str> {
+        if self.loaded_families.contains("Microsoft YaHei") {
+            Some("Microsoft YaHei")
+        } else if self.loaded_families.contains("DengXian") {
+            Some("DengXian")
+        } else {
+            None
+        }
+    }
+
     pub const fn loaded_files(&self) -> usize {
         self.loaded_files
     }

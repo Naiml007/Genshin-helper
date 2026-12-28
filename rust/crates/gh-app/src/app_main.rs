@@ -158,7 +158,7 @@ const HOST_EXE_NAME: &str = "GenshinHelperHost.exe";
 const HOST_EXE_NAME: &str = "GenshinHelperHost";
 
 #[cfg(not(windows))]
-fn open_shell_target(target: &str) {
+pub(crate) fn open_shell_target(target: &str) {
     let _ = std::process::Command::new("xdg-open")
         .arg(target)
         .stdin(std::process::Stdio::null())
@@ -168,7 +168,7 @@ fn open_shell_target(target: &str) {
 }
 
 #[cfg(windows)]
-fn open_shell_target(target: &str) {
+pub(crate) fn open_shell_target(target: &str) {
     if let Some(desk) = gh_win32::virtual_desktop::active() {
         desk.on_open(target);
         return;
@@ -729,6 +729,8 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         local_filters: Mutex::new(local_filters_init),
         sync_journal: Mutex::new(sync_journal_init),
         local_pin_feed: Mutex::new(crate::state::LocalPinFeedCache::default()),
+        control_center: Arc::new(gh_hud::control_center::ControlCenterHandle::new()),
+        cc_selected_map_id: std::sync::atomic::AtomicI32::new(2),
         live_assets: Arc::new(RwLock::new(crate::state::LiveMapAssets {
             locator: Some(locator),
             maps_db: Arc::clone(&maps_db),
@@ -760,6 +762,12 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         state.apply_radar_enabled(true);
     }
     state.sync_toast_top_clearance();
+    let st_cc_diag = Arc::clone(&state);
+    state
+        .diagnostics
+        .set_native_ui_png_provider(Some(Arc::new(move || {
+            st_cc_diag.control_center.snapshot_png_bytes()
+        })));
     let state_for_lan = Arc::clone(&state);
     lan_companion.set_on_client_message(Some(Arc::new(move |msg| {
         state_for_lan.handle_lan_client_message(msg);
@@ -1019,6 +1027,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     // Optional System Tray
     let tray_callbacks = {
         let st_toggle = Arc::clone(&state);
+        let st_cc = Arc::clone(&state);
         let st_map = Arc::clone(&state);
         let st_hud = Arc::clone(&state);
         let st_radar = Arc::clone(&state);
@@ -1041,6 +1050,9 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
                     false,
                     false,
                 );
+            })),
+            on_open_control_center: Some(Arc::new(move || {
+                st_cc.open_control_center();
             })),
             on_open_map: Some(Arc::new(move || {
                 let prov = st_map.server.active_provider();
@@ -1337,6 +1349,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
 
     state.updater.cancel_download();
     state.shutdown_radar();
+    state.close_control_center();
     state.mmap_overlay.close();
     state.nav_hud.close();
     state.hud_toast.close();

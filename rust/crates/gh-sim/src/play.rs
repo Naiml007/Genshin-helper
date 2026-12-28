@@ -1612,6 +1612,7 @@ impl Host {
         let t = &self.tray;
         let cb = match action {
             "toggle_engine" => &t.on_toggle_engine,
+            "open_control_center" => &t.on_open_control_center,
             "open_map" => &t.on_open_map,
             "toggle_mini_hud" => &t.on_toggle_mini_hud,
             "toggle_radar" => &t.on_toggle_radar,
@@ -1923,6 +1924,47 @@ impl Host {
                 "text": self.read_text(text("surface").ok_or("read needs surface")?, text("lang").unwrap_or("en-US"))?
             })),
             "tray" => self.tray(text("action").ok_or("tray needs action")?),
+            "ui_click" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).ok_or("ui_click needs x")? as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).ok_or("ui_click needs y")? as f32;
+                let hit = self.state.control_center.virtual_click(lx, ly);
+                Ok(json!({ "hit": hit, "perf": self.state.control_center.perf_snapshot() }))
+            }
+            "ui_type" => {
+                let txt = text("text").ok_or("ui_type needs text")?;
+                self.state.control_center.virtual_type(txt);
+                Ok(json!({ "ok": true }))
+            }
+            "ui_scroll" => {
+                let delta = cmd.get("delta").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                self.state.control_center.virtual_scroll(delta);
+                Ok(json!({ "ok": true }))
+            }
+            "ui_close" => {
+                self.state.close_control_center();
+                Ok(json!({ "perf": self.state.control_center.perf_snapshot() }))
+            }
+            "ui_state" => {
+                let hits: Vec<Value> = self
+                    .state
+                    .control_center
+                    .hits_snapshot()
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "x": h.rect.x,
+                            "y": h.rect.y,
+                            "w": h.rect.w,
+                            "h": h.rect.h,
+                            "target": format!("{:?}", h.target),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "perf": self.state.control_center.perf_snapshot(),
+                    "hits": hits,
+                }))
+            }
             "quit" => {
                 let _ = self.state.stop_tx.send(true);
                 Ok(json!({}))
@@ -1938,6 +1980,7 @@ fn short_name(class_name: &str) -> &'static str {
         "GenshinHelperNavMiniHud" => "nav_hud",
         "GenshinHelperHudToast" => "toast",
         "GenshinHelperRadarMap" => "radar",
+        "GenshinHelperControlCenter" => "control_center",
         "GHMMapGuide" => "mmap_guide",
         _ => "other",
     }

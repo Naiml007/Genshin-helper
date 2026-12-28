@@ -377,6 +377,13 @@ enum Cmd {
         out: Option<PathBuf>,
     },
 
+    /// Render Control Center screenshots across 5 languages x 2 DPIs and all 4 tabs (dev-only).
+    RenderControlCenter {
+        /// Output directory for PNG screenshots.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
     /// Validate data-driven still-frame UI layout, crop, M-Map locate, and global-relocate fixtures.
     Frames {
         /// Directory containing frame fixture JSON files.
@@ -750,6 +757,89 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        }
+        Cmd::RenderControlCenter { out } => {
+            if let Err(err) = std::fs::create_dir_all(&out) {
+                eprintln!("[gh-sim render-control-center] ERROR: {err}");
+                std::process::exit(2);
+            }
+            let mut tr = gh_hud::fonts::HudFonts::new();
+            let mut assets = gh_hud::control_center::theme::ThemeAssets::new();
+            let mut count = 0usize;
+            for lang in ["vi", "en", "ja", "ru", "zh-hans"] {
+                let snap = gh_hud::control_center::sample_snapshot(lang);
+                for dpi in [1.0f32, 1.5f32] {
+                    let ui = gh_hud::control_center::ControlCenterUiState::default();
+                    let dpi_tag = (dpi * 100.0).round() as u32;
+                    let fname = format!("{lang}_{dpi_tag}_pins.png");
+                    let rendered = gh_hud::control_center::render_control_center(
+                        &snap,
+                        &ui,
+                        dpi,
+                        &mut tr,
+                        &mut assets,
+                    );
+                    match rendered.and_then(|o| {
+                        o.pixmap
+                            .encode_png()
+                            .map_err(|e| gh_hud::HudError::PngEncode(e.to_string()))
+                    }) {
+                        Ok(bytes) => {
+                            if let Err(e) = std::fs::write(out.join(&fname), bytes) {
+                                eprintln!("[gh-sim render-control-center] write {fname}: {e}");
+                                std::process::exit(2);
+                            }
+                            count += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("[gh-sim render-control-center] render {fname}: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            }
+            for lang in ["vi", "en"] {
+                let snap = gh_hud::control_center::sample_snapshot(lang);
+                for (tab, slug) in [
+                    (gh_hud::control_center::ControlCenterTab::Control, "control"),
+                    (gh_hud::control_center::ControlCenterTab::Hotkeys, "hotkeys"),
+                    (gh_hud::control_center::ControlCenterTab::RoutesDiag, "routes_diag"),
+                ] {
+                    for dpi in [1.0f32, 1.5f32] {
+                        let ui = gh_hud::control_center::ControlCenterUiState {
+                            active_tab: tab,
+                            ..Default::default()
+                        };
+                        let dpi_tag = (dpi * 100.0).round() as u32;
+                        let fname = format!("{lang}_{dpi_tag}_{slug}.png");
+                        match gh_hud::control_center::render_control_center(
+                            &snap,
+                            &ui,
+                            dpi,
+                            &mut tr,
+                            &mut assets,
+                        )
+                        .and_then(|o| {
+                            o.pixmap
+                                .encode_png()
+                                .map_err(|e| gh_hud::HudError::PngEncode(e.to_string()))
+                        }) {
+                            Ok(bytes) => {
+                                if let Err(e) = std::fs::write(out.join(&fname), bytes) {
+                                    eprintln!("[gh-sim render-control-center] write {fname}: {e}");
+                                    std::process::exit(2);
+                                }
+                                count += 1;
+                            }
+                            Err(e) => {
+                                eprintln!("[gh-sim render-control-center] render {fname}: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
+                }
+            }
+            println!("[gh-sim render-control-center] wrote {count} PNGs to {}", out.display());
         }
         Cmd::Frames {
             dir,
