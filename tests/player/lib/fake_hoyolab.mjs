@@ -29,7 +29,12 @@ const SEEN_BEFORE = {
 // Installs the fake on a page session, before the page navigates to HoYoLAB. It owns the Fetch domain
 // of that session. `marked` seeds the store: { 2: [pinId, ...] }. Pass `shared` from another tab's
 // returned handle to share one in-memory account store across multiple map tabs.
-export async function installFakeAccount(page, { marked = {}, shared = null } = {}) {
+export async function installFakeAccount(page, { marked = {}, shared = null, uid = UID } = {}) {
+  const accountUid = String(uid || UID);
+  const seenBefore = {
+    ...SEEN_BEFORE,
+    [`${accountUid}:role-modal-shown_cache_by_act.hoyolab/ys/app/interactive-map/index.html`]: '{"data":true}',
+  };
   const state = shared || {
     store: new Map(), // mapId -> Map(pointId -> mark record id)
     calls: [], // mark changes only, in order: { endpoint, map_id, ids, is_delete, ok }
@@ -62,7 +67,7 @@ export async function installFakeAccount(page, { marked = {}, shared = null } = 
   const routes = {
     'https://passport-api-sg.hoyolab.com/account/ma-passport/token/verifyLToken': {
       data: () => ({
-        user_info: { aid: UID, mid: UID, account_name: '', email: '', is_email_verify: 0, country: '', links: [], is_adult: 1 },
+        user_info: { aid: accountUid, mid: accountUid, account_name: '', email: '', is_email_verify: 0, country: '', links: [], is_adult: 1 },
         tokens: [],
         ext_user_info: { guardian_email: '', birth: '0' },
       }),
@@ -70,7 +75,7 @@ export async function installFakeAccount(page, { marked = {}, shared = null } = 
     'https://bbs-api-os.hoyolab.com/community/painter/wapi/user/full': {
       data: () => ({
         user_info: {
-          uid: UID, nickname: 'Virtual Player', introduce: '', avatar: '', avatar_url: '', gender: 0, certification: null,
+          uid: accountUid, nickname: 'Virtual Player', introduce: '', avatar: '', avatar_url: '', gender: 0, certification: null,
           community_info: { is_realname: false, agree_status: true, silent_end_time: 0, forbid_end_time: 0, info_upd_time: 0 },
         },
       }),
@@ -148,13 +153,13 @@ export async function installFakeAccount(page, { marked = {}, shared = null } = 
   page.on((method, params) => { if (method === 'Fetch.requestPaused') answer(params); });
   await applyFetchMode(page);
   await page.send('Page.addScriptToEvaluateOnNewDocument', {
-    source: `if (location.host === 'act.hoyolab.com') Object.assign(localStorage, ${JSON.stringify(SEEN_BEFORE)});`,
+    source: `if (location.host === 'act.hoyolab.com') Object.assign(localStorage, ${JSON.stringify(seenBefore)});`,
   });
   // The importer names the account after this cookie (readable by scripts on the real site too).
-  await page.send('Network.setCookie', { name: 'ltuid_v2', value: UID, domain: '.hoyolab.com', path: '/', secure: true });
+  await page.send('Network.setCookie', { name: 'ltuid_v2', value: accountUid, domain: '.hoyolab.com', path: '/', secure: true });
 
   return {
-    uid: UID,
+    uid: accountUid,
     shared: state,
     markedIds: (mapId) => [...marksOf(mapId).keys()],
     calls,

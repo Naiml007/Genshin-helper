@@ -6405,6 +6405,16 @@ async fn handle_local_sync(
             );
         }
         if is_cloud_sync_action {
+            if caller_is_map_tab
+                && let Some(auth_prov) = req.get("provider_id").and_then(Value::as_str)
+                && let Some(req_prov) = req.get("provider").and_then(Value::as_str)
+                && !req_prov.trim().eq_ignore_ascii_case(auth_prov.trim())
+            {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    &json!({"ok": false, "error": "Provider mismatch for map tab"}),
+                );
+            }
             mark_client_poll(&inner);
             if caller_is_map_tab || req.contains_key("tab_id") {
                 let tab_id_opt = if req.get("tab_id").is_some_and(|v| !v.is_string()) {
@@ -11381,6 +11391,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2["ignored_secondary_client"], true);
+
+        // Map tab with authoritative provider_id cannot spoof another provider.
+        assert_eq!(
+            cli.post(format!("{base}/local_sync"))
+                .header("Origin", &ext_origin)
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({
+                    "action": "ingest_snapshot",
+                    "tab_id": "tab_a",
+                    "provider_id": "kongying",
+                    "provider": "hoyolab",
+                    "tab_visible": true,
+                    "tab_focused": true
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
 
         srv.stop().await;
     }

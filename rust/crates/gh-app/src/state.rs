@@ -8008,6 +8008,19 @@ impl AppState {
                         marked_ids.insert(n.to_string());
                     }
                 }
+                let active_labels: std::collections::BTreeSet<u32> = req
+                    .get("active_label_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .take(512)
+                            .filter_map(|v| {
+                                let n = json_i64(Some(v)).filter(|&x| x > 0)?;
+                                u32::try_from(n).ok()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let outcome = {
                     let mut journal = self
                         .sync_journal
@@ -8023,6 +8036,30 @@ impl AppState {
                     journal.save_atomic(&self.paths.sync_journal_path())?;
                     out
                 };
+                if provider == SyncProvider::Hoyolab
+                    && !outcome.account_mismatch
+                    && !active_labels.is_empty()
+                {
+                    let seeded = {
+                        let mut filters = self
+                            .local_filters
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if filters.active_labels(map_id).is_empty() {
+                            filters.set_active_labels(map_id, active_labels)?;
+                            filters.save_atomic(&self.paths.local_filters_path())?;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if seeded {
+                        self.local_pin_feed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .filter_gen += 1;
+                    }
+                }
                 self.local_pin_feed
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -13204,6 +13241,100 @@ mod tests {
         assert_eq!(health["local_pin_store"]["mode"], json!("no_browser_local"));
         assert!(health["sync_journal"].is_object());
         assert_eq!(health["native_ui_perf"]["window_open"], json!(false));
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ingest_snapshot_seeds_empty_hoyolab_filters_without_clobber_or_mismatch() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_ingest_seed_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = make_test_state(&root);
+        let acct_a = "hoyolab:0123456789abcdef";
+        let acct_b = "hoyolab:fedcba9876543210";
+
+        // Initial HoYoLAB snapshot seeds empty local_filters for map 2.
+        let r1 = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({
+                    "action": "ingest_snapshot",
+                    "provider": "hoyolab",
+                    "account_hash": acct_a,
+                    "map_id": 2,
+                    "logged_in": true,
+                    "marked_ids": [],
+                    "active_label_ids": [5, 0, -3, "bad"]
+                }),
+            )
+            .expect("initial ingest");
+        assert_eq!(r1["account_mismatch"], json!(false));
+        assert_eq!(
+            state.local_filters.lock().unwrap().active_labels(2),
+            std::collections::BTreeSet::from([5])
+        );
+
+        // Subsequent non-empty or empty active_label_ids must NOT clobber existing filters.
+        let _ = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({
+                    "action": "ingest_snapshot",
+                    "provider": "hoyolab",
+                    "account_hash": acct_a,
+                    "map_id": 2,
+                    "logged_in": true,
+                    "marked_ids": [],
+                    "active_label_ids": [17]
+                }),
+            )
+            .expect("second ingest");
+        let _ = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({
+                    "action": "ingest_snapshot",
+                    "provider": "hoyolab",
+                    "account_hash": acct_a,
+                    "map_id": 2,
+                    "logged_in": true,
+                    "marked_ids": [],
+                    "active_label_ids": []
+                }),
+            )
+            .expect("empty ingest");
+        assert_eq!(
+            state.local_filters.lock().unwrap().active_labels(2),
+            std::collections::BTreeSet::from([5])
+        );
+
+        // Queue a pending op for acct_a, then send mismatch snapshot for map 9 (empty filters).
+        state.record_local_journal_op(2, "900101", PinOpAction::Mark);
+        let r_mismatch = state
+            .handle_local_sync_command(
+                "POST",
+                &json!({
+                    "action": "ingest_snapshot",
+                    "provider": "hoyolab",
+                    "account_hash": acct_b,
+                    "map_id": 9,
+                    "logged_in": true,
+                    "marked_ids": [],
+                    "active_label_ids": [23]
+                }),
+            )
+            .expect("mismatch ingest");
+        assert_eq!(r_mismatch["account_mismatch"], json!(true));
+        assert!(state.local_filters.lock().unwrap().active_labels(9).is_empty());
 
         state.nav_hud.close();
         state.hud_toast.close();

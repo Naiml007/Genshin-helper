@@ -89,6 +89,7 @@
       ],
       "js": [
         "i18n.js",
+        "local_sync_bridge.js",
         "coord_transform.js",
         "provider_runtime.js",
         "page_main.js"

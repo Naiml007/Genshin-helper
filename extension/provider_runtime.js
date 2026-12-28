@@ -2431,7 +2431,7 @@
     const onPickClick = (ev) => {
       if (!manualPickMode || ev.button !== 0) return;
       const target = ev.target;
-      if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn, .leaflet-control-container, [class*="underground"], [class*="floor"]')) {
+      if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-local-sync-banner, #gh-local-sync-toast, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn, .leaflet-control-container, [class*="underground"], [class*="floor"]')) {
         return;
       }
       const mapEl = target && target.closest ? target.closest('.leaflet-container') : null;
@@ -3968,7 +3968,7 @@
         if (oe.defaultPrevented) return;
         const target = oe.target;
         if (target && typeof target.closest === 'function' && target.closest(
-          '.leaflet-marker-icon, .marker-cluster, .leaflet-gm-clusters-pane, .leaflet-popup, #popup_window, #gh-route-bar, #gh-route-drawer, #gh-route-reset-menu, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-recenter-btn, #gh-focus-clear-btn'
+          '.leaflet-marker-icon, .marker-cluster, .leaflet-gm-clusters-pane, .leaflet-popup, #popup_window, #gh-route-bar, #gh-route-drawer, #gh-route-reset-menu, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-local-sync-banner, #gh-local-sync-toast, #gh-manual-loc-ctx, #gh-recenter-btn, #gh-focus-clear-btn'
         )) {
           return;
         }
@@ -6803,6 +6803,7 @@
         pushNearbyPins(ctx, { force: true, userInitiated: false });
       }
       syncInitialRouteState();
+      if (localSyncCtrl) localSyncCtrl.onReconnect();
     }
   }
 
@@ -6906,6 +6907,8 @@
     if (
       id === 'gh-popup-navigate-btn' ||
       id === 'gh-mini-toast' ||
+      id === 'gh-local-sync-banner' ||
+      id === 'gh-local-sync-toast' ||
       id === 'gh-player-marker-dom' ||
       id === 'gh-target-reticle-dom' ||
       id === 'gh-tsp-route-svg' ||
@@ -6968,6 +6971,182 @@
     });
   }
 
+  let localSyncCtrl = null;
+  if (window.__GHLocalSync && typeof window.__GHLocalSync.createController === 'function') {
+    const ls = window.__GHLocalSync;
+    const resolveAppsampleUid = async (ctx) => {
+      try {
+        const st = ctx && ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : null;
+        if (st && st.user && st.user.uid) return String(st.user.uid).trim();
+        if (ctx && ctx.progress && ctx.progress.deps && typeof ctx.progress.deps.ensureCloud === 'function') {
+          const cloud = await Promise.race([
+            ctx.progress.deps.ensureCloud(),
+            new Promise((resolve) => setTimeout(() => resolve(null), 2500))
+          ]);
+          if (cloud) {
+            if (typeof cloud.currentUser === 'function') {
+              const u = cloud.currentUser();
+              if (u && u.uid) return String(u.uid).trim();
+            }
+            if (cloud.auth && 'currentUser' in cloud.auth) {
+              if (!cloud.auth.currentUser && typeof cloud.auth.authStateReady === 'function') {
+                await Promise.race([
+                  cloud.auth.authStateReady(),
+                  new Promise((resolve) => setTimeout(resolve, 2500))
+                ]);
+              }
+              if (cloud.auth.currentUser && cloud.auth.currentUser.uid) {
+                return String(cloud.auth.currentUser.uid).trim();
+              }
+            }
+          }
+        }
+      } catch (e) {}
+      return '';
+    };
+    localSyncCtrl = ls.createController({
+      provider: activeAdapter.id,
+      displayName: activeAdapter.name || activeAdapter.id,
+      requestLocalSync: (method, body) => extRequest('/local_sync', { method, body }),
+      getAuthContext: async () => {
+        if (activeAdapter.id === 'kongying') {
+          return { loggedIn: true, accountHash: 'local' };
+        }
+        if (activeAdapter.id === 'appsample') {
+          const uid = await resolveAppsampleUid(getLiveContext());
+          if (!uid) return { loggedIn: false, accountHash: null };
+          const accountHash = await ls.hashAccountId('appsample', uid);
+          return { loggedIn: Boolean(accountHash), accountHash };
+        }
+        return { loggedIn: false, accountHash: null };
+      },
+      getSnapshot: async () => {
+        const ctx = getLiveContext();
+        if (!ctx) return null;
+        const mapId = Number(activeAdapter.getCurrentMapId(ctx)) || 2;
+        if (activeAdapter.id === 'kongying') {
+          const markedIds = Array.from(kongyingReadMarkedSet())
+            .map((id) => ls.normalizeProviderPinId('kongying', id))
+            .filter(Boolean);
+          return { mapId, markedIds, loggedIn: true };
+        }
+        if (activeAdapter.id === 'appsample') {
+          const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : null;
+          if (!st || !st.user) return null;
+          const rawFound = st.found instanceof Set
+            ? Array.from(st.found)
+            : (Array.isArray(st.found) ? st.found : []);
+          const markedIds = rawFound
+            .map((id) => ls.normalizeProviderPinId('appsample', id))
+            .filter(Boolean);
+          return { mapId, markedIds, loggedIn: true };
+        }
+        return null;
+      },
+      applyFlushBatch: async (batch) => {
+        const ctx = getLiveContext();
+        if (!ctx) {
+          return {
+            ackedOpIds: [],
+            failedOps: batch.op_ids.map((op_id) => ({ op_id, error_code: 'context_unavailable' }))
+          };
+        }
+        if (activeAdapter.id === 'kongying') {
+          const markedSet = kongyingReadMarkedSet();
+          const wantMarked = batch.action !== 'unmark';
+          for (const pid of batch.pin_ids) {
+            const raw = ls.stripProviderPrefix('kongying', pid);
+            if (!raw) continue;
+            if (wantMarked) markedSet.add(raw);
+            else markedSet.delete(raw);
+          }
+          if (!kongyingWriteMarkedSet(markedSet)) {
+            return {
+              ackedOpIds: [],
+              failedOps: batch.op_ids.map((op_id) => ({ op_id, error_code: 'storage_write_failed' }))
+            };
+          }
+          try {
+            if (ctx.vm && typeof ctx.vm.refresh_layergroup === 'function') ctx.vm.refresh_layergroup();
+          } catch (e) {}
+          return { ackedOpIds: batch.op_ids.slice(), failedOps: [] };
+        }
+        if (activeAdapter.id === 'appsample') {
+          const ackedOpIds = [];
+          const failedOps = [];
+          for (let i = 0; i < batch.op_ids.length; i++) {
+            const opId = batch.op_ids[i];
+            const raw = ls.stripProviderPrefix('appsample', batch.pin_ids[i]);
+            if (!raw) {
+              failedOps.push({ op_id: opId, error_code: 'invalid_pin_id' });
+              continue;
+            }
+            const res = await activeAdapter.markPin(ctx, raw, batch.action);
+            if (res && res.ok) {
+              ackedOpIds.push(opId);
+            } else if (res && res.unmarkable) {
+              failedOps.push({ op_id: opId, error_code: 'unmarkable_pin' });
+            } else if (res && res.authRequired) {
+              for (let j = i; j < batch.op_ids.length; j++) {
+                failedOps.push({ op_id: batch.op_ids[j], error_code: 'not_logged_in' });
+              }
+              return { ackedOpIds, failedOps, notLoggedIn: true };
+            } else {
+              for (let j = i; j < batch.op_ids.length; j++) {
+                failedOps.push({ op_id: batch.op_ids[j], error_code: 'appsample_sync_error' });
+              }
+              return { ackedOpIds, failedOps };
+            }
+          }
+          return { ackedOpIds, failedOps };
+        }
+        return {
+          ackedOpIds: [],
+          failedOps: batch.op_ids.map((op_id) => ({ op_id, error_code: 'unsupported_provider' }))
+        };
+      },
+      revertBatch: async (entry) => {
+        const ctx = getLiveContext();
+        if (!ctx) return false;
+        const inverseAction = entry.action === 'mark' ? 'unmark' : 'mark';
+        if (activeAdapter.id === 'kongying') {
+          const markedSet = kongyingReadMarkedSet();
+          for (const pid of entry.pinIds) {
+            const raw = ls.stripProviderPrefix('kongying', pid);
+            if (!raw) continue;
+            if (inverseAction === 'mark') markedSet.add(raw);
+            else markedSet.delete(raw);
+          }
+          const ok = kongyingWriteMarkedSet(markedSet);
+          if (ok) {
+            try {
+              if (ctx.vm && typeof ctx.vm.refresh_layergroup === 'function') ctx.vm.refresh_layergroup();
+            } catch (e) {}
+          }
+          return Boolean(ok);
+        }
+        if (activeAdapter.id === 'appsample') {
+          let allOk = true;
+          for (const pid of entry.pinIds) {
+            const raw = ls.stripProviderPrefix('appsample', pid);
+            if (!raw) continue;
+            const res = await activeAdapter.markPin(ctx, raw, inverseAction);
+            if (!res || !res.ok) allOk = false;
+          }
+          return allOk;
+        }
+        return false;
+      },
+      onAfterCloudWrite: async () => {
+        const ctx = getLiveContext();
+        if (ctx) {
+          pushNearbyPins(ctx, { force: true, userInitiated: false });
+          syncActiveRouteMarkedIds(ctx);
+        }
+      }
+    });
+  }
+
   const visTimer = setInterval(() => reportTabVisibility(false, false), 5000);
   const stateTimer = setInterval(() => {
     const ctx = getLiveContext();
@@ -6978,6 +7157,7 @@
       syncActiveRouteMarkedIds(ctx);
       reportState();
       pushNearbyPins(ctx, { force: false, userInitiated: false });
+      if (localSyncCtrl && isActiveOwnerTab) localSyncCtrl.scheduleSnapshot();
     }
   }, 4000);
 
@@ -7018,6 +7198,7 @@
       syncTargetReticleOverlay(ctx);
     }
     syncInitialRouteState();
+    if (localSyncCtrl) localSyncCtrl.onReconnect();
   });
 
   // Pins shown on the map. The player's own pins are read by custom_pins.js (injected on demand).
@@ -7103,10 +7284,15 @@
         if (ll) ctx.map.panTo(ll, { animate: true });
       }
     },
-    unwrapAngle
+    unwrapAngle,
+    getLocalSyncState: () => (localSyncCtrl ? localSyncCtrl.getState() : null)
   };
 
   window.__gh_provider_teardown = () => {
+    if (localSyncCtrl) {
+      try { localSyncCtrl.destroy(); } catch (e) {}
+      localSyncCtrl = null;
+    }
     clearInterval(visTimer);
     clearInterval(stateTimer);
     clearPendingPositionEvent();

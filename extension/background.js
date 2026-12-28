@@ -27,6 +27,7 @@ const MAP_TAB_ALLOWED_ROUTES = Object.freeze({
   '/report_state': Object.freeze(['POST']),
   '/nearby_pins': Object.freeze(['POST']),
   '/lan_pins': Object.freeze(['POST']),
+  '/local_sync': Object.freeze(['GET', 'POST']),
   '/nav_command': Object.freeze(['POST']),
   '/plan_tsp_route': Object.freeze(['POST']),
   '/cross_map_export': Object.freeze(['POST']),
@@ -53,6 +54,12 @@ const MAP_TAB_ALLOWED_ROUTE_ACTIONS = new Set([
   'mark_stop',
   'unmark_stop',
   'parse_share_url'
+]);
+
+const MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS = new Set([
+  'ingest_snapshot',
+  'claim_flush_batch',
+  'ack_flush_batch'
 ]);
 
 const MAP_TAB_FORWARDED_EVENTS = new Set([
@@ -183,6 +190,11 @@ function isAllowedMapTabApiRequest(path, method, body) {
   if (path === '/route' && normMethod === 'POST') {
     const action = inferRouteActionFromPayload(body, normMethod);
     if (!MAP_TAB_ALLOWED_ROUTE_ACTIONS.has(action)) return false;
+  }
+  if (path === '/local_sync' && normMethod === 'POST') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+    const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+    if (!MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS.has(action)) return false;
   }
   return true;
 }
@@ -2009,7 +2021,7 @@ function reinjectOpenMapTabs(opts = {}) {
               await EXT.scripting.executeScript({
                 target: { tabId: tab.id },
                 world: 'MAIN',
-                files: ['i18n.js', 'coord_transform.js', 'provider_runtime.js', 'page_main.js']
+                files: ['i18n.js', 'local_sync_bridge.js', 'coord_transform.js', 'provider_runtime.js', 'page_main.js']
               });
               injected += 1;
             } catch (e) {}
@@ -2467,7 +2479,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           setPrimaryMapTab(senderTabId, false);
         } else if (
           ports.size > 1 &&
-          (path === '/nearby_pins' || path === '/lan_pins' || path === '/report_state') &&
+          (path === '/nearby_pins' || path === '/lan_pins' || path === '/report_state' || (path === '/local_sync' && method === 'POST')) &&
           primaryId !== null &&
           senderTabId !== primaryId
         ) {
@@ -2480,6 +2492,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           path === '/nearby_pins' ||
           path === '/lan_pins' ||
           path === '/report_state' ||
+          (path === '/local_sync' && method === 'POST') ||
           path === '/nav_command' ||
           (path === '/route' && method === 'POST')
         ) {
@@ -2492,6 +2505,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             : {};
           if (authTabId) cloned.tab_id = authTabId;
           cloned.provider_id = authProvider;
+          if (path === '/local_sync') cloned.provider = authProvider;
           if (!senderActive || !senderFocused) {
             if ('visible' in cloned || path === '/tab_visibility') cloned.visible = senderActive;
             cloned.tab_visible = senderActive;
