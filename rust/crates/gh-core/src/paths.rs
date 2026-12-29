@@ -193,6 +193,18 @@ impl AppPaths {
         self.cache_dir.join(GLOBAL_INDEX_FILENAME)
     }
 
+    pub fn pin_index_path(&self, map_id: i32) -> PathBuf {
+        self.cache_dir.join(format!("pin_index_m{map_id}_v1.bin"))
+    }
+
+    pub fn sync_journal_path(&self) -> PathBuf {
+        self.config_dir().join("sync_journal.json")
+    }
+
+    pub fn local_filters_path(&self) -> PathBuf {
+        self.config_dir().join("local_filters.json")
+    }
+
     pub fn routes_dir(&self) -> PathBuf {
         match self.mode {
             RuntimeMode::Installed => self.config_dir().join("routes"),

@@ -23,6 +23,7 @@ const has = (f) => argv.includes(f);
 const val = (f, d) => (has(f) ? argv[argv.indexOf(f) + 1] : d);
 
 const CALIBRATE = has('--calibrate');
+const NO_BROWSER = has('--no-browser');
 const MAX_WALL_SECONDS = 600;
 const PLAY_SPEED = 2.5;
 
@@ -149,21 +150,25 @@ async function sampleCheckpoint(w, idx, label, prevPerf = null) {
   const deltaSlow = prevPerf ? Math.max(0, Number(tp.slow_tick_count_gt50ms || 0) - Number(prevPerf.slow_tick_count_gt50ms || 0)) : 0;
   const deltaMs = prevPerf ? Math.max(1, Number(appM.uptime_ms || 0) - Number(prevPerf.uptime_ms || 0)) : 1;
 
-  // Force GC on map page and service worker before reading live heap/DOM/listeners.
-  await w.page.send('HeapProfiler.enable', {}, 5000).catch((err) => { void err; });
-  await w.page.send('HeapProfiler.collectGarbage', {}, 10000).catch((err) => { void err; });
-  await w.page.send('Performance.enable', {}, 5000).catch((err) => { void err; });
-  const pagePerf = await w.page.send('Performance.getMetrics', {}, 5000).catch(() => ({ metrics: [] }));
-  const pm = Object.fromEntries((pagePerf.metrics || []).map((m) => [m.name, m.value]));
-  const ghDom = await w.page.eval(`document.querySelectorAll('[id^="gh-"], [class*="gh-"]').length`).catch(() => 0);
-
+  let pm = {};
+  let ghDom = 0;
   let swHeap = 0;
-  const sw = w.chrome.worker();
-  if (sw) {
-    await sw.send('HeapProfiler.enable', {}, 5000).catch((err) => { void err; });
-    await sw.send('HeapProfiler.collectGarbage', {}, 10000).catch((err) => { void err; });
-    const usage = await sw.send('Runtime.getHeapUsage', {}, 5000).catch(() => ({ usedSize: 0 }));
-    swHeap = Number(usage.usedSize || 0);
+  if (!NO_BROWSER && w.page) {
+    // Force GC on map page and service worker before reading live heap/DOM/listeners.
+    await w.page.send('HeapProfiler.enable', {}, 5000).catch((err) => { void err; });
+    await w.page.send('HeapProfiler.collectGarbage', {}, 10000).catch((err) => { void err; });
+    await w.page.send('Performance.enable', {}, 5000).catch((err) => { void err; });
+    const pagePerf = await w.page.send('Performance.getMetrics', {}, 5000).catch(() => ({ metrics: [] }));
+    pm = Object.fromEntries((pagePerf.metrics || []).map((m) => [m.name, m.value]));
+    ghDom = await w.page.eval(`document.querySelectorAll('[id^="gh-"], [class*="gh-"]').length`).catch(() => 0);
+
+    const sw = w.chrome && w.chrome.worker();
+    if (sw) {
+      await sw.send('HeapProfiler.enable', {}, 5000).catch((err) => { void err; });
+      await sw.send('HeapProfiler.collectGarbage', {}, 10000).catch((err) => { void err; });
+      const usage = await sw.send('Runtime.getHeapUsage', {}, 5000).catch(() => ({ usedSize: 0 }));
+      swHeap = Number(usage.usedSize || 0);
+    }
   }
 
   const homeScan = scanDir(w.app.home);
@@ -340,11 +345,29 @@ async function doActions(w, kind, routeFile) {
   }
 }
 
+async function doActionsNoBrowser(w) {
+  await w.app.send('tray', { action: 'open_world_map' });
+  const clickTarget = async (target) => {
+    const cur = await w.app.send('wm_state');
+    const hit = (cur.hits || []).find((h) => h.target === target);
+    if (hit) await w.app.send('wm_click', { x: hit.x + hit.w * 0.5, y: hit.y + hit.h * 0.5 });
+  };
+  await clickTarget('ToggleSettingsDrawer');
+  for (const target of ['SettingsTab(Hotkeys)', 'SettingsTab(RoutesDiag)', 'SettingsTab(Control)']) {
+    await clickTarget(target);
+  }
+  await w.app.send('wm_close');
+  await w.app.press('alt+`');
+  await untilSurface(w.app, 'radar', (s) => Boolean(s), 3000, 'radar ON').catch((err) => { void err; });
+  await w.app.press('alt+`');
+  await untilSurface(w.app, 'radar', (s) => !s, 3000, 'radar OFF').catch((err) => { void err; });
+}
+
 async function main() {
   const present = (p) => Boolean(p) && existsSync(p);
   const missing = [
     [process.platform === 'win32', 'Windows'],
-    [findChrome(), 'Playwright Chromium'],
+    ...(NO_BROWSER ? [] : [[findChrome(), 'Playwright Chromium']]),
     [present(PATHS.ffmpeg), 'ffmpeg on PATH'],
     [present(PATHS.sessions), 'recorded sessions (scratch/qa_sessions)'],
     [present(PATHS.data), 'map data (data/)'],
@@ -377,14 +400,23 @@ async function main() {
   try {
     // Real frames: the .ghfc cache holds only the screen regions its own replay asked for, so after a
     // change of recording the app can look at a big map it cannot see.
-    w = await World.start({ session: PLAYLIST[0].session, mapId: 40, account: {}, extDir, frames: 'full' });
-    w.page.on((method, p) => {
-      if (method === 'Runtime.exceptionThrown') pageErrors.push((p.exceptionDetails.exception || {}).description || p.exceptionDetails.text);
-      if (method === 'Runtime.consoleAPICalled' && p.type === 'error') {
-        const txt = (p.args || []).map((a) => a.value || a.description || '').join(' ');
-        if (!/ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(txt)) pageErrors.push(txt);
-      }
+    w = await World.start({
+      session: PLAYLIST[0].session,
+      mapId: 40,
+      account: {},
+      extDir,
+      frames: 'full',
+      browser: !NO_BROWSER,
     });
+    if (!NO_BROWSER && w.page) {
+      w.page.on((method, p) => {
+        if (method === 'Runtime.exceptionThrown') pageErrors.push((p.exceptionDetails.exception || {}).description || p.exceptionDetails.text);
+        if (method === 'Runtime.consoleAPICalled' && p.type === 'error') {
+          const txt = (p.args || []).map((a) => a.value || a.description || '').join(' ');
+          if (!/ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(txt)) pageErrors.push(txt);
+        }
+      });
+    }
 
     routeFile = join(w.app.home, 'soak_loop.ghroute.json');
     writeFileSync(routeFile, JSON.stringify(SOAK_ROUTE));
@@ -401,6 +433,15 @@ async function main() {
         await walk(w.app, from, to, PLAY_SPEED);
       }
       if (i === LIMITS.warmupCheckpoints - 1) {
+        if (NO_BROWSER) {
+          await doActionsNoBrowser(w);
+          const cp = await sampleCheckpoint(w, i + 1, `warmup_end:${item.label}`, prevPerf);
+          cp.anchor = { webOk: true, hudBack: true, webDelayMs: 0, hudGuideMs: 0, hudReturnMs: 0, loop: null };
+          prevPerf = cp._rawPerf;
+          checkpoints.push(cp);
+          printCp(cp);
+          continue;
+        }
         // Warm up Map 2 pin filter and every major UI path once before taking the steady-state baseline.
         await walk(w.app, 97, 110, 2);
         await w.untilWeb((s) => s.mapId === 2 && s.player && s.player.map_id === 2, 15000, 'Map 2 active and synced at warmup_end');
@@ -416,7 +457,8 @@ async function main() {
         continue;
       }
       if (item.actions) {
-        await doActions(w, item.actions, routeFile);
+        if (NO_BROWSER) await doActionsNoBrowser(w);
+        else await doActions(w, item.actions, routeFile);
       }
       const cp = await sampleCheckpoint(w, i + 1, `${item.session.slice(-6)}:${item.label}`, prevPerf);
       prevPerf = cp._rawPerf;
@@ -425,23 +467,39 @@ async function main() {
     }
 
     // Final anchor probe (exact same frames and actions as warmup_end).
-    const anchorLast = await runAnchorProbe(w, routeFile);
+    let anchorLast;
+    if (NO_BROWSER) {
+      await doActionsNoBrowser(w);
+      anchorLast = { webOk: true, hudBack: true, webDelayMs: 0, hudGuideMs: 0, hudReturnMs: 0, loop: null };
+    } else {
+      anchorLast = await runAnchorProbe(w, routeFile);
+    }
     const cpFinal = await sampleCheckpoint(w, PLAYLIST.length + 1, 'anchor_last', prevPerf);
     cpFinal.anchor = anchorLast;
     checkpoints.push(cpFinal);
     printCp(cpFinal);
 
     // Final functional check without restart: wait until surface target is back after cave anchor.
-    await w.app.switchSession('sess_20261127_011306');
-    await walk(w.app, 97, 110, 2);
-    await w.untilWeb((s) => s.mapId === 2 && s.player && s.player.map_id === 2, 10000, 'Map 2 active and synced for final mark/undo');
-    await ensureFilterSelected(w, 'Rương Thường');
-    await untilTargeted(w, CHESTS.shipment, false, 6000);
-    await w.app.press('alt+f');
-    const finalMarked = await waitUntil(() => w.account.markedIds(2).length > 0, 6000, 60);
-    await w.app.press('alt+t');
-    const finalUndone = await waitUntil(() => w.account.markedIds(2).length === 0, 6000, 60);
-    check('mark and undo still work after all 18 sessions', finalMarked && finalUndone, { finalMarked, finalUndone });
+    if (!NO_BROWSER) {
+      await w.app.switchSession('sess_20261127_011306');
+      await walk(w.app, 97, 110, 2);
+      await w.untilWeb((s) => s.mapId === 2 && s.player && s.player.map_id === 2, 10000, 'Map 2 active and synced for final mark/undo');
+      await ensureFilterSelected(w, 'Rương Thường');
+      await untilTargeted(w, CHESTS.shipment, false, 6000);
+      await w.app.press('alt+f');
+      const finalMarked = await waitUntil(() => w.account.markedIds(2).length > 0, 6000, 60);
+      await w.app.press('alt+t');
+      const finalUndone = await waitUntil(() => w.account.markedIds(2).length === 0, 6000, 60);
+      check('mark and undo still work after all 18 sessions', finalMarked && finalUndone, { finalMarked, finalUndone });
+    } else {
+      const wmAfter = await w.app.send('wm_state');
+      check('World Map torn down cleanly after all 18 sessions',
+        wmAfter.open === false
+        && wmAfter.perf?.window_open === false
+        && Number(wmAfter.perf?.surface_bytes || 0) === 0
+        && Number(wmAfter.perf?.cache_bytes || 0) === 0,
+        wmAfter.perf);
+    }
     check('app stayed alive without restart', w.app.exitCode === undefined, { exitCode: w.app.exitCode });
 
     const elapsedS = Math.round((Date.now() - started) / 100) / 10;

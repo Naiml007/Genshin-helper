@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub use gh_core::multimap::{load_multimap_db, resolve_multimap_json_path};
@@ -68,6 +68,9 @@ pub struct HdTileConfig {
     pub max_workers: usize,
 }
 
+const MAX_HD_TILE_QUEUE_CAP: usize = 256;
+const HD_TILE_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
 impl Default for HdTileConfig {
     fn default() -> Self {
         Self {
@@ -77,12 +80,36 @@ impl Default for HdTileConfig {
             timeout: Duration::from_secs(5),
             async_fetch: true,
             offline: false,
-            max_workers: 4,
+            max_workers: 8,
         }
     }
 }
 
 type TileKey = (i32, i32, i32, i32);
+
+struct HdTileQueueState {
+    items: VecDeque<TileKey>,
+    stopped: bool,
+    active_workers: usize,
+}
+
+struct HdTileQueue {
+    state: Mutex<HdTileQueueState>,
+    cv: Condvar,
+}
+
+impl HdTileQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HdTileQueueState {
+                items: VecDeque::with_capacity(MAX_HD_TILE_QUEUE_CAP),
+                stopped: false,
+                active_workers: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct HdTileState {
@@ -102,7 +129,7 @@ struct HdTileInner {
     offline: bool,
     max_workers: usize,
     state: Mutex<HdTileState>,
-    pool: Mutex<Option<mpsc::Sender<TileKey>>>,
+    pool: Mutex<Option<Arc<HdTileQueue>>>,
     downloads: AtomicU64,
     disk_hits: AtomicU64,
     tile_generation: AtomicU64,
@@ -276,7 +303,7 @@ impl HoyolabHdTileProvider {
         }
 
         if effective_async {
-            if self.enqueue_job(key).is_err() {
+            if self.enqueue_job(key, false).is_err() {
                 let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.inflight.remove(&key);
             }
@@ -286,7 +313,7 @@ impl HoyolabHdTileProvider {
         let inner = Arc::clone(&self.inner);
         run_blocking_http(move || {
             let http = build_blocking_client(inner.timeout);
-            inner.fetch_and_cache(http.as_ref(), map_id, zoom, tx, ty)
+            inner.fetch_and_cache(http.as_ref(), map_id, zoom, tx, ty, true)
         })
     }
 
@@ -357,7 +384,7 @@ impl HoyolabHdTileProvider {
         }
 
         if effective_async {
-            if self.enqueue_job(key).is_err() {
+            if self.enqueue_job(key, true).is_err() {
                 let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.inflight.remove(&key);
             }
@@ -367,7 +394,7 @@ impl HoyolabHdTileProvider {
         let inner = Arc::clone(&self.inner);
         run_blocking_http(move || {
             let http = build_blocking_client(inner.timeout);
-            let _ = inner.fetch_and_cache(http.as_ref(), map_id, zoom, tx, ty);
+            let _ = inner.fetch_and_cache(http.as_ref(), map_id, zoom, tx, ty, false);
             atomic_io::read_bytes_no_follow_bounded(
                 &inner.color_tile_path(map_id, zoom, tx, ty),
                 MAX_HD_TILE_HTTP_BYTES,
@@ -376,8 +403,24 @@ impl HoyolabHdTileProvider {
         })
     }
 
-    /// Non-blocking prefetch of specific `(zoom, tx, ty)` full-color `.webp` tiles.
+    /// Non-blocking prefetch of specific `(zoom, tx, ty)` full-color `.webp` tiles at the tail
+    /// of the bounded worker queue (background warm-up).
     pub fn prefetch_color_tiles_async(&self, map_id: i32, tiles: &[(i32, i32, i32)]) {
+        self.prefetch_color_tiles_with_priority(map_id, tiles, false);
+    }
+
+    /// Non-blocking prefetch of visible viewport `(zoom, tx, ty)` tiles pushed to the FRONT of
+    /// the bounded queue so they download ahead of lower-priority background tiles.
+    pub fn prefetch_priority_color_tiles_async(&self, map_id: i32, tiles: &[(i32, i32, i32)]) {
+        self.prefetch_color_tiles_with_priority(map_id, tiles, true);
+    }
+
+    fn prefetch_color_tiles_with_priority(
+        &self,
+        map_id: i32,
+        tiles: &[(i32, i32, i32)],
+        high_priority: bool,
+    ) {
         if self.inner.offline || tiles.is_empty() {
             return;
         }
@@ -389,7 +432,12 @@ impl HoyolabHdTileProvider {
         else {
             return;
         };
-        for &(zoom, tx, ty) in tiles {
+        let iter: Box<dyn Iterator<Item = &(i32, i32, i32)>> = if high_priority {
+            Box::new(tiles.iter().rev())
+        } else {
+            Box::new(tiles.iter())
+        };
+        for &(zoom, tx, ty) in iter {
             if tx < 0 || ty < 0 || zoom < d2.min_zoom || zoom > d2.max_zoom {
                 continue;
             }
@@ -419,7 +467,7 @@ impl HoyolabHdTileProvider {
                 }
                 st.inflight.insert(key);
             }
-            if self.enqueue_job(key).is_err() {
+            if self.enqueue_job(key, high_priority).is_err() {
                 let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.inflight.remove(&key);
             }
@@ -520,11 +568,25 @@ impl HoyolabHdTileProvider {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
         }
-        let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
-        *pool = None;
+        // Strict acyclic lock order: `inner.pool` -> `queue.state` -> `inner.state`.
+        let queue_opt = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(queue) = queue_opt {
+            let drained: Vec<TileKey> = {
+                let mut qst = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                qst.stopped = true;
+                qst.items.drain(..).collect()
+            };
+            if !drained.is_empty() {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                for k in drained {
+                    st.inflight.remove(&k);
+                }
+            }
+            queue.cv.notify_all();
+        }
     }
 
-    fn enqueue_job(&self, key: (i32, i32, i32, i32)) -> Result<(), ()> {
+    fn enqueue_job(&self, key: (i32, i32, i32, i32), high_priority: bool) -> Result<(), ()> {
         let mut pool_guard = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
         {
             let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -533,40 +595,109 @@ impl HoyolabHdTileProvider {
             }
         }
         if pool_guard.is_none() {
-            let (tx, rx) = mpsc::channel::<(i32, i32, i32, i32)>();
-            let rx = Arc::new(Mutex::new(rx));
+            let queue = Arc::new(HdTileQueue::new());
+            let mut spawned_any = false;
             for idx in 0..self.inner.max_workers {
+                {
+                    let mut qst = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                    qst.active_workers = qst.active_workers.saturating_add(1);
+                }
                 let inner = Arc::clone(&self.inner);
-                let rx_clone = Arc::clone(&rx);
-                let _ = std::thread::Builder::new()
+                let q = Arc::clone(&queue);
+                let spawned = std::thread::Builder::new()
                     .name(format!("gh-hd-tile-{idx}"))
                     .spawn(move || {
+                        gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
                         let http = build_blocking_client(inner.timeout);
                         loop {
                             let job = {
-                                let guard = rx_clone.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.recv()
+                                let mut qst = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if let Some(k) = qst.items.pop_front() {
+                                        break Some(k);
+                                    }
+                                    if qst.stopped {
+                                        qst.active_workers = qst.active_workers.saturating_sub(1);
+                                        break None;
+                                    }
+                                    let (next_qst, wait_res) = q
+                                        .cv
+                                        .wait_timeout(qst, HD_TILE_WORKER_IDLE_TIMEOUT)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if wait_res.timed_out() && next_qst.items.is_empty() {
+                                        drop(next_qst);
+                                        // Release `queue.state` before locking `inner.pool` to keep lock order acyclic.
+                                        let mut pool_g =
+                                            inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                                        let mut rq =
+                                            q.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some(k) = rq.items.pop_front() {
+                                            break Some(k);
+                                        }
+                                        rq.active_workers = rq.active_workers.saturating_sub(1);
+                                        if rq.active_workers == 0 {
+                                            rq.stopped = true;
+                                            if pool_g
+                                                .as_ref()
+                                                .is_some_and(|cur| Arc::ptr_eq(cur, &q))
+                                            {
+                                                *pool_g = None;
+                                            }
+                                        }
+                                        break None;
+                                    }
+                                    qst = next_qst;
+                                }
                             };
-                            let Ok((mid, z, x, y)) = job else {
+                            let Some((mid, z, x, y)) = job else {
                                 break;
                             };
-                            let is_closed = {
-                                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.closed
-                            };
+                            let is_closed = inner
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .closed;
                             if is_closed {
                                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                                 st.inflight.remove(&(mid, z, x, y));
                                 continue;
                             }
-                            let _ = inner.fetch_and_cache(http.as_ref(), mid, z, x, y);
+                            let _ = inner.fetch_and_cache(http.as_ref(), mid, z, x, y, false);
                         }
                     });
+                if spawned.is_ok() {
+                    spawned_any = true;
+                } else {
+                    let mut qst = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                    qst.active_workers = qst.active_workers.saturating_sub(1);
+                }
             }
-            *pool_guard = Some(tx);
+            if !spawned_any {
+                return Err(());
+            }
+            *pool_guard = Some(queue);
         }
-        if let Some(tx) = pool_guard.as_ref() {
-            tx.send(key).map_err(|_| ())
+        if let Some(queue) = pool_guard.as_ref() {
+            let evicted = {
+                let mut qst = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                let dropped = if qst.items.len() >= MAX_HD_TILE_QUEUE_CAP {
+                    qst.items.pop_back()
+                } else {
+                    None
+                };
+                if high_priority {
+                    qst.items.push_front(key);
+                } else {
+                    qst.items.push_back(key);
+                }
+                dropped
+            };
+            if let Some(dropped_key) = evicted {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.inflight.remove(&dropped_key);
+            }
+            queue.cv.notify_one();
+            Ok(())
         } else {
             Err(())
         }
@@ -637,6 +768,7 @@ impl HdTileInner {
         z: i32,
         ix: i32,
         iy: i32,
+        decode_gray: bool,
     ) -> Option<FrameBuf> {
         struct InflightGuard<'a> {
             state: &'a Mutex<HdTileState>,
@@ -702,7 +834,7 @@ impl HdTileInner {
             if let Some(parent) = miss_path.parent() {
                 let _ = atomic_io::create_dir_all_no_reparse(parent);
             }
-            let _ = atomic_io::write_bytes_atomic(&miss_path, b"");
+            let _ = atomic_io::write_bytes_atomic_nosync(&miss_path, b"");
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.missing.insert(key);
             return None;
@@ -720,14 +852,27 @@ impl HdTileInner {
             }
         };
 
-        let Some(frame) = decode_tile_gray256(&raw) else {
-            self.record_transient_error();
-            return None;
+        let frame = if decode_gray {
+            let Some(f) = decode_tile_gray256(&raw) else {
+                self.record_transient_error();
+                return None;
+            };
+            Some(f)
+        } else {
+            let valid_dims = image::ImageReader::new(std::io::Cursor::new(&raw))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+                .is_some_and(|(w, h)| w > 0 && h > 0 && w <= 512 && h <= 512);
+            if !valid_dims {
+                self.record_transient_error();
+                return None;
+            }
+            None
         };
 
-        // Store the original full-color `.webp` bytes once so CV, Native Radar Map, and LAN
-        // Companion share one cache with zero duplicate downloads.
-        if atomic_io::write_bytes_atomic(&webp_path, &raw).is_err() {
+        // Store the original full-color `.webp` bytes once without `sync_all` (rebuildable HTTP cache).
+        if atomic_io::write_bytes_atomic_nosync(&webp_path, &raw).is_err() {
             self.record_transient_error();
             return None;
         }
@@ -735,7 +880,7 @@ impl HdTileInner {
         self.record_success();
         self.downloads.fetch_add(1, Ordering::Release);
         self.tile_generation.fetch_add(1, Ordering::AcqRel);
-        Some(frame)
+        frame
     }
 }
 
@@ -1105,6 +1250,7 @@ impl UndergroundOverlayProvider {
                 let _ = std::thread::Builder::new()
                     .name(format!("gh-ug-overlay-{idx}"))
                     .spawn(move || {
+                        gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
                         let http = build_blocking_client(inner.timeout);
                         loop {
                             let next = {
@@ -2027,5 +2173,31 @@ mod tests {
         assert_eq!(fb.format, PixelFormat::Gray8);
         assert_eq!(fb.data[0], 104);
         assert_eq!(fb.data[200], 133);
+    }
+
+    #[test]
+    fn hd_tile_priority_queue_orders_front_and_closes_cleanly() {
+        assert_eq!(HdTileConfig::default().max_workers, 8);
+        let q = HdTileQueue::new();
+        {
+            let mut qst = q.state.lock().unwrap();
+            qst.items.push_back((2, -4, 0, 0));
+            qst.items.push_back((2, -4, 0, 1));
+            qst.items.push_front((2, -1, 5, 5));
+            assert_eq!(qst.items.pop_front(), Some((2, -1, 5, 5)));
+            assert_eq!(qst.items.pop_front(), Some((2, -4, 0, 0)));
+            assert_eq!(qst.items.pop_front(), Some((2, -4, 0, 1)));
+        }
+        let tmp = std::env::temp_dir().join(format!("gh_hd_prio_close_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let prov = HoyolabHdTileProvider::from_config(HdTileConfig {
+            disk_dir: tmp.clone(),
+            offline: true,
+            ..Default::default()
+        })
+        .expect("init provider");
+        prov.close();
+        assert!(prov.enqueue_job((2, -4, 0, 0), true).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

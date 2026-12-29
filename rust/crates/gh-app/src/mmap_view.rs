@@ -655,6 +655,7 @@ fn run_one_registration(shared: &Shared, registrar: &dyn ViewRegistrar, job: Job
 }
 
 fn registration_worker(shared: &Shared, registrar: &dyn ViewRegistrar, rx: &Receiver<WorkerCmd>) {
+    gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
     while let Ok(cmd) = rx.recv() {
         let job = match cmd {
             WorkerCmd::TrimScratch => {

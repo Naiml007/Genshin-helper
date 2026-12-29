@@ -658,6 +658,7 @@ await test('fault2_follow_up_skips_unchanged_pins_and_never_resets_player_choice
     isNaN,
     Infinity,
     GH_TAB_ID: 'tab-1',
+    MAP_PROVIDER_ID: 'hoyolab',
     NEARBY_QUERY_RADIUS: 260,
     NEARBY_QUERY_LIMIT: 40,
     lastNearbyPushTs: 0,
@@ -1476,6 +1477,8 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'en-us',
+      MAP_API_BASE: 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc',
+      mapSiteName: () => 'HoYoLAB',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
       extRequest: async (path) => (path === '/route'
         ? { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } }
@@ -1513,6 +1516,8 @@ await test('fault20_map_page_downloads_resist_page_hijack_and_never_report_false
       routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'en-us',
+      MAP_API_BASE: 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc',
+      mapSiteName: () => 'HoYoLAB',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
       extRequest: async (path) => (path === '/route'
         ? { ok: true, filename: 'r.ghroute.json', doc: { title: 'R', sections: [] } }
@@ -1621,6 +1626,8 @@ await test('fault22_popup_omits_broken_genshinmap_and_localizes_export_errors', 
       routeExportInFlight: false,
       getCurrentWebMapId: () => 2,
       _ghHoyolabApiLang: () => 'vi-vn',
+      MAP_API_BASE: 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc',
+      mapSiteName: () => 'HoYoLAB',
       _fetchHoyolabOriginJson: async () => ({ retcode: 0, data: { point_list: [], list: [] } }),
       extRequest: async () => ({
         ok: false,
@@ -1814,6 +1821,52 @@ await test('fault24_background_port_disconnect_sends_closing_tab_visibility_and_
 
   const refreshedAfter = hoyoPort.posted.slice(postedBefore).some((m) => m && m.data && m.data.type === 'GH_CMD_REFRESH_PINS');
   assert.equal(refreshedAfter, true, 'HoYoLAB tab must receive GH_CMD_REFRESH_PINS after closing /tab_visibility resolves');
+});
+
+// Miyoushe (miHoYo's Chinese map) runs the same page script as HoYoLAB with its own account and API.
+await test('miyoushe_page_script_uses_its_own_api_and_reads_a_signed_out_export_as_signed_out', async () => {
+  const head = PAGE_MAIN_JS.slice(PAGE_MAIN_JS.indexOf('const _ghHost'), PAGE_MAIN_JS.indexOf('const SCRIPT_VERSION'));
+  const siteOf = (hostname, pathname) => vm.runInNewContext(
+    `(function () { ${head} return { id: MAP_PROVIDER_ID, api: MAP_API_BASE }; })()`,
+    { window: { location: { hostname, pathname } } }
+  );
+  const map = '/ys/app/interactive-map/index.html';
+  assert.equal(JSON.stringify(siteOf('act.hoyolab.com', map)),
+    JSON.stringify({ id: 'hoyolab', api: 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc' }));
+  assert.equal(JSON.stringify(siteOf('act.mihoyo.com', map)),
+    JSON.stringify({ id: 'miyoushe', api: 'https://api-takumi.mihoyo.com/common/map_user/ys_obc' }));
+  for (const [host, path] of [['act.mihoyo.com', '/ys/event/signin/index.html'], ['act.mihoyo.com.evil.com', map], ['v3.yuanshen.site', map]]) {
+    assert.equal(siteOf(host, path), undefined, `${host}${path} must not boot the official-map script`);
+  }
+
+  // The account's marks may only be asked from the site the tab is on.
+  const hosts = [...PAGE_MAIN_JS.matchAll(/https:\/\/[a-z-]+\.(?:hoyolab|mihoyo)\.com\/common/g)].map((m) => m[0]);
+  assert.equal(hosts.length, 2, `API hosts belong in MAP_API_BASE only, found ${hosts}`);
+
+  const start = PAGE_MAIN_JS.indexOf('async function exportMarkedPins');
+  const end = PAGE_MAIN_JS.indexOf('// 7.3 Web-Native Route Companion');
+  const urls = [];
+  const logs = [];
+  const ctx = {
+    exportInProgress: false,
+    getCurrentWebMapId: () => 2,
+    _ghHoyolabApiLang: () => 'zh-cn',
+    MAP_API_BASE: siteOf('act.mihoyo.com', map).api,
+    mapSiteName: () => '米游社',
+    _fetchHoyolabOriginJson: async (u) => {
+      urls.push(u);
+      return u.includes('mark_map_point_list') ? { retcode: -2004, message: '请先登录', data: null } : { retcode: 0, data: { point_list: [] } };
+    },
+    extRequest: async () => { throw new Error('a signed-out export must not reach the app'); },
+    tr: (k) => k,
+    setLog: (m) => logs.push(m),
+  };
+  vm.createContext(ctx);
+  vm.runInContext(PAGE_MAIN_JS.slice(start, PAGE_MAIN_JS.lastIndexOf('// ====', end)), ctx, { filename: 'extension/page_main.js' });
+  const res = await ctx.exportMarkedPins('canonical');
+  assert.equal(res.ok, false);
+  assert.ok(logs.includes('page.export.login_required'), `expected the sign-in hint, got ${JSON.stringify(logs)}`);
+  assert.ok(urls.length === 2 && urls.every((u) => u.startsWith('https://api-takumi.mihoyo.com/')), JSON.stringify(urls));
 });
 
 // Fault 25 (extension/importer.js):
@@ -2145,6 +2198,75 @@ function createBackgroundClockHarness({ isFirefox = false, fetchHandler, nativeH
     jsonRes,
   };
 }
+
+// Miyoushe shares HoYoLAB's pin ids: what needs an official map goes to the one the player uses, and
+// never to a third-party map.
+await test('miyoushe_background_sends_official_map_work_to_the_map_in_use', async () => {
+  const CN = 'https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2';
+  const OS = 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2';
+  const queried = [];
+  const makeHarness = (active) => {
+    const h = createBackgroundClockHarness({
+      fetchHandler: (url) => {
+        if (url.includes('/status')) return h.jsonRes({ ok: true, active_map_provider: active, latest_seq: 1 });
+        return new Promise(() => {});
+      },
+      tabsQueryHandler: (q) => {
+        queried.push(q && q.url);
+        const urls = [].concat((q && q.url) || []);
+        return [{ id: 1, url: OS }, { id: 2, url: CN }].filter((t) => urls.some((u) => t.url.startsWith(u.replace('*', ''))));
+      },
+      executeScriptHandler: ({ args }) => [{ result: { ok: true, loggedIn: true, asked: args } }],
+    });
+    return h;
+  };
+  const exportTargets = async (active, urls) => {
+    const h = makeHarness(active);
+    const ports = urls.map((u, i) => h.makePort(i + 1, u));
+    ports.forEach((p) => h.connect(p));
+    await h.sendMsg({ kind: 'GET_STATE' });
+    await flushMicrotasks(20);
+    const res = await h.sendMsg({ kind: 'GH_CMD_EXPORT_PINS', targetFormat: 'canonical' });
+    const got = ports.map((p) => p.msgs.some((m) => m.data && m.data.type === 'GH_CMD_EXPORT_PINS'));
+    return { h, res, got };
+  };
+
+  const AS = 'https://genshin-impact-map.appsample.com/';
+  let r = await exportTargets('miyoushe', [OS, CN, AS]);
+  assert.deepEqual(r.got, [false, true, false], 'the export must come from the Miyoushe tab in use');
+  // Community routes skip pins marked on the map in use; the importer still reads HoYoLAB itself.
+  const marked = await r.h.sendMsg({ kind: 'HOYOLAB_GET_MARKED', mapIds: [2], anyOfficialMap: true });
+  assert.equal(marked.tabId, 2);
+  assert.equal(JSON.stringify(marked.asked.slice(1)), JSON.stringify(['https://api-takumi.mihoyo.com/common/map_user/ys_obc', 'miyoushe']));
+  const importer = await r.h.sendMsg({ kind: 'HOYOLAB_GET_MARKED', mapIds: [2] });
+  assert.equal(importer.tabId, 1);
+  assert.equal(JSON.stringify(importer.asked.slice(1)), JSON.stringify(['https://sg-public-api.hoyolab.com/common/map_user/ys_obc', 'hoyolab']));
+
+  // The importer writes to the account it names, whatever map is in use.
+  for (const [provider, tabId, host] of [['miyoushe', 2, 'api-takumi.mihoyo.com'], ['hoyolab', 1, 'sg-public-api.hoyolab.com']]) {
+    r.h.executeScriptCalls.length = 0;
+    await r.h.sendMsg({ kind: 'HOYOLAB_BATCH_MARK', provider, tabId, mapId: 2, pointIds: [5], isDelete: true, expectedAccountId: `${provider}:x` });
+    const call = r.h.executeScriptCalls[0];
+    assert.equal(call.target.tabId, tabId);
+    assert.equal(new URL(call.args[4]).host, host);
+    assert.equal(call.args[5], provider);
+  }
+  const crossed = await r.h.sendMsg({ kind: 'HOYOLAB_BATCH_MARK', provider: 'miyoushe', tabId: 1, mapId: 2, pointIds: [5] });
+  assert.equal(crossed.error, 'tab_closed', 'a Miyoushe write must never land in a HoYoLAB tab');
+
+  r = await exportTargets('hoyolab', [OS, CN, AS]);
+  assert.deepEqual(r.got, [true, false, false]);
+  r = await exportTargets('appsample', [AS]);
+  assert.equal(r.res.ok, false, 'AppSample must never answer an official-map export');
+  assert.deepEqual(r.got, [false]);
+
+  const h = makeHarness('hoyolab');
+  const bad = await h.sendMsg({ kind: 'GH_CMD_OPEN_ROUTE_URL', url: 'https://act.mihoyo.com/ys/event/x.html' });
+  assert.equal(bad.ok, false);
+  queried.length = 0;
+  void h.sendMsg({ kind: 'GH_CMD_OPEN_ROUTE_URL', url: `${CN}?share_id=9` }).catch(() => {});
+  assert.deepEqual(queried, ['https://act.mihoyo.com/ys/app/interactive-map/*'], 'a Miyoushe link must reuse a Miyoushe tab');
+});
 
 // Task A1: replies during the 750 ms shutdown drain (200 on /tab_visibility, 200 {engine_active:true} on /status, 503 on /route)
 // must never flip the extension badge back to ON or broadcast connected=true.
@@ -3072,6 +3194,122 @@ await test('route_bar_rapid_next_prev_steps_two_sections_in_page_main_and_provid
     await flushMicrotasks(8);
     assert.equal(sandbox.activeWebRoute.active_section, 0, `${label}: ends back on section 0`);
   }
+});
+
+await test('HOYOLAB_GET_MARKED anyOfficialMap falls back to Miyoushe tab and uses lang=zh-cn', async () => {
+  const onMsgListeners = [];
+  const fetchCalls = [];
+  const queriedUrls = [];
+  const miyousheTab = {
+    id: 42,
+    active: true,
+    url: 'https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2',
+  };
+  const sandbox = {
+    console: { log: () => {}, warn: () => {}, error: () => {}, info: () => {} },
+    Map,
+    Set,
+    Promise,
+    JSON,
+    RegExp,
+    URL,
+    URLSearchParams,
+    AbortController,
+    TextEncoder,
+    Uint8Array,
+    performance: { now: () => 1 },
+    document: { cookie: 'ltuid_v2=777' },
+    crypto: {
+      subtle: {
+        digest: async () => new Uint8Array(32).fill(0xab).buffer,
+      },
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    importScripts: () => {},
+    self: {},
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url: String(url), body: opts && opts.body ? JSON.parse(opts.body) : null });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ retcode: 0, data: { list: [{ point_id: 107596 }] } }),
+      };
+    },
+    chrome: {
+      runtime: {
+        id: 'test-ext',
+        lastError: null,
+        getURL: (p) => `chrome-extension://test-ext/${p}`,
+        getManifest: () => ({ version: EXT_VERSION }),
+        onConnect: { addListener: () => {} },
+        onMessage: { addListener: (fn) => onMsgListeners.push(fn) },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+      },
+      action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {}, setBadgeTextColor: () => {} },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      tabs: {
+        query: (q, cb) => {
+          queriedUrls.push(q.url);
+          cb(String(q.url).includes('act.mihoyo.com') ? [miyousheTab] : []);
+        },
+        onActivated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      windows: { onFocusChanged: { addListener: () => {} }, getLastFocused: (_o, cb) => cb && cb(null) },
+      storage: { local: { get: (_k, cb) => cb && cb({}), set: (_v, cb) => cb && cb() }, onChanged: { addListener: () => {} } },
+      scripting: {
+        executeScript: async ({ func, args }) => [{ result: await func(...args) }],
+      },
+    },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(PROVIDERS_REGISTRY_JS, sandbox, { filename: 'extension/providers_registry.js' });
+  vm.runInContext(BACKGROUND_JS, sandbox, { filename: 'extension/background.js' });
+
+  const sendMsg = (msg) => new Promise((resolve) => {
+    let handled = false;
+    for (const fn of onMsgListeners) {
+      if (fn(msg, { id: 'test-ext', url: 'chrome-extension://test-ext/importer.html' }, (resp) => { handled = true; resolve(resp); })) {
+        return;
+      }
+    }
+    if (!handled) resolve(null);
+  });
+
+  // Strict provider lookup without anyOfficialMap must NOT fall back to Miyoushe.
+  const strictRes = await sendMsg({ kind: 'HOYOLAB_GET_MARKED', mapIds: [2] });
+  assert.equal(strictRes.noTab, true, 'strict HoYoLAB query must not fall back to Miyoushe');
+
+  // anyOfficialMap: true falls back from default HoYoLAB to open Miyoushe tab with lang=zh-cn.
+  const anyRes = await sendMsg({ kind: 'HOYOLAB_GET_MARKED', anyOfficialMap: true, mapIds: [2] });
+  assert.equal(anyRes.ok, true, `expected fallback ok, got ${JSON.stringify(anyRes)}`);
+  assert.match(anyRes.accountId, /^miyoushe:[0-9a-f]{16}$/);
+  assert.deepEqual(Array.from(anyRes.markedByMap['2']), [107596]);
+  assert.ok(
+    fetchCalls.some((c) => c.url.includes('api-takumi.mihoyo.com') && c.url.includes('lang=zh-cn')),
+    `expected Miyoushe lang=zh-cn fetch, got ${JSON.stringify(fetchCalls)}`
+  );
+
+  // Batch mark on Miyoushe sends lang=zh-cn in both query string and JSON body.
+  fetchCalls.length = 0;
+  const batchRes = await sendMsg({
+    kind: 'HOYOLAB_BATCH_MARK',
+    provider: 'miyoushe',
+    tabId: 42,
+    mapId: 2,
+    pointIds: [107596],
+    isDelete: false,
+  });
+  assert.equal(batchRes.ok, true);
+  assert.equal(fetchCalls.length, 1);
+  assert.ok(fetchCalls[0].url.includes('api-takumi.mihoyo.com') && fetchCalls[0].url.includes('lang=zh-cn'));
+  assert.equal(fetchCalls[0].body.lang, 'zh-cn');
+  assert.ok(queriedUrls.some((u) => u.includes('act.hoyolab.com')) && queriedUrls.some((u) => u.includes('act.mihoyo.com')));
 });
 
 const failed = results.filter((r) => !r.ok);

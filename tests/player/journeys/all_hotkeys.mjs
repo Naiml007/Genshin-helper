@@ -32,7 +32,7 @@ const ACTIONS = [
   { act: 'nav_unlock', oldKey: 'alt+f2', newKey: 'alt+j', letter: 'j' },
   { act: 'nav_guide', oldKey: 'alt+h', newKey: 'alt+k', letter: 'k' },
   { act: 'nav_guide_next', oldKey: 'alt+n', newKey: 'alt+l', letter: 'l' },
-  { act: 'nav_detour', oldKey: 'alt+v', newKey: 'alt+m', letter: 'm' },
+  { act: 'nav_detour', oldKey: 'alt+v', newKey: 'alt+z', letter: 'z' },
   { act: 'nav_floor', oldKey: 'alt+b', newKey: 'alt+o', letter: 'o' },
   { act: 'nav_toggle', oldKey: 'alt+x', newKey: 'alt+p', letter: 'p' },
   { act: 'radar_toggle', oldKey: 'alt+`', newKey: 'alt+r', letter: 'r' },
@@ -150,10 +150,10 @@ export async function run(w, t) {
   const undoneOk = await waitUntil(() => !w.account.markedIds(2).includes(Number(CHESTS.shipment.id)), 8000, 60);
   t.check('nav_undo (alt+g) unmarks the chest on HoYoLAB', Boolean(undoneOk), w.account.markedIds(2));
 
-  // 8. nav_detour (alt+v -> alt+m): quick detour locks nearest chest, then unlock with alt+j.
+  // 8. nav_detour (alt+v -> alt+z): quick detour locks nearest chest, then unlock with alt+j.
   await checkOldPasses('nav_detour', 'alt+v');
-  await pressNew('nav_detour', 'alt+m');
-  t.check('nav_detour (alt+m) starts a quick detour',
+  await pressNew('nav_detour', 'alt+z');
+  t.check('nav_detour (alt+z) starts a quick detour',
     await untilReads(app, 'nav_hud', 'Rẽ nhanh', 3000), await app.read('nav_hud'));
   await app.press('alt+j');
   await untilTargeted(w, CHESTS.shipment, false, 4000);

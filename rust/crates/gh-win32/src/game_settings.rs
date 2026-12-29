@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED, ERROR_MORE_DATA,
-    ERROR_NO_MORE_ITEMS, GetLastError, HANDLE, HWND,
+    ERROR_NO_MORE_ITEMS, GetLastError, HANDLE, HWND, VARIANT_BOOL,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
@@ -20,9 +20,11 @@ use windows::Win32::Security::{
     TokenElevation, TokenPrimary,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize, IDispatch, IServiceProvider,
+    CLSIDFromProgID, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
+    DISPATCH_PROPERTYPUT, DISPPARAMS, IDispatch, IServiceProvider,
 };
+use windows::Win32::System::Ole::DISPID_PROPERTYPUT;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
     RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
@@ -34,7 +36,8 @@ use windows::Win32::System::Threading::{
     STARTUPINFOW, SetProcessMitigationPolicy, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::{
-    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_I4, VariantClear,
+    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_I2, VT_I4,
+    VT_UI4, VariantClear,
 };
 use windows::Win32::UI::Shell::{
     IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
@@ -46,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, SetWindowDisplayAffinity,
     WINDOW_DISPLAY_AFFINITY,
 };
-use windows::core::{BSTR, HRESULT, Interface, PCWSTR, PWSTR, w};
+use windows::core::{BSTR, GUID, HRESULT, Interface, PCWSTR, PWSTR, w};
 
 pub use gh_core::ui_layout::{
     AspectLabel, HdrClippingReport, UiLayout, build_borderless_launch_args, compute_ui_layout,
@@ -360,7 +363,64 @@ fn normalize_windows_path_for_compare(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Checks whether a `schtasks /query /xml` payload defines a `HighestAvailable` task whose
+/// State of the Windows Scheduled Task `<LogonTrigger>` controlling auto-launch at sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    pub reason: Option<String>,
+}
+
+impl AutostartStatus {
+    pub fn unsupported(reason: &str) -> Self {
+        Self {
+            supported: false,
+            enabled: false,
+            reason: Some(reason.to_owned()),
+        }
+    }
+}
+
+/// Checks whether a Task Scheduler XML payload contains at least one enabled `<LogonTrigger>`
+/// inside `<Triggers>...</Triggers>`. Omitted `<Enabled>` defaults to `true` per schema.
+pub fn scheduled_task_xml_has_enabled_logon_trigger(xml_bytes: &[u8]) -> bool {
+    let xml = decode_schtasks_xml_bytes(xml_bytes);
+    let Some(triggers) = extract_xml_tag_value(&xml, "Triggers") else {
+        return false;
+    };
+    let mut rest = triggers;
+    while let Some(pos) = rest.find("<LogonTrigger") {
+        let after_name = &rest[pos + "<LogonTrigger".len()..];
+        let Some(first_ch) = after_name.chars().next() else {
+            return false;
+        };
+        if !matches!(first_ch, '>' | '/' | ' ' | '\t' | '\r' | '\n') {
+            rest = after_name;
+            continue;
+        }
+        let Some(open_end) = after_name.find('>') else {
+            return false;
+        };
+        let open_tail = after_name[..open_end].trim_end();
+        if open_tail.ends_with('/') {
+            return true;
+        }
+        let body_start = &after_name[open_end + 1..];
+        let Some(close_idx) = body_start.find("</LogonTrigger>") else {
+            return true;
+        };
+        let block = &body_start[..close_idx];
+        let disabled = extract_xml_tag_value(block, "Enabled")
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+        if !disabled {
+            return true;
+        }
+        rest = &body_start[close_idx + "</LogonTrigger>".len()..];
+    }
+    false
+}
+
+/// Returns whether a `schtasks /query /xml` payload defines a `HighestAvailable` task whose
 /// `<Command>` points to `current_exe`. Prevents a dev or portable binary from accidentally
 /// waking an older installed binary via `GenshinHelper_Elevated`.
 pub fn scheduled_task_xml_matches_elevated_exe(xml_bytes: &[u8], current_exe: &Path) -> bool {
@@ -971,6 +1031,7 @@ impl Drop for ComApartmentGuard {
     }
 }
 
+#[repr(transparent)]
 struct VariantGuard(VARIANT);
 
 impl VariantGuard {
@@ -1010,15 +1071,382 @@ impl VariantGuard {
             },
         })
     }
+
+    fn bool_val(val: bool) -> Self {
+        let inner = VARIANT_0_0 {
+            vt: VT_BOOL,
+            wReserved1: 0,
+            wReserved2: 0,
+            wReserved3: 0,
+            Anonymous: VARIANT_0_0_0 {
+                boolVal: VARIANT_BOOL(if val { -1 } else { 0 }),
+            },
+        };
+        Self(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(inner),
+            },
+        })
+    }
+
+    fn dispatch(disp: IDispatch) -> Self {
+        let inner = VARIANT_0_0 {
+            vt: VT_DISPATCH,
+            wReserved1: 0,
+            wReserved2: 0,
+            wReserved3: 0,
+            Anonymous: VARIANT_0_0_0 {
+                pdispVal: std::mem::ManuallyDrop::new(Some(disp)),
+            },
+        };
+        Self(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(inner),
+            },
+        })
+    }
+
+    fn as_dispatch(&self) -> Option<IDispatch> {
+        // SAFETY: Reading the active `VARIANT` union tag and cloning the COM pointer when `VT_DISPATCH`.
+        unsafe {
+            let inner = &self.0.Anonymous.Anonymous;
+            if inner.vt == VT_DISPATCH {
+                (*inner.Anonymous.pdispVal).clone()
+            } else {
+                None
+            }
+        }
+    }
+
+    fn as_bstr(&self) -> Option<String> {
+        // SAFETY: Reading `bstrVal` strictly when `vt == VT_BSTR`.
+        unsafe {
+            let inner = &self.0.Anonymous.Anonymous;
+            if inner.vt == VT_BSTR {
+                Some((*inner.Anonymous.bstrVal).to_string())
+            } else {
+                None
+            }
+        }
+    }
+
+    fn as_i4(&self) -> Option<i32> {
+        // SAFETY: Reading integer union arm strictly matching its active `vt` tag.
+        unsafe {
+            let inner = &self.0.Anonymous.Anonymous;
+            if inner.vt == VT_I4 {
+                Some(inner.Anonymous.lVal)
+            } else if inner.vt == VT_I2 {
+                Some(i32::from(inner.Anonymous.iVal))
+            } else if inner.vt == VT_UI4 {
+                i32::try_from(inner.Anonymous.ulVal).ok()
+            } else {
+                None
+            }
+        }
+    }
 }
 
 impl Drop for VariantGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.0` was initialized as empty, `VT_I4`, or owned `VT_BSTR`.
+        // SAFETY: `self.0` was initialized as empty, `VT_I4`, `VT_BOOL`, `VT_DISPATCH`, or owned `VT_BSTR`.
         unsafe {
             let _ = VariantClear(&mut self.0);
         }
     }
+}
+
+const LOCALE_USER_DEFAULT: u32 = 0x0400;
+const TASK_TRIGGER_LOGON: i32 = 9;
+const TASK_CREATE_OR_UPDATE: i32 = 6;
+const TASK_LOGON_INTERACTIVE_TOKEN: i32 = 3;
+
+unsafe fn disp_id(disp: &IDispatch, name: &str) -> Result<i32, String> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let names = [PCWSTR(wide.as_ptr())];
+    let mut dispid = 0i32;
+    // SAFETY: Caller holds a live COM apartment and valid `IDispatch` proxy.
+    unsafe {
+        disp.GetIDsOfNames(&GUID::zeroed(), names.as_ptr(), 1, LOCALE_USER_DEFAULT, &mut dispid)
+            .map_err(|e| format!("GetIDsOfNames({name}) failed: {e}"))?;
+    }
+    Ok(dispid)
+}
+
+unsafe fn disp_call(
+    disp: &IDispatch,
+    name: &str,
+    args: &mut [VariantGuard],
+) -> Result<VariantGuard, String> {
+    // SAFETY: Reverses natural left-to-right args into COM `rgvarg` order; `VariantGuard` is `#[repr(transparent)]`.
+    unsafe {
+        let id = disp_id(disp, name)?;
+        args.reverse();
+        let params = DISPPARAMS {
+            rgvarg: if args.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                args.as_mut_ptr().cast::<VARIANT>()
+            },
+            rgdispidNamedArgs: std::ptr::null_mut(),
+            cArgs: args.len() as u32,
+            cNamedArgs: 0,
+        };
+        let mut out = VariantGuard::empty();
+        disp.Invoke(
+            id,
+            &GUID::zeroed(),
+            LOCALE_USER_DEFAULT,
+            DISPATCH_METHOD,
+            &params,
+            Some(&mut out.0),
+            None,
+            None,
+        )
+        .map_err(|e| format!("Invoke({name}) failed: {e}"))?;
+        Ok(out)
+    }
+}
+
+unsafe fn disp_get_args(
+    disp: &IDispatch,
+    name: &str,
+    args: &mut [VariantGuard],
+) -> Result<VariantGuard, String> {
+    // SAFETY: Reverses natural left-to-right args into COM `rgvarg` order; `VariantGuard` is `#[repr(transparent)]`.
+    unsafe {
+        let id = disp_id(disp, name)?;
+        args.reverse();
+        let params = DISPPARAMS {
+            rgvarg: if args.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                args.as_mut_ptr().cast::<VARIANT>()
+            },
+            rgdispidNamedArgs: std::ptr::null_mut(),
+            cArgs: args.len() as u32,
+            cNamedArgs: 0,
+        };
+        let mut out = VariantGuard::empty();
+        disp.Invoke(
+            id,
+            &GUID::zeroed(),
+            LOCALE_USER_DEFAULT,
+            DISPATCH_PROPERTYGET,
+            &params,
+            Some(&mut out.0),
+            None,
+            None,
+        )
+        .map_err(|e| format!("PropertyGet({name}) failed: {e}"))?;
+        Ok(out)
+    }
+}
+
+unsafe fn disp_get(disp: &IDispatch, name: &str) -> Result<VariantGuard, String> {
+    // SAFETY: Caller holds a live COM apartment and valid `IDispatch` proxy.
+    unsafe { disp_get_args(disp, name, &mut []) }
+}
+
+unsafe fn disp_put(disp: &IDispatch, name: &str, mut val: VariantGuard) -> Result<(), String> {
+    // SAFETY: Caller holds a live COM apartment and valid `IDispatch` proxy.
+    unsafe {
+        let id = disp_id(disp, name)?;
+        let mut named = DISPID_PROPERTYPUT;
+        let params = DISPPARAMS {
+            rgvarg: &mut val.0,
+            rgdispidNamedArgs: &mut named,
+            cArgs: 1,
+            cNamedArgs: 1,
+        };
+        disp.Invoke(
+            id,
+            &GUID::zeroed(),
+            LOCALE_USER_DEFAULT,
+            DISPATCH_PROPERTYPUT,
+            &params,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("PropertyPut({name}) failed: {e}"))
+    }
+}
+
+fn with_schedule_service<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&IDispatch) -> Result<T, String>,
+{
+    // SAFETY: Initializes an STA COM apartment on this thread; released after all COM proxies drop.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com_guard = if hr.is_ok() {
+        Some(ComApartmentGuard)
+    } else {
+        None
+    };
+
+    // Inner scope guarantees every COM proxy (including `root`) drops before `_com_guard` uninitializes COM.
+    {
+        // SAFETY: Standard Windows Task Scheduler automation object (`Schedule.Service`).
+        let root = unsafe {
+            let clsid = CLSIDFromProgID(w!("Schedule.Service"))
+                .map_err(|e| format!("CLSIDFromProgID(Schedule.Service) failed: {e}"))?;
+            let svc: IDispatch = CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("CoCreateInstance(Schedule.Service) failed: {e}"))?;
+            let mut connect_args = [
+                VariantGuard::empty(),
+                VariantGuard::empty(),
+                VariantGuard::empty(),
+                VariantGuard::empty(),
+            ];
+            let _ = disp_call(&svc, "Connect", &mut connect_args)?;
+            let mut folder_args = [VariantGuard::bstr(r"\")];
+            let folder_var = disp_call(&svc, "GetFolder", &mut folder_args)?;
+            folder_var
+                .as_dispatch()
+                .ok_or_else(|| "Schedule.Service GetFolder did not return IDispatch".to_owned())
+        }?;
+        f(&root)
+    }
+}
+
+/// Queries whether the installed `GenshinHelper_Elevated` Scheduled Task has an enabled
+/// `<LogonTrigger>` without ever spawning `schtasks.exe` or touching disk.
+pub fn query_autostart_status(is_installed: bool) -> AutostartStatus {
+    if let Some(desk) = crate::virtual_desktop::active() {
+        let (supported, enabled) = desk.autostart_state();
+        return AutostartStatus {
+            supported,
+            enabled,
+            reason: (!supported).then(|| "unsupported".to_owned()),
+        };
+    }
+    if !is_installed {
+        return AutostartStatus::unsupported("not_installed");
+    }
+    let elevated = is_process_elevated();
+    let Ok(current_exe) = std::env::current_exe() else {
+        return AutostartStatus::unsupported("exe_unknown");
+    };
+
+    let res = with_schedule_service(|root| {
+        // SAFETY: Valid COM apartment inside `with_schedule_service`.
+        unsafe {
+            let mut get_args = [VariantGuard::bstr(gh_core::ELEVATED_TASK_NAME)];
+            let task_var = match disp_call(root, "GetTask", &mut get_args) {
+                Ok(v) => v,
+                Err(_) => return Ok(AutostartStatus::unsupported("task_not_found")),
+            };
+            let Some(task) = task_var.as_dispatch() else {
+                return Ok(AutostartStatus::unsupported("task_not_found"));
+            };
+            let xml = disp_get(&task, "Xml")?
+                .as_bstr()
+                .unwrap_or_default();
+            if !scheduled_task_xml_matches_elevated_exe(xml.as_bytes(), &current_exe) {
+                return Ok(AutostartStatus::unsupported("task_mismatch"));
+            }
+            let enabled = scheduled_task_xml_has_enabled_logon_trigger(xml.as_bytes());
+            Ok(AutostartStatus {
+                supported: elevated,
+                enabled,
+                reason: (!elevated).then(|| "not_elevated".to_owned()),
+            })
+        }
+    });
+    res.unwrap_or_else(|_| AutostartStatus::unsupported("task_query_failed"))
+}
+
+/// Toggles ONLY `<LogonTrigger>` inside `GenshinHelper_Elevated` in memory via `Schedule.Service`
+/// COM. Never writes temp XML and never deletes the task, preserving zero-UAC demand-start.
+pub fn set_autostart_enabled(is_installed: bool, enable: bool) -> Result<AutostartStatus, String> {
+    if let Some(desk) = crate::virtual_desktop::active() {
+        let (supported, enabled) = desk.set_autostart_enabled(enable);
+        return Ok(AutostartStatus {
+            supported,
+            enabled,
+            reason: (!supported).then(|| "unsupported".to_owned()),
+        });
+    }
+    if !is_installed {
+        return Ok(AutostartStatus::unsupported("not_installed"));
+    }
+    if !is_process_elevated() {
+        return Ok(AutostartStatus::unsupported("not_elevated"));
+    }
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+
+    with_schedule_service(|root| {
+        // SAFETY: Valid COM apartment inside `with_schedule_service`.
+        unsafe {
+            let mut get_args = [VariantGuard::bstr(gh_core::ELEVATED_TASK_NAME)];
+            let task_var = match disp_call(root, "GetTask", &mut get_args) {
+                Ok(v) => v,
+                Err(_) => return Ok(AutostartStatus::unsupported("task_not_found")),
+            };
+            let Some(task) = task_var.as_dispatch() else {
+                return Ok(AutostartStatus::unsupported("task_not_found"));
+            };
+            let xml = disp_get(&task, "Xml")?
+                .as_bstr()
+                .unwrap_or_default();
+            if !scheduled_task_xml_matches_elevated_exe(xml.as_bytes(), &current_exe) {
+                return Ok(AutostartStatus::unsupported("task_mismatch"));
+            }
+
+            let def = disp_get(&task, "Definition")?
+                .as_dispatch()
+                .ok_or_else(|| "Task Definition missing".to_owned())?;
+            let triggers = disp_get(&def, "Triggers")?
+                .as_dispatch()
+                .ok_or_else(|| "Task Triggers missing".to_owned())?;
+            let count = disp_get(&triggers, "Count")?.as_i4().unwrap_or(0);
+            for i in (1..=count).rev() {
+                let mut item_args = [VariantGuard::i4(i)];
+                if let Some(trig) = disp_get_args(&triggers, "Item", &mut item_args)?.as_dispatch()
+                    && disp_get(&trig, "Type")?.as_i4() == Some(TASK_TRIGGER_LOGON)
+                {
+                    let mut rm_args = [VariantGuard::i4(i)];
+                    let _ = disp_call(&triggers, "Remove", &mut rm_args)?;
+                }
+            }
+            if enable {
+                let mut create_args = [VariantGuard::i4(TASK_TRIGGER_LOGON)];
+                let new_trig = disp_call(&triggers, "Create", &mut create_args)?
+                    .as_dispatch()
+                    .ok_or_else(|| "Triggers.Create returned null".to_owned())?;
+                disp_put(&new_trig, "Enabled", VariantGuard::bool_val(true))?;
+            }
+            if let Some(settings) = disp_get(&def, "Settings")?.as_dispatch() {
+                disp_put(&settings, "AllowDemandStart", VariantGuard::bool_val(true))?;
+            }
+
+            let mut reg_args = [
+                VariantGuard::bstr(gh_core::ELEVATED_TASK_NAME),
+                VariantGuard::dispatch(def),
+                VariantGuard::i4(TASK_CREATE_OR_UPDATE),
+                VariantGuard::bstr(""),
+                VariantGuard::bstr(""),
+                VariantGuard::i4(TASK_LOGON_INTERACTIVE_TOKEN),
+                VariantGuard::bstr(""),
+            ];
+            let _ = disp_call(root, "RegisterTaskDefinition", &mut reg_args)?;
+
+            let mut re_args = [VariantGuard::bstr(gh_core::ELEVATED_TASK_NAME)];
+            let task2 = disp_call(root, "GetTask", &mut re_args)?
+                .as_dispatch()
+                .ok_or_else(|| "Re-query task failed".to_owned())?;
+            let xml2 = disp_get(&task2, "Xml")?
+                .as_bstr()
+                .unwrap_or_default();
+            let actual = scheduled_task_xml_has_enabled_logon_trigger(xml2.as_bytes());
+            Ok(AutostartStatus {
+                supported: true,
+                enabled: actual,
+                reason: None,
+            })
+        }
+    })
 }
 
 fn extract_win32_error_code(err: &windows::core::Error) -> u32 {
@@ -1600,6 +2028,11 @@ pub fn refresh_exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
     } else {
         gh_core::WDA_NONE
     };
+    let mut current = 0u32;
+    // SAFETY: `target` is valid and `current` points to a stack `u32`; skip redundant DWM calls.
+    if unsafe { GetWindowDisplayAffinity(target, &mut current).is_ok() } && current == affinity {
+        return true;
+    }
     // SAFETY: `target` is a valid HWND and `affinity` is a valid `WDA_*` flag.
     unsafe { SetWindowDisplayAffinity(target, WINDOW_DISPLAY_AFFINITY(affinity)).is_ok() }
 }
@@ -2753,5 +3186,76 @@ mod tests {
         let p_huge = parse_genshin_display_prefs_json(huge_input.to_string().as_bytes()).unwrap();
         assert_eq!(p_huge.device_language_type, Some(1));
         assert_eq!(p_huge.map_open_vk, None);
+    }
+
+    #[test]
+    fn scheduled_task_xml_has_enabled_logon_trigger_handles_variants() {
+        let on = br#"<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers></Task>"#;
+        assert!(scheduled_task_xml_has_enabled_logon_trigger(on));
+
+        let off = br#"<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers></Task>"#;
+        assert!(!scheduled_task_xml_has_enabled_logon_trigger(off));
+
+        let self_close = br#"<Task><Triggers><LogonTrigger /></Triggers></Task>"#;
+        assert!(scheduled_task_xml_has_enabled_logon_trigger(self_close));
+
+        let omitted_enabled = br#"<Task><Triggers><LogonTrigger></LogonTrigger></Triggers></Task>"#;
+        assert!(scheduled_task_xml_has_enabled_logon_trigger(omitted_enabled));
+
+        let empty_triggers = br#"<Task><Triggers /></Task>"#;
+        assert!(!scheduled_task_xml_has_enabled_logon_trigger(empty_triggers));
+
+        let boot_only = br#"<Task><Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers></Task>"#;
+        assert!(!scheduled_task_xml_has_enabled_logon_trigger(boot_only));
+
+        let multi = br#"<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers></Task>"#;
+        assert!(scheduled_task_xml_has_enabled_logon_trigger(multi));
+
+        let mut utf16 = vec![0xFFu8, 0xFE];
+        for unit in "<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers></Task>"
+            .encode_utf16()
+        {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(scheduled_task_xml_has_enabled_logon_trigger(&utf16));
+    }
+
+    #[test]
+    fn autostart_reports_unsupported_when_not_installed() {
+        let q = query_autostart_status(false);
+        assert!(!q.supported);
+        assert!(!q.enabled);
+        assert_eq!(q.reason.as_deref(), Some("not_installed"));
+
+        let s = set_autostart_enabled(false, true).expect("unsupported must return Ok");
+        assert!(!s.supported);
+        assert!(!s.enabled);
+        assert_eq!(s.reason.as_deref(), Some("not_installed"));
+    }
+
+    #[test]
+    fn schedule_service_com_read_only_smoke() {
+        let res = with_schedule_service(|root| {
+            // SAFETY: Valid COM apartment inside `with_schedule_service`; strictly read-only queries.
+            unsafe {
+                let mut tasks_args = [VariantGuard::i4(0)];
+                let tasks = disp_call(root, "GetTasks", &mut tasks_args)?
+                    .as_dispatch()
+                    .ok_or_else(|| "GetTasks did not return IDispatch".to_owned())?;
+                let count = disp_get(&tasks, "Count")?
+                    .as_i4()
+                    .ok_or_else(|| "Tasks.Count did not return integer".to_owned())?;
+                if count >= 1 {
+                    let mut item_args = [VariantGuard::i4(1)];
+                    let first = disp_get_args(&tasks, "Item", &mut item_args)?
+                        .as_dispatch()
+                        .ok_or_else(|| "Tasks.Item(1) did not return IDispatch".to_owned())?;
+                    let name = disp_get(&first, "Name")?.as_bstr().unwrap_or_default();
+                    assert!(!name.is_empty(), "expected non-empty task name");
+                }
+                Ok(count)
+            }
+        });
+        assert!(res.is_ok(), "Schedule.Service read-only COM smoke failed: {res:?}");
     }
 }

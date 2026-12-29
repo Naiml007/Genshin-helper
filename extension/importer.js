@@ -24,9 +24,11 @@
   const btnRecheck = $('btn-recheck');
 
   const srcTabHoyolab = $('src-tab-hoyolab');
+  const srcTabMiyoushe = $('src-tab-miyoushe');
   const srcTabAppsample = $('src-tab-appsample');
   const srcTabKongying = $('src-tab-kongying');
   const tgtTabHoyolab = $('tgt-tab-hoyolab');
+  const tgtTabMiyoushe = $('tgt-tab-miyoushe');
   const tgtTabAppsample = $('tgt-tab-appsample');
   const tgtTabKongying = $('tgt-tab-kongying');
   const btnSwapDirection = $('btn-swap-direction');
@@ -35,6 +37,7 @@
   const panelAppsample = $('panel-appsample');
   const panelKongying = $('panel-kongying');
   const btnReadHoyolab = $('btn-read-hoyolab');
+  const descHoyolab = $('desc-hoyolab');
   const btnReadAppsample = $('btn-read-appsample');
   const btnJumpTravelGuide = $('btn-jump-travel-guide');
   const inputTravelGuideFiles = $('input-travel-guide-files');
@@ -79,7 +82,12 @@
   let engineOnline = false;
   let targetReady = false;
   let targetTabId = null;
-  let hoyolabState = { loggedIn: false, tabId: null, accountId: null, markedByMap: {} };
+  // The two official maps share pin ids but have separate accounts, so each keeps its own state.
+  const OFFICIAL_MAPS = ['hoyolab', 'miyoushe'];
+  const isOfficialMap = (id) => OFFICIAL_MAPS.includes(id);
+  const signedOutState = () => ({ loggedIn: false, tabId: null, accountId: null, markedByMap: {} });
+  const officialState = { hoyolab: signedOutState(), miyoushe: signedOutState() };
+  let reloadProvider = 'hoyolab';
   let appsampleState = { tabId: null, loggedIn: false, accountId: null, catalogReady: false, foundIds: [] };
   let kongyingState = { tabId: null, ids: [] };
   let browserInstanceId = null;
@@ -213,6 +221,7 @@
 
   function providerName(id) {
     if (id === 'hoyolab') return t('importer.provider.hoyolab');
+    if (id === 'miyoushe') return t('importer.provider.miyoushe');
     if (id === 'appsample') return t('importer.provider.appsample');
     if (id === 'kongying') return t('importer.provider.kongying');
     return String(id || '');
@@ -220,6 +229,7 @@
 
   function providerShortName(id) {
     if (id === 'hoyolab') return t('importer.provider.hoyolab');
+    if (id === 'miyoushe') return t('importer.provider.miyoushe');
     if (id === 'appsample') return t('importer.provider.appsample');
     if (id === 'kongying') return t('importer.provider.kongying_short');
     return String(id || '');
@@ -254,6 +264,7 @@
 
   function originsForProvider(provider) {
     if (provider === 'hoyolab') return ['https://act.hoyolab.com/*'];
+    if (provider === 'miyoushe') return ['https://act.mihoyo.com/*'];
     if (provider === 'appsample') return ['https://genshin-impact-map.appsample.com/*'];
     if (provider === 'kongying') return ['https://v3.yuanshen.site/*', 'https://yuanshen.site/*'];
     return [];
@@ -287,15 +298,15 @@
   }
 
   async function checkProviderStatus(provider, role = 'target') {
-    if (provider === 'hoyolab') {
-      const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: PERMANENT_MAP_IDS });
+    if (isOfficialMap(provider)) {
+      const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', provider, mapIds: PERMANENT_MAP_IDS });
       if (mkRes && mkRes.ok && mkRes.loggedIn) {
         const markedByMap = mkRes.markedByMap || {};
         const totalExisting = Object.values(markedByMap).reduce(
           (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
           0
         );
-        hoyolabState = {
+        officialState[provider] = {
           loggedIn: true,
           tabId: mkRes.tabId || null,
           accountId: mkRes.accountId || null,
@@ -304,18 +315,18 @@
         return {
           ready: true,
           dot: 'is-ok',
-          tabId: hoyolabState.tabId,
+          tabId: officialState[provider].tabId,
           text: t('importer.status.hoyolab_ready', { count: totalExisting })
         };
       }
-      hoyolabState = { loggedIn: false, tabId: null, accountId: null, markedByMap: {} };
+      officialState[provider] = signedOutState();
       return {
         ready: false,
         dot: 'is-err',
         tabId: null,
         text: (mkRes && mkRes.noTab)
-          ? t('importer.status.hoyolab_no_tab')
-          : t('importer.status.hoyolab_need_login')
+          ? t('importer.status.hoyolab_no_tab', { site: providerName(provider) })
+          : t('importer.status.hoyolab_need_login', { site: providerName(provider) })
       };
     }
 
@@ -449,8 +460,8 @@
   function isSnapshotAccountMismatch(snap) {
     const tgt = (snap && snap.target) || 'hoyolab';
     if (snap && snap.target_account_id) {
-      if (tgt === 'hoyolab' && hoyolabState.loggedIn && hoyolabState.accountId) {
-        return snap.target_account_id !== hoyolabState.accountId;
+      if (isOfficialMap(tgt) && officialState[tgt].loggedIn && officialState[tgt].accountId) {
+        return snap.target_account_id !== officialState[tgt].accountId;
       }
       if (tgt === 'appsample' && appsampleState.loggedIn && appsampleState.accountId) {
         return snap.target_account_id !== appsampleState.accountId;
@@ -632,18 +643,18 @@
     const tgt = activeTarget;
     const targetPayload = { target: tgt };
 
-    if (tgt === 'hoyolab') {
-      const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: PERMANENT_MAP_IDS });
+    if (isOfficialMap(tgt)) {
+      const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', provider: tgt, mapIds: PERMANENT_MAP_IDS });
       if (seq !== previewReqSeq) return false;
       if (mkRes && mkRes.ok && mkRes.loggedIn) {
-        hoyolabState = {
+        officialState[tgt] = {
           loggedIn: true,
-          tabId: mkRes.tabId || hoyolabState.tabId,
-          accountId: mkRes.accountId || hoyolabState.accountId || null,
+          tabId: mkRes.tabId || officialState[tgt].tabId,
+          accountId: mkRes.accountId || officialState[tgt].accountId || null,
           markedByMap: mkRes.markedByMap || {}
         };
       }
-      targetPayload.already_marked_by_map = hoyolabState.markedByMap || {};
+      targetPayload.already_marked_by_map = officialState[tgt].markedByMap || {};
     } else if (tgt === 'appsample') {
       const asRes = await sendBg({ kind: 'READ_APPSAMPLE_TAB', includeCatalog: true });
       if (seq !== previewReqSeq) return false;
@@ -704,9 +715,11 @@
   // -------------------------------------------------------------------------
 
   async function handleReadHoyolabTab() {
+    const src = activeSource;
+    const site = providerName(src);
     setBanner(sourceBanner, '');
     const granted = await requestOptionalOrigins([
-      ...originsForProvider('hoyolab'),
+      ...originsForProvider(src),
       ...originsForProvider(activeTarget)
     ]);
     if (!granted) {
@@ -714,13 +727,13 @@
       return;
     }
     btnReadHoyolab.disabled = true;
-    const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: PERMANENT_MAP_IDS });
+    const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', provider: src, mapIds: PERMANENT_MAP_IDS });
     btnReadHoyolab.disabled = false;
 
     if (!mkRes || !mkRes.ok || !mkRes.loggedIn) {
       const msg = (mkRes && mkRes.noTab)
-        ? t('importer.status.hoyolab_no_tab')
-        : t('importer.status.hoyolab_need_login');
+        ? t('importer.status.hoyolab_no_tab', { site })
+        : t('importer.status.hoyolab_need_login', { site });
       setBanner(sourceBanner, msg, 'warn');
       return;
     }
@@ -731,21 +744,21 @@
       0
     );
     if (total === 0) {
-      setBanner(sourceBanner, t('importer.hoyolab.zero_marked'), 'warn');
+      setBanner(sourceBanner, t('importer.hoyolab.zero_marked', { site }), 'warn');
       return;
     }
 
     setBanner(
       sourceBanner,
-      t('importer.hoyolab.tab_read_ok', { count: total, target: providerName(activeTarget) }),
+      t('importer.hoyolab.tab_read_ok', { site, count: total, target: providerName(activeTarget) }),
       'success'
     );
     await runPreviewRequest(
       {
-        source: 'hoyolab',
+        source: src,
         source_marked_by_map: markedByMap
       },
-      t('importer.preview.matching_hoyolab', { count: total, target: providerName(activeTarget) })
+      t('importer.preview.matching_hoyolab', { site, count: total, target: providerName(activeTarget) })
     );
   }
 
@@ -1204,7 +1217,7 @@
   // Live Batch Mark & 1-Click Rollback Engine
   // -------------------------------------------------------------------------
 
-  async function executeHoyolabBatchLoop(tabId, byMap, isDelete, onProgress, expectedAccountId = null) {
+  async function executeHoyolabBatchLoop(provider, tabId, byMap, isDelete, onProgress, expectedAccountId = null) {
     const entries = Object.entries(byMap);
     const totalPins = entries.reduce((sum, [, arr]) => sum + arr.length, 0);
     let donePins = 0;
@@ -1223,6 +1236,7 @@
         for (let attempt = 0; attempt < 3; attempt++) {
           const res = await sendBg({
             kind: 'HOYOLAB_BATCH_MARK',
+            provider,
             tabId,
             mapId,
             pointIds: slice,
@@ -1252,8 +1266,8 @@
   }
 
   async function executeTargetWrite(target, tabId, byMap, isDelete, onProgress, expectedAccountId = null) {
-    if (target === 'hoyolab') {
-      return executeHoyolabBatchLoop(tabId, byMap, isDelete, onProgress, expectedAccountId);
+    if (isOfficialMap(target)) {
+      return executeHoyolabBatchLoop(target, tabId, byMap, isDelete, onProgress, expectedAccountId);
     }
 
     const entries = Object.entries(byMap);
@@ -1318,24 +1332,24 @@
     cancelRequested = false;
     btnStartSync.disabled = true;
     if (btnDownloadKongying) btnDownloadKongying.disabled = true;
-    btnCancelSync.hidden = tgt !== 'hoyolab';
+    btnCancelSync.hidden = !isOfficialMap(tgt);
     btnReloadMap.hidden = true;
     progressWrap.hidden = false;
     progressBar.style.width = '0%';
-    progressLabel.textContent = tgt === 'hoyolab'
+    progressLabel.textContent = isOfficialMap(tgt)
       ? `0 / ${total}`
       : t('importer.sync.progress_target', { count: total, target: providerName(tgt) });
     progressPct.textContent = '0%';
     setBanner(syncBanner, '');
 
     const startExpectedAccountId =
-      tgt === 'hoyolab'
-        ? (hoyolabState.accountId || null)
+      isOfficialMap(tgt)
+        ? (officialState[tgt].accountId || null)
         : (tgt === 'appsample' ? (appsampleState.accountId || null) : null);
     const res = await executeTargetWrite(tgt, targetTabId, byMap, false, (done, tot, mapId) => {
       const pct = tot > 0 ? Math.round((done / tot) * 100) : 100;
       progressBar.style.width = `${pct}%`;
-      progressLabel.textContent = tgt === 'hoyolab'
+      progressLabel.textContent = isOfficialMap(tgt)
         ? t('importer.sync.progress', { done, total: tot, mapId })
         : t('importer.sync.progress_target', { count: tot, target: providerName(tgt) });
       progressPct.textContent = `${pct}%`;
@@ -1367,8 +1381,9 @@
         maps: nonEmptyMaps,
         reverted: false
       });
-      if (tgt === 'hoyolab') {
-        await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', reload: false });
+      if (isOfficialMap(tgt)) {
+        reloadProvider = tgt;
+        await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', provider: tgt, reload: false });
         setBtnLabel(btnReloadMap, t('importer.sync.reload_target_btn', { target: providerName(tgt) }));
         btnReloadMap.hidden = false;
       }
@@ -1438,7 +1453,7 @@
         return;
       }
 
-      btnCancelSync.hidden = tgt !== 'hoyolab';
+      btnCancelSync.hidden = !isOfficialMap(tgt);
       progressWrap.hidden = false;
       setBanner(syncBanner, '');
 
@@ -1450,7 +1465,7 @@
         (done, tot, mapId) => {
           const pct = tot > 0 ? Math.round((done / tot) * 100) : 100;
           progressBar.style.width = `${pct}%`;
-          progressLabel.textContent = tgt === 'hoyolab'
+          progressLabel.textContent = isOfficialMap(tgt)
             ? t('importer.history.undo_progress', { done, total: tot, mapId })
             : t('importer.sync.progress_target', { count: tot, target: providerName(tgt) });
           progressPct.textContent = `${pct}%`;
@@ -1470,8 +1485,9 @@
         );
       } else {
         await markSnapshotReverted(snap.id);
-        if (tgt === 'hoyolab') {
-          await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', reload: false });
+        if (isOfficialMap(tgt)) {
+          reloadProvider = tgt;
+          await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', provider: tgt, reload: false });
           setBtnLabel(btnReloadMap, t('importer.sync.reload_target_btn', { target: providerName(tgt) }));
           btnReloadMap.hidden = false;
         }
@@ -1582,6 +1598,7 @@
   function applyDirectionUi() {
     const srcBtns = [
       [srcTabHoyolab, 'hoyolab'],
+      [srcTabMiyoushe, 'miyoushe'],
       [srcTabAppsample, 'appsample'],
       [srcTabKongying, 'kongying']
     ];
@@ -1593,6 +1610,7 @@
     }
     const tgtBtns = [
       [tgtTabHoyolab, 'hoyolab'],
+      [tgtTabMiyoushe, 'miyoushe'],
       [tgtTabAppsample, 'appsample'],
       [tgtTabKongying, 'kongying']
     ];
@@ -1602,7 +1620,11 @@
       btn.classList.toggle('is-active', act);
       btn.setAttribute('aria-pressed', String(act));
     }
-    if (panelHoyolab) panelHoyolab.hidden = activeSource !== 'hoyolab';
+    // One panel for both official maps; its text names the one picked.
+    if (panelHoyolab) panelHoyolab.hidden = !isOfficialMap(activeSource);
+    const site = providerName(isOfficialMap(activeSource) ? activeSource : 'hoyolab');
+    if (descHoyolab) descHoyolab.textContent = t('importer.hoyolab.desc', { site });
+    setBtnLabel(btnReadHoyolab, t('importer.hoyolab.read_tab_btn', { site }));
     if (panelAppsample) panelAppsample.hidden = activeSource !== 'appsample';
     if (panelKongying) panelKongying.hidden = activeSource !== 'kongying';
     updateDirectionLabels();
@@ -1637,9 +1659,11 @@
   }
 
   if (srcTabHoyolab) srcTabHoyolab.addEventListener('click', () => switchDirection('hoyolab', null));
+  if (srcTabMiyoushe) srcTabMiyoushe.addEventListener('click', () => switchDirection('miyoushe', null));
   if (srcTabAppsample) srcTabAppsample.addEventListener('click', () => switchDirection('appsample', null));
   if (srcTabKongying) srcTabKongying.addEventListener('click', () => switchDirection('kongying', null));
   if (tgtTabHoyolab) tgtTabHoyolab.addEventListener('click', () => switchDirection(null, 'hoyolab'));
+  if (tgtTabMiyoushe) tgtTabMiyoushe.addEventListener('click', () => switchDirection(null, 'miyoushe'));
   if (tgtTabAppsample) tgtTabAppsample.addEventListener('click', () => switchDirection(null, 'appsample'));
   if (tgtTabKongying) tgtTabKongying.addEventListener('click', () => switchDirection(null, 'kongying'));
   if (btnSwapDirection) {
@@ -1706,7 +1730,7 @@
     cancelRequested = true;
   });
   btnReloadMap.addEventListener('click', async () => {
-    await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', reload: true });
+    await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', provider: reloadProvider, reload: true });
   });
   if (btnOpenSource) {
     btnOpenSource.addEventListener('click', () =>
@@ -1759,12 +1783,9 @@
             res(items || {});
           });
         });
-        if (prefs.gh_preferred_provider === 'appsample') {
+        if (['miyoushe', 'appsample', 'kongying'].includes(prefs.gh_preferred_provider)) {
           activeSource = 'hoyolab';
-          activeTarget = 'appsample';
-        } else if (prefs.gh_preferred_provider === 'kongying') {
-          activeSource = 'hoyolab';
-          activeTarget = 'kongying';
+          activeTarget = prefs.gh_preferred_provider;
         }
       }
     } catch (e) {}

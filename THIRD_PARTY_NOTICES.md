@@ -57,5 +57,14 @@ Run `.\.venv\Scripts\python.exe scripts/collect_licenses.py --cargo-manifest rus
 
 - Genshin-Helper is an independent, unofficial community tool and is **not affiliated with, endorsed by, sponsored by, or approved by** HoYoverse / COGNOSPHERE PTE. LTD.
 - HoYoLAB interactive map tiles, terrain images, underground floor overlays, point-of-interest (POI) coordinates, icons, screenshots, and community descriptions are **not licensed under this project's MIT License**.
-- Map datasets hydrated locally by `GenshinHelper.exe` (on first launch or via `--sync-data`) into the user's local cache (`%LOCALAPPDATA%\GenshinHelper\data`) are downloaded directly from public HoYoLAB endpoints by the end user for personal reference only and are excluded from this repository's MIT License.
-- Original application branding (the cat mascot in `assets/icons/`, `extension/icons/icon*.png`, `docs/media/logo.png` and `docs/media/guide/icon128.png`, and `assets/icons/app_compass_origin.png`) is original artwork created for Genshin-Helper with zero HoYoverse assets.
+- Map datasets hydrated locally by `GenshinHelper.exe` (on first launch or via `--sync-data`) into `%LOCALAPPDATA%\GenshinHelper\data` and on-demand caches stored in `%LOCALAPPDATA%\GenshinHelper\cache` (map tiles, underground overlays, offline pin catalogs, pin icons, and bounded LRU guide image caches) are downloaded directly from public endpoints by the end user's machine for personal, non-commercial reference only. They are never bundled with or re-hosted by Genshin-Helper and are excluded from this repository's MIT License.
+- Original application branding (the cat mascot in `assets/icons/`, `extension/icons/icon*.png`, `docs/media/logo.png` and `docs/media/guide/icon128.png`) is original artwork created for Genshin-Helper with zero HoYoverse assets.
+
+---
+
+## 4. External Community Data Sources & Takedown Policy
+
+- **BetterGI (`babalae/bettergi-scripts-list`):** Community farming and collection route scripts fetched on demand directly from <https://github.com/babalae/bettergi-scripts-list> by the end user. Copyright and licensing remain with the upstream repository and its respective route authors.
+- **AppSample (`genshin-impact-map.appsample.com`):** Optional browser-tab integration and per-pin community guide tips/screenshots fetched on demand for the currently inspected pin only (no bulk scraping or re-hosting). Genshin-Helper is independent and not affiliated with AppSample.
+- **Kongying Tavern / Yuanshen Map (`v3.yuanshen.site`):** Optional user-initiated browser map bridge and cross-map export/import. Genshin-Helper is independent and not affiliated with Kongying Tavern.
+- **Takedown / Removal Notice:** Genshin-Helper is a free, open-source, non-commercial project. If any rights holder or service operator requests removal or restriction of an external integration or data source, please open a GitHub issue or contact the maintainer and the request will be promptly respected.

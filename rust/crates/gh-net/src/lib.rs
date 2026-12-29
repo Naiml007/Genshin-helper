@@ -11,6 +11,7 @@ pub mod guide_video;
 pub mod hd_assets;
 pub mod hoyolab_sync;
 pub mod lan_companion;
+pub mod local_catalog;
 pub mod pin_guide;
 pub(crate) mod route_search_aliases;
 pub mod sync_server;
@@ -368,6 +369,10 @@ pub(crate) mod hoyo_pts_stream {
         pub point_group: Option<RawPointGroup>,
         pub ext_floor_id: Option<i64>,
         pub floor_id: Option<i64>,
+        pub display_state: Option<i64>,
+        pub z_level: Option<i64>,
+        pub icon_sign: Option<i64>,
+        pub area_id: Option<i64>,
     }
 
     impl<'de> Deserialize<'de> for RawHoyoPoint {
@@ -383,6 +388,10 @@ pub(crate) mod hoyo_pts_stream {
                 PointGroup,
                 ExtAttrsMap,
                 FloorId,
+                DisplayState,
+                ZLevel,
+                IconSign,
+                AreaId,
                 #[serde(other)]
                 Ignore,
             }
@@ -407,6 +416,12 @@ pub(crate) mod hoyo_pts_stream {
                                 out.ext_floor_id = map.next_value_seed(OptExtFloorSeed)?;
                             }
                             Field::FloorId => out.floor_id = map.next_value_seed(LooseI64Seed)?,
+                            Field::DisplayState => {
+                                out.display_state = map.next_value_seed(LooseI64Seed)?;
+                            }
+                            Field::ZLevel => out.z_level = map.next_value_seed(LooseI64Seed)?,
+                            Field::IconSign => out.icon_sign = map.next_value_seed(LooseI64Seed)?,
+                            Field::AreaId => out.area_id = map.next_value_seed(LooseI64Seed)?,
                             Field::Ignore => {
                                 let _ = map.next_value::<IgnoredAny>()?;
                             }

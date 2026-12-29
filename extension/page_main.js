@@ -3,16 +3,24 @@
 
     window.__gh_runtime_mode = 'extension';
 
+    // HoYoLAB and Miyoushe (miHoYo's Chinese site) serve the same map front end with the same pin ids
+    // and coordinates, so this file drives both. Only the account, the API host and the pin
+    // descriptions differ.
     const _ghHost = String(window.location.hostname || '').toLowerCase();
+    const _ghIsMiyoushe = _ghHost === 'act.mihoyo.com';
     if (
-        (_ghHost !== 'hoyolab.com' && !_ghHost.endsWith('.hoyolab.com')) ||
+        (_ghHost !== 'hoyolab.com' && !_ghHost.endsWith('.hoyolab.com') && !_ghIsMiyoushe) ||
         !window.location.pathname.includes('/interactive-map/')
     ) {
         return;
     }
+    const MAP_PROVIDER_ID = _ghIsMiyoushe ? 'miyoushe' : 'hoyolab';
+    const MAP_API_BASE = _ghIsMiyoushe
+        ? 'https://api-takumi.mihoyo.com/common/map_user/ys_obc'
+        : 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
 
-    const SCRIPT_VERSION = 'v5.15.1';
-    const SCRIPT_BUILD = '5.15.1-r1';
+    const SCRIPT_VERSION = 'v5.16.0';
+    const SCRIPT_BUILD = '5.16.0-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -95,6 +103,7 @@
     const smoothAnim = {
         rafId: null,
         lastTs: 0,
+        lastPanTs: 0,
         activeCtx: null,
         curLat: null,
         curLng: null,
@@ -178,6 +187,8 @@
     let manualLocCtxEl = null;
     let manualLocListenersCleanup = null;
     const cachedMarkedIdsByMap = new Map();
+    const lastMarkedFetchOkByMap = new Map();
+    let localSyncCtrl = null;
     const cachedMarkedFetchedAt = new Map();
     const markedFetchInFlight = new Map();
     const markedRefreshQueued = new Set();
@@ -289,9 +300,15 @@
 
     function tr(key, params) {
         if (window.GHI18n && typeof window.GHI18n.t === 'function') {
-            return window.GHI18n.t(key, params);
+            return window.GHI18n.t(key, { site: mapSiteName(), ...(params || {}) });
         }
         return key;
+    }
+
+    // Name of this map site in the page's own messages ({site}).
+    function mapSiteName() {
+        if (MAP_PROVIDER_ID !== 'miyoushe') return 'HoYoLAB';
+        return window.GHI18n && window.GHI18n.getLang() === 'zh-hans' ? '米游社' : 'Miyoushe';
     }
 
     console.log(`%c[Genshin Helper ${SCRIPT_BUILD}] Loaded (i18n ${window.GHI18n ? 'ok' : 'MISSING'}) (In-Place Dual Marker + Drag Auto-Unpin + Safe Compact UI)`, 'color: #38bdf8; font-size: 16px; font-weight: bold;');
@@ -305,10 +322,10 @@
 
     function isProtectedSpaNode(el) {
         if (!el || el.nodeType !== 1) return true;
-        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn')) {
+        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-local-sync-banner, #gh-local-sync-toast, #gh-recenter-btn, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn')) {
             return true;
         }
-        if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn')) {
+        if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask, #gh-local-sync-banner, #gh-local-sync-toast, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn')) {
             return true;
         }
         if (el.querySelector && el.querySelector('.leaflet-container')) {
@@ -764,6 +781,8 @@
             #gh-route-drawer, #gh-route-drawer *,
             #gh-recenter-btn, #gh-recenter-btn *,
             #gh-mini-toast, #gh-mini-toast *,
+            #gh-local-sync-banner, #gh-local-sync-banner *,
+            #gh-local-sync-toast, #gh-local-sync-toast *,
             #gh-manual-loc-dock, #gh-manual-loc-dock *,
             #gh-focus-clear-btn, .gh-filter-star-btn,
             #gh-manual-loc-banner, #gh-manual-loc-banner *,
@@ -2591,6 +2610,7 @@
             smoothAnim.rafId = null;
         }
         smoothAnim.lastTs = 0;
+        smoothAnim.lastPanTs = 0;
     }
 
     function _applyRenderedPose(lat, lng, dir, hasCam, rot) {
@@ -2675,7 +2695,12 @@
             const finalLat = panErr < 0.15 ? smoothAnim.tgtLat : nextPanLat;
             const finalLng = panErr < 0.15 ? smoothAnim.tgtLng : nextPanLng;
             const moveStep = Math.hypot(finalLat - baseLat, finalLng - baseLng);
-            if (moveStep >= 0.05 || (panErr < 0.15 && Math.hypot(finalLat - baseLat, finalLng - baseLng) > 0.01)) {
+            const MIN_PAN_INTERVAL_MS = 75;
+            const MIN_PAN_MOVE_STEP = 1.2;
+            const settlingFinal = panErr < 0.15 && Math.hypot(finalLat - baseLat, finalLng - baseLng) > 0.01;
+            const panIntervalOk = (ts - (smoothAnim.lastPanTs || 0)) >= MIN_PAN_INTERVAL_MS;
+            if (settlingFinal || (panIntervalOk && moveStep >= MIN_PAN_MOVE_STEP)) {
+                smoothAnim.lastPanTs = ts;
                 smoothAnim.panLat = finalLat;
                 smoothAnim.panLng = finalLng;
                 const zoom = (typeof smoothAnim.panZoom === 'number' && Number.isFinite(smoothAnim.panZoom))
@@ -3817,6 +3842,17 @@
                 fetchInitialStatus();
                 if (!wasConnected) {
                     syncInitialRouteState();
+                    if (localSyncCtrl) localSyncCtrl.onReconnect();
+                    // Non-stealing initial filter sync: pushes already-enabled HoYoLAB filters if
+                    // this tab is the active owner without hijacking ownership from another active tab.
+                    setTimeout(() => {
+                        try {
+                            const c = findMapContext();
+                            if (c && c.map) {
+                                pushLanPinsSnapshot(c, getCurrentWebMapId(), true, false);
+                            }
+                        } catch (e) {}
+                    }, 350);
                 }
             }
             return;
@@ -3941,7 +3977,7 @@
             method: 'POST',
             body: {
                 tab_id: GH_TAB_ID,
-                provider_id: 'hoyolab',
+                provider_id: MAP_PROVIDER_ID,
                 visible: isVisible,
                 focused: isFocused,
                 interacted: Boolean(opts && opts.interacted),
@@ -4012,17 +4048,21 @@
             const markersCount = (ctx.markerList && ctx.markerList.length) || countRbushItems(ctx.ciLayer && ctx.ciLayer._latlngMarkers);
             if (lastReportedMarkersCount !== null && markersCount !== lastReportedMarkersCount) {
                 lastReportedMarkersCount = markersCount;
+                const midNow = getCurrentWebMapId();
                 if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
                     pushNearbyPinsToServer(
                         playerLastState.lat,
                         playerLastState.lng,
-                        getCurrentWebMapId(),
+                        midNow,
                         playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
                         { force: true, userInitiated: false, filterChanged: false, onlyIfPinsChanged: true, preserveSelection: true }
                     );
+                } else {
+                    pushLanPinsSnapshot(ctx, midNow, false, false);
                 }
             } else if (lastReportedMarkersCount === null) {
                 lastReportedMarkersCount = markersCount;
+                pushLanPinsSnapshot(ctx, getCurrentWebMapId(), false, false);
             }
             const gisVm = resolveGisVm(ctx);
             const st = gisVm && gisVm.$store && gisVm.$store.state ? gisVm.$store.state : {};
@@ -4044,7 +4084,7 @@
                 method: 'POST',
                 body: {
                     tab_id: GH_TAB_ID,
-                    provider_id: 'hoyolab',
+                    provider_id: MAP_PROVIDER_ID,
                     tab_visible: tabVisible,
                     tab_focused: tabFocused,
                     center: [center.lat, center.lng],
@@ -4091,7 +4131,7 @@
                         const atId = data.active_target.id !== undefined && data.active_target.id !== null
                             ? String(data.active_target.id)
                             : '';
-                        const provOk = !data.active_map_provider || String(data.active_map_provider).toLowerCase() === 'hoyolab';
+                        const provOk = !data.active_map_provider || String(data.active_map_provider).toLowerCase() === MAP_PROVIDER_ID;
                         if (atId && !atId.includes(':') && provOk) {
                             setActiveNavTarget(data.active_target);
                         } else if (!data.locked_target) {
@@ -4100,6 +4140,17 @@
                     } else if (!data.locked_target) {
                         setActiveNavTarget(null);
                     }
+                    if (localSyncCtrl) localSyncCtrl.onReconnect();
+                    // Non-stealing initial filter sync: pushes already-enabled HoYoLAB filters if
+                    // this tab is the active owner without hijacking ownership from another active tab.
+                    setTimeout(() => {
+                        try {
+                            const c = findMapContext();
+                            if (c && c.map) {
+                                pushLanPinsSnapshot(c, getCurrentWebMapId(), true, false);
+                            }
+                        } catch (e) {}
+                    }, 350);
                 }
             })
             .catch(() => {
@@ -4550,7 +4601,7 @@
 
         const isEventForThisHoyolabTab = (ev) => {
             if (!ev || typeof ev !== 'object') return true;
-            if (ev.target_provider && String(ev.target_provider).toLowerCase() !== 'hoyolab') return false;
+            if (ev.target_provider && String(ev.target_provider).toLowerCase() !== MAP_PROVIDER_ID) return false;
             if (ev.owner_tab_id && String(ev.owner_tab_id) !== GH_TAB_ID) return false;
             return true;
         };
@@ -4558,7 +4609,7 @@
         if (data.type === 'TARGET_LOCK_UPDATED') {
             const locked = data.locked_target || null;
             const lockedId = locked && locked.id !== undefined && locked.id !== null ? String(locked.id) : '';
-            if (locked && (lockedId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab'))) {
+            if (locked && (lockedId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== MAP_PROVIDER_ID))) {
                 setActiveLockedPin(null);
             } else {
                 setActiveLockedPin(locked);
@@ -4569,7 +4620,7 @@
         if (data.type === 'NAV_TARGET_UPDATED') {
             const tgt = data.target || null;
             const tgtId = tgt && tgt.id !== undefined && tgt.id !== null ? String(tgt.id) : '';
-            if (!tgt || !tgtId || tgtId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab')) {
+            if (!tgt || !tgtId || tgtId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== MAP_PROVIDER_ID)) {
                 setActiveNavTarget(null);
             } else {
                 setActiveNavTarget(tgt);
@@ -4578,7 +4629,7 @@
         }
 
         if (data.type === 'TSP_ROUTE_UPDATED') {
-            if (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab') {
+            if (data.target_provider && String(data.target_provider).toLowerCase() !== MAP_PROVIDER_ID) {
                 clearTspRouteFromMap();
                 return;
             }
@@ -4677,8 +4728,11 @@
         const gisVm = resolveGisVm(ctx);
         const activeInfo = gisVm && gisVm.$store && gisVm.$store.state ? gisVm.$store.state.layeredExplorationInfo : null;
         const hasCanvasLayer = Boolean(gisVm && gisVm.canvasLayeredImageLayer);
-        const elevatorEl = document.querySelector('#underground-elevator, .underground-elevator');
-        const inLayer = Boolean(activeInfo || hasCanvasLayer || (elevatorEl && elevatorEl.offsetWidth > 0));
+        let inLayer = Boolean(activeInfo || hasCanvasLayer);
+        if (!inLayer && !document.hidden) {
+            const elevatorEl = document.querySelector('#underground-elevator, .underground-elevator');
+            inLayer = Boolean(elevatorEl && elevatorEl.offsetWidth > 0);
+        }
         const rawActiveFloorId = (activeInfo && activeInfo.activeFloorId !== undefined && activeInfo.activeFloorId !== null)
             ? Number(activeInfo.activeFloorId)
             : NaN;
@@ -4796,12 +4850,12 @@
             bindDragUnpinListeners(ctx);
             const targetMapId = data.map_id ? parseInt(data.map_id, 10) : 2;
             if (targetMapId !== getCurrentWebMapId()) {
-                if (typeof syncTargetReticleOverlay === 'function') {
+                if (!document.hidden && typeof syncTargetReticleOverlay === 'function') {
                     syncTargetReticleOverlay(ctx);
                 }
                 return;
             }
-            if (typeof activeNavTarget !== 'undefined' && activeNavTarget && typeof syncTargetReticleOverlay === 'function') {
+            if (!document.hidden && typeof activeNavTarget !== 'undefined' && activeNavTarget && typeof syncTargetReticleOverlay === 'function') {
                 syncTargetReticleOverlay(ctx);
             }
 
@@ -6044,7 +6098,7 @@
                     floor_name: layer.floor_name,
                     lock_floor: Boolean(lockFloor),
                     tab_id: GH_TAB_ID,
-                    provider_id: 'hoyolab',
+                    provider_id: MAP_PROVIDER_ID,
                     user_initiated: true
                 }
             });
@@ -6077,7 +6131,7 @@
                 body: {
                     action: 'unlock_manual_floor',
                     tab_id: GH_TAB_ID,
-                    provider_id: 'hoyolab',
+                    provider_id: MAP_PROVIDER_ID,
                     user_initiated: true
                 }
             });
@@ -6370,6 +6424,8 @@
     }
 
     function _ghHoyolabApiLang() {
+        // Miyoushe has Chinese data only.
+        if (MAP_PROVIDER_ID === 'miyoushe') return 'zh-cn';
         const lang = window.GHI18n && typeof window.GHI18n.getLang === 'function' ? window.GHI18n.getLang() : 'en';
         if (lang === 'vi') return 'vi-vn';
         if (lang === 'ja') return 'ja-jp';
@@ -6378,9 +6434,15 @@
         return 'en-us';
     }
 
-    async function _markPinViaHoyolabApi(mapId, pointId, action) {
+    async function _batchMarkPinsViaHoyolabApi(mapId, pointIds, action) {
+        const cleanIds = Array.isArray(pointIds)
+            ? pointIds.map((id) => Number(id)).filter((n) => Number.isInteger(n) && n > 0)
+            : [];
+        if (cleanIds.length === 0) {
+            return { ok: true, retcode: 0 };
+        }
         const apiLang = _ghHoyolabApiLang();
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `${MAP_API_BASE}/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         try {
             const resp = await fetch(url, {
                 method: 'POST',
@@ -6393,7 +6455,7 @@
                     map_id: Number(mapId) || 2,
                     app_sn: 'ys_obc',
                     lang: apiLang,
-                    list: [{ point_id: Number(pointId), is_delete: action === 'unmark' }]
+                    list: cleanIds.map((pid) => ({ point_id: pid, is_delete: action === 'unmark' }))
                 })
             });
             const json = await resp.json().catch(() => null);
@@ -6427,21 +6489,55 @@
         }
     }
 
-    async function _syncStoreMarkPointList(ctx, targetMapId) {
+    async function _markPinViaHoyolabApi(mapId, pointId, action) {
+        return _batchMarkPinsViaHoyolabApi(mapId, [pointId], action);
+    }
+
+    function _getVisibleFilterLabelIds(ctx) {
+        try {
+            const fpVm = resolveFilterPanelVm(ctx || findMapContext());
+            const flatCfg = _getFilterPanelFlatConfig(fpVm);
+            if (!flatCfg) return [];
+            const selectedIds = _collectSelectedMarkerIds(fpVm);
+            const out = [];
+            for (let i = 0; i < flatCfg.length && out.length < 512; i++) {
+                const entry = flatCfg[i];
+                if (_isFilterEntryVisible(entry, selectedIds)) {
+                    const n = Number(entry && entry.id);
+                    if (Number.isInteger(n) && n > 0) out.push(n);
+                }
+            }
+            return out;
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function _isSuccessfulMarkedEnvelope(env) {
+        if (!env || typeof env !== 'object') return false;
+        if (env.retcode === 0) return true;
+        if (env.retcode === undefined && env.data && (Array.isArray(env.data.list) || Array.isArray(env.data.point_list))) {
+            return true;
+        }
+        return false;
+    }
+
+    async function _syncStoreMarkPointList(ctx, targetMapId, opts = {}) {
         const curMid = getCurrentWebMapId();
         const mid = (targetMapId !== null && targetMapId !== undefined && !isNaN(Number(targetMapId)))
             ? parseInt(targetMapId, 10)
             : curMid;
         const apiLang = _ghHoyolabApiLang();
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `${MAP_API_BASE}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         try {
             const env = await _fetchHoyolabOriginJson(url);
-            if (!env || (env.retcode !== 0 && env.retcode !== undefined)) {
+            if (!_isSuccessfulMarkedEnvelope(env)) {
                 return cachedMarkedIdsByMap.get(mid) || new Set();
             }
             const ids = _extractMarkedIdsFromEnvelope(env);
             _applyLocalOverridesToSet(mid, ids);
             cachedMarkedIdsByMap.set(mid, ids);
+            lastMarkedFetchOkByMap.set(mid, true);
             cachedMarkedFetchedAt.set(mid, Date.now());
             if (mid === curMid) {
                 const curCtx = ctx || findMapContext();
@@ -6458,6 +6554,13 @@
                 if (gisVm && typeof gisVm.$gemit === 'function') {
                     try { gisVm.$gemit('updateMarkerCount'); } catch (e) {}
                 }
+            }
+            if (localSyncCtrl && !opts.skipLocalSync) {
+                localSyncCtrl.scheduleSnapshot({
+                    mapIdOverride: mid,
+                    preloadedMarkedIds: Array.from(ids),
+                    activeLabelIds: _getVisibleFilterLabelIds(ctx || findMapContext())
+                });
             }
             return ids;
         } catch (e) {
@@ -6529,7 +6632,7 @@
     async function handleNavMarkPin(data) {
         const rawPinId = (data && data.pin_id !== undefined && data.pin_id !== null) ? String(data.pin_id) : '';
         if (rawPinId.includes(':')) return;
-        if (data && data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab') return;
+        if (data && data.target_provider && String(data.target_provider).toLowerCase() !== MAP_PROVIDER_ID) return;
         if (data && data.owner_tab_id && String(data.owner_tab_id) !== GH_TAB_ID) return;
         const task = navMarkChain.then(async () => {
             const action = (data && data.action === 'unmark') ? 'unmark' : 'mark';
@@ -7015,7 +7118,7 @@
         return ids;
     }
 
-    function _refreshMarkedPinIds(mapId, force = false) {
+    function _refreshMarkedPinIds(mapId, force = false, opts = {}) {
         const mid = (mapId !== null && mapId !== undefined && !isNaN(Number(mapId)))
             ? parseInt(mapId, 10)
             : getCurrentWebMapId();
@@ -7032,21 +7135,22 @@
             markedRefreshQueued.add(mid);
             const runQueued = () => {
                 if (markedRefreshQueued.delete(mid)) {
-                    return _refreshMarkedPinIds(mid, true);
+                    return _refreshMarkedPinIds(mid, true, opts);
                 }
                 return markedFetchInFlight.get(mid) || cachedMarkedIdsByMap.get(mid) || new Set();
             };
             return inflight.then(runQueued, runQueued);
         }
         const apiLang = _ghHoyolabApiLang();
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `${MAP_API_BASE}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         const p = _fetchHoyolabOriginJson(url)
             .then((env) => {
-                if (env && (env.retcode === 0 || env.retcode === undefined)) {
+                if (_isSuccessfulMarkedEnvelope(env)) {
                     const prevSize = cachedMarkedIdsByMap.has(mid) ? cachedMarkedIdsByMap.get(mid).size : -1;
                     const ids = _extractMarkedIdsFromEnvelope(env);
                     _applyLocalOverridesToSet(mid, ids);
                     cachedMarkedIdsByMap.set(mid, ids);
+                    lastMarkedFetchOkByMap.set(mid, true);
                     cachedMarkedFetchedAt.set(mid, Date.now());
                     if (ids.size !== prevSize && playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
                         pushNearbyPinsToServer(
@@ -7056,6 +7160,13 @@
                             playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
                             { force: true }
                         );
+                    }
+                    if (localSyncCtrl && !opts.skipLocalSync) {
+                        localSyncCtrl.scheduleSnapshot({
+                            mapIdOverride: mid,
+                            preloadedMarkedIds: Array.from(ids),
+                            activeLabelIds: _getVisibleFilterLabelIds(findMapContext())
+                        });
                     }
                     return ids;
                 }
@@ -7260,7 +7371,7 @@
         if (labelNamesByKey.has(key)) return Promise.resolve(labelNamesByKey.get(key));
         if (labelFetchInFlight.has(key)) return labelFetchInFlight.get(key);
         const apiLang = key.split('|')[1];
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/label/tree?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `${MAP_API_BASE}/v1/map/label/tree?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         const p = _fetchHoyolabOriginJson(url)
             .then((env) => {
                 const names = new Map();
@@ -8224,25 +8335,55 @@
             const userInitiated = (opts && typeof opts.userInitiated === 'boolean')
                 ? opts.userInitiated
                 : Boolean(opts && opts.force);
+            const fpVmNearby = typeof resolveFilterPanelVm === 'function'
+                ? resolveFilterPanelVm(curCtxForSig)
+                : null;
+            const hasAuthFiltersNearby = Boolean(
+                fpVmNearby &&
+                typeof _getFilterPanelFlatConfig === 'function' &&
+                _getFilterPanelFlatConfig(fpVmNearby)
+            );
+            const activeLabelIdsNearby = (
+                hasAuthFiltersNearby &&
+                typeof _getVisibleFilterLabelIds === 'function'
+            )
+                ? _getVisibleFilterLabelIds(curCtxForSig)
+                : null;
+            const gisVmNearbyArea = (resolvedMapId === 2 && typeof resolveGisVm === 'function')
+                ? resolveGisVm(curCtxForSig)
+                : null;
+            const rawNearbyAreaId = (gisVmNearbyArea && gisVmNearbyArea.$store && gisVmNearbyArea.$store.state && gisVmNearbyArea.$store.state.areaInfo)
+                ? Number(gisVmNearbyArea.$store.state.areaInfo.id)
+                : null;
+            const activeAreaIdNearby = (rawNearbyAreaId !== null && Number.isInteger(rawNearbyAreaId) && rawNearbyAreaId >= 0)
+                ? rawNearbyAreaId
+                : null;
+            const nearbyBody = {
+                tab_id: GH_TAB_ID,
+                provider_id: MAP_PROVIDER_ID,
+                tab_visible: !document.hidden,
+                tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
+                user_initiated: userInitiated,
+                filter_changed: filterChanged,
+                focus_keys: inRouteDetail ? [] : Array.from(activeFocusKeys),
+                lat,
+                lng,
+                map_id: resolvedMapId,
+                floor_id: resolvedFloorId,
+                coverage_radius: Number(coverageRadius.toFixed(2)),
+                pins
+            };
+            if (activeLabelIdsNearby !== null) {
+                nearbyBody.active_label_ids = activeLabelIdsNearby;
+            }
+            if (activeAreaIdNearby !== null) {
+                nearbyBody.active_area_id = activeAreaIdNearby;
+            }
             extRequest('/nearby_pins', {
                 method: 'POST',
-                body: {
-                    tab_id: GH_TAB_ID,
-                    provider_id: 'hoyolab',
-                    tab_visible: !document.hidden,
-                    tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
-                    user_initiated: userInitiated,
-                    filter_changed: filterChanged,
-                    focus_keys: inRouteDetail ? [] : Array.from(activeFocusKeys),
-                    lat,
-                    lng,
-                    map_id: resolvedMapId,
-                    floor_id: resolvedFloorId,
-                    coverage_radius: Number(coverageRadius.toFixed(2)),
-                    pins
-                }
+                body: nearbyBody
             }).catch(() => {});
-            pushLanPinsSnapshot(curCtxForSig, resolvedMapId, force || filterChanged, userInitiated, preCollected);
+            pushLanPinsSnapshot(curCtxForSig, resolvedMapId, force || filterChanged, userInitiated, preCollected, activeLabelIdsNearby, activeAreaIdNearby);
             return true;
         } catch (e) {
             return false;
@@ -8323,7 +8464,7 @@
         }
     }
 
-    function pushLanPinsSnapshot(ctx, mapId = null, force = false, userInitiated = false, preCollected = null) {
+    function pushLanPinsSnapshot(ctx, mapId = null, force = false, userInitiated = false, preCollected = null, preActiveLabelIds = undefined, preActiveAreaId = undefined) {
         try {
             const curCtx = ctx || findMapContext();
             if (!curCtx || !curCtx.map) return false;
@@ -8395,6 +8536,26 @@
                 }
             }
 
+            const activeLabelIds = (preActiveLabelIds !== undefined)
+                ? preActiveLabelIds
+                : ((hasAuthoritativeFlatCfg && typeof _getVisibleFilterLabelIds === 'function')
+                    ? _getVisibleFilterLabelIds(curCtx)
+                    : null);
+            const activeAreaId = (preActiveAreaId !== undefined)
+                ? preActiveAreaId
+                : (() => {
+                    const gisVmForArea = (resolvedMapId === 2 && typeof resolveGisVm === 'function')
+                        ? resolveGisVm(curCtx)
+                        : null;
+                    const storeAreaId = (gisVmForArea && gisVmForArea.$store && gisVmForArea.$store.state && gisVmForArea.$store.state.areaInfo)
+                        ? Number(gisVmForArea.$store.state.areaInfo.id)
+                        : null;
+                    return (storeAreaId !== null && Number.isInteger(storeAreaId) && storeAreaId >= 0)
+                        ? storeAreaId
+                        : null;
+                })();
+            const activeLabelsSig = activeLabelIds !== null ? activeLabelIds.join(',') : '-';
+            const activeAreaSig = activeAreaId !== null ? String(activeAreaId) : '-';
             let markedCount = 0;
             for (let i = 0; i < entries.length; i++) {
                 if (entries[i].marked) markedCount++;
@@ -8402,7 +8563,7 @@
             const firstId = entries.length > 0 ? entries[0].id : '';
             const lastId = entries.length > 0 ? entries[entries.length - 1].id : '';
             const langTag = typeof _ghHoyolabApiLang === 'function' ? _ghHoyolabApiLang() : '';
-            const fp = `${langTag}:${resolvedMapId}:${entries.length}:${markedCount}:${firstId}:${lastId}`;
+            const fp = `${langTag}:${resolvedMapId}:${activeAreaSig}:${activeLabelsSig}:${entries.length}:${markedCount}:${firstId}:${lastId}`;
             if (!force && fp === lastLanPinsFp) {
                 if (hasFreshRawMarkers && !inRouteDetail && entries.length > 0 && !preRoutePinSnapshotByMap.has(resolvedMapId)) {
                     preRoutePinSnapshotByMap.set(resolvedMapId, entries.map((item) => ({ ...item })));
@@ -8452,20 +8613,27 @@
 
             lastLanPinsTs = now;
             const categories = Array.from(catMap.values()).sort((a, b) => b.count - a.count || a.id - b.id);
+            const lanPinsBody = {
+                tab_id: GH_TAB_ID,
+                provider_id: MAP_PROVIDER_ID,
+                tab_visible: !document.hidden,
+                tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
+                user_initiated: (typeof userInitiated === 'boolean') ? userInitiated : Boolean(force),
+                map_id: resolvedMapId,
+                names,
+                icon_urls: iconUrls,
+                categories,
+                pins
+            };
+            if (activeLabelIds !== null) {
+                lanPinsBody.active_label_ids = activeLabelIds;
+            }
+            if (activeAreaId !== null) {
+                lanPinsBody.active_area_id = activeAreaId;
+            }
             extRequest('/lan_pins', {
                 method: 'POST',
-                body: {
-                    tab_id: GH_TAB_ID,
-                    provider_id: 'hoyolab',
-                    tab_visible: !document.hidden,
-                    tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
-                    user_initiated: (typeof userInitiated === 'boolean') ? userInitiated : Boolean(force),
-                    map_id: resolvedMapId,
-                    names,
-                    icon_urls: iconUrls,
-                    categories,
-                    pins
-                }
+                body: lanPinsBody
             }).catch(() => {});
             return true;
         } catch (e) {
@@ -9295,14 +9463,13 @@
         const fmt = normalizedFmt;
         const mapId = getCurrentWebMapId();
         const apiLang = _ghHoyolabApiLang();
-        const apiBase = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
 
         exportInProgress = true;
         setLog(tr('page.export.fetching', { format: fmt }), '#38bdf8');
         try {
             // Fetch FULL point/list WITHOUT narrow label_ids filter so hidden categories are never dropped
-            const pointListUrl = `${apiBase}/v2/map/point/list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
-            const markedListUrl = `${apiBase}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+            const pointListUrl = `${MAP_API_BASE}/v2/map/point/list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+            const markedListUrl = `${MAP_API_BASE}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
 
             const [pointListEnvelope, markedListEnvelope] = await Promise.all([
                 _fetchHoyolabOriginJson(pointListUrl),
@@ -9310,11 +9477,11 @@
             ]);
 
             if (markedListEnvelope && typeof markedListEnvelope.retcode === 'number' && markedListEnvelope.retcode !== 0) {
-                if (markedListEnvelope.retcode === -100 || markedListEnvelope.retcode === 10001) {
+                if ([-100, -2004, 10001].includes(markedListEnvelope.retcode)) {
                     setLog(tr('page.export.login_required'), '#f59e0b');
-                    return { ok: false, error: 'HoYoLAB login required' };
+                    return { ok: false, error: `${mapSiteName()} login required` };
                 }
-                throw new Error(markedListEnvelope.message || `HoYoLAB retcode ${markedListEnvelope.retcode}`);
+                throw new Error(markedListEnvelope.message || `${mapSiteName()} retcode ${markedListEnvelope.retcode}`);
             }
 
             const res = await extRequest('/cross_map_export', {
@@ -9795,7 +9962,7 @@
                 return;
             }
             const nativeDrawerOpen = Boolean(document.querySelector('.route-detail'));
-            if (nativeDrawerOpen && routeStatus.provider === 'hoyolab') {
+            if (nativeDrawerOpen && (routeStatus.provider === 'hoyolab' || routeStatus.provider === 'miyoushe')) {
                 clearTspRouteFromMap();
                 return;
             }
@@ -10676,7 +10843,7 @@
         const prevRouteKey = _routeIdentityKey(activeWebRoute);
         const hadActiveRoute = Boolean(activeWebRoute && activeWebRoute.active);
         const hadActiveHoyolabRoute = Boolean(
-            hadActiveRoute && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab')
+            hadActiveRoute && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab' || activeWebRoute.provider === 'miyoushe')
         );
         activeWebRoute = (statusData && statusData.active) ? statusData : null;
         const nextRouteKey = _routeIdentityKey(activeWebRoute);
@@ -11486,7 +11653,7 @@
                         }
                         if (!routeDetailWasOpen) {
                             routeDetailWasOpen = true;
-                            if (activeWebRoute && activeWebRoute.active && activeWebRoute.provider === 'hoyolab') {
+                            if (activeWebRoute && activeWebRoute.active && (activeWebRoute.provider === 'hoyolab' || activeWebRoute.provider === 'miyoushe')) {
                                 renderWebRouteOverlay(activeWebRoute);
                             }
                         }
@@ -11601,7 +11768,7 @@
         const ctx = findMapContext();
         const mapId = getCurrentWebMapId();
         if (!ctx) {
-            return { ok: false, provider: 'hoyolab', map_id: mapId, mode: 'visible', pins: [], error: 'HoYoLAB map context not ready' };
+            return { ok: false, provider: MAP_PROVIDER_ID, map_id: mapId, mode: 'visible', pins: [], error: `${mapSiteName()} map context not ready` };
         }
         _ensureLabelNames(mapId);
         let centerLat = 0;
@@ -11631,7 +11798,7 @@
             is_custom: false
         })).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
 
-        return { ok: true, provider: 'hoyolab', map_id: mapId, mode: 'visible', pins, truncated: rawPins.length > maxPins };
+        return { ok: true, provider: MAP_PROVIDER_ID, map_id: mapId, mode: 'visible', pins, truncated: rawPins.length > maxPins };
     }
 
     window.__GH_BRIDGE__ = Object.freeze({
@@ -11686,6 +11853,7 @@
         isAutoPanEnabled: () => autoPanEnabled,
         setAutoPan: (enabled) => setAutoPanPinned(Boolean(enabled)),
         recenter: () => recenterToPlayer(),
+        getLocalSyncState: () => (localSyncCtrl ? localSyncCtrl.getState() : null),
         unwrapAngle
     });
 
@@ -11798,6 +11966,10 @@
     document.addEventListener('click', onDocClick, true);
     window.__gh_teardown = () => {
         try { window.__ghOnHoyolabRouteApi = null; } catch (e) {}
+        if (localSyncCtrl) {
+            try { localSyncCtrl.destroy(); } catch (e) {}
+            localSyncCtrl = null;
+        }
         cachedMapCtx = null;
         lastOpenedPopupRef = null;
         lastEnabledCatSig = null;
@@ -11923,6 +12095,122 @@
         playerDomMapRef = null;
         _cleanupOrphanPlayerMarkers(null);
     };
+    if (window.__GHLocalSync && typeof window.__GHLocalSync.createController === 'function') {
+        localSyncCtrl = window.__GHLocalSync.createController({
+            provider: MAP_PROVIDER_ID,
+            displayName: mapSiteName(),
+            requestLocalSync: async (method, body) => {
+                try {
+                    const data = await extRequest('/local_sync', { method, body });
+                    return { ok: true, status: 200, data, error: null };
+                } catch (e) {
+                    return {
+                        ok: false,
+                        status: (e && typeof e.status === 'number') ? e.status : 0,
+                        data: (e && e.data) || null,
+                        error: (e && e.message) ? e.message : 'request_failed'
+                    };
+                }
+            },
+            getAuthContext: async () => {
+                const accountHash = await window.__GHLocalSync.readHoyolabAccountHash(undefined, MAP_PROVIDER_ID);
+                return { loggedIn: Boolean(accountHash), accountHash };
+            },
+            getSnapshot: async (opts = {}) => {
+                const mid = (opts.mapIdOverride !== null && opts.mapIdOverride !== undefined && Number(opts.mapIdOverride) > 0)
+                    ? Number(opts.mapIdOverride)
+                    : getCurrentWebMapId();
+                if (!Number.isInteger(mid) || mid <= 0) return null;
+                let markedIds;
+                if (Array.isArray(opts.preloadedMarkedIds)) {
+                    markedIds = opts.preloadedMarkedIds;
+                } else {
+                    if (!lastMarkedFetchOkByMap.get(mid)) {
+                        await _refreshMarkedPinIds(mid, false, { skipLocalSync: true });
+                    }
+                    if (!lastMarkedFetchOkByMap.get(mid)) return null;
+                    markedIds = Array.from(cachedMarkedIdsByMap.get(mid) || []);
+                }
+                const activeLabelIds = Array.isArray(opts.activeLabelIds)
+                    ? opts.activeLabelIds
+                    : _getVisibleFilterLabelIds(findMapContext());
+                return { mapId: mid, markedIds, activeLabelIds, loggedIn: true };
+            },
+            applyFlushBatch: async (batch) => {
+                const nums = [];
+                const opIds = [];
+                const failedOps = [];
+                for (let i = 0; i < batch.op_ids.length; i++) {
+                    const n = Number(batch.pin_ids[i]);
+                    if (Number.isInteger(n) && n > 0) {
+                        nums.push(n);
+                        opIds.push(batch.op_ids[i]);
+                    } else {
+                        failedOps.push({ op_id: batch.op_ids[i], error_code: 'invalid_pin_id' });
+                    }
+                }
+                if (nums.length === 0) {
+                    return { ackedOpIds: [], failedOps };
+                }
+                const res = await _batchMarkPinsViaHoyolabApi(batch.map_id, nums, batch.action);
+                if (res.ok) {
+                    const curSet = cachedMarkedIdsByMap.get(batch.map_id);
+                    if (curSet) {
+                        for (const n of nums) {
+                            const key = String(n);
+                            if (batch.action === 'mark') curSet.add(key);
+                            else curSet.delete(key);
+                        }
+                    }
+                    return { ackedOpIds: opIds, failedOps };
+                }
+                const errCode = res.notLoggedIn
+                    ? 'not_logged_in'
+                    : (res.networkError ? 'network_error' : `http_${res.status || res.retcode || 'err'}`);
+                for (const oid of opIds) {
+                    failedOps.push({ op_id: oid, error_code: errCode });
+                }
+                return { ackedOpIds: [], failedOps, notLoggedIn: Boolean(res.notLoggedIn) };
+            },
+            revertBatch: async (entry) => {
+                const nums = entry.pinIds.map((id) => Number(id)).filter((n) => Number.isInteger(n) && n > 0);
+                if (nums.length === 0) return true;
+                const inverseAction = entry.action === 'mark' ? 'unmark' : 'mark';
+                const res = await _batchMarkPinsViaHoyolabApi(entry.mapId, nums, inverseAction);
+                if (res.ok) {
+                    const curSet = cachedMarkedIdsByMap.get(entry.mapId);
+                    if (curSet) {
+                        for (const n of nums) {
+                            const key = String(n);
+                            if (inverseAction === 'mark') curSet.add(key);
+                            else curSet.delete(key);
+                        }
+                    }
+                }
+                return Boolean(res.ok);
+            },
+            onAfterCloudWrite: async (affectedMapIds) => {
+                const curMid = getCurrentWebMapId();
+                const curCtx = findMapContext();
+                if (Array.isArray(affectedMapIds) && affectedMapIds.includes(curMid)) {
+                    await _syncStoreMarkPointList(curCtx, curMid, { skipLocalSync: true });
+                    if (curCtx) {
+                        _reconcileMarkedVisuals(curCtx, { skipSelectedPopup: false, forceRedraw: true });
+                        pushLanPinsSnapshot(curCtx, curMid, true);
+                    }
+                    if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+                        pushNearbyPinsToServer(
+                            playerLastState.lat,
+                            playerLastState.lng,
+                            curMid,
+                            playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
+                            { force: true }
+                        );
+                    }
+                }
+            }
+        });
+    }
     fetchInitialStatus();
     }
 

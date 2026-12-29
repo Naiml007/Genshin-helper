@@ -46,6 +46,32 @@ pub fn check_uipi_status(_game_hwnd: Option<isize>) -> UipiStatus {
     }
 }
 
+/// State of the Windows Scheduled Task `<LogonTrigger>` (always unsupported on Linux).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    pub reason: Option<String>,
+}
+
+impl AutostartStatus {
+    pub fn unsupported(reason: &str) -> Self {
+        Self {
+            supported: false,
+            enabled: false,
+            reason: Some(reason.to_owned()),
+        }
+    }
+}
+
+pub fn query_autostart_status(_is_installed: bool) -> AutostartStatus {
+    AutostartStatus::unsupported("unsupported_os")
+}
+
+pub fn set_autostart_enabled(_is_installed: bool, _enable: bool) -> Result<AutostartStatus, String> {
+    Ok(AutostartStatus::unsupported("unsupported_os"))
+}
+
 /// Never relaunch elevated on Linux: the app must run as the desktop user.
 pub fn relaunch_current_exe_elevated(_extra_args: &[&str]) -> bool {
     false

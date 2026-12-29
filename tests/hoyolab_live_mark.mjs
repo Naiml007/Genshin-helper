@@ -288,21 +288,31 @@ async function main() {
     }
 
     // A signed-in account restores its saved filter (often only waypoints/statues, which the nearby
-    // query skips as navigation landmarks), so switch to the collectible category for the test and
-    // put the original filter back at the end.
+    // query skips as navigation landmarks), so switch to the collectible category for the test,
+    // reload so HoYoLAB's Vue SPA actually loads those markers, and put the original filter back at the end.
     originalHash = await page.eval('location.hash');
     if (!/shown_types=([0-9]+,)*5(,|&|$)/.test(originalHash || '')) {
-      await page.eval(`(() => { location.hash = '#/map/${MAP_ID}?shown_types=5'; return true; })()`);
-      await sleep(3000);
+      await page.eval(`(() => { location.hash = '#/map/${MAP_ID}?shown_types=5'; location.reload(); return true; })()`);
+      await sleep(1500);
+      const rebooted = await waitFor(`window.__gh_booted_build === ${JSON.stringify(SCRIPT_BUILD)} && !!window.__GH_BRIDGE__ && !!(window.__GH_BRIDGE__.getContext() || {}).map`, 60000);
+      if (!rebooted) {
+        check('extension re-booted after switching shown_types=5', false);
+        return 1;
+      }
+      await sleep(2000);
     }
 
     pin = await waitFor(`(() => {
       const ctx = window.__GH_BRIDGE__.getContext();
       const c = ctx && ctx.map && ctx.map.getCenter();
       if (!c) return null;
-      const list = window.__GH_BRIDGE__.queryNearbyUncollectedPins(c.lat, c.lng, 600, 60) || [];
-      const p = list.find((x) => x && x.id !== null && x.id !== undefined && /^[0-9]+$/.test(String(x.id)) && Number.isFinite(x.lat) && Number.isFinite(x.lng));
-      return p ? { id: String(p.id), lat: p.lat, lng: p.lng } : null;
+      const isValid = (x) => x && x.id !== null && x.id !== undefined && /^[0-9]+$/.test(String(x.id)) && Number.isFinite(x.lat) && Number.isFinite(x.lng);
+      const near = (window.__GH_BRIDGE__.queryNearbyUncollectedPins(c.lat, c.lng, 600, 60) || []).find(isValid);
+      if (near) return { id: String(near.id), lat: near.lat, lng: near.lng };
+      // Saved profile center may sit outside Mondstadt where shown_types=5 Anemoculi live;
+      // fall back to the nearest unmarked pin anywhere on map 2 (_openPinPopup pans to it).
+      const nearest = (window.__GH_BRIDGE__.queryNearbyUncollectedPins(c.lat, c.lng, 1e9, 60) || []).find(isValid);
+      return nearest ? { id: String(nearest.id), lat: nearest.lat, lng: nearest.lng } : null;
     })()`, 60000);
     check('found an unmarked pin near the map center', pin, pin ? `pin ${pin.id}` : 'none');
     if (!pin) {

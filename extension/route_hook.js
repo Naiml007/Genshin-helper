@@ -3,7 +3,7 @@
 
     const _ghHost = String(window.location.hostname || '').toLowerCase();
     if (
-        (_ghHost !== 'hoyolab.com' && !_ghHost.endsWith('.hoyolab.com')) ||
+        (_ghHost !== 'hoyolab.com' && !_ghHost.endsWith('.hoyolab.com') && _ghHost !== 'act.mihoyo.com') ||
         !window.location.pathname.includes('/interactive-map/')
     ) {
         return;

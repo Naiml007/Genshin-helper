@@ -45,7 +45,7 @@
           <svg class="ui-ico version-badge-ico vico-ready" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path fill-rule="evenodd" d="M8.3 3H15.7L21 8.3V15.7L15.7 21H8.3L3 15.7V8.3ZM16.8 9.2L15.2 7.6L10.6 12.2L8.6 10.2L7.0 11.8L10.6 15.4Z"/>
           </svg>
-          <span class="btn-label">v5.15.1</span>
+          <span class="btn-label">v5.16.0</span>
         </button>
       </div>
 
@@ -132,6 +132,7 @@
             </button>
             <select id="select-map-provider" class="provider-select" data-i18n-title="popup.provider.select_title" data-i18n-aria-label="popup.provider.select_title" title="Chọn bản đồ muốn mở">
               <option value="hoyolab" data-i18n="popup.provider.hoyolab">HoYoLAB</option>
+              <option value="miyoushe" data-i18n="popup.provider.miyoushe">Miyoushe (CN)</option>
               <option value="kongying" data-i18n="popup.provider.kongying">Kongying (OS)</option>
               <option value="appsample" data-i18n="popup.provider.appsample">AppSample</option>
             </select>
@@ -668,6 +669,27 @@
               </button>
             </div>
           </div>
+
+          <!-- Compact bottom tray: Start with Windows -->
+          <div id="autostart-tray" class="t3-hud-tray tools-tray tools-tray--last">
+            <label class="hud-cap-row" for="toggle-autostart" data-i18n-title="popup.autostart.tooltip" title="Tự mở Genshin Helper thu gọn trong khay hệ thống khi đăng nhập Windows (chỉ bật/tắt LogonTrigger của tác vụ cài đặt sẵn).">
+              <span class="hud-cap-left">
+                <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M11 2H13V12H11ZM15.5 4.3L16.6 2.6A9.5 9.5 0 1 1 7.4 2.6L8.5 4.3A7.5 7.5 0 1 0 15.5 4.3Z"/>
+                </svg>
+                <span class="hud-cap-title" data-i18n="popup.autostart.title">Khởi động cùng Windows</span>
+                <span id="autostart-hint" class="autostart-hint" hidden></span>
+              </span>
+              <span class="switch switch--sm">
+                <input id="toggle-autostart" type="checkbox">
+                <span class="switch-track">
+                  <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                  <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                  <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                </span>
+              </span>
+            </label>
+          </div>
         </section>
       </section>
 
@@ -874,7 +896,7 @@
               </div>
               <div class="preset-row">
                 <button type="button" class="preset-btn" data-target="switch" data-key="alt+q" data-label="Alt + Q">Alt + Q</button>
-                <button type="button" class="preset-btn" data-target="switch" data-key="alt+m" data-label="Alt + M">Alt + M</button>
+                <button type="button" class="preset-btn" data-target="switch" data-key="alt+w" data-label="Alt + W">Alt + W</button>
                 <button type="button" class="preset-btn" data-target="switch" data-key="mouse5" data-label="Mouse 5 (Chuột hông)" data-label-i18n="popup.hotkeys.mouse5">Mouse 5</button>
                 <button type="button" class="preset-btn" data-target="switch" data-key="f8" data-label="F8">F8</button>
               </div>
@@ -1070,6 +1092,18 @@
                 <div id="rec-box-nav_layout" class="recorder-box is-brass" tabindex="0" role="button" aria-labelledby="hk-lbl-nav_layout" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
                   <span id="rec-display-nav_layout" class="recorder-value">Alt + F3</span>
                   <span id="rec-badge-nav_layout" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
+                </div>
+              </span>
+            </div>
+          </div>
+          <div class="recorder-group recorder-group--compact" data-group="world_map_toggle" data-i18n-title="popup.hotkeys.tip.world_map_toggle">
+            <div class="hk-nav-line">
+              <span id="hk-lbl-world_map_toggle" class="recorder-title" data-i18n="popup.hotkeys.world_map_toggle_title">Bản đồ lớn (No Browser)</span>
+              <span class="hk-slot-right">
+                <button type="button" class="hk-info-dot" data-hk-info="world_map_toggle" aria-label="" hidden>i</button>
+                <div id="rec-box-world_map_toggle" class="recorder-box is-sky" tabindex="0" role="button" aria-labelledby="hk-lbl-world_map_toggle" data-i18n-title="popup.hotkeys.box_tooltip" title="Click rồi nhấn phím trên bàn phím (Esc để hủy)">
+                  <span id="rec-display-world_map_toggle" class="recorder-value">Alt + M</span>
+                  <span id="rec-badge-world_map_toggle" class="recorder-badge" data-i18n="popup.hotkeys.badge_change">Đổi phím</span>
                 </div>
               </span>
             </div>
@@ -1389,9 +1423,9 @@
       <div class="update-ver-row">
         <div class="update-ver-pair">
           <span class="update-ver-label" data-i18n="popup.update.current_label">Hiện tại</span>
-          <code id="update-ver-current" class="update-ver-code">v5.15.1</code>
+          <code id="update-ver-current" class="update-ver-code">v5.16.0</code>
           <span id="update-ver-arrow" class="update-ver-arrow" hidden>→</span>
-          <code id="update-ver-latest" class="update-ver-code update-ver-code--new" hidden>v5.15.1</code>
+          <code id="update-ver-latest" class="update-ver-code update-ver-code--new" hidden>v5.16.0</code>
         </div>
         <span id="update-sha-pill" class="update-sha-pill" hidden>SHA-256</span>
       </div>

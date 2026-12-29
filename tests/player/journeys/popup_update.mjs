@@ -8,7 +8,7 @@ import { closePopup, openConnected, photographPopup, pick, shown, textOf, waitRe
 export const id = 'popup-update';
 export const title = 'Kiểm tra cập nhật qua máy chủ giả nội bộ: hiện huy hiệu và ngăn cập nhật, mở trang GitHub, lưu chế độ cập nhật';
 export const covers = ['popup:btn-update-primary', 'popup:btn-update-github', 'popup:select-update-mode',
-  'tray:on_check_update', 'route:POST /app_update', 'callback:on_app_update'];
+  'route:POST /app_update', 'callback:on_app_update'];
 // Keep startup auto-check off so the initial boot before the mock server starts never contacts real GitHub.
 export const world = {
   session: 'sess_20261127_011306',
@@ -129,20 +129,6 @@ export async function run(w, t) {
       await popup.eval(`document.querySelector('#select-update-mode').value === 'off' && document.querySelector('#version-badge').classList.contains('has-update')`),
       { mode: await popup.eval(`document.querySelector('#select-update-mode').value`) });
     await closePopup(w);
-
-    // From 5.7.0 to 5.14.0 this click froze the app for good. It runs last, so that a new freeze
-    // cannot hide what the checks above found.
-    const sinceTray = w.app.mark();
-    let trayOpened = null;
-    let trayErr = null;
-    try {
-      await w.app.send('tray', { action: 'check_update' }, 2500);
-      trayOpened = await w.app.waitEvent((e) => e.ev === 'opened', 2500, 'opened event from tray check_update', sinceTray);
-    } catch (e) {
-      trayErr = e.message;
-    }
-    t.check('tray check_update opens the release URL without deadlocking',
-      Boolean(trayOpened && trayOpened.target === RELEASE_URL), trayOpened || trayErr);
   } finally {
     unsub();
     mock.close();

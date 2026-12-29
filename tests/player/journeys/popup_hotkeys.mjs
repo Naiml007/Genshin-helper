@@ -85,13 +85,13 @@ export async function run(w, t) {
     await until('nav_hud', (o) => o, 3000, 'Mini-HUD restored after walk');
   }
 
-  // Preset pill on quick-switch: switch from Alt+Q to Alt+M.
+  // Preset pill on quick-switch: switch from Alt+Q to Alt+W (Alt+M is now default world_map_toggle).
   popup = await openHotkeys();
   req = w.link.log.length;
-  await click(popup, '.preset-btn[data-target="switch"][data-key="alt+m"]');
+  await click(popup, '.preset-btn[data-target="switch"][data-key="alt+w"]');
   await waitReq(w, '/set_hotkeys', req);
-  t.check('preset updates quick-switch to Alt + M', await waitUntil(async () =>
-    await textOf(popup, '#rec-display-switch') === 'Alt + M' && app.config().hotkey_switch === 'alt+m', 1500, 40),
+  t.check('preset updates quick-switch to Alt + W', await waitUntil(async () =>
+    await textOf(popup, '#rec-display-switch') === 'Alt + W' && app.config().hotkey_switch === 'alt+w', 1500, 40),
     { ui: await textOf(popup, '#rec-display-switch'), cfg: app.config().hotkey_switch });
   await closePopup(w);
 
@@ -99,9 +99,9 @@ export async function run(w, t) {
   const oldSwitch = await app.press('alt+q');
   t.check('old switch key Alt+Q no longer fires', !oldSwitch.swallowed, oldSwitch);
   const sinceSwitch = app.mark();
-  const newSwitch = await app.press('alt+m');
+  const newSwitch = await app.press('alt+w');
   const focused = await app.waitEvent((e) => e.ev === 'focus' && e.window === 'browser', 2000, 'focus switching to browser', sinceSwitch);
-  t.check('preset Alt+M switches focus to the browser', newSwitch.swallowed && focused.window === 'browser', { newSwitch, focused });
+  t.check('preset Alt+W switches focus to the browser', newSwitch.swallowed && focused.window === 'browser', { newSwitch, focused });
 
   // Duplicate warning: bind nav_undo to Alt+F (already used by nav_mark).
   popup = await openHotkeys();

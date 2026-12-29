@@ -2827,10 +2827,11 @@ mod tests {
             "route_next": "alt+f6",
             "route_stop": "alt+f7",
             "nav_detour": "alt+v",
-            "nav_floor": "alt+b"
+            "nav_floor": "alt+b",
+            "world_map_toggle": "alt+m"
         });
         let actions: Vec<String> = defaults.as_object().unwrap().keys().cloned().collect();
-        let menu_keys = ["nav_layout", "nav_unlock", "route_prev", "route_next", "nav_detour", "nav_floor"];
+        let menu_keys = ["nav_layout", "nav_unlock", "route_prev", "route_next", "nav_detour", "nav_floor", "world_map_toggle"];
 
         let on = advisor
             .check_conflicts(&json!({"bindings": defaults, "lang": "vi", "suppress_enabled": true}))

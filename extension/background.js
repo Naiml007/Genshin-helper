@@ -27,6 +27,7 @@ const MAP_TAB_ALLOWED_ROUTES = Object.freeze({
   '/report_state': Object.freeze(['POST']),
   '/nearby_pins': Object.freeze(['POST']),
   '/lan_pins': Object.freeze(['POST']),
+  '/local_sync': Object.freeze(['GET', 'POST']),
   '/nav_command': Object.freeze(['POST']),
   '/plan_tsp_route': Object.freeze(['POST']),
   '/cross_map_export': Object.freeze(['POST']),
@@ -53,6 +54,12 @@ const MAP_TAB_ALLOWED_ROUTE_ACTIONS = new Set([
   'mark_stop',
   'unmark_stop',
   'parse_share_url'
+]);
+
+const MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS = new Set([
+  'ingest_snapshot',
+  'claim_flush_batch',
+  'ack_flush_batch'
 ]);
 
 const MAP_TAB_FORWARDED_EVENTS = new Set([
@@ -89,6 +96,7 @@ const MAX_ROUTE_PINS = 5000;
 
 const PIN_SOURCE_URLS = {
   hoyolab: ['https://act.hoyolab.com/ys/app/interactive-map/*'],
+  miyoushe: ['https://act.mihoyo.com/ys/app/interactive-map/*'],
   appsample: ['https://genshin-impact-map.appsample.com/*'],
   kongying: ['https://v3.yuanshen.site/*', 'https://yuanshen.site/*']
 };
@@ -183,6 +191,11 @@ function isAllowedMapTabApiRequest(path, method, body) {
   if (path === '/route' && normMethod === 'POST') {
     const action = inferRouteActionFromPayload(body, normMethod);
     if (!MAP_TAB_ALLOWED_ROUTE_ACTIONS.has(action)) return false;
+  }
+  if (path === '/local_sync' && normMethod === 'POST') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+    const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+    if (!MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS.has(action)) return false;
   }
   return true;
 }
@@ -525,6 +538,30 @@ async function automatePaimonImportOnPage(wishUrl, targetServer, autoSave, expec
   return { ok: true, stage: 'importing', paimon_server: targetServer, auto_save: Boolean(autoSave) };
 }
 
+function activeMapProvider() {
+  const raw = lastStatus && typeof lastStatus.active_map_provider === 'string' ? lastStatus.active_map_provider : '';
+  return raw.trim().toLowerCase() || null;
+}
+
+// Routes made on either official map carry HoYoLAB's provider id and its pin ids, which Miyoushe
+// shares: a player who uses Miyoushe gets such a route there instead of on a HoYoLAB tab.
+async function officialMapInUse(provider) {
+  if (provider !== 'hoyolab') return provider;
+  if (ports.size > 0) return activeMapProvider() === 'miyoushe' ? 'miyoushe' : provider;
+  const stored = await new Promise((res) => {
+    chrome.storage.local.get(['gh_preferred_provider'], (items) => {
+      void chrome.runtime.lastError;
+      res(items || {});
+    });
+  });
+  return stored.gh_preferred_provider === 'miyoushe' ? 'miyoushe' : provider;
+}
+
+// Official map a HOYOLAB_* message is about (HoYoLAB unless it names Miyoushe).
+function officialSiteId(msg) {
+  return msg && msg.provider === 'miyoushe' ? 'miyoushe' : 'hoyolab';
+}
+
 function getConnectedProvidersSummary() {
   const providerCounts = {};
   let activeProvider = null;
@@ -831,6 +868,12 @@ function syncStatusCacheFromEvent(data) {
   if (data.type === 'AUTO_SYNC_UPDATED' && typeof data.auto_sync_m === 'boolean') {
     apiMutationSeq += 1;
     lastStatus = { ...lastStatus, auto_sync_m: data.auto_sync_m };
+  } else if (data.type === 'AUTOSTART_UPDATED') {
+    apiMutationSeq += 1;
+    const next = { ...lastStatus };
+    if (typeof data.autostart_enabled === 'boolean') next.autostart_enabled = data.autostart_enabled;
+    if (typeof data.autostart_supported === 'boolean') next.autostart_supported = data.autostart_supported;
+    lastStatus = next;
   } else if (data.type === 'SINGLE_MONITOR_UPDATED' && typeof data.single_monitor_mode === 'boolean') {
     apiMutationSeq += 1;
     lastStatus = { ...lastStatus, single_monitor_mode: data.single_monitor_mode };
@@ -1163,6 +1206,12 @@ function syncStatusCacheFromApi(path, ok, data, statusStartMutSeq = apiMutationS
   } else if (path.startsWith('/set_auto_sync') && typeof data.auto_sync_m === 'boolean') {
     apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), auto_sync_m: data.auto_sync_m };
+  } else if (path.startsWith('/set_autostart')) {
+    apiMutationSeq += 1;
+    const next = { ...(lastStatus || {}) };
+    if (typeof data.autostart_enabled === 'boolean') next.autostart_enabled = data.autostart_enabled;
+    if (typeof data.autostart_supported === 'boolean') next.autostart_supported = data.autostart_supported;
+    lastStatus = next;
   } else if (path.startsWith('/set_single_monitor') && typeof data.single_monitor_mode === 'boolean') {
     apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), single_monitor_mode: data.single_monitor_mode };
@@ -1226,7 +1275,7 @@ function syncStatusCacheFromApi(path, ok, data, statusStartMutSeq = apiMutationS
   } else if (path.startsWith('/set_hotkey') && data.results && typeof data.results === 'object') {
     apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
-    for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'nav_floor', 'radar_toggle', 'route_prev', 'route_next', 'route_stop']) {
+    for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'nav_floor', 'radar_toggle', 'route_prev', 'route_next', 'route_stop', 'world_map_toggle']) {
       const r = data.results[act];
       if (r && r.ok) {
         if (r.hotkey) next[`hotkey_${act}`] = r.hotkey;
@@ -1889,6 +1938,10 @@ chrome.runtime.onConnect.addListener((port) => {
         void err;
       }
     };
+    const noTabsRemaining = ports.size === 0;
+    if (noTabsRemaining) {
+      stopPolling();
+    }
     if (tabId !== null && !stillConnected) {
       const closingAuthTabId = getAuthoritativeTabId(tabId);
       if (closingAuthTabId) {
@@ -1901,7 +1954,8 @@ chrome.runtime.onConnect.addListener((port) => {
             visible: false,
             focused: false,
             interacted: false,
-            closing: true
+            closing: true,
+            no_tabs_remaining: noTabsRemaining
           },
           4000,
           { 'X-GH-Caller-Tier': 'map-tab' }
@@ -1913,9 +1967,6 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     } else if (wasPrimary) {
       notifyNextPrimary();
-    }
-    if (ports.size === 0) {
-      stopPolling();
     }
   });
 
@@ -2009,7 +2060,7 @@ function reinjectOpenMapTabs(opts = {}) {
               await EXT.scripting.executeScript({
                 target: { tabId: tab.id },
                 world: 'MAIN',
-                files: ['i18n.js', 'coord_transform.js', 'provider_runtime.js', 'page_main.js']
+                files: ['i18n.js', 'local_sync_bridge.js', 'coord_transform.js', 'provider_runtime.js', 'page_main.js']
               });
               injected += 1;
             } catch (e) {}
@@ -2039,29 +2090,26 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
         await sleep(220);
       }
     }
-    const requiredProvider = (opts && typeof opts.requiredProvider === 'string' && opts.requiredProvider.trim())
-      ? opts.requiredProvider.trim().toLowerCase()
+    const requiredProviders = opts && Array.isArray(opts.requiredProviders) && opts.requiredProviders.length > 0
+      ? opts.requiredProviders
       : null;
-    const preferredProvider = requiredProvider
-      || (opts && typeof opts.preferredProvider === 'string' && opts.preferredProvider.trim()
-          ? opts.preferredProvider.trim().toLowerCase()
-          : ((lastStatus && typeof lastStatus.active_map_provider === 'string' && lastStatus.active_map_provider.trim())
-              ? lastStatus.active_map_provider.trim().toLowerCase()
-              : null));
+    const preferredProvider = opts && typeof opts.preferredProvider === 'string' && opts.preferredProvider.trim()
+      ? opts.preferredProvider.trim().toLowerCase()
+      : activeMapProvider();
 
     const allPorts = Array.from(ports);
-    const activePorts = requiredProvider
+    const activePorts = requiredProviders
       ? allPorts.filter((p) => {
           const url = p && p.sender && p.sender.tab && p.sender.tab.url;
-          return GHMapProviders.detectProviderFromUrl(url) === requiredProvider;
+          return requiredProviders.includes(GHMapProviders.detectProviderFromUrl(url));
         })
       : allPorts;
     if (activePorts.length === 0) {
       resolve({
         ok: false,
         noTab: true,
-        error: requiredProvider === 'hoyolab'
-          ? 'No HoYoLAB Map tab connected'
+        error: requiredProviders
+          ? 'No HoYoLAB / Miyoushe Map tab connected'
           : 'No supported Map tab connected'
       });
       return;
@@ -2148,7 +2196,7 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
 }
 
 function getSanitizedExtensionInfo(extra = {}) {
-  let extVersion = '5.15.1';
+  let extVersion = '5.16.0';
   try {
     const manifest = chrome.runtime && typeof chrome.runtime.getManifest === 'function'
       ? chrome.runtime.getManifest()
@@ -2467,7 +2515,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           setPrimaryMapTab(senderTabId, false);
         } else if (
           ports.size > 1 &&
-          (path === '/nearby_pins' || path === '/lan_pins' || path === '/report_state') &&
+          (path === '/nearby_pins' || path === '/lan_pins' || path === '/report_state' || (path === '/local_sync' && method === 'POST')) &&
           primaryId !== null &&
           senderTabId !== primaryId
         ) {
@@ -2480,6 +2528,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           path === '/nearby_pins' ||
           path === '/lan_pins' ||
           path === '/report_state' ||
+          (path === '/local_sync' && method === 'POST') ||
           path === '/nav_command' ||
           (path === '/route' && method === 'POST')
         ) {
@@ -2492,6 +2541,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             : {};
           if (authTabId) cloned.tab_id = authTabId;
           cloned.provider_id = authProvider;
+          if (path === '/local_sync') cloned.provider = authProvider;
           if (!senderActive || !senderFocused) {
             if ('visible' in cloned || path === '/tab_visibility') cloned.visible = senderActive;
             cloned.tab_visible = senderActive;
@@ -2739,7 +2789,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'GH_CMD_EXPORT_PINS') {
     const targetFormat = typeof msg.targetFormat === 'string' ? msg.targetFormat : 'canonical';
-    forwardCommandToMapTab('GH_CMD_EXPORT_PINS', { targetFormat }, false, { requiredProvider: 'hoyolab' }).then(sendResponse);
+    forwardCommandToMapTab('GH_CMD_EXPORT_PINS', { targetFormat }, false, { requiredProviders: GHMapProviders.OFFICIAL_PROVIDERS }).then(sendResponse);
     return true;
   }
 
@@ -3521,17 +3571,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'HOYOLAB_GET_MARKED') {
     (async () => {
-      const tabs = await new Promise((res) => {
-        chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (list) => {
-          void chrome.runtime.lastError;
-          res(Array.isArray(list) ? list : []);
+      // `anyOfficialMap`: the ids answer for either site, so prefer the active one and fall back
+      // to the other official map tab when only that tab is open.
+      const primarySiteId = msg.anyOfficialMap && activeMapProvider() === 'miyoushe' ? 'miyoushe' : officialSiteId(msg);
+      const candidateSiteIds = msg.anyOfficialMap
+        ? [primarySiteId, primarySiteId === 'miyoushe' ? 'hoyolab' : 'miyoushe']
+        : [primarySiteId];
+      let siteId = primarySiteId;
+      let site = GHMapProviders.getProvider(siteId);
+      let mapTab = null;
+      for (const candId of candidateSiteIds) {
+        const candSite = GHMapProviders.getProvider(candId);
+        const tabs = await new Promise((res) => {
+          chrome.tabs.query({ url: candSite.tabQueryUrl }, (list) => {
+            void chrome.runtime.lastError;
+            res(Array.isArray(list) ? list : []);
+          });
         });
-      });
-      const mapTab =
-        tabs.find((t) => t && t.active && typeof t.url === 'string' && t.url.includes('/interactive-map/')) ||
-        tabs.find((t) => t && typeof t.url === 'string' && t.url.includes('/interactive-map/'));
+        const found =
+          tabs.find((t) => t && t.active && typeof t.url === 'string' && t.url.includes('/interactive-map/')) ||
+          tabs.find((t) => t && typeof t.url === 'string' && t.url.includes('/interactive-map/'));
+        if (found && typeof found.id === 'number') {
+          siteId = candId;
+          site = candSite;
+          mapTab = found;
+          break;
+        }
+      }
       if (!mapTab || typeof mapTab.id !== 'number') {
-        return { ok: false, noTab: true, error: 'No open HoYoLAB Interactive Map tab found' };
+        return {
+          ok: false,
+          noTab: true,
+          error: msg.anyOfficialMap
+            ? 'No open HoYoLAB / Miyoushe Interactive Map tab found'
+            : `No open ${site.shortName} Interactive Map tab found`
+        };
       }
       const mapIds = Array.isArray(msg.mapIds) && msg.mapIds.length > 0
         ? msg.mapIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
@@ -3539,12 +3613,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const results = await EXT.scripting.executeScript({
         target: { tabId: mapTab.id },
         world: 'MAIN',
-        args: [mapIds],
-        func: async (ids) => {
-          const base = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
+        args: [mapIds, site.apiBase, siteId],
+        func: async (ids, base, provider) => {
+          const apiLang = provider === 'miyoushe' ? 'zh-cn' : 'en-us';
           const markedByMap = {};
           for (const mid of ids) {
-            const url = `${base}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=en-us`;
+            const url = `${base}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${apiLang}`;
             const resp = await fetch(url, {
               method: 'GET',
               credentials: 'include',
@@ -3581,10 +3655,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (rawUid) {
               const digest = await crypto.subtle.digest(
                 'SHA-256',
-                new TextEncoder().encode(`hoyolab:${rawUid}`)
+                new TextEncoder().encode(`${provider}:${rawUid}`)
               );
               const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-              accountId = `hoyolab:${hex.slice(0, 16)}`;
+              accountId = `${provider}:${hex.slice(0, 16)}`;
             }
           } catch (e) {}
           return { ok: true, loggedIn: true, accountId, markedByMap };
@@ -3602,7 +3676,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.kind === 'HOYOLAB_BATCH_MARK') {
     (async () => {
       const tabs = await new Promise((res) => {
-        chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (list) => {
+        chrome.tabs.query({ url: GHMapProviders.getProvider(officialSiteId(msg)).tabQueryUrl }, (list) => {
           void chrome.runtime.lastError;
           res(Array.isArray(list) ? list : []);
         });
@@ -3619,7 +3693,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         : (tabs.find((t) => t && t.active && typeof t.url === 'string' && t.url.includes('/interactive-map/')) ||
           tabs.find((t) => t && typeof t.url === 'string' && t.url.includes('/interactive-map/')));
       if (!mapTab || typeof mapTab.id !== 'number') {
-        return { ok: false, noTab: true, error: hasPinnedTabId ? 'tab_closed' : 'HoYoLAB Interactive Map tab was closed' };
+        return { ok: false, noTab: true, error: hasPinnedTabId ? 'tab_closed' : 'Interactive Map tab was closed' };
       }
       const mapId = Number(msg.mapId) || 2;
       const pointIds = Array.isArray(msg.pointIds)
@@ -3635,8 +3709,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const results = await EXT.scripting.executeScript({
         target: { tabId: mapTab.id },
         world: 'MAIN',
-        args: [mapId, pointIds, isDelete, expectedAccountId],
-        func: async (mid, ids, del, expectedAcct) => {
+        args: [mapId, pointIds, isDelete, expectedAccountId, GHMapProviders.getProvider(officialSiteId(msg)).apiBase, officialSiteId(msg)],
+        func: async (mid, ids, del, expectedAcct, apiBase, provider) => {
           if (expectedAcct) {
             let curAcct = null;
             try {
@@ -3652,19 +3726,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               if (rawUid) {
                 const digest = await crypto.subtle.digest(
                   'SHA-256',
-                  new TextEncoder().encode(`hoyolab:${rawUid}`)
+                  new TextEncoder().encode(`${provider}:${rawUid}`)
                 );
                 const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-                curAcct = `hoyolab:${hex.slice(0, 16)}`;
+                curAcct = `${provider}:${hex.slice(0, 16)}`;
               }
             } catch (e) {}
             if (!curAcct || curAcct !== expectedAcct) {
               return { ok: false, error: 'account_mismatch' };
             }
           }
+          const apiLang = provider === 'miyoushe' ? 'zh-cn' : 'en-us';
           const t0 = performance.now();
           const resp = await fetch(
-            'https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=en-us',
+            `${apiBase}/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=${apiLang}`,
             {
               method: 'POST',
               credentials: 'include',
@@ -3675,7 +3750,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               body: JSON.stringify({
                 map_id: mid,
                 app_sn: 'ys_obc',
-                lang: 'en-us',
+                lang: apiLang,
                 list: ids.map((id) => ({ point_id: id, is_delete: del }))
               })
             }
@@ -3703,7 +3778,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.kind === 'HOYOLAB_REFRESH_AFTER_IMPORT') {
     (async () => {
       const tabs = await new Promise((res) => {
-        chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (list) => {
+        chrome.tabs.query({ url: GHMapProviders.getProvider(officialSiteId(msg)).tabQueryUrl }, (list) => {
           void chrome.runtime.lastError;
           res(Array.isArray(list) ? list : []);
         });
@@ -3745,13 +3820,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.kind === 'GH_CMD_ROUTE_IMPORT') {
     const rawPayload = (msg.payload && typeof msg.payload === 'object') ? msg.payload : {};
     const focusMapTab = Boolean(rawPayload.focusMapTab);
-    const preferredProvider = (typeof rawPayload.provider === 'string' && rawPayload.provider.trim())
+    const requestedProvider = (typeof rawPayload.provider === 'string' && rawPayload.provider.trim())
       ? rawPayload.provider.trim().toLowerCase()
       : null;
     const forwardPayload = { ...rawPayload };
     delete forwardPayload.focusMapTab;
 
     (async () => {
+      const preferredProvider = await officialMapInUse(requestedProvider);
       const fwd = await forwardCommandToMapTab(
         'GH_CMD_ROUTE_IMPORT',
         forwardPayload,
@@ -3800,8 +3876,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'GH_CMD_OPEN_ROUTE_URL') {
     const rawUrl = typeof msg.url === 'string' ? msg.url.trim() : '';
-    if (!rawUrl.startsWith('https://act.hoyolab.com/ys/app/interactive-map/')) {
-      sendResponse({ ok: false, error: 'Invalid HoYoLAB route share URL' });
+    const routeProvider = GHMapProviders.routeUrlProvider(rawUrl);
+    if (!routeProvider) {
+      sendResponse({ ok: false, error: 'Invalid HoYoLAB / Miyoushe route share URL' });
       return false;
     }
     let cleanUrl = rawUrl;
@@ -3823,7 +3900,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       cleanUrl = u.href;
     } catch (_) {}
     try {
-      chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (tabs) => {
+      chrome.tabs.query({ url: GHMapProviders.getProvider(routeProvider).tabQueryUrl }, (tabs) => {
         void chrome.runtime.lastError;
         const mapTab = Array.isArray(tabs)
           ? (

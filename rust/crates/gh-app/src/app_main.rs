@@ -38,7 +38,7 @@ use gh_net::hoyolab_sync::{
     HoyolabSyncClient, StartupUpdateOutcome, check_and_apply_startup_update,
 };
 use gh_net::lan_companion::{LanCompanionConfig, LanCompanionServer};
-use gh_net::pin_guide::{HoYoLABLabelCatalog, LabelCatalogConfig, PinGuideFetcher, PinIconCache};
+use gh_net::pin_guide::{HoYoLABLabelCatalog, LabelCatalogConfig, PinGuideConfig, PinGuideFetcher, PinIconCache};
 use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer, SyncServerConfig};
 use gh_win32::audio::AudioFeedback;
 use gh_win32::capture::{DIB_POOL_SLOTS, ScreenCapturer};
@@ -158,7 +158,7 @@ const HOST_EXE_NAME: &str = "GenshinHelperHost.exe";
 const HOST_EXE_NAME: &str = "GenshinHelperHost";
 
 #[cfg(not(windows))]
-fn open_shell_target(target: &str) {
+pub(crate) fn open_shell_target(target: &str) {
     let _ = std::process::Command::new("xdg-open")
         .arg(target)
         .stdin(std::process::Stdio::null())
@@ -168,7 +168,7 @@ fn open_shell_target(target: &str) {
 }
 
 #[cfg(windows)]
-fn open_shell_target(target: &str) {
+pub(crate) fn open_shell_target(target: &str) {
     if let Some(desk) = gh_win32::virtual_desktop::active() {
         desk.on_open(target);
         return;
@@ -221,18 +221,31 @@ pub fn run_from_cli() {
     run(CliArgs::parse(), RunOverrides::default());
 }
 
+/// Scales the global CV rayon worker count by logical CPUs so weak machines keep cores free for the game.
+pub fn compute_cv_rayon_threads(logical_cpus: usize) -> usize {
+    match logical_cpus {
+        0..=2 => 1,
+        3..=6 => 2,
+        7..=12 => 3,
+        _ => 4,
+    }
+}
+
 pub fn run(args: CliArgs, overrides: RunOverrides) {
+    gh_core::register_thread_priority_hook(gh_win32::runtime::set_current_thread_priority);
     let rayon_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4))
-        .unwrap_or(2);
+        .map(|n| compute_cv_rayon_threads(n.get()))
+        .unwrap_or(1);
     let _ = gh_cv::rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
         .thread_name(|i| format!("gh-cv-rayon-{i}"))
+        .start_handler(|_| gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal))
         .build_global();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(16)
+        .on_thread_start(|| gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal))
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -500,7 +513,11 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             "[Startup] Desktop sandbox mode active (no window focus changes, no global input hooks)"
         );
     }
-    let guide_fetcher = PinGuideFetcher::new(Arc::new(get_language));
+    let guide_fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+        lang_getter: Arc::new(get_language),
+        cache_dir: Some(paths.cache_dir.join("pin_guides")),
+        ..Default::default()
+    });
 
     let label_hud_holder: Arc<Mutex<Option<Arc<NavMiniHud>>>> = Arc::new(Mutex::new(None));
     let label_hud_ref = Arc::clone(&label_hud_holder);
@@ -517,6 +534,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             {
                 st.refresh_last_sync_localization(loaded_lang);
                 st.push_lan_snapshot(true);
+                st.refresh_world_map_if_open();
             }
         })),
         ..Default::default()
@@ -632,6 +650,24 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         }),
     );
 
+    let (sync_journal_init, journal_src) =
+        gh_core::sync_journal::SyncJournalStore::load_with_backup(&paths.sync_journal_path())
+            .unwrap_or_else(|_| {
+                (
+                    gh_core::sync_journal::SyncJournalStore::new(),
+                    gh_core::sync_journal::JournalLoadSource::Fresh,
+                )
+            });
+    if journal_src == gh_core::sync_journal::JournalLoadSource::BackupRecovered {
+        event_ring.record(0.0, "sync_journal", "backup_recovered");
+    }
+    let local_filters_init =
+        gh_core::local_pins::LocalFilterState::load_or_default(&paths.local_filters_path());
+    let local_catalog = Arc::new(gh_net::local_catalog::LocalCatalogManager::new(
+        paths.cache_dir.clone(),
+        false,
+    ));
+
     let state = Arc::new(AppState {
         paths: paths.clone(),
         config_path: config_path.clone(),
@@ -694,6 +730,28 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         }),
         kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog,
+        local_catalog,
+        local_filters: Mutex::new(local_filters_init),
+        local_filters_edited_offline: Mutex::new(std::collections::BTreeSet::new()),
+        live_web_filters: Mutex::new(None),
+        sync_journal: Mutex::new(sync_journal_init),
+        local_pin_feed: Mutex::new(crate::state::LocalPinFeedCache::default()),
+        world_map: Arc::new(gh_hud::world_map::WorldMapHandle::new()),
+        wm_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        wm_selected_area_id: std::sync::atomic::AtomicI32::new(0),
+        wm_show_waypoints: AtomicBool::new(true),
+        wm_selected_pin_id: Mutex::new(None),
+        wm_disk_meta_cache: Mutex::new(None),
+        wm_disk_meta_refreshing: AtomicBool::new(false),
+        wm_pins_cache: Mutex::new(None),
+        wm_snapshot_rev: std::sync::atomic::AtomicU64::new(0),
+        wm_refresh_pending: AtomicBool::new(false),
+        wm_comm_skip_marked: AtomicBool::new(true),
+        wm_action_tx: Mutex::new(None),
+        autostart_cache: Mutex::new(None),
+        sync_journal_writer: Mutex::new(None),
+        restored_route_notice_pending: Mutex::new(None),
+        wm_routes: Mutex::new(crate::state::WmRoutesRuntimeState::default()),
         live_assets: Arc::new(RwLock::new(crate::state::LiveMapAssets {
             locator: Some(locator),
             maps_db: Arc::clone(&maps_db),
@@ -725,6 +783,16 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         state.apply_radar_enabled(true);
     }
     state.sync_toast_top_clearance();
+    let st_wm_hwnd = Arc::clone(&state);
+    state.world_map.set_on_hwnd_changed(Some(Arc::new(move |hwnd| {
+        st_wm_hwnd.suppress_ctx.set_world_map_hwnd(hwnd);
+    })));
+    let st_wm_diag = Arc::clone(&state);
+    state
+        .diagnostics
+        .set_native_ui_png_provider(Some(Arc::new(move || {
+            st_wm_diag.world_map.snapshot_png_bytes()
+        })));
     let state_for_lan = Arc::clone(&state);
     lan_companion.set_on_client_message(Some(Arc::new(move |msg| {
         state_for_lan.handle_lan_client_message(msg);
@@ -984,15 +1052,8 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     // Optional System Tray
     let tray_callbacks = {
         let st_toggle = Arc::clone(&state);
-        let st_map = Arc::clone(&state);
-        let st_hud = Arc::clone(&state);
-        let st_radar = Arc::clone(&state);
-        let st_lang = Arc::clone(&state);
-        let st_diag = Arc::clone(&state);
-        let st_cfg = Arc::clone(&state);
+        let st_wm = Arc::clone(&state);
         let st_quit = Arc::clone(&state);
-        let st_borderless = Arc::clone(&state);
-        let st_update = Arc::clone(&state);
         let st_stop_rec = Arc::clone(&state);
         TrayCallbacks {
             on_toggle_engine: Some(Arc::new(move || {
@@ -1007,84 +1068,11 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
                     false,
                 );
             })),
-            on_open_map: Some(Arc::new(move || {
-                let prov = st_map.server.active_provider();
-                let url = match prov.as_str() {
-                    "kongying" => "https://v3.yuanshen.site/",
-                    "appsample" => "https://genshin-impact-map.appsample.com/",
-                    _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",
-                };
-                open_shell_target(url);
-            })),
-            on_toggle_mini_hud: Some(Arc::new(move || {
-                let next = !st_hud
-                    .config
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .nav_hud_enabled;
-                if let Ok(res) = st_hud.set_nav_hud(&serde_json::json!({ "enabled": next })) {
-                    let mut bcast = match res {
-                        serde_json::Value::Object(m) => m,
-                        _ => serde_json::Map::new(),
-                    };
-                    bcast.insert(
-                        "type".to_owned(),
-                        serde_json::Value::String("NAV_HUD_UPDATED".to_owned()),
-                    );
-                    st_hud
-                        .server
-                        .broadcast(serde_json::Value::Object(bcast), false, false);
-                }
-                st_hud.refresh_tray_state();
-            })),
-            on_toggle_radar: Some(Arc::new(move || {
-                st_radar.handle_radar_toggle_hotkey();
-                st_radar.refresh_tray_state();
-            })),
-            on_set_language: Some(Arc::new(move |lang: &'static str| {
-                if let Ok(res) = st_lang.set_language(lang) {
-                    let mut bcast = match res {
-                        serde_json::Value::Object(m) => m,
-                        _ => serde_json::Map::new(),
-                    };
-                    bcast.insert(
-                        "type".to_owned(),
-                        serde_json::Value::String("LANGUAGE_UPDATED".to_owned()),
-                    );
-                    st_lang
-                        .server
-                        .broadcast(serde_json::Value::Object(bcast), false, false);
-                }
-            })),
-            on_open_diagnostics: Some(Arc::new(move || {
-                let _ = std::fs::create_dir_all(&st_diag.paths.diagnostics_dir);
-                open_shell_target(&st_diag.paths.diagnostics_dir.to_string_lossy());
-            })),
-            on_open_config_dir: Some(Arc::new(move || {
-                let dir = st_cfg.config_path.parent().unwrap_or(st_cfg.paths.config_dir());
-                let _ = std::fs::create_dir_all(dir);
-                open_shell_target(&dir.to_string_lossy());
+            on_open_world_map: Some(Arc::new(move || {
+                st_wm.open_world_map();
             })),
             on_quit: Some(Arc::new(move || {
                 let _ = st_quit.stop_tx.send(true);
-            })),
-            on_launch_borderless: Some(Arc::new(move || {
-                if let Ok(cb) = AppServerCallbacks::new(Arc::clone(&st_borderless))
-                    .on_launch_borderless(&serde_json::json!({}))
-                {
-                    tracing::info!("[Tray] Borderless launch: {cb}");
-                }
-            })),
-            on_open_support: Some(Arc::new(|| {
-                let url = if get_language() == "vi" {
-                    "https://github.com/tuanminh26596/Genshin-helper/blob/main/README.vi.md#%E1%BB%A7ng-h%E1%BB%99-t%C3%A1c-gi%E1%BA%A3-donate"
-                } else {
-                    "https://ko-fi.com/minmories"
-                };
-                open_shell_target(url);
-            })),
-            on_check_update: Some(Arc::new(move || {
-                st_update.handle_tray_update_click();
             })),
             on_stop_session_rec: Some(Arc::new(move || {
                 let srec_opt = st_stop_rec
@@ -1136,6 +1124,19 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
                     5000,
                     None,
                 );
+            } else if !args.minimized
+                && !args.no_tray
+                && gh_win32::virtual_desktop::active().is_none()
+                && !state.server.has_active_client(10.0)
+            {
+                let wm_hk = state.hotkey_mgr.get_display_name("world_map_toggle");
+                state.hud_toast.show_toast(
+                    &t("toast.ready_no_browser.title", &[]),
+                    &t("toast.ready_no_browser.detail", &[("wm_hk", &wm_hk)]),
+                    gh_hud::toast::ToastKind::Info,
+                    4000,
+                    None,
+                );
             }
             *state.tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
             state.refresh_tray_state();
@@ -1175,6 +1176,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         let _ = std::thread::Builder::new()
             .name("gh-startup-update".to_owned())
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::Lowest);
                 st_map_up.updater.record_map_data_phase("checking", None);
                 let runner = HoyolabSyncClient::new();
                 match check_and_apply_startup_update(&runner, &paths_up, &sync_up, &local_vers) {
@@ -1301,6 +1303,8 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
 
     state.updater.cancel_download();
     state.shutdown_radar();
+    state.close_world_map();
+    state.flush_sync_journal_sync();
     state.mmap_overlay.close();
     state.nav_hud.close();
     state.hud_toast.close();
@@ -1777,6 +1781,18 @@ mod tests {
         assert!(cache.get_valid(101, 1001, t0 + Duration::from_secs(13)).is_none());
         assert!(cache.get_valid(102, 1002, t0 + Duration::from_secs(13)).is_some());
         assert!(cache.get_valid(103, 1003, t0 + Duration::from_secs(13)).is_some());
+    }
+
+    #[test]
+    fn compute_cv_rayon_threads_scales_conservatively_for_weak_cpus() {
+        assert_eq!(compute_cv_rayon_threads(1), 1);
+        assert_eq!(compute_cv_rayon_threads(2), 1);
+        assert_eq!(compute_cv_rayon_threads(4), 2);
+        assert_eq!(compute_cv_rayon_threads(6), 2);
+        assert_eq!(compute_cv_rayon_threads(8), 3);
+        assert_eq!(compute_cv_rayon_threads(12), 3);
+        assert_eq!(compute_cv_rayon_threads(16), 4);
+        assert_eq!(compute_cv_rayon_threads(24), 4);
     }
 
     #[test]

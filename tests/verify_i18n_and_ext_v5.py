@@ -173,6 +173,20 @@ def verify_extension_i18n_and_manifest() -> None:
         and entry["js"].index("i18n.js") < entry["js"].index("page_main.js")
         for entry in cs
     ), "i18n.js must precede page_main.js in the MAIN world content_script"
+    assert any(
+        entry.get("world") == "MAIN"
+        and "i18n.js" in entry.get("js", [])
+        and "local_sync_bridge.js" in entry.get("js", [])
+        and "coord_transform.js" in entry.get("js", [])
+        and "page_main.js" in entry.get("js", [])
+        and entry["js"].index("i18n.js") < entry["js"].index("local_sync_bridge.js") < entry["js"].index("coord_transform.js") < entry["js"].index("page_main.js")
+        for entry in cs
+    ), "local_sync_bridge.js must load after i18n.js and before coord_transform.js/page_main.js in MAIN world"
+    local_sync_js = _read_text("extension/local_sync_bridge.js")
+    local_sync_keys = set(re.findall(r"\btr\(\s*'([a-z0-9_.]+)'", local_sync_js))
+    assert len(local_sync_keys) >= 10, "Expected localized tr() calls in local_sync_bridge.js"
+    missing_local_sync_js = sorted(local_sync_keys - set(ext_en.keys()))
+    assert not missing_local_sync_js, f"Undefined i18n keys referenced in local_sync_bridge.js: {missing_local_sync_js}"
     # Chromium injects each content-script file at most once per frame across ALL entries and
     # worlds: a file listed twice silently runs in only one world (this left window.GHI18n
     # undefined in the page and every page.* label showing its raw key).
@@ -255,8 +269,11 @@ def verify_extension_i18n_and_manifest() -> None:
         "page_main.js handleNavMarkPin must guard stale popups and fall back to direct HoYoLAB API"
     )
     bg_txt = _read_text("extension/background.js")
-    assert "{ requiredProvider: 'hoyolab' }" in bg_txt, (
-        "background.js must route GH_CMD_EXPORT_PINS strictly to a HoYoLAB tab"
+    assert "{ requiredProviders: GHMapProviders.OFFICIAL_PROVIDERS }" in bg_txt, (
+        "background.js must route GH_CMD_EXPORT_PINS strictly to an official map tab (HoYoLAB / Miyoushe)"
+    )
+    assert "const OFFICIAL_PROVIDERS = ['hoyolab', 'miyoushe'];" in _read_text("extension/providers_registry.js"), (
+        "only the two maps that share HoYoLAB pin ids may count as official"
     )
     assert "if (!hasMatchingProvider) return;" in bg_txt, (
         "background.js focusBestMapTab must not steal window focus in a browser lacking target_provider"
@@ -283,6 +300,7 @@ def verify_extension_i18n_and_manifest() -> None:
     host_perms = set(manifest.get("host_permissions", []))
     for required_origin in (
         "https://act.hoyolab.com/*",
+        "https://act.mihoyo.com/*",
         "https://v3.yuanshen.site/*",
         "https://genshin-impact-map.appsample.com/*",
         "https://paimon.moe/*",
@@ -480,6 +498,7 @@ def verify_js_with_node() -> None:
     js_files = [
         "extension/i18n.js",
         "extension/i18n_bridge.js",
+        "extension/local_sync_bridge.js",
         "extension/providers_registry.js",
         "extension/coord_transform.js",
         "extension/custom_pins.js",
@@ -507,7 +526,7 @@ def verify_js_with_node() -> None:
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const root = process.argv[1];
+const root = process.argv[1] === '-' ? process.argv[2] : process.argv[1];
 const { resolveLanguage, normalizeLang, createI18n, EMBEDDED_PAGE_BUNDLES } = require(path.join(root, 'extension', 'i18n.js'));
 
 assert.strictEqual(resolveLanguage('vi'), 'vi');
@@ -921,9 +940,11 @@ const routeHarness = new Function(
   // 5. Multi-provider registry + piecewise coordinate transform round-trips
   const Reg = require(path.join(root, 'extension', 'providers_registry.js'));
   assert.strictEqual(Reg.detectProviderFromUrl('https://act.hoyolab.com/ys/app/interactive-map/index.html'), 'hoyolab');
+  assert.strictEqual(Reg.detectProviderFromUrl('https://act.mihoyo.com/ys/app/interactive-map/index.html'), 'miyoushe');
   assert.strictEqual(Reg.detectProviderFromUrl('https://v3.yuanshen.site/#/'), 'kongying');
   assert.strictEqual(Reg.detectProviderFromUrl('https://genshin-impact-map.appsample.com/enkanomiya/'), 'appsample');
   assert.strictEqual(Reg.detectProviderFromUrl('https://example.com/'), null);
+  assert(Reg.getPrivacyMaskCss('miyoushe').includes('.mhy-user'), 'diagnostic screenshots must hide the Miyoushe account');
   assert(Reg.getPrivacyMaskCss('appsample').includes('opacity: 0'));
   assert(Reg.getPrivacyMaskCss('kongying').includes('opacity: 0'));
 
@@ -961,7 +982,10 @@ const routeHarness = new Function(
 
   // 6. Weak-PC HoYoLAB mark-override TTL preservation + coalesced force-refresh queue
   const markSyncSrc = [
+    "const MAP_API_BASE = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';",
     'const cachedMarkedIdsByMap = new Map();',
+    'const lastMarkedFetchOkByMap = new Map();',
+    'let localSyncCtrl = null;',
     'const cachedMarkedFetchedAt = new Map();',
     'const markedFetchInFlight = new Map();',
     'const markedRefreshQueued = new Set();',
@@ -971,6 +995,7 @@ const routeHarness = new Function(
     extractFn('_getLocalMarkOverride'),
     extractFn('_applyLocalOverridesToSet'),
     extractFn('_extractMarkedIdsFromEnvelope'),
+    extractFn('_isSuccessfulMarkedEnvelope'),
     extractFn('_refreshMarkedPinIds'),
     'return { _setLocalMarkOverride, _getLocalMarkOverride, _applyLocalOverridesToSet, _refreshMarkedPinIds, recentMarkOverrideByMap, cachedMarkedIdsByMap };'
   ].join('\n');
@@ -1086,13 +1111,79 @@ const routeHarness = new Function(
   assert.strictEqual(updHarness.getState().lastUpdateState.phase, 'ready_to_install');
   assert.strictEqual(updHarness.getState().hasTimer, false);
 
+  // 8. local_sync_bridge.js pure helpers + background.js /local_sync route guard checks
+  const LS = require(path.join(root, 'extension', 'local_sync_bridge.js'));
+  const h1 = await LS.hashAccountId('hoyolab', '123456789');
+  const h2 = await LS.hashAccountId('hoyolab', '123456789');
+  const h3 = await LS.hashAccountId('appsample', '123456789');
+  assert(/^hoyolab:[0-9a-f]{16}$/.test(h1), `Bad hoyolab hash: ${h1}`);
+  assert.strictEqual(h1, h2);
+  assert.notStrictEqual(h1, h3);
+  assert(/^appsample:[0-9a-f]{16}$/.test(h3), `Bad appsample hash: ${h3}`);
+  assert.strictEqual(await LS.hashAccountId('kongying', 'anything'), 'local');
+  assert.strictEqual(await LS.hashAccountId('hoyolab', ''), null);
+  assert.strictEqual(LS.extractHoyolabRawAccountCookie('foo=1; ltuid_v2=998877; bar=2'), '998877');
+  assert.strictEqual(LS.extractHoyolabRawAccountCookie('foo=1; account_id=5566; bar=2'), '5566');
+  assert.strictEqual(LS.extractHoyolabRawAccountCookie('foo=1; bar=2'), '');
+  assert.strictEqual(await LS.readHoyolabAccountHash('ltuid_v2=998877'), await LS.hashAccountId('hoyolab', '998877'));
+  const mhyHash = await LS.readHoyolabAccountHash('ltuid_v2=998877', 'miyoushe');
+  assert(/^miyoushe:[0-9a-f]{16}$/.test(mhyHash), `Bad miyoushe hash: ${mhyHash}`);
+  assert.notStrictEqual(mhyHash, await LS.readHoyolabAccountHash('ltuid_v2=998877', 'hoyolab'));
+  assert.strictEqual(LS.normalizeProviderPinId('hoyolab', '12345'), '12345');
+  assert.strictEqual(LS.normalizeProviderPinId('miyoushe', '107596'), '107596');
+  assert.strictEqual(LS.normalizeProviderPinId('miyoushe', 'hoyolab:107596'), null);
+  assert.strictEqual(LS.normalizeProviderPinId('hoyolab', 'appsample:12345'), null);
+  assert.strictEqual(LS.normalizeProviderPinId('hoyolab', '-5'), null);
+  assert.strictEqual(LS.normalizeProviderPinId('kongying', '777'), 'kongying:777');
+  assert.strictEqual(LS.normalizeProviderPinId('kongying', 'kongying:777'), 'kongying:777');
+  assert.strictEqual(LS.normalizeProviderPinId('appsample', 'abc123'), 'appsample:abc123');
+  assert.strictEqual(LS.stripProviderPrefix('kongying', 'kongying:777'), '777');
+  assert.strictEqual(LS.stripProviderPrefix('appsample', 'appsample:abc123'), 'abc123');
+  const sigA = LS.computeSnapshotSignature('hoyolab', h1, 2, ['10', '20'], [5, 17]);
+  const sigB = LS.computeSnapshotSignature('hoyolab', h1, 2, ['20', '10'], [17, 5]);
+  const sigC = LS.computeSnapshotSignature('hoyolab', h1, 2, ['10', '20'], [5]);
+  assert.strictEqual(sigA, sigB, 'Snapshot signature must be order-independent');
+  assert.notStrictEqual(sigA, sigC, 'Snapshot signature must reflect active label changes');
+  const bgLocalSyncSrc = fs.readFileSync(path.join(root, 'extension', 'background.js'), 'utf8');
+  assert(bgLocalSyncSrc.includes("'/local_sync': Object.freeze(['GET', 'POST'])"), 'background.js must allow GET/POST /local_sync');
+  assert(bgLocalSyncSrc.includes('MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS'), 'background.js must restrict /local_sync actions for map tabs');
+  assert(bgLocalSyncSrc.includes("if (path === '/local_sync') cloned.provider = authProvider;"), 'background.js must stamp authoritative provider on /local_sync');
+  assert(bgLocalSyncSrc.includes("'local_sync_bridge.js'"), 'background.js reinjectOpenMapTabs must include local_sync_bridge.js');
+  const cbLocalSyncSrc = fs.readFileSync(path.join(root, 'extension', 'content_bridge.js'), 'utf8');
+  assert(cbLocalSyncSrc.includes("'/local_sync': Object.freeze(['GET', 'POST'])"), 'content_bridge.js must allow GET/POST /local_sync');
+  assert(cbLocalSyncSrc.includes('MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS'), 'content_bridge.js must restrict /local_sync actions for map tabs');
+  const unwrapCtrl = LS.createController({
+    provider: 'hoyolab',
+    displayName: 'HoYoLAB',
+    requestLocalSync: async () => ({ ok: true, flush_decision: { kind: 'nothing_to_flush' } }),
+    getAuthContext: async () => ({ loggedIn: true, accountHash: h1 }),
+    getSnapshot: async () => ({ mapId: 2, markedIds: ['10'], loggedIn: true }),
+    applyFlushBatch: async () => ({ ackedOpIds: [], failedOps: [] }),
+    revertBatch: async () => true,
+    onAfterCloudWrite: async () => {}
+  });
+  await unwrapCtrl.syncSnapshot({ force: true });
+  assert.strictEqual(
+    unwrapCtrl.getState().lastDecision && unwrapCtrl.getState().lastDecision.kind,
+    'nothing_to_flush',
+    'callLocalSync must wrap unwrapped { ok: true, ... } bodies lacking status/data envelope'
+  );
+  unwrapCtrl.destroy();
+
   console.log('NODE_RUNTIME_OK');
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 """
-    res = subprocess.run([node_bin, "-e", node_script, PROJECT_ROOT], capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        [node_bin, "-", PROJECT_ROOT],
+        input=node_script,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
     assert res.returncode == 0 and "NODE_RUNTIME_OK" in res.stdout, (
         f"Node runtime verification failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     )

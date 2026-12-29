@@ -29,12 +29,12 @@ export async function runCustomPinsCases({ root, coord, record }) {
   };
   const calls = [];
   const hoyolab = (over = {}) => createReader({
-    provider: 'hoyolab',
+    provider: over.provider || 'hoyolab',
     lang: 'vi',
     fetch: async (url, init) => {
       const u = new URL(url);
       const body = init.body ? JSON.parse(init.body) : null;
-      calls.push({ cache: init.cache, path: u.pathname, lang: u.searchParams.get('lang'), body });
+      calls.push({ host: u.host, cache: init.cache, path: u.pathname, lang: u.searchParams.get('lang'), body });
       const answer = (data, retcode = 0) => ({ ok: true, status: 200, json: async () => ({ retcode, message: 'm', data }) });
       const mapId = body ? body.map_id : Number(u.searchParams.get('map_id'));
       const forced = over.answer && over.answer(u.pathname, mapId, body, answer);
@@ -64,6 +64,14 @@ export async function runCustomPinsCases({ root, coord, record }) {
       p.note === 'note 9001' && p.img_url === 'https://x/p.jpg' && p.name === 'Moon' && p.needs_detail === false, JSON.stringify(p));
     record('custom_pins_hoyolab_language', calls.every((c) => c.lang === 'vi-vn'), 'lang follows the app language');
     record('custom_pins_hoyolab_never_from_http_cache', calls.every((c) => c.cache === 'no-store'), 'a session-restored tab answers from the cache while it loads');
+    record('custom_pins_hoyolab_host', calls.every((c) => c.host === 'sg-public-api.hoyolab.com'), 'the HoYoLAB account is read from HoYoLAB');
+    const before = calls.length;
+    const cn = await hoyolab({ provider: 'miyoushe' }).scan();
+    const cnCalls = calls.slice(before);
+    record('custom_pins_miyoushe', cn.ok && cn.provider === 'miyoushe' && cn.pins.length === 1203 &&
+      cnCalls.length > 0 && cnCalls.every((c) => c.host === 'api-takumi.mihoyo.com' && c.lang === 'zh-cn'),
+      `provider=${cn.provider} pins=${cn.pins.length} hosts=${[...new Set(cnCalls.map((c) => c.host))]}`);
+    calls.length = before;
     const missing = r.pins.filter((x) => x.needs_detail);
     const d = await hoyolab().details([...missing, { id: 'hl_custom:9999', map_id: 40 }]);
     record('custom_pins_hoyolab_details', missing.length === 1 && d.items['hl_custom:9002'].note === 'detail note' &&

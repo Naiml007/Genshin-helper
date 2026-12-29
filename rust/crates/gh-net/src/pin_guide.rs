@@ -15,10 +15,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const API_BASE: &str = "https://sg-public-api.hoyolab.com/common/map_user/ys_obc";
+/// Same API for miHoYo's Chinese map (Miyoushe): same pin ids and coordinates, its own (Chinese)
+/// descriptions, which it has for far more pins than HoYoLAB does.
+pub const MIYOUSHE_API_BASE: &str = "https://api-takumi.mihoyo.com/common/map_user/ys_obc";
 pub const MAX_CACHE: usize = 64;
 pub const MAX_CACHE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -26,10 +29,18 @@ pub const MAX_POINT_INFO_JSON_BYTES: usize = 512 * 1024;
 pub const MAX_COMMENT_LIST_JSON_BYTES: usize = 512 * 1024;
 pub const MAX_LABEL_TREE_JSON_BYTES: usize = 2 * 1024 * 1024;
 pub const IMAGE_RESIZE_QS: &str = "x-oss-process=image/resize,w_960";
+const IMAGE_FAST_WEBP_QS: &str = "x-oss-process=image/resize,w_720/format,webp";
 pub const LABEL_RETRY_BACKOFF_SECS: f64 = 60.0;
 const MAX_LABEL_CATALOG_MAPS: usize = 32;
 const MAX_LABEL_PREFETCH_THREADS: usize = 4;
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_GUIDE_WORKERS: usize = 4;
+const MAX_GUIDE_PENDING_CAP: usize = 24;
+const MAX_GUIDE_PREFETCH_PENDING: usize = 8;
+const MAX_GUIDE_DISK_CACHE_BYTES: u64 = 40 * 1024 * 1024;
+const MAX_GUIDE_DISK_CACHE_FILES: usize = 1_500;
+const GUIDE_DISK_PRUNE_EVERY: u64 = 32;
+const GUIDE_DISK_MAGIC: &[u8; 6] = b"GHPG1\0";
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GenshinHelper";
 
 pub fn short_lang(lang: Option<&str>) -> &'static str {
@@ -354,6 +365,206 @@ pub fn resized_image_url(url: &str) -> String {
     format!("{url}{sep}{IMAGE_RESIZE_QS}")
 }
 
+fn fast_webp_image_url(url: &str) -> String {
+    if url.is_empty() || url.contains("x-oss-process") || url_path_is_gif(url) {
+        return url.to_owned();
+    }
+    let Some(scheme_pos) = url.find("://") else {
+        return url.to_owned();
+    };
+    let after_scheme = &url[scheme_pos + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let netloc = &after_scheme[..authority_end];
+    let host = netloc
+        .split(':')
+        .next()
+        .unwrap_or(netloc)
+        .to_ascii_lowercase();
+    if !is_allowed_hoyolab_host(&host) {
+        return url.to_owned();
+    }
+    let has_query = after_scheme
+        .split('#')
+        .next()
+        .is_some_and(|before_frag| before_frag.contains('?'));
+    let sep = if has_query { '&' } else { '?' };
+    format!("{url}{sep}{IMAGE_FAST_WEBP_QS}")
+}
+
+/// The official map whose pin guides are shown for bare numeric pin ids (both maps share those ids).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficialMapSite {
+    #[default]
+    Hoyolab,
+    Miyoushe,
+}
+
+impl OfficialMapSite {
+    /// Third-party maps borrow HoYoLAB guides, so everything but `miyoushe` is HoYoLAB.
+    pub fn from_provider(provider: &str) -> Self {
+        if provider.trim().eq_ignore_ascii_case("miyoushe") {
+            Self::Miyoushe
+        } else {
+            Self::Hoyolab
+        }
+    }
+}
+
+fn guide_disk_path(
+    cache_dir: &Path,
+    site: OfficialMapSite,
+    lang_tag: &str,
+    pin_id: &str,
+) -> Option<PathBuf> {
+    if !PinGuideFetcher::is_fetchable_id(pin_id) {
+        return None;
+    }
+    if !matches!(lang_tag, "vi-vn" | "en-us" | "ja-jp" | "ru-ru" | "zh-cn") {
+        return None;
+    }
+    let filename = match site {
+        OfficialMapSite::Hoyolab => format!("g_{lang_tag}_{pin_id}.bin"),
+        OfficialMapSite::Miyoushe => format!("g_miyoushe_{lang_tag}_{pin_id}.bin"),
+    };
+    Some(cache_dir.join(filename))
+}
+
+fn read_guide_disk_cache(
+    cache_dir: &Path,
+    site: OfficialMapSite,
+    lang_tag: &str,
+    pin_id: &str,
+) -> Option<PinGuide> {
+    let path = guide_disk_path(cache_dir, site, lang_tag, pin_id)?;
+    let raw = gh_core::atomic_io::read_bytes_no_follow_bounded(&path, MAX_IMAGE_BYTES + 64 * 1024)
+        .ok()?;
+    if raw.len() < GUIDE_DISK_MAGIC.len() + 12 || &raw[..GUIDE_DISK_MAGIC.len()] != GUIDE_DISK_MAGIC
+    {
+        return None;
+    }
+    let mut off = GUIDE_DISK_MAGIC.len();
+    let read_u32 = |buf: &[u8], pos: &mut usize| -> Option<usize> {
+        let end = pos.checked_add(4)?;
+        let bytes: [u8; 4] = buf.get(*pos..end)?.try_into().ok()?;
+        *pos = end;
+        Some(u32::from_le_bytes(bytes) as usize)
+    };
+    let desc_len = read_u32(&raw, &mut off)?;
+    let desc_end = off.checked_add(desc_len)?;
+    let description = std::str::from_utf8(raw.get(off..desc_end)?).ok()?.to_owned();
+    off = desc_end;
+    let url_len = read_u32(&raw, &mut off)?;
+    let url_end = off.checked_add(url_len)?;
+    let image_url = std::str::from_utf8(raw.get(off..url_end)?).ok()?.to_owned();
+    off = url_end;
+    let img_len = read_u32(&raw, &mut off)?;
+    let img_end = off.checked_add(img_len)?;
+    let img_slice = raw.get(off..img_end)?;
+    if img_end != raw.len() {
+        return None;
+    }
+    let image_bytes = if img_slice.is_empty() {
+        None
+    } else {
+        Some(Arc::from(img_slice))
+    };
+    Some(PinGuide {
+        pin_id: pin_id.to_owned(),
+        description,
+        image_url,
+        image_bytes,
+        ok: true,
+        lang: lang_tag.to_owned(),
+        suggestion: None,
+        video_url: None,
+    })
+}
+
+fn write_guide_disk_cache(
+    cache_dir: &Path,
+    site: OfficialMapSite,
+    lang_tag: &str,
+    guide: &PinGuide,
+) -> bool {
+    if !guide.ok || (guide.description.is_empty() && guide.image_url.is_empty()) {
+        return false;
+    }
+    if !guide.image_url.is_empty()
+        && !guide.image_bytes.as_ref().is_some_and(|b| !b.is_empty())
+    {
+        return false;
+    }
+    let Some(path) = guide_disk_path(cache_dir, site, lang_tag, &guide.pin_id) else {
+        return false;
+    };
+    if gh_core::atomic_io::create_dir_all_no_reparse(cache_dir).is_err() {
+        return false;
+    }
+    let desc_b = guide.description.as_bytes();
+    let url_b = guide.image_url.as_bytes();
+    let img_b = guide.image_bytes.as_deref().unwrap_or(&[]);
+    let (Ok(dl), Ok(ul), Ok(il)) = (
+        u32::try_from(desc_b.len()),
+        u32::try_from(url_b.len()),
+        u32::try_from(img_b.len()),
+    ) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(
+        GUIDE_DISK_MAGIC.len() + 12 + desc_b.len() + url_b.len() + img_b.len(),
+    );
+    buf.extend_from_slice(GUIDE_DISK_MAGIC);
+    buf.extend_from_slice(&dl.to_le_bytes());
+    buf.extend_from_slice(desc_b);
+    buf.extend_from_slice(&ul.to_le_bytes());
+    buf.extend_from_slice(url_b);
+    buf.extend_from_slice(&il.to_le_bytes());
+    buf.extend_from_slice(img_b);
+    gh_core::atomic_io::write_bytes_atomic_nosync(&path, &buf).is_ok()
+}
+
+fn prune_guide_disk_cache(cache_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("bin") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let sz = meta.len();
+        let mt = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(sz);
+        entries.push((mt, sz, p));
+    }
+    if total_bytes <= MAX_GUIDE_DISK_CACHE_BYTES && entries.len() <= MAX_GUIDE_DISK_CACHE_FILES {
+        return;
+    }
+    entries.sort_by_key(|(mt, _, _)| *mt);
+    let target_bytes = (MAX_GUIDE_DISK_CACHE_BYTES * 3) / 4;
+    let target_files = (MAX_GUIDE_DISK_CACHE_FILES * 3) / 4;
+    let mut rem_files = entries.len();
+    for (_, sz, p) in entries {
+        if total_bytes <= target_bytes && rem_files <= target_files {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total_bytes = total_bytes.saturating_sub(sz);
+            rem_files = rem_files.saturating_sub(1);
+        }
+    }
+}
+
 pub type JsonFetchHook = Arc<dyn Fn(&str) -> Result<Value, String> + Send + Sync>;
 pub type BytesFetchHook = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
 pub type GuideCallback = Box<dyn FnOnce(PinGuide) + Send>;
@@ -383,6 +594,8 @@ pub struct PinGuideConfig {
     pub timeout: Duration,
     /// When `true` (used by offline replay), skips all network requests and worker spawns.
     pub offline: bool,
+    /// Optional bounded LRU disk cache directory (`g_{lang}_{pin_id}.bin`, <= 40 MiB).
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for PinGuideConfig {
@@ -394,12 +607,13 @@ impl Default for PinGuideConfig {
             fetch_bytes: None,
             timeout: Duration::from_secs(8),
             offline: false,
+            cache_dir: None,
         }
     }
 }
 
 enum GuideJobKind {
-    Hoyolab { map_id: i32 },
+    Official { map_id: i32, site: OfficialMapSite },
     Inline { description: String, image_url: String },
     Community {
         source: CommunitySource,
@@ -440,11 +654,13 @@ pub enum NextSuggestion {
 struct PinGuideState {
     cache: VecDeque<((String, String), PinGuide)>,
     cache_image_bytes: usize,
-    pending: Option<PendingJob>,
-    inflight: Option<(String, String)>,
+    pending: VecDeque<PendingJob>,
+    inflight: HashSet<(String, String)>,
     sync_inflight: HashSet<(String, String)>,
-    thread_alive: bool,
+    active_workers: usize,
     stopped: bool,
+    disk_writes: u64,
+    official_site: OfficialMapSite,
     community_sources: HashMap<String, CommunitySource>,
     community_threads: HashMap<(String, String), CommunityThread>,
 }
@@ -469,6 +685,7 @@ struct PinGuideInner {
     fetch_bytes: Option<BytesFetchHook>,
     timeout: Duration,
     offline: bool,
+    cache_dir: Option<PathBuf>,
     state: Mutex<PinGuideState>,
     cv: Condvar,
 }
@@ -529,6 +746,7 @@ impl PinGuideFetcher {
                 fetch_bytes: cfg.fetch_bytes,
                 timeout: cfg.timeout.max(Duration::from_millis(50)),
                 offline: cfg.offline,
+                cache_dir: cfg.cache_dir,
                 state: Mutex::new(PinGuideState::default()),
                 cv: Condvar::new(),
             }),
@@ -538,6 +756,20 @@ impl PinGuideFetcher {
     pub fn is_fetchable_id(pin_id: &str) -> bool {
         let trimmed = pin_id.trim();
         !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// Switches which official map answers for numeric pin ids. Their cached guides are dropped:
+    /// the same id has another text on the other map.
+    pub fn set_official_site(&self, site: OfficialMapSite) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.official_site == site {
+            return;
+        }
+        st.official_site = site;
+        st.cache.retain(|((_, pid), _)| !Self::is_fetchable_id(pid));
+        st.cache_image_bytes = st.cache.iter().map(|(_, g)| guide_image_bytes(g)).sum();
+        st.pending
+            .retain(|(_, _, kind, _)| !matches!(kind, GuideJobKind::Official { .. }));
     }
 
     fn active_lang_tag(&self, lang: Option<&str>) -> &'static str {
@@ -551,20 +783,86 @@ impl PinGuideFetcher {
     }
 
     pub fn get_cached(&self, pin_id: &str, lang: Option<&str>) -> Option<PinGuide> {
-        let key = (self.active_lang_tag(lang).to_owned(), pin_id.to_owned());
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        pop_promote_cache(&mut st, &key)
+        let lang_tag = self.active_lang_tag(lang);
+        let key = (lang_tag.to_owned(), pin_id.trim().to_owned());
+        let site = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = pop_promote_cache(&mut st, &key) {
+                return Some(hit);
+            }
+            st.official_site
+        };
+        if let Some(ref dir) = self.inner.cache_dir
+            && let Some(disk_hit) = read_guide_disk_cache(dir, site, lang_tag, &key.1)
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.official_site != site {
+                return None;
+            }
+            insert_guide_into_cache(&mut st, key, disk_hit.clone());
+            return Some(disk_hit);
+        }
+        None
     }
 
     pub fn is_loading(&self, pin_id: &str, lang: Option<&str>) -> bool {
-        let key = (self.active_lang_tag(lang).to_owned(), pin_id.to_owned());
+        let key = (self.active_lang_tag(lang).to_owned(), pin_id.trim().to_owned());
         let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.inflight.as_ref() == Some(&key)
+        st.inflight.contains(&key)
             || st.sync_inflight.contains(&key)
             || st
                 .pending
-                .as_ref()
-                .is_some_and(|(lt, pid, _, _)| lt == &key.0 && pid == &key.1)
+                .iter()
+                .any(|(lt, pid, _, _)| lt == &key.0 && pid == &key.1)
+    }
+
+    /// Low-priority background prefetch for an upcoming pin (pushes to queue back, bounded).
+    pub fn prefetch(&self, pin_id: &str, map_id: i32, lang: Option<&str>) -> bool {
+        if self.inner.offline {
+            return false;
+        }
+        let pid = pin_id.trim().to_owned();
+        if !Self::is_fetchable_id(&pid) {
+            return false;
+        }
+        let lang_tag = self.active_lang_tag(lang).to_owned();
+        let site = {
+            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stopped {
+                return false;
+            }
+            st.official_site
+        };
+        if let Some(ref dir) = self.inner.cache_dir
+            && guide_disk_path(dir, site, &lang_tag, &pid).is_some_and(|p| p.is_file())
+        {
+            return false;
+        }
+        let cache_key = (lang_tag.clone(), pid.clone());
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stopped
+            || st.official_site != site
+            || st.pending.len() >= MAX_GUIDE_PREFETCH_PENDING
+            || st.cache.iter().any(|(k, _)| k == &cache_key)
+            || st.inflight.contains(&cache_key)
+            || st.sync_inflight.contains(&cache_key)
+            || st
+                .pending
+                .iter()
+                .any(|(lt, p, _, _)| lt == &cache_key.0 && p == &cache_key.1)
+        {
+            return false;
+        }
+        self.enqueue_locked(
+            st,
+            (
+                lang_tag,
+                pid,
+                GuideJobKind::Official { map_id, site },
+                Box::new(|_| {}),
+            ),
+            false,
+        )
     }
 
     pub fn request<F>(&self, pin_id: &str, map_id: i32, on_done: F, lang: Option<&str>) -> bool
@@ -591,33 +889,22 @@ impl PinGuideFetcher {
         let lang_tag = self.active_lang_tag(lang).to_owned();
         let cache_key = (lang_tag.clone(), pid.clone());
 
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped {
             return false;
         }
         if st.cache.iter().any(|(k, _)| k == &cache_key) {
             return false;
         }
-        if st.inflight.as_ref() == Some(&cache_key) {
+        if st.inflight.contains(&cache_key) {
             return false;
         }
-
-        st.pending = Some((lang_tag, pid, GuideJobKind::Hoyolab { map_id }, on_done));
-        if !st.thread_alive {
-            st.thread_alive = true;
-            let inner = Arc::clone(&self.inner);
-            if std::thread::Builder::new()
-                .name("GH_PinGuide".to_owned())
-                .spawn(move || worker_loop(inner))
-                .is_err()
-            {
-                st.thread_alive = false;
-                st.pending = None;
-                return false;
-            }
-        }
-        self.inner.cv.notify_one();
-        true
+        let site = st.official_site;
+        self.enqueue_locked(
+            st,
+            (lang_tag, pid, GuideJobKind::Official { map_id, site }, on_done),
+            true,
+        )
     }
 
     /// Registers a text-only inline guide supplied directly by a third-party map provider
@@ -702,7 +989,7 @@ impl PinGuideFetcher {
         let clean_desc = text_for_hud_lang(&clean_guide_text(description), &lang_tag);
         let cache_key = (lang_tag.clone(), pid.clone());
 
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped {
             return false;
         }
@@ -711,34 +998,22 @@ impl PinGuideFetcher {
         {
             return false;
         }
-        if st.inflight.as_ref() == Some(&cache_key) {
+        if st.inflight.contains(&cache_key) {
             return false;
         }
-
-        st.pending = Some((
-            lang_tag,
-            pid,
-            GuideJobKind::Inline {
-                description: clean_desc,
-                image_url: safe_img,
-            },
-            Box::new(on_done),
-        ));
-        if !st.thread_alive {
-            st.thread_alive = true;
-            let inner = Arc::clone(&self.inner);
-            if std::thread::Builder::new()
-                .name("GH_PinGuide".to_owned())
-                .spawn(move || worker_loop(inner))
-                .is_err()
-            {
-                st.thread_alive = false;
-                st.pending = None;
-                return false;
-            }
-        }
-        self.inner.cv.notify_one();
-        true
+        self.enqueue_locked(
+            st,
+            (
+                lang_tag,
+                pid,
+                GuideJobKind::Inline {
+                    description: clean_desc,
+                    image_url: safe_img,
+                },
+                Box::new(on_done),
+            ),
+            true,
+        )
     }
 
     /// Remembers where a third-party pin's community guide lives (AppSample comments thread).
@@ -799,7 +1074,7 @@ impl PinGuideFetcher {
         };
         if st.stopped
             || st.cache.iter().any(|(k, _)| k == &cache_key)
-            || st.inflight.as_ref() == Some(&cache_key)
+            || st.inflight.contains(&cache_key)
         {
             return false;
         }
@@ -814,7 +1089,7 @@ impl PinGuideFetcher {
             official_image,
             advance: false,
         };
-        self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done)))
+        self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done)), true)
     }
 
     /// Moves a pin's guide to its next community suggestion (wrapping to the first).
@@ -855,7 +1130,7 @@ impl PinGuideFetcher {
             official_image: String::new(),
             advance: true,
         };
-        if self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done))) {
+        if self.enqueue_locked(st, (lang_tag, pid, job, Box::new(on_done)), true) {
             NextSuggestion::Queued
         } else {
             NextSuggestion::Unavailable
@@ -866,19 +1141,39 @@ impl PinGuideFetcher {
         &self,
         mut st: std::sync::MutexGuard<'_, PinGuideState>,
         job: PendingJob,
+        front: bool,
     ) -> bool {
-        st.pending = Some(job);
-        if !st.thread_alive {
-            st.thread_alive = true;
+        if front {
+            let key_lt = job.0.clone();
+            let key_pid = job.1.clone();
+            st.pending.retain(|(lt, p, _, _)| !(lt == &key_lt && p == &key_pid));
+            while st.pending.len() >= MAX_GUIDE_PENDING_CAP {
+                st.pending.pop_back();
+            }
+            st.pending.push_front(job);
+        } else {
+            if st.pending.len() >= MAX_GUIDE_PENDING_CAP {
+                return false;
+            }
+            st.pending.push_back(job);
+        }
+        let need_spawn = st.active_workers == 0
+            || (st.active_workers < MAX_GUIDE_WORKERS
+                && st.inflight.len().saturating_add(st.pending.len()) > st.active_workers);
+        if need_spawn {
+            let idx = st.active_workers;
+            st.active_workers = st.active_workers.saturating_add(1);
             let inner = Arc::clone(&self.inner);
             if std::thread::Builder::new()
-                .name("GH_PinGuide".to_owned())
+                .name(format!("GH_PinGuide-{idx}"))
                 .spawn(move || worker_loop(inner))
                 .is_err()
             {
-                st.thread_alive = false;
-                st.pending = None;
-                return false;
+                st.active_workers = st.active_workers.saturating_sub(1);
+                if st.active_workers == 0 {
+                    st.pending.clear();
+                    return false;
+                }
             }
         }
         self.inner.cv.notify_one();
@@ -888,7 +1183,7 @@ impl PinGuideFetcher {
     pub fn stop(&self) {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.stopped = true;
-        st.pending = None;
+        st.pending.clear();
         self.inner.cv.notify_all();
     }
 
@@ -929,13 +1224,14 @@ impl PinGuideFetcher {
         }
 
         let cache_key = (lang_tag.clone(), pid.clone());
+        let site;
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = pop_promote_cache(&mut st, &cache_key) {
                 return hit;
             }
             let wait_deadline = Instant::now() + self.inner.timeout.saturating_mul(2);
-            while (st.inflight.as_ref() == Some(&cache_key)
+            while (st.inflight.contains(&cache_key)
                 || st.sync_inflight.contains(&cache_key))
                 && !st.stopped
             {
@@ -969,6 +1265,7 @@ impl PinGuideFetcher {
                 };
             }
             st.sync_inflight.insert(cache_key.clone());
+            site = st.official_site;
         }
 
         struct SyncInflightGuard<'a> {
@@ -989,13 +1286,39 @@ impl PinGuideFetcher {
             key: cache_key.clone(),
         };
 
-        let guide = fetch_sync_inner(&self.inner, &pid, map_id, &lang_tag);
+        let (guide, from_disk) = if let Some(ref dir) = self.inner.cache_dir
+            && let Some(hit) = read_guide_disk_cache(dir, site, &lang_tag, &pid)
+        {
+            (hit, true)
+        } else {
+            (fetch_sync_inner(&self.inner, &pid, map_id, &lang_tag, site), false)
+        };
         let should_cache = guide.ok
             && (guide.image_url.is_empty()
                 || guide.image_bytes.as_ref().is_some_and(|b| !b.is_empty()));
         if should_cache {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            insert_guide_into_cache(&mut st, cache_key, guide.clone());
+            let allow_disk = !from_disk
+                && self.inner.cache_dir.is_some()
+                && self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).official_site == site;
+            let wrote_disk = if allow_disk && let Some(ref dir) = self.inner.cache_dir {
+                write_guide_disk_cache(dir, site, &lang_tag, &guide)
+            } else {
+                false
+            };
+            let mut need_prune = false;
+            {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if wrote_disk {
+                    st.disk_writes = st.disk_writes.saturating_add(1);
+                    need_prune = st.disk_writes.is_multiple_of(GUIDE_DISK_PRUNE_EVERY);
+                }
+                if st.official_site == site {
+                    insert_guide_into_cache(&mut st, cache_key, guide.clone());
+                }
+            }
+            if need_prune && let Some(ref dir) = self.inner.cache_dir {
+                prune_guide_disk_cache(dir);
+            }
         }
         guide
     }
@@ -1112,61 +1435,69 @@ fn parse_point_info(env: &Value, api_base: &str) -> (String, String) {
 
 fn fetch_point_info(
     inner: &PinGuideInner,
+    api_base: &str,
     map_id: i32,
     encoded_pid: &str,
     lang_tag: &str,
 ) -> Option<(String, String)> {
-    let url = point_info_url(&inner.api_base, map_id, encoded_pid, lang_tag);
+    let url = point_info_url(api_base, map_id, encoded_pid, lang_tag);
     let env = fetch_json_with_limit(inner, &url, MAX_POINT_INFO_JSON_BYTES).ok()?;
     if !is_retcode_ok(&env) {
         return None;
     }
-    Some(parse_point_info(&env, &inner.api_base))
+    Some(parse_point_info(&env, api_base))
 }
 
-fn fetch_sync_inner(
+/// Text, image and text language of a pin on one of the official maps.
+type OfficialPoint = (String, String, String);
+
+/// Miyoushe's own description first. Its text is Chinese only, so a player reading another language
+/// gets HoYoLAB's text for the same pin where the HUD language rule drops the Chinese one. A Chinese
+/// reader is never sent to HoYoLAB for a pin that simply has no text: that host is slow or blocked in
+/// mainland China and would only delay the picture.
+fn miyoushe_point(
     inner: &PinGuideInner,
-    pin_id: &str,
     map_id: i32,
+    encoded_pid: &str,
     lang_tag: &str,
-) -> PinGuide {
-    let encoded_pid = url_encode_component(pin_id);
-    let primary_url = point_info_url(&inner.api_base, map_id, &encoded_pid, lang_tag);
-
-    let Ok(env) = fetch_json_with_limit(inner, &primary_url, MAX_POINT_INFO_JSON_BYTES) else {
-        return PinGuide {
-            pin_id: pin_id.to_owned(),
-            description: String::new(),
-            image_url: String::new(),
-            image_bytes: None,
-            ok: false,
-            lang: lang_tag.to_owned(),
-            suggestion: None,
-            video_url: None,
-        };
+) -> Option<OfficialPoint> {
+    let Some((cn_desc, cn_img)) =
+        fetch_point_info(inner, MIYOUSHE_API_BASE, map_id, encoded_pid, "zh-cn")
+    else {
+        return hoyolab_point(inner, map_id, encoded_pid, lang_tag);
     };
-
-    if !is_retcode_ok(&env) {
-        return PinGuide {
-            pin_id: pin_id.to_owned(),
-            description: String::new(),
-            image_url: String::new(),
-            image_bytes: None,
-            ok: false,
-            lang: lang_tag.to_owned(),
-            suggestion: None,
-            video_url: None,
-        };
+    let desc = text_for_hud_lang(&cn_desc, lang_tag);
+    if lang_tag == "zh-cn" || (!desc.is_empty() && !cn_img.is_empty()) {
+        return Some((desc, cn_img, "zh-cn".to_owned()));
     }
+    let Some((hl_desc, hl_img, hl_lang)) = hoyolab_point(inner, map_id, encoded_pid, lang_tag)
+    else {
+        return Some((desc, cn_img, "zh-cn".to_owned()));
+    };
+    let img = if cn_img.is_empty() { hl_img } else { cn_img };
+    if desc.is_empty() {
+        Some((hl_desc, img, hl_lang))
+    } else {
+        Some((desc, img, "zh-cn".to_owned()))
+    }
+}
 
-    let (mut desc, mut img_url) = parse_point_info(&env, &inner.api_base);
+fn hoyolab_point(
+    inner: &PinGuideInner,
+    map_id: i32,
+    encoded_pid: &str,
+    lang_tag: &str,
+) -> Option<OfficialPoint> {
+    let from_hoyolab =
+        |lang: &str| fetch_point_info(inner, &inner.api_base, map_id, encoded_pid, lang);
+    let (mut desc, mut img_url) = from_hoyolab(lang_tag)?;
     let mut effective_lang = lang_tag;
 
     // Tier 2 (en-us point/info): backfill missing description and/or screenshot when requested
     // language lacks either field.
     if (desc.is_empty() || img_url.is_empty())
         && lang_tag != "en-us"
-        && let Some((en_desc, en_img)) = fetch_point_info(inner, map_id, &encoded_pid, "en-us")
+        && let Some((en_desc, en_img)) = from_hoyolab("en-us")
     {
         if desc.is_empty() && !en_desc.is_empty() {
             desc = en_desc;
@@ -1188,7 +1519,7 @@ fn fetch_sync_inner(
             if fallback_lang == lang_tag {
                 continue;
             }
-            if let Some((_, fb_img)) = fetch_point_info(inner, map_id, &encoded_pid, fallback_lang)
+            if let Some((_, fb_img)) = from_hoyolab(fallback_lang)
                 && !fb_img.is_empty()
             {
                 img_url = fb_img;
@@ -1196,10 +1527,42 @@ fn fetch_sync_inner(
             }
         }
     }
+    Some((desc, img_url, effective_lang.to_owned()))
+}
+
+fn fetch_sync_inner(
+    inner: &PinGuideInner,
+    pin_id: &str,
+    map_id: i32,
+    lang_tag: &str,
+    site: OfficialMapSite,
+) -> PinGuide {
+    let encoded_pid = url_encode_component(pin_id);
+    let point = match site {
+        OfficialMapSite::Hoyolab => hoyolab_point(inner, map_id, &encoded_pid, lang_tag),
+        OfficialMapSite::Miyoushe => miyoushe_point(inner, map_id, &encoded_pid, lang_tag),
+    };
+    let Some((desc, img_url, effective_lang)) = point else {
+        return PinGuide {
+            pin_id: pin_id.to_owned(),
+            description: String::new(),
+            image_url: String::new(),
+            image_bytes: None,
+            ok: false,
+            lang: lang_tag.to_owned(),
+            suggestion: None,
+            video_url: None,
+        };
+    };
 
     let mut image_bytes = None;
     if !img_url.is_empty() && is_allowed_image_url_for_base(&img_url, &inner.api_base) {
         let resized = resized_image_url(&img_url);
+        let fast_webp = if inner.fetch_bytes.is_none() {
+            fast_webp_image_url(&img_url)
+        } else {
+            resized.clone()
+        };
         let img_total_timeout = inner
             .timeout
             .saturating_mul(3)
@@ -1225,12 +1588,19 @@ fn fetch_sync_inner(
             }
             Ok(bytes)
         };
-        if let Ok(bytes) = fetch_img(&resized, resized_timeout) {
-            image_bytes = Some(Arc::from(bytes));
-        } else if resized != img_url
-            && let Ok(bytes) = fetch_img(&img_url, img_total_timeout)
-        {
-            image_bytes = Some(Arc::from(bytes));
+        let mut candidates: Vec<(&str, Duration)> = Vec::with_capacity(3);
+        candidates.push((&fast_webp, resized_timeout));
+        if resized != fast_webp {
+            candidates.push((&resized, resized_timeout));
+        }
+        if img_url != resized && img_url != fast_webp {
+            candidates.push((&img_url, img_total_timeout));
+        }
+        for (target, timeout) in candidates {
+            if let Ok(bytes) = fetch_img(target, timeout) {
+                image_bytes = Some(Arc::from(bytes));
+                break;
+            }
         }
     }
 
@@ -1240,7 +1610,7 @@ fn fetch_sync_inner(
         image_url: img_url,
         image_bytes,
         ok: true,
-        lang: effective_lang.to_owned(),
+        lang: effective_lang,
         suggestion: None,
         video_url: None,
     }
@@ -1445,64 +1815,107 @@ fn fetch_community_inner(
 }
 
 fn worker_loop(inner: Arc<PinGuideInner>) {
+    gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
     loop {
         let (lang_tag, pid, job_kind, cb) = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            while st.pending.is_none() && !st.stopped {
+            while st.pending.is_empty() && !st.stopped {
                 let (guard, _wait_res) = inner
                     .cv
                     .wait_timeout(st, WORKER_IDLE_TIMEOUT)
                     .unwrap_or_else(|e| e.into_inner());
                 st = guard;
-                if st.pending.is_none() && !st.stopped {
-                    st.thread_alive = false;
+                if st.pending.is_empty() && !st.stopped {
+                    st.active_workers = st.active_workers.saturating_sub(1);
                     return;
                 }
             }
             if st.stopped {
-                st.thread_alive = false;
+                st.active_workers = st.active_workers.saturating_sub(1);
                 return;
             }
-            let Some((lt, p, kind, callback)) = st.pending.take() else {
+            let Some((lt, p, kind, callback)) = st.pending.pop_front() else {
                 continue;
             };
-            st.inflight = Some((lt.clone(), p.clone()));
+            st.inflight.insert((lt.clone(), p.clone()));
             (lt, p, kind, callback)
         };
 
-        let guide = match job_kind {
-            GuideJobKind::Hoyolab { map_id } => fetch_sync_inner(&inner, &pid, map_id, &lang_tag),
-            GuideJobKind::Inline {
-                description,
-                image_url,
-            } => fetch_inline_image_inner(&inner, &pid, &description, &image_url, &lang_tag),
-            GuideJobKind::Community {
-                source,
-                official_text,
-                official_image,
-                advance,
-            } => fetch_community_inner(
-                &inner,
-                &pid,
-                &lang_tag,
-                &source,
-                &official_text,
-                &official_image,
-                advance,
-            ),
+        let job_site = match &job_kind {
+            GuideJobKind::Official { site, .. } => Some(*site),
+            _ => None,
+        };
+        let (guide, from_disk) = if let Some(site) = job_site
+            && let Some(ref dir) = inner.cache_dir
+            && let Some(hit) = read_guide_disk_cache(dir, site, &lang_tag, &pid)
+        {
+            (hit, true)
+        } else {
+            let fetched = match job_kind {
+                GuideJobKind::Official { map_id, site } => {
+                    fetch_sync_inner(&inner, &pid, map_id, &lang_tag, site)
+                }
+                GuideJobKind::Inline {
+                    description,
+                    image_url,
+                } => fetch_inline_image_inner(&inner, &pid, &description, &image_url, &lang_tag),
+                GuideJobKind::Community {
+                    source,
+                    official_text,
+                    official_image,
+                    advance,
+                } => fetch_community_inner(
+                    &inner,
+                    &pid,
+                    &lang_tag,
+                    &source,
+                    &official_text,
+                    &official_image,
+                    advance,
+                ),
+            };
+            (fetched, false)
         };
         let cache_key = (lang_tag, pid);
 
         let should_cache = guide.ok
             && (guide.image_url.is_empty()
                 || guide.image_bytes.as_ref().is_some_and(|b| !b.is_empty()));
-
+        let mut need_prune = false;
+        let wrote_disk = if should_cache
+            && !from_disk
+            && let Some(site) = job_site
+            && let Some(ref dir) = inner.cache_dir
+        {
+            let still_wanted_for_disk = inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .official_site
+                == site;
+            if still_wanted_for_disk {
+                write_guide_disk_cache(dir, site, &cache_key.0, &guide)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.inflight = None;
-            if should_cache {
+            if wrote_disk {
+                st.disk_writes = st.disk_writes.saturating_add(1);
+                need_prune = st.disk_writes.is_multiple_of(GUIDE_DISK_PRUNE_EVERY);
+            }
+            st.inflight.remove(&cache_key);
+            // The map was switched while this ran: the text belongs to the other site.
+            let still_wanted = job_site.is_none_or(|site| site == st.official_site);
+            if should_cache && still_wanted {
                 insert_guide_into_cache(&mut st, cache_key, guide.clone());
             }
+        }
+        if need_prune && let Some(ref dir) = inner.cache_dir {
+            prune_guide_disk_cache(dir);
         }
         inner.cv.notify_all();
 
@@ -1963,6 +2376,7 @@ impl HoYoLABLabelCatalog {
         if std::thread::Builder::new()
             .name(format!("GH_Labels_{map_id}_{short}"))
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
                 let _slot_guard = slot_guard;
                 let ok = match catalog.fetch_sync(map_id, Some(&short)) {
                     Ok(_) => true,
@@ -2018,6 +2432,23 @@ impl HoYoLABLabelCatalog {
             self.prefetch(map_id, Some(short));
         }
         None
+    }
+
+    /// Returns a cloned snapshot of all cached label names for `(map_id, lang)` under a single lock.
+    pub fn labels_map(&self, map_id: i32, lang: Option<&str>) -> Option<BTreeMap<i32, String>> {
+        if map_id <= 0 {
+            return None;
+        }
+        let short = short_lang(lang);
+        let key = (map_id, short.to_owned());
+        let cached = {
+            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.labels.get(&key).cloned()
+        };
+        if cached.is_none() {
+            self.prefetch(map_id, Some(short));
+        }
+        cached
     }
 
     pub fn fetch_map_locale_sync(
@@ -2153,6 +2584,7 @@ impl HoYoLABLabelCatalog {
         if std::thread::Builder::new()
             .name(format!("GH_MapLocale_{map_id}_{short}"))
             .spawn(move || {
+                gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
                 let _slot_guard = slot_guard;
                 let ok = match catalog.fetch_map_locale_sync(map_id, Some(&short)) {
                     Ok(_) => true,
@@ -2474,6 +2906,8 @@ struct PinIconState {
     ui_inflight: HashSet<MarkerUiAsset>,
 }
 
+const PIN_ICON_WORKERS: usize = 4;
+const ICON_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const URL_MISSING_MAX_ENTRIES: usize = 1024;
 const ICON_MISSING_MAX_ENTRIES: usize = 4_096;
 const ICON_WORKER_QUEUE_CAP: usize = 512;
@@ -2481,6 +2915,30 @@ const MAX_URL_ICON_CACHE_FILES: usize = 512;
 const MAX_URL_ICON_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ICON_DECODE_DIM: u32 = 4096;
 const MAX_ICON_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+struct IconJobQueueState {
+    items: VecDeque<IconWorkerJob>,
+    stopped: bool,
+    active_workers: usize,
+}
+
+struct IconJobQueue {
+    state: Mutex<IconJobQueueState>,
+    cv: Condvar,
+}
+
+impl IconJobQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(IconJobQueueState {
+                items: VecDeque::with_capacity(ICON_WORKER_QUEUE_CAP.min(64)),
+                stopped: false,
+                active_workers: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+}
 
 fn url_icon_cache_key(url: &str) -> String {
     let hex = sha256_hex(url.trim().as_bytes());
@@ -2510,7 +2968,8 @@ struct PinIconInner {
     url_write_count: AtomicUsize,
     state: Mutex<PinIconState>,
     url_cv: Condvar,
-    worker_tx: Mutex<Option<mpsc::SyncSender<IconWorkerJob>>>,
+    /// Strict acyclic lock order: `worker_queue` -> `queue.state` -> `inner.state`.
+    worker_queue: Mutex<Option<Arc<IconJobQueue>>>,
 }
 
 /// Lazy, zero-overhead-when-unused disk cache for HoYoLAB category pin icons
@@ -2561,7 +3020,7 @@ impl PinIconCache {
                 url_write_count: AtomicUsize::new(0),
                 state: Mutex::new(PinIconState::default()),
                 url_cv: Condvar::new(),
-                worker_tx: Mutex::new(None),
+                worker_queue: Mutex::new(None),
             }),
         }
     }
@@ -2686,97 +3145,149 @@ impl PinIconCache {
         self.inner.fetch_and_save_ui_asset_sync(asset)
     }
 
-    fn spawn_icon_worker(inner: Arc<PinIconInner>) -> Option<mpsc::SyncSender<IconWorkerJob>> {
-        const ICON_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-        let (tx, rx) = mpsc::sync_channel::<IconWorkerJob>(ICON_WORKER_QUEUE_CAP);
-        let inner_worker = Arc::clone(&inner);
-        let spawned = std::thread::Builder::new()
-            .name("gh-pin-icon-worker".to_owned())
-            .spawn(move || {
-                loop {
-                    let req = match rx.recv_timeout(ICON_WORKER_IDLE_TIMEOUT) {
-                        Ok(req) => req,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let mut tx_guard = inner_worker
-                                .worker_tx
+    fn spawn_icon_worker(inner: Arc<PinIconInner>) -> Option<Arc<IconJobQueue>> {
+        let queue = Arc::new(IconJobQueue::new());
+        let mut spawned_any = false;
+        for idx in 0..PIN_ICON_WORKERS {
+            {
+                let mut qst = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                qst.active_workers = qst.active_workers.saturating_add(1);
+            }
+            let inner_worker = Arc::clone(&inner);
+            let q = Arc::clone(&queue);
+            let spawned = std::thread::Builder::new()
+                .name(format!("gh-pin-icon-worker-{idx}"))
+                .spawn(move || {
+                    gh_core::apply_worker_priority(gh_core::WorkerPriority::BelowNormal);
+                    loop {
+                        let req = {
+                            let mut qst = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(job) = qst.items.pop_front() {
+                                    break Some(job);
+                                }
+                                if qst.stopped {
+                                    qst.active_workers = qst.active_workers.saturating_sub(1);
+                                    break None;
+                                }
+                                let (next_qst, wait_res) = q
+                                    .cv
+                                    .wait_timeout(qst, ICON_WORKER_IDLE_TIMEOUT)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if wait_res.timed_out() && next_qst.items.is_empty() {
+                                    drop(next_qst);
+                                    // Release `queue.state` before locking `worker_queue` to stay acyclic.
+                                    let mut wq_guard = inner_worker
+                                        .worker_queue
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let mut rq =
+                                        q.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(job) = rq.items.pop_front() {
+                                        break Some(job);
+                                    }
+                                    rq.active_workers = rq.active_workers.saturating_sub(1);
+                                    if rq.active_workers == 0 {
+                                        rq.stopped = true;
+                                        if wq_guard
+                                            .as_ref()
+                                            .is_some_and(|cur| Arc::ptr_eq(cur, &q))
+                                        {
+                                            *wq_guard = None;
+                                        }
+                                    }
+                                    break None;
+                                }
+                                qst = next_qst;
+                            }
+                        };
+                        let Some(req) = req else {
+                            return;
+                        };
+                        let is_closed = {
+                            let st = inner_worker
+                                .state
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
-                            match rx.try_recv() {
-                                Ok(req) => req,
-                                Err(_) => {
-                                    *tx_guard = None;
-                                    break;
+                            st.closed
+                        };
+                        match req {
+                            IconWorkerJob::Label(mid, lid) => {
+                                if is_closed {
+                                    let mut st = inner_worker
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    st.inflight.remove(&(mid, lid));
+                                    continue;
                                 }
+                                inner_worker.fetch_and_save_one(mid, lid);
                             }
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    let is_closed = {
-                        let st = inner_worker
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        st.closed
-                    };
-                    match req {
-                        IconWorkerJob::Label(mid, lid) => {
-                            if is_closed {
-                                let mut st = inner_worker
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                st.inflight.remove(&(mid, lid));
-                                continue;
+                            IconWorkerJob::Url(url) => {
+                                if is_closed {
+                                    let mut st = inner_worker
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    st.url_inflight.remove(&url);
+                                    continue;
+                                }
+                                inner_worker.fetch_and_save_url(&url);
                             }
-                            inner_worker.fetch_and_save_one(mid, lid);
-                        }
-                        IconWorkerJob::Url(url) => {
-                            if is_closed {
-                                let mut st = inner_worker
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                st.url_inflight.remove(&url);
-                                continue;
+                            IconWorkerJob::UiAsset(asset) => {
+                                if is_closed {
+                                    let mut st = inner_worker
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    st.ui_inflight.remove(&asset);
+                                    continue;
+                                }
+                                inner_worker.fetch_and_save_ui_asset(asset);
                             }
-                            inner_worker.fetch_and_save_url(&url);
-                        }
-                        IconWorkerJob::UiAsset(asset) => {
-                            if is_closed {
-                                let mut st = inner_worker
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                st.ui_inflight.remove(&asset);
-                                continue;
-                            }
-                            inner_worker.fetch_and_save_ui_asset(asset);
                         }
                     }
-                }
-            });
-        spawned.ok().map(|_| tx)
+                });
+            if spawned.is_ok() {
+                spawned_any = true;
+            } else {
+                let mut qst = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                qst.active_workers = qst.active_workers.saturating_sub(1);
+            }
+        }
+        spawned_any.then_some(queue)
     }
 
     fn ensure_worker_and_send(&self, job: IconWorkerJob) -> bool {
-        let mut tx_guard = self.inner.worker_tx.lock().unwrap_or_else(|e| e.into_inner());
-        let mut job = job;
-        if let Some(ref tx) = *tx_guard {
-            match tx.try_send(job) {
-                Ok(()) => return true,
-                Err(mpsc::TrySendError::Full(_)) => return false,
-                Err(mpsc::TrySendError::Disconnected(returned)) => {
-                    job = returned;
-                    *tx_guard = None;
+        let mut wq_guard = self
+            .inner
+            .worker_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref q) = *wq_guard {
+            let mut qst = q.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !qst.stopped {
+                if qst.items.len() >= ICON_WORKER_QUEUE_CAP {
+                    return false;
                 }
+                qst.items.push_back(job);
+                drop(qst);
+                q.cv.notify_one();
+                return true;
             }
+            drop(qst);
+            *wq_guard = None;
         }
-        let Some(tx) = Self::spawn_icon_worker(Arc::clone(&self.inner)) else {
+        let Some(q) = Self::spawn_icon_worker(Arc::clone(&self.inner)) else {
             return false;
         };
-        let sent = tx.try_send(job).is_ok();
-        *tx_guard = Some(tx);
-        sent
+        {
+            let mut qst = q.state.lock().unwrap_or_else(|e| e.into_inner());
+            qst.items.push_back(job);
+        }
+        q.cv.notify_one();
+        *wq_guard = Some(q);
+        true
     }
 
     /// Enqueues an async background download for `(map_id, label_id)` if not cached/inflight/missing.
@@ -2855,8 +3366,20 @@ impl PinIconCache {
             st.ui_inflight.clear();
         }
         self.inner.url_cv.notify_all();
-        let mut tx_guard = self.inner.worker_tx.lock().unwrap_or_else(|e| e.into_inner());
-        *tx_guard = None;
+        let queue_opt = self
+            .inner
+            .worker_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(q) = queue_opt {
+            {
+                let mut qst = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                qst.stopped = true;
+                qst.items.clear();
+            }
+            q.cv.notify_all();
+        }
     }
 
     /// Re-arms the icon cache after a previous `stop()` (still spawns zero threads until needed).
@@ -2868,7 +3391,7 @@ impl PinIconCache {
     #[cfg(test)]
     fn has_active_worker(&self) -> bool {
         self.inner
-            .worker_tx
+            .worker_queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
@@ -3438,6 +3961,7 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use tokio::net::TcpListener;
 
     #[test]
@@ -3472,6 +3996,108 @@ mod tests {
             resized_image_url("https://example.com/a.png"),
             "https://example.com/a.png"
         );
+    }
+
+    /// Answers like the two live sites: pin 1 has Chinese text on Miyoushe and other text on HoYoLAB,
+    /// pin 2 has only a picture on Miyoushe.
+    fn two_site_fetcher(miyoushe_up: bool) -> (PinGuideFetcher, Arc<Mutex<Vec<String>>>) {
+        let urls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&urls);
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(move |url| {
+                seen.lock().unwrap().push(url.to_owned());
+                let (text, img) = if url.starts_with(MIYOUSHE_API_BASE) {
+                    if !miyoushe_up {
+                        return Err("timed out".to_owned());
+                    }
+                    let text = if url.contains("point_id=1&") { "树上，神瞳旁边" } else { "" };
+                    (text, "https://act-upload.mihoyo.com/cn.png")
+                } else if url.contains("lang=zh-cn") {
+                    ("HoYoLAB 中文", "https://upload-os-bbs.hoyolab.com/os.png")
+                } else {
+                    ("On the tree", "https://upload-os-bbs.hoyolab.com/os.png")
+                };
+                Ok(json!({"retcode": 0, "data": {"info": {"content": text, "img": img}}}))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Ok(b"PNG_DATA".to_vec()))),
+            ..Default::default()
+        });
+        (fetcher, urls)
+    }
+
+    #[test]
+    fn miyoushe_pins_show_its_own_text_and_a_chinese_reader_never_waits_for_hoyolab() {
+        let (fetcher, urls) = two_site_fetcher(true);
+        fetcher.set_official_site(OfficialMapSite::from_provider(" Miyoushe "));
+
+        let g = fetcher.fetch_sync("1", 2, Some("zh-hans"));
+        assert!(g.ok);
+        assert_eq!(g.description, "树上，神瞳旁边");
+        assert_eq!(g.image_url, "https://act-upload.mihoyo.com/cn.png");
+        assert_eq!(g.lang, "zh-cn");
+        // No text on Miyoushe: the picture alone is the answer.
+        let g = fetcher.fetch_sync("2", 2, Some("zh-hans"));
+        assert!(g.ok && g.description.is_empty() && g.image_bytes.is_some());
+        let seen = urls.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.iter().all(|u| u.starts_with(MIYOUSHE_API_BASE)), "{seen:?}");
+    }
+
+    #[test]
+    fn miyoushe_pins_borrow_hoyolab_text_for_other_languages_and_when_the_site_is_down() {
+        let (fetcher, _) = two_site_fetcher(true);
+        fetcher.set_official_site(OfficialMapSite::Miyoushe);
+        let g = fetcher.fetch_sync("1", 2, Some("en"));
+        assert_eq!(g.description, "On the tree", "an English HUD never shows Chinese text");
+        assert_eq!(g.image_url, "https://act-upload.mihoyo.com/cn.png");
+        assert_eq!(g.lang, "en-us");
+
+        let (fetcher, _) = two_site_fetcher(false);
+        fetcher.set_official_site(OfficialMapSite::Miyoushe);
+        let g = fetcher.fetch_sync("1", 2, Some("zh-hans"));
+        assert!(g.ok);
+        assert_eq!(g.description, "HoYoLAB 中文");
+    }
+
+    #[test]
+    fn switching_official_map_drops_guides_of_the_other_one() {
+        let (fetcher, _) = two_site_fetcher(true);
+        assert_eq!(fetcher.fetch_sync("1", 2, Some("zh-hans")).description, "HoYoLAB 中文");
+        fetcher.register_inline_guide("appsample:9", "tip", "", Some("zh-hans"));
+
+        fetcher.set_official_site(OfficialMapSite::Hoyolab);
+        assert!(fetcher.get_cached("1", Some("zh-hans")).is_some(), "no switch, cache kept");
+        fetcher.set_official_site(OfficialMapSite::Miyoushe);
+        assert!(fetcher.get_cached("1", Some("zh-hans")).is_none());
+        assert!(fetcher.get_cached("appsample:9", Some("zh-hans")).is_some());
+        assert_eq!(fetcher.fetch_sync("1", 2, Some("zh-hans")).description, "树上，神瞳旁边");
+        // Third-party maps borrow HoYoLAB guides again.
+        fetcher.set_official_site(OfficialMapSite::from_provider("kongying"));
+        assert_eq!(fetcher.fetch_sync("1", 2, Some("zh-hans")).description, "HoYoLAB 中文");
+    }
+
+    #[test]
+    fn a_guide_still_loading_when_the_map_is_switched_is_not_cached() {
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new((started_tx, go_rx));
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(move |_| {
+                let gate = gate.lock().unwrap();
+                gate.0.send(()).unwrap();
+                gate.1.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(json!({"retcode": 0, "data": {"info": {"content": "old site", "img": ""}}}))
+            })),
+            ..Default::default()
+        });
+        fetcher.set_official_site(OfficialMapSite::Miyoushe);
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(fetcher.request("1", 2, move |g| done_tx.send(g).unwrap(), Some("zh-hans")));
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        fetcher.set_official_site(OfficialMapSite::Hoyolab);
+        go_tx.send(()).unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap().description, "old site");
+        assert!(fetcher.get_cached("1", Some("zh-hans")).is_none());
     }
 
     #[test]
@@ -5194,5 +5820,151 @@ mod tests {
         assert_eq!(g3, g1);
         assert!(fetcher.get_cached("9001", Some("en")).is_some());
         assert_eq!(json_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_pool_and_lru_disk_cache_accelerate_repeated_and_parallel_guide_fetches() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh_pin_guide_pool_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let active_c = Arc::clone(&active);
+        let peak_c = Arc::clone(&peak);
+        let fetches_c = Arc::clone(&fetches);
+
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "en".to_owned()),
+            cache_dir: Some(dir.clone()),
+            fetch_json: Some(Arc::new(move |url: &str| {
+                let cur = active_c.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                peak_c.fetch_max(cur, AtomicOrdering::SeqCst);
+                fetches_c.fetch_add(1, AtomicOrdering::SeqCst);
+                std::thread::sleep(Duration::from_millis(80));
+                active_c.fetch_sub(1, AtomicOrdering::SeqCst);
+                Ok(json!({
+                    "retcode": 0,
+                    "data": { "info": {
+                        "content": format!("Guide for {url}"),
+                        "img": "https://upload-os-bbs.hoyolab.com/test.png"
+                    }}
+                }))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Ok(vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4]))),
+            ..Default::default()
+        });
+
+        // Fast WebP URL helper only mutates non-GIF allowlisted HoYoLAB URLs.
+        assert_eq!(
+            fast_webp_image_url("https://upload-os-bbs.hoyolab.com/a.png"),
+            "https://upload-os-bbs.hoyolab.com/a.png?x-oss-process=image/resize,w_720/format,webp"
+        );
+        assert_eq!(
+            fast_webp_image_url("https://upload-os-bbs.hoyolab.com/anim.gif"),
+            "https://upload-os-bbs.hoyolab.com/anim.gif"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        for pid in ["101", "102", "103"] {
+            let t = tx.clone();
+            assert!(fetcher.request(pid, 2, move |g| { let _ = t.send(g); }, Some("en")));
+        }
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(rx.recv_timeout(Duration::from_secs(3)).expect("parallel guide callback"));
+        }
+        assert!(peak.load(AtomicOrdering::SeqCst) >= 2, "expected concurrent workers, peak={}", peak.load(AtomicOrdering::SeqCst));
+        assert!(got.iter().all(|g| g.ok && g.image_bytes.is_some()));
+
+        // Fresh PinGuideFetcher instance sharing the same disk cache returns immediately with 0 network calls.
+        let before = fetches.load(AtomicOrdering::SeqCst);
+        let fetcher2 = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "en".to_owned()),
+            cache_dir: Some(dir.clone()),
+            fetch_json: Some(Arc::new(|_| Err("must not hit network on disk cache hit".to_owned()))),
+            ..Default::default()
+        });
+        let cached = fetcher2.get_cached("101", Some("en")).expect("disk cache hit");
+        assert!(cached.ok);
+        assert_eq!(cached.image_bytes.as_deref(), Some(&[0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4][..]));
+        assert_eq!(fetches.load(AtomicOrdering::SeqCst), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_cache_isolates_hoyolab_and_miyoushe_for_same_pin_id_and_language() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh_pin_guide_sites_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let make_fetcher = |site: OfficialMapSite| {
+            let f = PinGuideFetcher::with_config(PinGuideConfig {
+                lang_getter: Arc::new(|| "zh-hans".to_owned()),
+                cache_dir: Some(dir.clone()),
+                fetch_json: Some(Arc::new(move |url: &str| {
+                    let (text, img) = if url.starts_with(MIYOUSHE_API_BASE) {
+                        ("米游社说明", "https://act-upload.mihoyo.com/cn.png")
+                    } else {
+                        ("HoYoLAB 中文", "https://upload-os-bbs.hoyolab.com/os.png")
+                    };
+                    Ok(json!({
+                        "retcode": 0,
+                        "data": { "info": { "content": text, "img": img } }
+                    }))
+                })),
+                fetch_bytes: Some(Arc::new(|url: &str| {
+                    if url.contains("mihoyo") {
+                        Ok(b"CN_IMG".to_vec())
+                    } else {
+                        Ok(b"OS_IMG".to_vec())
+                    }
+                })),
+                ..Default::default()
+            });
+            f.set_official_site(site);
+            f
+        };
+
+        let hl = make_fetcher(OfficialMapSite::Hoyolab);
+        let g_hl = hl.fetch_sync("1", 2, Some("zh-hans"));
+        assert_eq!(g_hl.description, "HoYoLAB 中文");
+        assert!(dir.join("g_zh-cn_1.bin").is_file());
+
+        let mhy = make_fetcher(OfficialMapSite::Miyoushe);
+        assert!(
+            mhy.get_cached("1", Some("zh-hans")).is_none(),
+            "Miyoushe must never read HoYoLAB's disk cache file"
+        );
+        let g_mhy = mhy.fetch_sync("1", 2, Some("zh-hans"));
+        assert_eq!(g_mhy.description, "米游社说明");
+        assert!(dir.join("g_miyoushe_zh-cn_1.bin").is_file());
+
+        // Switching site drops RAM and reads only that site's disk cache with 0 network calls.
+        let offline_fail = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "zh-hans".to_owned()),
+            cache_dir: Some(dir.clone()),
+            fetch_json: Some(Arc::new(|_| Err("must hit disk cache".to_owned()))),
+            ..Default::default()
+        });
+        assert_eq!(offline_fail.get_cached("1", Some("zh-hans")).unwrap().description, "HoYoLAB 中文");
+        offline_fail.set_official_site(OfficialMapSite::Miyoushe);
+        assert_eq!(offline_fail.get_cached("1", Some("zh-hans")).unwrap().description, "米游社说明");
+        offline_fail.set_official_site(OfficialMapSite::Hoyolab);
+        assert_eq!(offline_fail.get_cached("1", Some("zh-hans")).unwrap().image_bytes.as_deref(), Some(&b"OS_IMG"[..]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

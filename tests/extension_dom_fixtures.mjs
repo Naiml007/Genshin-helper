@@ -839,6 +839,8 @@ async function main() {
           const kbStopRect = kbStopBox ? kbStopBox.getBoundingClientRect() : null;
           const kbFloorBox = document.getElementById('rec-box-nav_floor');
           const kbFloorRect = kbFloorBox ? kbFloorBox.getBoundingClientRect() : null;
+          const kbWmBox = document.getElementById('rec-box-world_map_toggle');
+          const kbWmRect = kbWmBox ? kbWmBox.getBoundingClientRect() : null;
           const kbScrollH = document.documentElement.scrollHeight;
 
           document.getElementById('hk-mode-gp').click();
@@ -868,6 +870,7 @@ async function main() {
             hasKbDetour: Boolean(kbBox && kbRect && kbRect.width > 0 && kbRect.height > 0),
             hasKbRouteStop: Boolean(kbStopBox && kbStopRect && kbStopRect.width > 0 && kbStopRect.height > 0),
             hasKbNavFloor: Boolean(kbFloorBox && kbFloorRect && kbFloorRect.width > 0 && kbFloorRect.height > 0),
+            hasKbWorldMapToggle: Boolean(kbWmBox && kbWmRect && kbWmRect.width > 0 && kbWmRect.height > 0),
             kbScrollH,
             hasGpDetour: Boolean(gpBox && gpRect && gpRect.width > 0 && gpRect.height > 0),
             hasGpRouteStop: Boolean(gpStopBox && gpStopRect && gpStopRect.width > 0 && gpStopRect.height > 0),
@@ -892,8 +895,8 @@ async function main() {
       if (res.errors.length > 0) throw new Error('Uncaught popup hotkeys errors: ' + res.errors.join('; '));
       for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
         const cur = res.perLang[lang];
-        if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop || !cur.hasKbNavFloor || !cur.hasGpNavFloor) {
-          throw new Error(`Missing nav_detour, route_stop, or nav_floor control in popup [${lang}]: ` + JSON.stringify(cur));
+        if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop || !cur.hasKbNavFloor || !cur.hasGpNavFloor || !cur.hasKbWorldMapToggle) {
+          throw new Error(`Missing nav_detour, route_stop, nav_floor, or world_map_toggle control in popup [${lang}]: ` + JSON.stringify(cur));
         }
         if (cur.kbScrollH > 580 || cur.gpScrollH > 580) {
           throw new Error(`Popup Tab 3 overflowed 580px in [${lang}]: kb=${cur.kbScrollH} gp=${cur.gpScrollH}`);
@@ -975,6 +978,8 @@ async function main() {
         const _labelNameFor = () => 'Chests';
         const extRequest = (path, opts) => { reqCalls.push({ path, body: opts.body }); return Promise.resolve({ ok: true }); };
         const GH_TAB_ID = 'tab_dom_test';
+        const MAP_PROVIDER_ID = 'hoyolab';
+        const MAP_API_BASE = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
         const renderRouteBar = () => {};
         const clearTspRouteFromMap = () => { overlayCalls.push('clear'); };
         const renderTspRouteOnMap = (p) => { overlayCalls.push(p); };
@@ -1084,6 +1089,8 @@ async function main() {
         const NEARBY_QUERY_RADIUS = 260;
         const NEARBY_QUERY_LIMIT = 40;
         const GH_TAB_ID = 'tab_ja_test';
+        const MAP_PROVIDER_ID = 'hoyolab';
+        const MAP_API_BASE = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
         let mockRouteState = null;
         let curLabel = '精巧な宝箱';
         const _labelNameFor = (lid) => (Number(lid) === 18 ? curLabel : '');
@@ -1318,15 +1325,26 @@ async function main() {
           const hubBtn = document.getElementById('btn-open-route-hub');
           const selSaved = document.getElementById('select-saved-route');
           const resetBtn = document.getElementById('btn-route-reset');
+          const autoEl = document.getElementById('toggle-autostart');
+          const autoHint = document.getElementById('autostart-hint');
           const rHub = hubBtn ? hubBtn.getBoundingClientRect() : null;
           const rSel = selSaved ? selSaved.getBoundingClientRect() : null;
           const rReset = resetBtn ? resetBtn.getBoundingClientRect() : null;
+          const rAuto = autoEl ? autoEl.getBoundingClientRect() : null;
+          const scrollSupported = document.documentElement.scrollHeight;
+          if (autoHint) {
+            autoHint.textContent = (window.GHI18n && window.GHI18n.t) ? window.GHI18n.t('popup.autostart.unsupported_hint') : 'Standard installer only';
+            autoHint.hidden = false;
+          }
+          const scrollUnsupported = document.documentElement.scrollHeight;
+          if (autoHint) autoHint.hidden = true;
           perLang[lang] = {
             hasHubBtn: Boolean(hubBtn && rHub && rHub.width > 0 && rHub.height > 0),
             hasSavedSelect: Boolean(selSaved && rSel && rSel.width > 0 && rSel.height > 0),
             hasResetBtn: Boolean(resetBtn && rReset && rReset.width > 0 && rReset.height > 0),
+            hasAutostart: Boolean(autoEl && rAuto && rAuto.width > 0 && rAuto.height > 0),
             savedOptions: selSaved ? selSaved.options.length : 0,
-            scrollHeight: document.documentElement.scrollHeight,
+            scrollHeight: Math.max(scrollSupported, scrollUnsupported),
             clientHeight: document.documentElement.clientHeight
           };
         }
@@ -1338,8 +1356,8 @@ async function main() {
       if (res.errors.length > 0) throw new Error('Uncaught popup errors: ' + res.errors.join('; '));
       for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
         const cur = res.perLang[lang];
-        if (!cur || !cur.hasHubBtn || !cur.hasSavedSelect || !cur.hasResetBtn) {
-          throw new Error(`Missing/hidden route controls on popup Tools tab [${lang}]: ` + JSON.stringify(cur));
+        if (!cur || !cur.hasHubBtn || !cur.hasSavedSelect || !cur.hasResetBtn || !cur.hasAutostart) {
+          throw new Error(`Missing/hidden controls on popup Tools tab [${lang}]: ` + JSON.stringify(cur));
         }
         if (cur.scrollHeight > 580) {
           throw new Error(`Popup Tab 2 overflowed 580px in [${lang}]: scrollHeight=${cur.scrollHeight}`);

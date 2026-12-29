@@ -18,7 +18,9 @@ use gh_core::tsp_route::{
 use gh_core::{CoreError, CoreResult};
 use gh_hud::toast::ToastKind;
 use gh_net::community_guide::{CommunitySource, text_for_hud_lang};
-use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuideFetcher, clean_guide_text, hoyolab_lang_tag};
+use gh_net::pin_guide::{
+    HoYoLABLabelCatalog, OfficialMapSite, PinGuideFetcher, clean_guide_text, hoyolab_lang_tag,
+};
 use gh_net::sync_server::HOTKEY_ACTIONS;
 use gh_net::wish_validator::{WishValidationOutcome, validate_wish_url_blocking};
 use gh_win32::capture::WindowFinder;
@@ -396,6 +398,7 @@ impl ServerCallbacks for AppServerCallbacks {
             hotkey_route_stop,
             hotkey_nav_detour,
             hotkey_nav_floor,
+            hotkey_world_map_toggle,
             route_auto_pass_farm,
             route_auto_detour_nearby,
             audio_cues_json,
@@ -427,6 +430,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 cfg.hotkey_route_stop.clone(),
                 cfg.hotkey_nav_detour.clone(),
                 cfg.hotkey_nav_floor.clone(),
+                cfg.hotkey_world_map_toggle.clone(),
                 cfg.route_auto_pass_farm,
                 cfg.route_auto_detour_nearby,
                 cfg.audio_cues.to_json_value(),
@@ -540,6 +544,14 @@ impl ServerCallbacks for AppServerCallbacks {
                 "display_name_nav_floor".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_floor")),
             );
+            m.insert(
+                "hotkey_world_map_toggle".into(),
+                Value::String(hotkey_world_map_toggle),
+            );
+            m.insert(
+                "display_name_world_map_toggle".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("world_map_toggle")),
+            );
             m.insert("gamepad".into(), self.state.gamepad_status_json());
             m.insert(
                 "route_auto_pass_farm".into(),
@@ -558,6 +570,19 @@ impl ServerCallbacks for AppServerCallbacks {
                 "nav_hud_guide_video_enabled".into(),
                 Value::Bool(self.state.is_guide_video_enabled()),
             );
+            m.insert("local_sync".into(), self.state.local_sync_status_json());
+            let autostart = self.state.autostart_status();
+            m.insert(
+                "autostart_enabled".into(),
+                Value::Bool(autostart.enabled),
+            );
+            m.insert(
+                "autostart_supported".into(),
+                Value::Bool(autostart.supported),
+            );
+            if let Some(reason) = autostart.reason {
+                m.insert("autostart_reason".into(), Value::String(reason));
+            }
             if let Some(ref prefs) = self.state.game_display_prefs {
                 m.insert(
                     "game_display_prefs".into(),
@@ -600,6 +625,17 @@ impl ServerCallbacks for AppServerCallbacks {
             cfg.single_monitor_mode = enabled;
         });
         Ok(enabled)
+    }
+
+    fn on_set_autostart(&self, enabled: bool) -> CoreResult<Value> {
+        let st = self.state.set_autostart(enabled)?;
+        self.state.refresh_world_map_if_open();
+        Ok(json!({
+            "ok": st.supported,
+            "autostart_enabled": st.enabled,
+            "autostart_supported": st.supported,
+            "reason": st.reason,
+        }))
     }
 
     fn on_action_feedback(&self, payload: &Value) -> CoreResult<Value> {
@@ -854,6 +890,10 @@ impl ServerCallbacks for AppServerCallbacks {
         self.state.ingest_guide_video_frame(meta, jpeg_bytes)
     }
 
+    fn on_local_sync(&self, method: &str, payload: &Value) -> CoreResult<Value> {
+        self.state.handle_local_sync_command(method, payload)
+    }
+
     fn on_set_radar(&self, payload: &Value) -> CoreResult<Value> {
         self.state.set_radar(payload)
     }
@@ -979,17 +1019,21 @@ impl ServerCallbacks for AppServerCallbacks {
             });
 
         let count = norm_pins.len();
-        let (any_unmarked, cur_for_fallback) = {
+        let (any_unmarked, cur_for_fallback, focus_keys_changed, target_changed) = {
             let mut nav = self
                 .state
                 .nav_controller
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let before = nav.collected_ids.len();
-            if let Some(fkeys) = focus_keys_opt {
-                nav.set_focus_keys(fkeys);
-            }
+            let prev_tgt = nav.current_target_peek().map(|p| p.id.clone());
+            let fk_changed = if let Some(fkeys) = focus_keys_opt {
+                nav.set_focus_keys(fkeys)
+            } else {
+                false
+            };
             nav.set_pins(norm_pins, filter_changed, coverage);
+            let next_tgt = nav.current_target_peek().map(|p| p.id.clone());
             let cur_fb = if any_new_community {
                 nav.current_target()
                     .filter(|p| p.stop_kind.is_some() && p.image_url.is_empty())
@@ -997,8 +1041,11 @@ impl ServerCallbacks for AppServerCallbacks {
             } else {
                 None
             };
-            (nav.collected_ids.len() < before, cur_fb)
+            (nav.collected_ids.len() < before, cur_fb, fk_changed, prev_tgt != next_tgt)
         };
+        let live_filters_changed = self
+            .state
+            .sync_live_web_filters_from_payload(payload, false);
         if any_unmarked {
             self.state.persist_active_route_state();
             if !self.state.sync_active_route_progress_update() {
@@ -1006,6 +1053,14 @@ impl ServerCallbacks for AppServerCallbacks {
             }
         } else {
             self.state.push_lan_snapshot(false);
+        }
+        if filter_changed
+            || live_filters_changed
+            || any_unmarked
+            || focus_keys_changed
+            || target_changed
+        {
+            self.state.refresh_world_map_if_open();
         }
         self.state.broadcast_active_target_state(false);
         if let Some(cur) = cur_for_fallback {
@@ -1091,6 +1146,7 @@ impl ServerCallbacks for AppServerCallbacks {
             self.state.broadcast_target_lock_state();
             self.state.push_lan_snapshot(true);
             self.state.broadcast_active_target_state(false);
+            self.state.refresh_world_map_if_open();
             let mut switched_to: Option<String> = None;
             if !self.suppress_window_switch && json_truthy(req.get("auto_switch"), false) {
                 switched_to = self.on_quick_switch().ok();
@@ -1127,6 +1183,7 @@ impl ServerCallbacks for AppServerCallbacks {
             self.state.broadcast_target_lock_state();
             self.state.push_lan_snapshot(true);
             self.state.broadcast_active_target_state(false);
+            self.state.refresh_world_map_if_open();
             return Ok(json!({
                 "ok": true,
                 "action": "unlock_target",
@@ -1202,6 +1259,7 @@ impl ServerCallbacks for AppServerCallbacks {
             };
             self.state.push_lan_snapshot(true);
             self.state.broadcast_active_target_state(false);
+            self.state.refresh_world_map_if_open();
             return Ok(json!({
                 "ok": true,
                 "action": act_str,
@@ -1329,6 +1387,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 }
                 self.state.push_lan_snapshot(true);
                 self.state.broadcast_active_target_state(false);
+                self.state.refresh_world_map_if_open();
                 Ok(json!({
                     "ok": true,
                     "action": action.as_str(),
@@ -1458,6 +1517,7 @@ impl ServerCallbacks for AppServerCallbacks {
         }
         self.state.push_lan_snapshot(true);
         self.state.broadcast_active_target_state(false);
+        self.state.refresh_world_map_if_open();
 
         Ok(route_val)
     }
@@ -1465,6 +1525,15 @@ impl ServerCallbacks for AppServerCallbacks {
     fn on_route_command(&self, payload: &Value) -> CoreResult<Value> {
         self.state.record_web_input("on_route_command", payload);
         let res = self.state.handle_route_command(payload)?;
+        let act = payload
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(act.as_str(), "" | "status" | "list" | "export" | "parse_share_url") {
+            self.state.refresh_world_map_if_open();
+        }
         self.state.maybe_spawn_route_guide_enrichment();
         Ok(res)
     }
@@ -1634,6 +1703,22 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_active_provider_change(&self, provider_id: &str) {
         self.state.record_diag_event("provider_switch", provider_id);
+        self.state.clear_live_web_filters();
+        let cleared_pins = {
+            let mut rp = self
+                .state
+                .radar_pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rp.take().is_some()
+        };
+        if cleared_pins {
+            self.state.radar_pins_gen.fetch_add(1, Ordering::Release);
+        }
+        self.state
+            .guide_fetcher
+            .set_official_site(OfficialMapSite::from_provider(provider_id));
+        self.state.nav_hud.set_map_provider(provider_id);
         let had_lock = {
             let mut nav = self
                 .state
@@ -1654,6 +1739,11 @@ impl ServerCallbacks for AppServerCallbacks {
         }
         self.state.broadcast_active_target_state(false);
         self.state.push_lan_snapshot(true);
+        self.state.refresh_world_map_if_open();
+    }
+
+    fn on_active_owner_change(&self, owner_tab_id: Option<&str>, provider_id: &str) {
+        self.state.on_active_owner_changed(owner_tab_id, provider_id);
     }
 }
 
@@ -2720,7 +2810,31 @@ mod tests {
             json_urls.lock().unwrap()
         );
         assert!(byte_urls.lock().unwrap().iter().any(|u| u == AS_IMG));
-        assert_eq!(gh_hud::nav_hud::guide_source_name(&t2.id), "AppSample");
+        assert_eq!(
+            gh_hud::nav_hud::guide_source_name(&t2.id, "appsample", "en"),
+            "AppSample"
+        );
+
+        // 4. Miyoushe shares HoYoLAB's pin ids: the same pin now loads Miyoushe's own guide.
+        let (code, _) = post(
+            "/nearby_pins",
+            json!({
+                "tab_id": "cn_tab", "provider_id": "miyoushe", "tab_visible": true,
+                "tab_focused": true, "user_initiated": true, "map_id": 2,
+                "pins": [{"id": "107596", "name": "宝箱", "lat": 100.0, "lng": 200.3, "map_id": 2}]
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(state.server.active_provider(), "miyoushe");
+        assert_eq!(tick_target(&state).expect("Miyoushe target").id, "107596");
+        assert!(wait_guide(&state, "107596").ok);
+        assert!(
+            json_urls.lock().unwrap()[hoyolab_calls]
+                .starts_with(gh_net::pin_guide::MIYOUSHE_API_BASE),
+            "{:?}",
+            json_urls.lock().unwrap()
+        );
 
         state.server.set_callbacks(None);
         state.server.stop().await;

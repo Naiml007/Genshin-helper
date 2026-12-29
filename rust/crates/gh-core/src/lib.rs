@@ -13,6 +13,7 @@ pub mod gamepad;
 pub mod i18n;
 #[cfg(target_os = "linux")]
 pub mod linux_procnet;
+pub mod local_pins;
 pub mod map_bridge;
 pub mod multimap;
 pub mod nav_controller;
@@ -22,15 +23,16 @@ pub mod protocol;
 pub mod provenance;
 pub mod route_doc;
 pub mod sha256;
+pub mod sync_journal;
 pub mod traits;
 pub mod tsp_route;
 pub mod ui_layout;
 
 use thiserror::Error;
 
-pub const APP_VERSION: &str = "5.15.1";
-pub const SCRIPT_VERSION: &str = "v5.15.1";
-pub const HOST_VERSION: &str = "5.15.1";
+pub const APP_VERSION: &str = "5.16.0";
+pub const SCRIPT_VERSION: &str = "v5.16.0";
+pub const HOST_VERSION: &str = "5.16.0";
 
 pub const PINNED_EXTENSION_ID: &str = "nfkijdoblmphmdljfogooajhbldkeojh";
 pub const NATIVE_HOST_NAME: &str = "com.genshinhelper.host";
@@ -52,6 +54,28 @@ pub const WM_APP: u32 = 0x8000;
 pub const WM_APP_CAPTURE_AFFINITY: u32 = 0x8015;
 pub const WDA_NONE: u32 = 0x00;
 pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+
+/// Priority tier applied to background worker threads so CV/network tasks never starve the game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPriority {
+    Normal,
+    BelowNormal,
+    Lowest,
+}
+
+static THREAD_PRIORITY_HOOK: std::sync::OnceLock<fn(WorkerPriority)> = std::sync::OnceLock::new();
+
+/// Registers the platform-specific thread priority hook (called once by `gh-app` at startup).
+pub fn register_thread_priority_hook(hook: fn(WorkerPriority)) {
+    let _ = THREAD_PRIORITY_HOOK.set(hook);
+}
+
+/// Applies `prio` to the calling thread when a platform hook is registered (no-op otherwise).
+pub fn apply_worker_priority(prio: WorkerPriority) {
+    if let Some(hook) = THREAD_PRIORITY_HOOK.get() {
+        hook(prio);
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CoreError {

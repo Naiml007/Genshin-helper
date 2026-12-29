@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::guide_video::{is_kongying_video_extra_item, kongying_video_extra_file_name};
 use crate::hoyo_pts_stream::StreamedHoyoPoints;
+use crate::pin_guide::OfficialMapSite;
 use gh_core::atomic_io::{
     create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
     open_file_no_follow_read, read_to_string_no_follow_bounded, write_bytes_atomic,
@@ -25,6 +26,7 @@ use gh_core::cross_map_import::{
     classify_kongying_item_name, hoyolab_labels_for_kongying_group,
     kongying_area_code_to_hoyolab_map_id, match_appsample_map_to_hoyolab,
     match_appsample_map_to_kongying, match_hoyolab_map_to_appsample, match_hoyolab_map_to_kongying,
+    match_official_map_by_id,
     match_kongying_map_to_appsample, match_kongying_map_to_hoyolab, parse_appsample_markers_v5,
     parse_hoyolab_points_lite, puzzle_chest_label_ids_from_tree,
 };
@@ -43,10 +45,13 @@ use serde_json::{Map, Value, json};
 const HEADER_RPC_MAP_VERSION: HeaderName = HeaderName::from_static("x-rpc-map_version");
 const HOYOLAB_STATIC_BASE: &str =
     "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc";
+const MIYOUSHE_STATIC_BASE: &str =
+    "https://api-takumi-static.mihoyo.com/common/map_user/ys_obc";
 const KONGYING_WEB_ROOT: &str = "https://v3.yuanshen.site";
 const KONGYING_API_BASE: &str = "https://cloud.yuanshen.site";
 const ALLOWED_CROSSMAP_HOSTS: &[&str] = &[
     "sg-public-api-static.hoyolab.com",
+    "api-takumi-static.mihoyo.com",
     "v3.yuanshen.site",
     "cloud.yuanshen.site",
 ];
@@ -298,15 +303,93 @@ async fn fetch_hoyolab_map_points_cached(
     client: &Client,
     cache_dir: &Path,
     map_id: i64,
+    site: OfficialMapSite,
 ) -> CoreResult<Vec<HoyolabPointLite>> {
+    // Each site keeps its own cache: a few pins and labels exist on one of them only.
+    let (base, miyoushe_cache);
+    let cache_dir = match site {
+        OfficialMapSite::Hoyolab => {
+            base = HOYOLAB_STATIC_BASE;
+            cache_dir
+        }
+        OfficialMapSite::Miyoushe => {
+            base = MIYOUSHE_STATIC_BASE;
+            miyoushe_cache = cache_dir.join("crossmap_miyoushe");
+            miyoushe_cache.as_path()
+        }
+    };
     fetch_hoyolab_map_points_from_base(
         client,
         cache_dir,
         map_id,
-        HOYOLAB_STATIC_BASE,
+        base,
         HOYOLAB_POINT_LIST_RETRY_BASE_DELAY,
     )
     .await
+}
+
+/// Reuses the hardened cross-map HoYoLAB public static fetcher (gzip bounds, host redirect
+/// allowlist, retries, atomic cache writes) to populate `crossmap_hoyo_pts_map{id}_v1.json` and
+/// `crossmap_hoyo_tree_map{id}_v1.json` for pure-Rust No-Browser mode.
+pub(crate) fn ensure_hoyolab_cache_blocking(cache_dir: &Path, map_id: i64) -> CoreResult<()> {
+    let client = build_http_client()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CoreError::Sync(format!("local catalog runtime init failed: {e}")))?;
+    rt.block_on(async {
+        let _ = fetch_hoyolab_map_points_cached(&client, cache_dir, map_id, OfficialMapSite::Hoyolab)
+            .await?;
+        Ok(())
+    })
+}
+
+/// Fetches only the lightweight HoYoLAB `label/tree` cache first so sidebar categories appear
+/// immediately while `point/list` downloads separately.
+pub(crate) fn ensure_hoyolab_tree_cache_blocking(cache_dir: &Path, map_id: i64) -> CoreResult<()> {
+    let client = build_http_client()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CoreError::Sync(format!("local tree runtime init failed: {e}")))?;
+    rt.block_on(async {
+        let tree_cache = cache_dir.join(format!("crossmap_hoyo_tree_map{map_id}_v1.json"));
+        if file_is_fresh(&tree_cache, HOYOLAB_CACHE_TTL_SECS) {
+            return Ok(());
+        }
+        let url = format!(
+            "{HOYOLAB_STATIC_BASE}/v1/map/label/tree?map_id={map_id}&app_sn=ys_obc&lang=en-us"
+        );
+        let resp = client
+            .get(&url)
+            .header(HEADER_RPC_MAP_VERSION, HeaderValue::from_static("4.5"))
+            .header(ACCEPT, HeaderValue::from_static("application/json"))
+            .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::Sync(format!(
+                    "HoYoLAB label/tree map={map_id}: {}",
+                    crate::http_encoding::format_reqwest_error_chain(&e)
+                ))
+            })?;
+        let bytes = read_limited_response_bytes(
+            resp,
+            MAX_KONGYING_API_BYTES,
+            &format!("HoYoLAB label/tree map={map_id}"),
+        )
+        .await?;
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| CoreError::Sync(format!("HoYoLAB label/tree map={map_id}: {e}")))?;
+        if parsed.get("retcode").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            return Err(CoreError::Sync(format!(
+                "HoYoLAB label/tree map={map_id}: non-zero retcode"
+            )));
+        }
+        let _ = create_dir_all_no_reparse(cache_dir);
+        let _ = write_bytes_atomic(&tree_cache, &bytes);
+        Ok(())
+    })
 }
 
 async fn fetch_hoyolab_map_points_from_base(
@@ -317,6 +400,11 @@ async fn fetch_hoyolab_map_points_from_base(
     retry_base_delay: Duration,
 ) -> CoreResult<Vec<HoyolabPointLite>> {
     let static_base = static_base.trim_end_matches('/');
+    let api_lang = if static_base == MIYOUSHE_STATIC_BASE {
+        "zh-cn"
+    } else {
+        "en-us"
+    };
     let pt_cache = cache_dir.join(format!("crossmap_hoyo_pts_map{map_id}_v1.json"));
     let tree_cache = cache_dir.join(format!("crossmap_hoyo_tree_map{map_id}_v1.json"));
 
@@ -335,7 +423,7 @@ async fn fetch_hoyolab_map_points_from_base(
         parsed
     } else {
         let url = format!(
-            "{static_base}/v2/map/point/list?map_id={map_id}&app_sn=ys_obc&lang=en-us"
+            "{static_base}/v2/map/point/list?map_id={map_id}&app_sn=ys_obc&lang={api_lang}"
         );
         let label = format!("HoYoLAB point/list map={map_id}");
         let started = Instant::now();
@@ -458,7 +546,7 @@ async fn fetch_hoyolab_map_points_from_base(
         Some(v)
     } else {
         let url = format!(
-            "{static_base}/v1/map/label/tree?map_id={map_id}&app_sn=ys_obc&lang=en-us"
+            "{static_base}/v1/map/label/tree?map_id={map_id}&app_sn=ys_obc&lang={api_lang}"
         );
         let fetched = match client
             .get(&url)
@@ -1806,6 +1894,15 @@ fn parse_target_marked_ids(req: &Map<String, Value>) -> HashSet<i64> {
         .unwrap_or_default()
 }
 
+fn is_import_provider(provider: &str) -> bool {
+    is_official_map(provider) || matches!(provider, "appsample" | "kongying")
+}
+
+/// HoYoLAB and Miyoushe: separate accounts on the same pin ids and coordinates.
+fn is_official_map(provider: &str) -> bool {
+    matches!(provider, "hoyolab" | "miyoushe")
+}
+
 pub async fn execute_cross_map_import_preview(
     req: &Map<String, Value>,
     cache_dir: &Path,
@@ -1816,9 +1913,9 @@ pub async fn execute_cross_map_import_preview(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(source.as_str(), "hoyolab" | "appsample" | "kongying") {
+    if !is_import_provider(&source) {
         return Err(CoreError::InvalidArgument(format!(
-            "Unsupported import source: {source:?} (expected \"hoyolab\", \"appsample\", or \"kongying\")"
+            "Unsupported import source: {source:?} (expected \"hoyolab\", \"miyoushe\", \"appsample\", or \"kongying\")"
         )));
     }
     let target = req
@@ -1827,9 +1924,9 @@ pub async fn execute_cross_map_import_preview(
         .unwrap_or("hoyolab")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(target.as_str(), "hoyolab" | "appsample" | "kongying") {
+    if !is_import_provider(&target) {
         return Err(CoreError::InvalidArgument(format!(
-            "Unsupported import target: {target:?} (expected \"hoyolab\", \"appsample\", or \"kongying\")"
+            "Unsupported import target: {target:?} (expected \"hoyolab\", \"miyoushe\", \"appsample\", or \"kongying\")"
         )));
     }
     if source == target {
@@ -1837,6 +1934,10 @@ pub async fn execute_cross_map_import_preview(
             "Source and target provider must differ (got {source:?})"
         )));
     }
+
+    let to_official = is_official_map(&target);
+    // Pins are matched against the official map being written to, else the one being read.
+    let site = OfficialMapSite::from_provider(if to_official { &target } else { &source });
 
     let filter_map_id = req.get("map_id").and_then(Value::as_i64);
     let already_by_map = parse_already_marked_by_map(req)?;
@@ -1945,9 +2046,9 @@ pub async fn execute_cross_map_import_preview(
                 let hoyo_pts = if let Some(pts) = inline_hoyo.get(&mid) {
                     pts.clone()
                 } else {
-                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid).await?
+                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid, site).await?
                 };
-                let plan = if target == "hoyolab" {
+                let plan = if to_official {
                     let already = already_by_map.get(&mid).unwrap_or(&empty_already).clone();
                     let cat_c = Arc::clone(&catalog);
                     let fs_c = found_set.clone();
@@ -2041,9 +2142,9 @@ pub async fn execute_cross_map_import_preview(
                 let hoyo_pts = if let Some(pts) = inline_hoyo.get(&mid) {
                     pts.clone()
                 } else {
-                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid).await?
+                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid, site).await?
                 };
-                let plan = if target == "hoyolab" {
+                let plan = if to_official {
                     let already = already_by_map.get(&mid).unwrap_or(&empty_already).clone();
                     let a_c = Arc::clone(&anchors);
                     let u_c = Arc::clone(&user_markers);
@@ -2071,7 +2172,7 @@ pub async fn execute_cross_map_import_preview(
             }
         }
         _ => {
-            // Source == "hoyolab"
+            // Source is an official map
             let source_by_map = parse_hoyolab_source_marked_by_map(req, filter_map_id);
             if source_by_map.len() > MAX_INLINE_IMPORT_MAPS {
                 return Err(CoreError::InvalidArgument(format!(
@@ -2106,9 +2207,16 @@ pub async fn execute_cross_map_import_preview(
                 let hoyo_pts = if let Some(pts) = inline_hoyo.get(&mid) {
                     pts.clone()
                 } else {
-                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid).await?
+                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid, site).await?
                 };
-                let plan = if target == "appsample" {
+                let plan = if to_official {
+                    match_official_map_by_id(
+                        mid,
+                        &src_ids,
+                        &hoyo_pts,
+                        already_by_map.get(&mid).unwrap_or(&empty_already),
+                    )
+                } else if target == "appsample" {
                     let app_cat = Arc::clone(
                         appsample_target_catalog
                             .as_ref()
@@ -2619,6 +2727,51 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(k2a["maps"][0]["high_ids"], json!([9001]));
+
+        // 7. Miyoushe stands in for HoYoLAB in every direction: same ids, own account.
+        let preview = |body: Value| {
+            let tmp = tmp.clone();
+            async move { execute_cross_map_import_preview(body.as_object().unwrap(), &tmp).await }
+        };
+        let a2m = preview(json!({
+            "source": "appsample", "target": "miyoushe", "found_ids": [9001],
+            "markers": app_catalog, "hoyolab_points_by_map": hoyo_by_map
+        }))
+        .await
+        .unwrap();
+        assert_eq!(a2m["target"], "miyoushe");
+        assert_eq!(a2m["maps"][0]["exact_ids"], json!([77001]));
+        let m2k = preview(json!({
+            "source": "miyoushe", "target": "kongying",
+            "source_marked_by_map": { "7": [77001] },
+            "kongying_anchors": ky_anchors, "kongying_target_markers": ky_targets,
+            "hoyolab_points_by_map": hoyo_by_map
+        }))
+        .await
+        .unwrap();
+        assert_eq!(m2k["source"], "miyoushe");
+        assert_eq!(m2k["maps"][0]["high_ids"], json!([3001]));
+
+        // 8. Between the two official maps ids are copied as they are; an id the target map does not
+        // have is reported and never written, and pins already marked there are skipped.
+        for (source, target) in [("hoyolab", "miyoushe"), ("miyoushe", "hoyolab")] {
+            let body = |already: Value| {
+                json!({
+                    "source": source, "target": target,
+                    "source_marked_by_map": { "7": [77001, 999_999] },
+                    "already_marked_by_map": already,
+                    "hoyolab_points_by_map": hoyo_by_map
+                })
+            };
+            let fresh = preview(body(json!({}))).await.unwrap();
+            assert_eq!(fresh["maps"][0]["exact_ids"], json!([77001]), "{source} -> {target}");
+            assert_eq!(fresh["totals"]["unmatched"], 1);
+            assert_eq!(fresh["totals"]["source_pins"], 2);
+            let again = preview(body(json!({ "7": [77001] }))).await.unwrap();
+            assert_eq!(again["maps"][0]["exact_ids"], json!([]));
+            assert_eq!(again["totals"]["already_marked"], 1);
+        }
+        assert!(preview(json!({"source": "miyoushe", "target": "miyoushe"})).await.is_err());
 
         // Undo snapshot preserves explicit target ("kongying")
         let save_req = json!({

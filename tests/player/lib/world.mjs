@@ -146,12 +146,19 @@ export class World {
    * @param {'auto'|'full'} [o.frames] 'full' decodes full game frames via ffmpeg from the start
    * @param {boolean} [o.reducedMotion] false lets the page play normal CSS animations (default true)
    * @param {boolean} [o.fresh]      true runs with no cached indices/tiles/overlays and default config
+   * @param {boolean} [o.browser]    false skips launching Chromium & the extension link (No-Browser mode)
    */
-  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false, extDir = join(ROOT, 'extension') }) {
+  static async start({ session, config, mapId = 2, url, account = {}, lang = 'vi', env, offline = false, frames = 'auto', reducedMotion = true, fresh = false, browser = true, extDir = join(ROOT, 'extension') }) {
     const w = new World();
     w.offline = Boolean(offline);
     try {
       w.app = await App.start({ session, config, env, frames, fresh });
+      if (!browser) {
+        w.link = null;
+        w.chrome = null;
+        w.page = null;
+        return w;
+      }
       w.link = await startLink(w.app);
       w.chrome = await launchChromium({
         extDir, lang, reducedMotion,
@@ -251,6 +258,56 @@ export class World {
       const shot = await this.page.send('Page.captureScreenshot', { format: 'png' }).catch(() => null);
       if (shot) await writeFile(join(dir, `${name}_web.png`), Buffer.from(shot.data, 'base64'));
     }
+  }
+
+  /** Closes only the browser while keeping `this.app` and `this.link` alive. */
+  async closeBrowser() {
+    if (this.chrome) {
+      await this.chrome.close();
+      this.chrome = null;
+    }
+    this.page = null;
+    this.account = null;
+  }
+
+  /** Opens (or reopens) Chromium wired to `this.link` and navigates to the map page. */
+  async openBrowser({ mapId = 2, url, account = {}, lang = 'vi', reducedMotion = true, extDir = join(ROOT, 'extension') } = {}) {
+    if (this.chrome) await this.closeBrowser();
+    if (!this.link) this.link = await startLink(this.app);
+    this.chrome = await launchChromium({
+      extDir, lang, reducedMotion,
+      extraArgs: [`--host-resolver-rules=MAP 127.0.0.1:8765 127.0.0.1:${this.link.port}${this.offline ? ',MAP * ~NOTFOUND' : ''}`],
+    });
+    this.page = this.chrome.page;
+    if (url !== null) {
+      if (!url) {
+        await this.page.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `(() => {
+            if (location.host !== 'act.hoyolab.com') return;
+            const stop = () => {
+              if (!document.head) return false;
+              if (!document.getElementById('__gh_player_no_reflow')) {
+                const s = document.createElement('style');
+                s.id = '__gh_player_no_reflow';
+                s.textContent = '.reflow-hacker{animation:none!important}';
+                document.head.appendChild(s);
+              }
+              return true;
+            };
+            if (!stop()) {
+              const mo = new MutationObserver(() => { if (stop()) mo.disconnect(); });
+              mo.observe(document, { childList: true, subtree: true });
+              document.addEventListener('DOMContentLoaded', () => { if (stop()) mo.disconnect(); }, { once: true });
+            }
+          })();`,
+        });
+      }
+      if (account && !url) this.account = await installFakeAccount(this.page, account);
+      await this.page.send('Page.navigate', { url: url || MAP_URL(mapId, lang === 'vi' ? 'vi-vn' : 'en-us') });
+      if (!url) await this.mapReady();
+      else await this.chrome.boostPriority();
+    }
+    return this.page;
   }
 
   async close(opts) {

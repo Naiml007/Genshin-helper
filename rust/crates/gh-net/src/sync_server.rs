@@ -69,7 +69,7 @@ pub const TAB_VISIBLE_TTL_SECS: f64 = 20.0;
 /// Upper bound on tracked tab ids (oldest entries are pruned first).
 pub const TAB_VISIBILITY_MAXLEN: usize = 16;
 
-pub const HOTKEY_ACTIONS: [&str; 16] = [
+pub const HOTKEY_ACTIONS: [&str; 17] = [
     "debug",
     "switch",
     "nav_mark",
@@ -86,6 +86,7 @@ pub const HOTKEY_ACTIONS: [&str; 16] = [
     "route_stop",
     "nav_detour",
     "nav_floor",
+    "world_map_toggle",
 ];
 
 const HEADER_ALLOW_PRIVATE_NETWORK: HeaderName =
@@ -675,6 +676,19 @@ impl SyncInner {
         Some((norm, had_lock))
     }
 
+    /// Provider that owns `pin_id`. HoYoLAB and Miyoushe share the same numeric ids, so a bare number
+    /// belongs to Miyoushe while that map is the active one.
+    fn provider_of_pin_id(&self, pin_id: &str) -> Option<String> {
+        let inferred = infer_provider_from_pin_id(pin_id)?;
+        if !pin_id.contains(':') {
+            let current = self.current_provider();
+            if current == "miyoushe" {
+                return Some(current);
+            }
+        }
+        Some(inferred)
+    }
+
     fn current_provider(&self) -> String {
         self.active_provider
             .lock()
@@ -705,6 +719,35 @@ async fn notify_provider_if_switched(inner: &Arc<SyncInner>, raw_provider: Optio
     }
 }
 
+async fn notify_owner_if_switched(
+    inner: &Arc<SyncInner>,
+    prev_owner: Option<&str>,
+    next_owner: Option<&str>,
+) {
+    if prev_owner == next_owner {
+        return;
+    }
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    if let Some(cb) = cb_opt {
+        let next_owned = next_owner.map(str::to_owned);
+        let prov = inner.current_provider();
+        let _ = tokio::task::spawn_blocking(move || {
+            cb.on_active_owner_change(next_owned.as_deref(), &prov);
+        })
+        .await;
+    }
+}
+
+fn strip_internal_owner_fields(map: &mut Map<String, Value>) {
+    map.remove("_active_owner_tab_id");
+    map.remove("_active_provider");
+    map.remove("_caller_is_map_tab");
+}
+
 /// Last Page Visibility report (`document.hidden`) of one HoYoLAB map tab.
 #[derive(Debug, Clone, Copy)]
 struct TabVisibility {
@@ -716,6 +759,16 @@ struct TabVisibility {
 fn any_tab_visible_at(tabs: &HashMap<String, TabVisibility>, now: Instant, ttl_s: f64) -> bool {
     tabs.values()
         .any(|t| t.visible && now.saturating_duration_since(t.ts).as_secs_f64() <= ttl_s)
+}
+
+/// `true` when at least one tab reported visibility (visible or hidden) within `ttl_s` before `now`.
+fn has_reported_tab_visibility_at(
+    tabs: &HashMap<String, TabVisibility>,
+    now: Instant,
+    ttl_s: f64,
+) -> bool {
+    tabs.values()
+        .any(|t| now.saturating_duration_since(t.ts).as_secs_f64() <= ttl_s)
 }
 
 #[derive(Clone)]
@@ -939,6 +992,16 @@ impl SyncServer {
             .lock()
             .expect("tab_visibility lock poisoned");
         any_tab_visible_at(&tabs, Instant::now(), TAB_VISIBLE_TTL_SECS)
+    }
+
+    /// Whether any map tab sent a fresh visibility report recently (visible or hidden).
+    pub fn has_reported_tab_visibility(&self) -> bool {
+        let tabs = self
+            .inner
+            .tab_visibility
+            .lock()
+            .expect("tab_visibility lock poisoned");
+        has_reported_tab_visibility_at(&tabs, Instant::now(), TAB_VISIBLE_TTL_SECS * 2.0)
     }
 
     pub fn broadcast(&self, message: Value, feedback_handled: bool, ephemeral: bool) -> u64 {
@@ -1830,19 +1893,19 @@ fn broadcast_inner(
                 "NAV_MARK_PIN" => stamped
                     .get("pin_id")
                     .and_then(Value::as_str)
-                    .and_then(infer_provider_from_pin_id),
+                    .and_then(|id| inner.provider_of_pin_id(id)),
                 "TARGET_LOCK_UPDATED" => stamped
                     .get("locked_target")
                     .and_then(Value::as_object)
                     .and_then(|o| o.get("id"))
                     .and_then(Value::as_str)
-                    .and_then(infer_provider_from_pin_id),
+                    .and_then(|id| inner.provider_of_pin_id(id)),
                 "NAV_TARGET_UPDATED" => stamped
                     .get("target")
                     .and_then(Value::as_object)
                     .and_then(|o| o.get("id"))
                     .and_then(Value::as_str)
-                    .and_then(infer_provider_from_pin_id),
+                    .and_then(|id| inner.provider_of_pin_id(id)),
                 _ => None,
             };
             let target_prov = stamped
@@ -1988,6 +2051,7 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
         .route("/set_engine_state", any(handle_set_engine_state))
         .route("/set_auto_sync", any(handle_set_auto_sync))
         .route("/set_single_monitor", any(handle_set_single_monitor))
+        .route("/set_autostart", any(handle_set_autostart))
         .route("/action_feedback", any(handle_action_feedback))
         .route("/tab_visibility", any(handle_tab_visibility))
         .route("/quick_switch", any(handle_quick_switch))
@@ -2030,6 +2094,10 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
         .route(
             "/route",
             any(handle_route).layer(DefaultBodyLimit::max(LARGE_HTTP_BODY_BYTES)),
+        )
+        .route(
+            "/local_sync",
+            any(handle_local_sync).layer(DefaultBodyLimit::max(LARGE_HTTP_BODY_BYTES)),
         )
         .route(
             "/plan_tsp_route",
@@ -2289,7 +2357,7 @@ fn is_map_tab_route_allowed(path: &str, method: &Method, is_options: bool, acrm:
     };
     match path {
         "/status" | "/poll" => check_method(true, false),
-        "/route" => check_method(true, true),
+        "/route" | "/local_sync" => check_method(true, true),
         "/report_state"
         | "/tab_visibility"
         | "/nearby_pins"
@@ -2306,14 +2374,16 @@ fn is_map_tab_route_allowed(path: &str, method: &Method, is_options: bool, acrm:
 }
 
 fn is_privileged_no_origin_route(path: &str, method: &Method) -> bool {
-    if path == "/app_update" && *method == Method::GET {
+    if (path == "/app_update" || path == "/local_sync") && *method == Method::GET {
         return false;
     }
     matches!(
         path,
         "/wish_url"
             | "/launch_borderless"
+            | "/set_autostart"
             | "/app_update"
+            | "/local_sync"
             | "/lan_companion"
             | "/remap_external_hotkey"
             | "/restore_external_hotkey"
@@ -2483,6 +2553,7 @@ fn is_mutating_route(path: &str) -> bool {
         "/set_engine_state"
             | "/set_auto_sync"
             | "/set_single_monitor"
+            | "/set_autostart"
             | "/action_feedback"
             | "/tab_visibility"
             | "/quick_switch"
@@ -2536,7 +2607,7 @@ fn is_read_only_route(path: &str) -> bool {
 fn is_dual_method_route(path: &str) -> bool {
     matches!(
         path,
-        "/route" | "/app_update" | "/cross_map_import_history"
+        "/route" | "/local_sync" | "/app_update" | "/cross_map_import_history"
     )
 }
 
@@ -2547,7 +2618,7 @@ fn is_dual_method_route(path: &str) -> bool {
 fn is_cross_account_read_route(path: &str) -> bool {
     matches!(
         path,
-        "/status" | "/poll" | "/route" | "/app_update" | "/gamepad/record/status"
+        "/status" | "/poll" | "/route" | "/local_sync" | "/app_update" | "/gamepad/record/status"
     )
 }
 
@@ -2802,7 +2873,11 @@ async fn cors_pna_middleware(
     let is_options = method == Method::OPTIONS;
     let is_sensitive_no_store = matches!(
         path.as_str(),
-        "/wish_url" | "/internal/firefox_token" | "/lan_companion" | "/cross_map_import_history"
+        "/wish_url"
+            | "/internal/firefox_token"
+            | "/lan_companion"
+            | "/cross_map_import_history"
+            | "/local_sync"
     );
 
     let has_peer_inspector = inner.peer_inspector.is_some();
@@ -2912,8 +2987,8 @@ fn sanitize_http_error_message(raw: &str) -> String {
         if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '\\' {
             out.push_str("<local-path>");
             while i < chars.len()
-                && !chars[i].is_whitespace()
-                && !matches!(chars[i], '"' | '\'' | ',' | ';' | ')' | ']')
+                && !matches!(chars[i], '\r' | '\n' | '"' | '\'' | ',' | ';' | ')' | ']')
+                && !(chars[i] == ':' && chars.get(i + 1).is_none_or(|c| c.is_whitespace()))
             {
                 i += 1;
             }
@@ -2928,9 +3003,10 @@ fn sanitize_http_error_message(raw: &str) -> String {
             && matches!(chars[i + 2], '\\' | '/')
         {
             out.push_str("<local-path>");
+            i += 3;
             while i < chars.len()
                 && !matches!(chars[i], '\r' | '\n' | '"' | '\'' | ',' | ';' | ')' | ']')
-                && !chars[i].is_whitespace()
+                && !(chars[i] == ':' && chars.get(i + 1).is_none_or(|c| c.is_whitespace()))
             {
                 i += 1;
             }
@@ -2955,17 +3031,19 @@ fn json_response(status: StatusCode, payload: &Value) -> Response {
     let maybe_scrubbed: Value;
     let payload_ref = match payload {
         Value::Object(obj)
-            if obj.contains_key("error")
+            if (obj.contains_key("error") || obj.contains_key("message"))
                 && (status != StatusCode::OK
                     || obj.get("ok") == Some(&Value::Bool(false))
                     || obj.get("success") == Some(&Value::Bool(false))) =>
         {
             let mut copy = obj.clone();
-            if let Some(Value::String(err_msg)) = copy.get("error") {
-                copy.insert(
-                    "error".to_owned(),
-                    Value::String(sanitize_http_error_message(err_msg)),
-                );
+            for field in ["error", "message"] {
+                if let Some(Value::String(err_msg)) = copy.get(field) {
+                    copy.insert(
+                        field.to_owned(),
+                        Value::String(sanitize_http_error_message(err_msg)),
+                    );
+                }
             }
             maybe_scrubbed = Value::Object(copy);
             &maybe_scrubbed
@@ -2989,6 +3067,11 @@ fn parse_lenient_json_map(bytes: &Bytes) -> Map<String, Value> {
 fn mark_client_poll(inner: &SyncInner) {
     let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
     st.last_client_poll_ts = Some(Instant::now());
+}
+
+fn clear_client_poll(inner: &SyncInner) {
+    let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
+    st.last_client_poll_ts = None;
 }
 
 fn json_truthy(v: Option<&Value>, default: bool) -> bool {
@@ -3250,13 +3333,52 @@ async fn handle_set_single_monitor(
     )
 }
 
+async fn handle_set_autostart(
+    State(inner): State<Arc<SyncInner>>,
+    body: Bytes,
+) -> Response {
+    let req = parse_lenient_json_map(&body);
+    let enabled = json_truthy(req.get("enabled").or_else(|| req.get("autostart_enabled")), false);
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    let Some(cb) = cb_opt else {
+        return json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": false,
+                "autostart_supported": false,
+                "autostart_enabled": false,
+                "reason": "standalone"
+            }),
+        );
+    };
+    match tokio::task::spawn_blocking(move || cb.on_set_autostart(enabled)).await {
+        Ok(Ok(val)) => json_response(StatusCode::OK, &val),
+        Ok(Err(err)) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"ok": false, "error": err.to_string()}),
+        ),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"ok": false, "error": err.to_string()}),
+        ),
+    }
+}
+
 /// `POST /tab_visibility {tab_id, visible}` — Page Visibility heartbeat from each HoYoLAB tab.
 async fn handle_tab_visibility(
     State(inner): State<Arc<SyncInner>>,
     body: Bytes,
 ) -> Response {
-    mark_client_poll(&inner);
     let req = parse_lenient_json_map(&body);
+    let closing = json_truthy(req.get("closing"), false);
+    let no_tabs_remaining = json_truthy(req.get("no_tabs_remaining"), false);
+    if !closing {
+        mark_client_poll(&inner);
+    }
     let tab_id = json_str_trimmed(req.get("tab_id"));
     if tab_id.is_empty() || tab_id.len() > 64 {
         return json_response(
@@ -3267,12 +3389,12 @@ async fn handle_tab_visibility(
     let visible = json_truthy(req.get("visible"), false);
     let focused = req.get("focused").and_then(Value::as_bool);
     let interacted = req.get("interacted").and_then(Value::as_bool).unwrap_or(false);
-    let closing = req.get("closing").and_then(Value::as_bool).unwrap_or(false);
     let provider_id = req
         .get("provider_id")
         .or_else(|| req.get("provider"))
         .and_then(Value::as_str);
     let now = Instant::now();
+    let prev_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
     let is_owner = inner.update_pin_owner_from_visibility(VisibilityOwnerUpdate {
         tab_id: &tab_id,
         provider: provider_id,
@@ -3282,10 +3404,11 @@ async fn handle_tab_visibility(
         closing,
         now,
     });
+    let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
     if is_owner && (interacted || focused == Some(true) || visible) {
         notify_provider_if_switched(&inner, provider_id).await;
     }
-    let any_visible = {
+    let (any_visible, tabs_empty) = {
         let mut tabs = inner
             .tab_visibility
             .lock()
@@ -3306,8 +3429,42 @@ async fn handle_tab_visibility(
             };
             tabs.remove(&oldest);
         }
-        any_tab_visible_at(&tabs, now, TAB_VISIBLE_TTL_SECS)
+        (
+            any_tab_visible_at(&tabs, now, TAB_VISIBLE_TTL_SECS),
+            tabs.is_empty(),
+        )
     };
+    let cleared_last_client = if closing {
+        let waiters = inner
+            .poll_state
+            .lock()
+            .expect("poll_state lock poisoned")
+            .active_waiters;
+        if no_tabs_remaining || (tabs_empty && waiters == 0) {
+            clear_client_poll(&inner);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if cleared_last_client && prev_owner.is_none() && next_owner.is_none() {
+        let cb_opt = inner
+            .callbacks
+            .read()
+            .expect("callbacks lock poisoned")
+            .clone();
+        if let Some(cb) = cb_opt {
+            let prov = inner.current_provider();
+            let _ = tokio::task::spawn_blocking(move || {
+                cb.on_active_owner_change(None, &prov);
+            })
+            .await;
+        }
+    } else {
+        notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref()).await;
+    }
     let active_provider = inner.current_provider();
     let owner_tab_id = if is_owner {
         inner.current_owner_snapshot(now).map(|(tid, _)| tid)
@@ -3592,6 +3749,7 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
         "route_stop" => cfg.hotkey_route_stop = norm.clone(),
         "nav_detour" => cfg.hotkey_nav_detour = norm.clone(),
         "nav_floor" => cfg.hotkey_nav_floor = norm.clone(),
+        "world_map_toggle" => cfg.hotkey_world_map_toggle = norm.clone(),
         _ => return (false, String::new()),
     }
     (true, format_hotkey_display_name(&norm))
@@ -4052,13 +4210,15 @@ async fn handle_report_state(
         .get("provider_id")
         .or_else(|| req_map.get("provider"))
         .and_then(Value::as_str);
+    let now = Instant::now();
+    let prev_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
     if !inner.claim_or_check_pin_owner_with_tier(
         tab_id,
         provider_id,
         visible,
         focused,
         false,
-        Instant::now(),
+        now,
         caller_is_map_tab,
     ) {
         return json_response(
@@ -4070,7 +4230,9 @@ async fn handle_report_state(
             }),
         );
     }
+    let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
     notify_provider_if_switched(&inner, provider_id).await;
+    notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref()).await;
     if !req_map.is_empty() {
         const MAX_BROWSER_STATE_KEYS: usize = 128;
         const MAX_BROWSER_STATE_VAL_BYTES: usize = 16 * 1024;
@@ -5168,7 +5330,8 @@ async fn handle_nearby_pins(
     body: Bytes,
 ) -> Response {
     mark_client_poll(&inner);
-    let req = parse_lenient_json_map(&body);
+    let mut req = parse_lenient_json_map(&body);
+    strip_internal_owner_fields(&mut req);
     let caller_is_map_tab = is_map_tab_caller(&headers);
     let tab_id = if req.get("tab_id").is_some_and(|v| !v.is_string()) {
         Some("")
@@ -5184,14 +5347,17 @@ async fn handle_nearby_pins(
     let provider_id = req
         .get("provider_id")
         .or_else(|| req.get("provider"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let now = Instant::now();
+    let prev_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
     if !inner.claim_or_check_pin_owner_with_tier(
         tab_id,
-        provider_id,
+        provider_id.as_deref(),
         visible,
         focused,
         user_initiated,
-        Instant::now(),
+        now,
         caller_is_map_tab,
     ) {
         return json_response(
@@ -5205,7 +5371,16 @@ async fn handle_nearby_pins(
             }),
         );
     }
-    notify_provider_if_switched(&inner, provider_id).await;
+    let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
+    notify_provider_if_switched(&inner, provider_id.as_deref()).await;
+    notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref()).await;
+    if let Some(ref owner) = next_owner {
+        req.insert("_active_owner_tab_id".to_owned(), Value::String(owner.clone()));
+    }
+    req.insert(
+        "_active_provider".to_owned(),
+        Value::String(inner.current_provider()),
+    );
     let map_id = json_i64(req.get("map_id")).unwrap_or(2) as i32;
     let fallback_count = req
         .get("pins")
@@ -5293,6 +5468,7 @@ async fn handle_nav_command(
 ) -> Response {
     mark_client_poll(&inner);
     let mut req = parse_lenient_json_map(&body);
+    strip_internal_owner_fields(&mut req);
     let caller_is_map_tab = is_map_tab_caller(&headers);
     let inferred_pin_prov = req
         .get("pin")
@@ -5300,13 +5476,14 @@ async fn handle_nav_command(
         .and_then(|o| o.get("id"))
         .or_else(|| req.get("pin_id"))
         .and_then(Value::as_str)
-        .and_then(infer_provider_from_pin_id);
+        .and_then(|id| inner.provider_of_pin_id(id));
     let req_prov = req
         .get("provider_id")
         .or_else(|| req.get("provider"))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or(inferred_pin_prov);
+    let mut owner_switch: Option<(Option<String>, Option<String>)> = None;
     if caller_is_map_tab || req.contains_key("tab_id") {
         let tab_id_opt: Option<String> = if req.get("tab_id").is_some_and(|v| !v.is_string()) {
             Some(String::new())
@@ -5322,13 +5499,15 @@ async fn handle_nav_command(
         if caller_is_map_tab && (focused == Some(false) || visible == Some(false)) {
             req.insert("auto_switch".to_owned(), Value::Bool(false));
         }
+        let now = Instant::now();
+        let prev_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
         if !inner.claim_or_check_pin_owner_with_tier(
             tab_id_opt.as_deref(),
             req_prov.as_deref(),
             visible,
             focused,
             user_initiated,
-            Instant::now(),
+            now,
             caller_is_map_tab,
         ) {
             return json_response(
@@ -5341,9 +5520,14 @@ async fn handle_nav_command(
                 }),
             );
         }
+        let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
+        owner_switch = Some((prev_owner, next_owner));
     }
     if req_prov.is_some() {
         notify_provider_if_switched(&inner, req_prov.as_deref()).await;
+    }
+    if let Some((prev_owner, next_owner)) = owner_switch {
+        notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref()).await;
     }
     let action_str = json_str_trimmed(req.get("action")).to_ascii_lowercase();
     let is_lock_action = matches!(
@@ -5745,7 +5929,9 @@ async fn handle_app_update(
     let mut req = if method == Method::GET {
         Map::new()
     } else {
-        parse_lenient_json_map(&body)
+        let mut parsed = parse_lenient_json_map(&body);
+        strip_internal_owner_fields(&mut parsed);
+        parsed
     };
     let action = req
         .get("action")
@@ -5864,7 +6050,9 @@ async fn handle_route(
     let mut req = if method == Method::GET {
         Map::new()
     } else {
-        parse_lenient_json_map(&body)
+        let mut parsed = parse_lenient_json_map(&body);
+        strip_internal_owner_fields(&mut parsed);
+        parsed
     };
     let caller_is_map_tab = is_map_tab_caller(&headers);
     let explicit_action = req
@@ -5945,20 +6133,23 @@ async fn handle_route(
         let req_prov = req
             .get("provider_id")
             .or_else(|| req.get("provider"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let visible = req.get("tab_visible").and_then(Value::as_bool);
         let focused = req.get("tab_focused").and_then(Value::as_bool);
         let user_initiated = req
             .get("user_initiated")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let now = Instant::now();
+        let prev_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
         if !inner.claim_or_check_pin_owner_with_tier(
             tab_id_opt,
-            req_prov,
+            req_prov.as_deref(),
             visible,
             focused,
             user_initiated,
-            Instant::now(),
+            now,
             true,
         ) {
             return json_response(
@@ -5971,6 +6162,11 @@ async fn handle_route(
                 }),
             );
         }
+        let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
+        if req_prov.is_some() {
+            notify_provider_if_switched(&inner, req_prov.as_deref()).await;
+        }
+        notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref()).await;
     }
     if caller_is_map_tab {
         req.insert("_caller_is_map_tab".to_owned(), Value::Bool(true));
@@ -6332,6 +6528,168 @@ async fn handle_lan_companion(
     json_response(StatusCode::OK, &Value::Object(resp_map))
 }
 
+async fn handle_local_sync(
+    State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    let caller_is_map_tab = is_map_tab_caller(&headers);
+    let (method_str, req_val) = if method == Method::GET {
+        ("GET", Value::Object(Map::new()))
+    } else {
+        let Ok(Value::Object(mut req)) = serde_json::from_slice::<Value>(&body) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": "Invalid JSON object"}),
+            );
+        };
+        let action = req
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let Some(action) = action else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": "Explicit local_sync action is required"}),
+            );
+        };
+        let is_cloud_sync_action = matches!(
+            action.as_str(),
+            "ingest_snapshot"
+                | "claim_flush_batch"
+                | "ack_flush_batch"
+                | "adopt_offline_ops"
+                | "discard_offline_ops"
+        );
+        if caller_is_map_tab && !is_cloud_sync_action {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                &json!({"ok": false, "error": "Action is forbidden from map tabs"}),
+            );
+        }
+        if !is_cloud_sync_action && !matches!(action.as_str(), "set_filters" | "catalog_status") {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": "Unsupported local_sync action"}),
+            );
+        }
+        if is_cloud_sync_action {
+            strip_internal_owner_fields(&mut req);
+            if caller_is_map_tab
+                && let Some(auth_prov) = req.get("provider_id").and_then(Value::as_str)
+                && let Some(req_prov) = req.get("provider").and_then(Value::as_str)
+                && !req_prov.trim().eq_ignore_ascii_case(auth_prov.trim())
+            {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    &json!({"ok": false, "error": "Provider mismatch for map tab"}),
+                );
+            }
+            mark_client_poll(&inner);
+            let now = Instant::now();
+            if caller_is_map_tab || req.contains_key("tab_id") {
+                let prev_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
+                let tab_id_opt = if req.get("tab_id").is_some_and(|v| !v.is_string()) {
+                    Some("")
+                } else {
+                    req.get("tab_id").and_then(Value::as_str)
+                };
+                let req_prov = req
+                    .get("provider_id")
+                    .or_else(|| req.get("provider"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let visible = req.get("tab_visible").and_then(Value::as_bool);
+                let focused = req.get("tab_focused").and_then(Value::as_bool);
+                let user_initiated = req
+                    .get("user_initiated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !inner.claim_or_check_pin_owner_with_tier(
+                    tab_id_opt,
+                    req_prov.as_deref(),
+                    visible,
+                    focused,
+                    user_initiated,
+                    now,
+                    caller_is_map_tab,
+                ) {
+                    return json_response(
+                        StatusCode::OK,
+                        &json!({
+                            "ok": true,
+                            "ignored_secondary_client": true,
+                            "is_owner": false,
+                            "active_provider": inner.current_provider(),
+                        }),
+                    );
+                }
+                let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
+                notify_provider_if_switched(&inner, req_prov.as_deref()).await;
+                notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref())
+                    .await;
+            }
+            if let Some((owner, _)) = inner.current_owner_snapshot(now) {
+                req.insert("_active_owner_tab_id".to_owned(), Value::String(owner));
+            }
+            req.insert(
+                "_active_provider".to_owned(),
+                Value::String(inner.current_provider()),
+            );
+        }
+        if caller_is_map_tab {
+            req.insert("_caller_is_map_tab".to_owned(), Value::Bool(true));
+        }
+        req.insert("action".to_owned(), Value::String(action));
+        ("POST", Value::Object(req))
+    };
+
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    let Some(cb) = cb_opt else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"ok": false, "error": "local_sync unavailable"}),
+        );
+    };
+    let res = match tokio::task::spawn_blocking(move || cb.on_local_sync(method_str, &req_val)).await
+    {
+        Ok(r) => r,
+        Err(e) => Err(CoreError::Sync(e.to_string())),
+    };
+    match res {
+        Ok(val) => {
+            let mut map = match val {
+                Value::Object(m) => m,
+                other => {
+                    let mut m = Map::new();
+                    m.insert("data".to_owned(), other);
+                    m
+                }
+            };
+            map.entry("ok".to_owned()).or_insert(Value::Bool(true));
+            json_response(StatusCode::OK, &Value::Object(map))
+        }
+        Err(e) => {
+            let msg = sanitize_http_error_message(&e.to_string());
+            let status = if matches!(
+                msg.as_str(),
+                "account_mismatch" | "confirmation_required" | "lease_owner_mismatch"
+            ) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_response(status, &json!({"ok": false, "error": msg}))
+        }
+    }
+}
+
 async fn handle_lan_pins(
     State(inner): State<Arc<SyncInner>>,
     headers: HeaderMap,
@@ -6345,7 +6703,11 @@ async fn handle_lan_pins(
         );
     };
     let caller_is_map_tab = is_map_tab_caller(&headers);
-    if let Value::Object(ref obj) = val {
+    let mut val = val;
+    let now = Instant::now();
+    let mut next_owner_for_cb: Option<String> = None;
+    if let Value::Object(ref mut obj) = val {
+        strip_internal_owner_fields(obj);
         let tab_id = if obj.get("tab_id").is_some_and(|v| !v.is_string()) {
             Some("")
         } else {
@@ -6360,14 +6722,16 @@ async fn handle_lan_pins(
         let provider_id = obj
             .get("provider_id")
             .or_else(|| obj.get("provider"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let prev_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
         if !inner.claim_or_check_pin_owner_with_tier(
             tab_id,
-            provider_id,
+            provider_id.as_deref(),
             visible,
             focused,
             user_initiated,
-            Instant::now(),
+            now,
             caller_is_map_tab,
         ) {
             return json_response(
@@ -6381,17 +6745,31 @@ async fn handle_lan_pins(
                 }),
             );
         }
-        notify_provider_if_switched(&inner, provider_id).await;
+        let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
+        notify_provider_if_switched(&inner, provider_id.as_deref()).await;
+        notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref()).await;
+        next_owner_for_cb = next_owner;
     }
     let cb_opt = inner
         .callbacks
         .read()
         .expect("callbacks lock poisoned")
         .clone();
-    let mut val = val;
     if let Some(cb) = cb_opt {
+        if let Value::Object(ref mut obj) = val {
+            if let Some(ref owner) = next_owner_for_cb {
+                obj.insert("_active_owner_tab_id".to_owned(), Value::String(owner.clone()));
+            }
+            obj.insert(
+                "_active_provider".to_owned(),
+                Value::String(inner.current_provider()),
+            );
+        }
         match tokio::task::spawn_blocking(move || {
             cb.on_lan_pins(&val);
+            if let Value::Object(ref mut obj) = val {
+                strip_internal_owner_fields(obj);
+            }
             val
         })
         .await
@@ -9344,6 +9722,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn numeric_pins_belong_to_miyoushe_while_it_is_the_active_map() {
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            poll_timeout: Duration::from_millis(500),
+            ..Default::default()
+        });
+        let port = srv.start().await.unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+        let focus = |tab: &'static str, provider: &'static str| {
+            let req = cli.post(format!("{base}/tab_visibility")).json(&json!({
+                "tab_id": tab, "provider_id": provider,
+                "visible": true, "focused": true, "interacted": true
+            }));
+            async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let next_event = |msg: Value| {
+            let seq = srv.latest_seq();
+            srv.broadcast(msg, false, false);
+            let req = cli.get(format!("{base}/poll?since={seq}"));
+            async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let mark = || json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "12345", "map_id": 2});
+
+        assert_eq!(focus("cn_tab", "miyoushe").await["active_provider"], "miyoushe");
+        let ev = next_event(mark()).await;
+        assert_eq!(ev["target_provider"], "miyoushe");
+        assert_eq!(ev["owner_tab_id"], "cn_tab");
+        let ev = next_event(json!({
+            "type": "TARGET_LOCK_UPDATED", "locked_target": {"id": "12345", "name": "Chest"}
+        }))
+        .await;
+        assert_eq!(ev["target_provider"], "miyoushe");
+
+        // A command about a bare numeric pin must not throw the player back to HoYoLAB.
+        cli.post(format!("{base}/nav_command"))
+            .json(&json!({"action": "unlock_target", "pin_id": "12345"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(srv.active_provider(), "miyoushe");
+
+        // Namespaced ids keep their own map, and HoYoLAB gets its pins back once it is in use.
+        let ev = next_event(json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "kongying:7"})).await;
+        assert_eq!(ev["target_provider"], "kongying");
+        assert_eq!(focus("os_tab", "hoyolab").await["active_provider"], "hoyolab");
+        assert_eq!(next_event(mark()).await["target_provider"], "hoyolab");
+        srv.stop().await;
+    }
+
+    #[tokio::test]
     async fn standalone_nav_command_unlock_clears_cycle_lock() {
         let srv = SyncServer::new(loopback_test_config());
         let port = srv.start().await.expect("start sync server");
@@ -10730,6 +11159,20 @@ mod tests {
         assert!(!scrubbed.contains(r"C:\") && !scrubbed.contains("AppData") && !scrubbed.contains("alice"), "got {scrubbed}");
         let scrubbed2 = sanitize_http_error_message(r#"Failed to open \\?\D:\Secret\file.txt: denied"#);
         assert!(!scrubbed2.contains(r"D:\") && !scrubbed2.contains("Secret"), "got {scrubbed2}");
+        let sample_win_spaces = format!(
+            r#"Failed to open C:\{}\First Last\AppData\Local\secret.json: Access denied"#,
+            "Users"
+        );
+        let scrubbed_spaces = sanitize_http_error_message(&sample_win_spaces);
+        assert_eq!(scrubbed_spaces, "Failed to open <local-path>: Access denied");
+        let sample_msg = format!(r#"Bad file C:\{}\John Doe\x.json: denied"#, "Users");
+        let resp_msg = json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"ok": false, "message": sample_msg}),
+        );
+        let resp_msg_bytes = axum::body::to_bytes(resp_msg.into_body(), 4096).await.unwrap();
+        let resp_msg_str = String::from_utf8(resp_msg_bytes.to_vec()).unwrap();
+        assert!(!resp_msg_str.contains("John Doe") && resp_msg_str.contains("<local-path>"), "got {resp_msg_str}");
         assert_eq!(
             sanitize_http_error_message("upstream https://sg-public-api.hoyolab.com/test timed out"),
             "upstream https://sg-public-api.hoyolab.com/test timed out"
@@ -11085,6 +11528,182 @@ mod tests {
         assert_eq!(
             res_keep["audio_cues"],
             json!({"map_sync": false, "pin_mark": true, "nav": true, "alerts": true})
+        );
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_sync_route_enforces_methods_map_tab_gate_owner_and_no_store() {
+        struct LocalSyncMock;
+        impl ServerCallbacks for LocalSyncMock {
+            fn get_status_overrides(&self) -> Value { json!({}) }
+            fn on_engine_state_change(&self, active: bool) -> CoreResult<bool> { Ok(active) }
+            fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_action_feedback(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_quick_switch(&self) -> CoreResult<String> { Ok("none".into()) }
+            fn on_shutdown(&self) {}
+            fn on_set_hotkeys(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_language(&self, _l: &str) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_minimap_tracking(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_set_nav_hud(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_audio(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_nearby_pins(&self, _p: &Value) -> CoreResult<usize> { Ok(0) }
+            fn on_nav_command(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_plan_tsp_route(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_lan_companion(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_launch_borderless(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_cross_map_export(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_local_sync(&self, method: &str, payload: &Value) -> CoreResult<Value> {
+                Ok(json!({ "method": method, "action": payload.get("action"), "owner": payload.get("_active_owner_tab_id") }))
+            }
+        }
+
+        assert!(is_dual_method_route("/local_sync"));
+        assert!(is_cross_account_read_route("/local_sync"));
+        assert!(!is_privileged_no_origin_route("/local_sync", &Method::GET));
+        assert!(is_privileged_no_origin_route("/local_sync", &Method::POST));
+        assert!(is_map_tab_route_allowed("/local_sync", &Method::GET, false, None));
+        assert!(is_map_tab_route_allowed("/local_sync", &Method::POST, false, None));
+
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            callbacks: Some(Arc::new(LocalSyncMock)),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+        let ext_origin = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
+
+        // GET succeeds with Cache-Control: no-store and does NOT mark browser client active.
+        let r_get = cli
+            .get(format!("{base}/local_sync"))
+            .header("Origin", &ext_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_get.status(), 200);
+        assert!(
+            r_get
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.contains("no-store"))
+        );
+        assert!(!srv.has_active_client(10.0));
+
+        // DELETE rejected with 403.
+        assert_eq!(
+            cli.delete(format!("{base}/local_sync"))
+                .header("Origin", &ext_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        // Map tab CANNOT mutate local filters.
+        assert_eq!(
+            cli.post(format!("{base}/local_sync"))
+                .header("Origin", &ext_origin)
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({"action": "set_filters", "map_id": 2, "label_ids": [5]}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        // Map tab ingest_snapshot succeeds and claims owner; secondary tab is ignored.
+        let r1: Value = cli
+            .post(format!("{base}/local_sync"))
+            .header("Origin", &ext_origin)
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "ingest_snapshot",
+                "tab_id": "tab_a",
+                "provider": "hoyolab",
+                "tab_visible": true,
+                "tab_focused": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["owner"], "tab_a");
+        assert!(srv.has_active_client(10.0));
+
+        let r2: Value = cli
+            .post(format!("{base}/local_sync"))
+            .header("Origin", &ext_origin)
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "claim_flush_batch",
+                "tab_id": "tab_b",
+                "provider": "hoyolab",
+                "tab_visible": false,
+                "tab_focused": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r2["ignored_secondary_client"], true);
+
+        // /set_autostart: GET rejected (403), privileged no-origin POST allowed, map-tab blocked.
+        assert!(is_mutating_route("/set_autostart"));
+        assert!(is_privileged_no_origin_route("/set_autostart", &Method::POST));
+        assert!(!is_map_tab_route_allowed("/set_autostart", &Method::POST, false, None));
+        assert_eq!(
+            cli.get(format!("{base}/set_autostart"))
+                .header("Origin", &ext_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let r_auto: Value = cli
+            .post(format!("{base}/set_autostart"))
+            .header("Origin", &ext_origin)
+            .json(&json!({"enabled": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_auto["ok"], false);
+        assert_eq!(r_auto["reason"], "unconfigured");
+
+        // Map tab with authoritative provider_id cannot spoof another provider.
+        assert_eq!(
+            cli.post(format!("{base}/local_sync"))
+                .header("Origin", &ext_origin)
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({
+                    "action": "ingest_snapshot",
+                    "tab_id": "tab_a",
+                    "provider_id": "kongying",
+                    "provider": "hoyolab",
+                    "tab_visible": true,
+                    "tab_focused": true
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
         );
 
         srv.stop().await;
@@ -11520,5 +12139,173 @@ mod tests {
         );
         assert_eq!(waiting2.await.unwrap()["type"], "SHUTDOWN");
         assert_eq!(next2.await.unwrap()["type"], "SHUTDOWN");
+    }
+
+    #[tokio::test]
+    async fn closing_last_tab_clears_active_client_and_adopt_offline_ops_enforces_security_gates() {
+        type OwnerEvents = Arc<Mutex<Vec<(Option<String>, String)>>>;
+        type ActionEvents = Arc<Mutex<Vec<(String, String)>>>;
+        let owner_events: OwnerEvents = Arc::new(Mutex::new(Vec::new()));
+        let seen_actions: ActionEvents = Arc::new(Mutex::new(Vec::new()));
+        struct Cb {
+            owners: OwnerEvents,
+            actions: ActionEvents,
+        }
+        impl ServerCallbacks for Cb {
+            fn get_status_overrides(&self) -> Value { json!({}) }
+            fn on_engine_state_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_action_feedback(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_quick_switch(&self) -> CoreResult<String> { Ok(String::new()) }
+            fn on_shutdown(&self) {}
+            fn on_set_hotkeys(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_language(&self, _l: &str) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_minimap_tracking(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_set_nav_hud(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_audio(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_nearby_pins(&self, _p: &Value) -> CoreResult<usize> { Ok(0) }
+            fn on_nav_command(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_plan_tsp_route(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_lan_companion(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_launch_borderless(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_cross_map_export(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_active_owner_change(&self, owner_tab_id: Option<&str>, provider_id: &str) {
+                self.owners
+                    .lock()
+                    .unwrap()
+                    .push((owner_tab_id.map(str::to_owned), provider_id.to_owned()));
+            }
+            fn on_local_sync(&self, _method: &str, payload: &Value) -> CoreResult<Value> {
+                let action = payload
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let owner = payload
+                    .get("_active_owner_tab_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.actions.lock().unwrap().push((action, owner));
+                Ok(json!({ "ok": true }))
+            }
+        }
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            callbacks: Some(Arc::new(Cb {
+                owners: Arc::clone(&owner_events),
+                actions: Arc::clone(&seen_actions),
+            })),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // Tab becomes active via /tab_visibility -> server marks client active.
+        let r_open = cli
+            .post(format!("{base}/tab_visibility"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "tab_id": "tab-a",
+                "provider_id": "hoyolab",
+                "visible": true,
+                "focused": true,
+                "interacted": true,
+                "closing": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_open.status(), StatusCode::OK);
+        assert!(srv.has_active_client(10.0));
+
+        // Closing the last tab must NOT reset the 10s poll timer: client becomes inactive instantly.
+        let r_close = cli
+            .post(format!("{base}/tab_visibility"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "tab_id": "tab-a",
+                "provider_id": "hoyolab",
+                "visible": false,
+                "focused": false,
+                "interacted": false,
+                "closing": true,
+                "no_tabs_remaining": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_close.status(), StatusCode::OK);
+        assert!(
+            !srv.has_active_client(10.0),
+            "closing last tab must immediately clear has_active_client"
+        );
+        assert!(
+            owner_events.lock().unwrap().iter().any(|(o, _)| o.is_none()),
+            "closing last tab must notify on_active_owner_change(None, _)"
+        );
+
+        // adopt_offline_ops and discard_offline_ops enforce caller_is_map_tab provider mismatch and owner gate.
+        let r_mismatch = cli
+            .post(format!("{base}/local_sync"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "adopt_offline_ops",
+                "tab_id": "tab-1",
+                "provider_id": "hoyolab",
+                "provider": "appsample",
+                "account_hash": "abc12345"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_mismatch.status(), StatusCode::FORBIDDEN);
+
+        let r_ok = cli
+            .post(format!("{base}/local_sync"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "adopt_offline_ops",
+                "tab_id": "tab-1",
+                "provider_id": "hoyolab",
+                "provider": "hoyolab",
+                "account_hash": "abc12345",
+                "tab_visible": true,
+                "tab_focused": true,
+                "_active_owner_tab_id": "spoofed-tab"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let r_disc = cli
+            .post(format!("{base}/local_sync"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "discard_offline_ops",
+                "tab_id": "tab-1",
+                "provider_id": "hoyolab",
+                "provider": "hoyolab",
+                "account_hash": "abc12345",
+                "tab_visible": true,
+                "tab_focused": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_disc.status(), StatusCode::OK);
+        let recorded = seen_actions.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("adopt_offline_ops".to_owned(), "tab-1".to_owned()),
+                ("discard_offline_ops".to_owned(), "tab-1".to_owned()),
+            ],
+            "spoofed _active_owner_tab_id must be stripped and replaced with active owner"
+        );
+        srv.stop().await;
     }
 }

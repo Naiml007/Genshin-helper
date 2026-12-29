@@ -598,16 +598,49 @@ pub fn parse_route_auto(raw: &Value, db: Option<&MultimapDb>) -> CoreResult<Rout
     HoYoLabRouteAdapter.parse(raw, db)
 }
 
+/// Validates an exact `https://act.hoyolab.com/` origin (no userinfo, no custom port, no host suffix spoofing,
+/// bounded length, and no control/whitespace/HTML/backslash characters).
+pub fn is_strict_hoyolab_web_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '"' | '\'' | '<' | '>'))
+    {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    if !authority.eq_ignore_ascii_case("act.hoyolab.com") {
+        return false;
+    }
+    matches!(rest.as_bytes().get(authority_end), Some(b'/') | Some(b'?') | Some(b'#') | None)
+}
+
 /// Extracts `(map_id, share_id)` from HoYoLAB Interactive Map share URLs such as
 /// `https://act.hoyolab.com/ys/app/interactive-map/index.html?...#/map/2?share_id=...&share_type=path`.
 pub fn parse_hoyolab_route_share_url(raw_url: &str) -> Option<(i32, String)> {
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !is_strict_hoyolab_web_url(trimmed) {
         return None;
     }
     let map_id = extract_hash_map_id(trimmed).unwrap_or(2);
     let share_id = extract_query_param(trimmed, "share_id")?;
-    if share_id.is_empty() {
+    if share_id.is_empty() || share_id.len() > 128 {
+        return None;
+    }
+    if !share_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
         return None;
     }
     Some((map_id, share_id))
@@ -997,13 +1030,10 @@ pub fn list_saved_routes(dir: &Path) -> CoreResult<Vec<SavedRouteMeta>> {
         if validate_library_filename(fname).is_err() {
             continue;
         }
-        let Ok(mut file) = atomic_io::open_file_no_follow_read(&path) else {
+        let Ok(raw_str) = atomic_io::read_to_string_no_follow_bounded(&path, MAX_ROUTE_FILE_BYTES)
+        else {
             continue;
         };
-        let mut raw_str = String::new();
-        if std::io::Read::read_to_string(&mut file, &mut raw_str).is_err() {
-            continue;
-        }
         let Ok(doc) = serde_json::from_str::<RouteDocument>(&raw_str) else {
             continue;
         };
@@ -1124,9 +1154,7 @@ pub fn load_saved_route(
             "Invalid route filename".to_owned(),
         ));
     }
-    let mut file = atomic_io::open_file_no_follow_read(&canon_path)?;
-    let mut raw_str = String::new();
-    std::io::Read::read_to_string(&mut file, &mut raw_str)?;
+    let raw_str = atomic_io::read_to_string_no_follow_bounded(&canon_path, MAX_ROUTE_FILE_BYTES)?;
     let val: Value = serde_json::from_str(&raw_str)?;
     GhRouteJsonAdapter.parse(&val, db)
 }
@@ -1768,20 +1796,25 @@ fn extract_hash_map_id(url: &str) -> Option<i32> {
     digits.parse::<i32>().ok().filter(|&m| m > 0)
 }
 
+const MAX_ROUTE_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 fn extract_query_param(url: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=");
-    let pos = url.find(&needle)?;
-    let rest = &url[pos + needle.len()..];
-    let val: String = rest
-        .chars()
-        .take_while(|&c| c != '&' && c != '#')
-        .collect();
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
+    // Check both standard `?query#frag` and SPA hash-router `#/path?query` segments with exact key equality.
+    for section in url.split('?').skip(1) {
+        let query = section.split('#').next().unwrap_or(section);
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            if k == key {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
     }
+    None
 }
 
 fn opt_str(val: Option<&Value>) -> Option<String> {
@@ -4029,5 +4062,96 @@ mod tests {
         assert_eq!(infer_respawn_hours("minerals/crystal", "Quặng Thủy Tinh", true), Some(72));
         assert_eq!(infer_respawn_hours("specialties/valberry", "Valberry", true), Some(48));
         assert_eq!(infer_respawn_hours("artifacts/route_a", "One-time chests", false), None);
+    }
+
+    #[test]
+    fn strict_hoyolab_web_url_and_share_url_reject_spoofing_and_userinfo() {
+        assert!(is_strict_hoyolab_web_url(
+            "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=abc_123-XYZ"
+        ));
+        assert!(is_strict_hoyolab_web_url("https://ACT.HOYOLAB.COM/path"));
+        assert!(is_strict_hoyolab_web_url("https://act.hoyolab.com?share_id=1"));
+        assert!(is_strict_hoyolab_web_url("https://act.hoyolab.com#map"));
+
+        for bad in [
+            "",
+            "http://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=abc",
+            "https://act.hoyolab.com.evil.com/ys/app/interactive-map/index.html#/map/2?share_id=abc",
+            "https://evil.com@act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=abc",
+            "https://act.hoyolab.com@evil.com/ys/app/interactive-map/index.html#/map/2?share_id=abc",
+            "https://act.hoyolab.com:443/ys/app/interactive-map/index.html#/map/2?share_id=abc",
+            "https://act.hoyolab.com:8443/ys/app/interactive-map/index.html#/map/2?share_id=abc",
+            "javascript:alert(1)",
+            "https://sub.act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=abc",
+        ] {
+            assert!(!is_strict_hoyolab_web_url(bad), "must reject {bad}");
+            assert_eq!(parse_hoyolab_route_share_url(bad), None, "share url must reject {bad}");
+        }
+
+        // Reject invalid share_id characters and excessive length.
+        assert_eq!(
+            parse_hoyolab_route_share_url(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=bad!id"
+            ),
+            None
+        );
+        let long_id = "a".repeat(129);
+        assert_eq!(
+            parse_hoyolab_route_share_url(&format!(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id={long_id}"
+            )),
+            None
+        );
+        assert_eq!(
+            parse_hoyolab_route_share_url(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/34?share_id=valid_id-99"
+            ),
+            Some((34, "valid_id-99".to_owned()))
+        );
+        // Reject substring query-key spoofing, whitespace/quotes/backslash/control chars, and >2048 length.
+        assert_eq!(
+            parse_hoyolab_route_share_url(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?my_share_id=fake123"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_hoyolab_route_share_url(
+                "https://act.hoyolab.com/ys/app/interactive-map/index.html?x=1&fake_share_id=bad#/map/2?share_id=real_99"
+            ),
+            Some((2, "real_99".to_owned()))
+        );
+        for bad_chars in [
+            "https://act.hoyolab.com/ys/map?share_id=a\tb",
+            "https://act.hoyolab.com/ys/map?share_id=a\"b",
+            "https://act.hoyolab.com/ys/map?share_id=a\\b",
+            "https://act.hoyolab.com/ys/map?share_id=a<b>c",
+            "https://act.hoyolab.com/ys/map?a=1 2",
+        ] {
+            assert!(!is_strict_hoyolab_web_url(bad_chars), "must reject {bad_chars:?}");
+        }
+        let over_2048 = format!("https://act.hoyolab.com/{}", "x".repeat(2050));
+        assert!(!is_strict_hoyolab_web_url(&over_2048));
+    }
+
+    #[test]
+    fn load_and_list_saved_routes_enforce_16mib_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh_route_cap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let big_path = dir.join("oversized.ghroute.json");
+        let f = fs::File::create(&big_path).unwrap();
+        f.set_len((MAX_ROUTE_FILE_BYTES + 1) as u64).unwrap();
+        drop(f);
+        assert!(load_saved_route(&dir, "oversized.ghroute.json", None).is_err());
+        let listed = list_saved_routes(&dir).unwrap();
+        assert!(listed.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,6 @@
-import { join } from 'node:path';
 import { EXT_ID, waitUntil } from '../lib/cdp.mjs';
 import { click, untilPage } from '../lib/pages.mjs';
-import { openConnected, pick, popupIsOpen, shown, untilSurface } from '../lib/popup.mjs';
-import { untilReads } from '../lib/pins.mjs';
+import { closePopup, flip, openConnected, pick, popupIsOpen, shown, untilSurface, waitReq } from '../lib/popup.mjs';
 
 export const id = 'popup-links-tray';
 export const title = 'Mọi nút mở liên kết, hướng dẫn, Discord, ủng hộ mở đúng địa chỉ; mọi mục khay hệ thống làm đúng chức năng';
@@ -10,10 +8,9 @@ export const covers = ['popup:btn-guide-open', 'popup:btn-discord-open', 'popup:
   'popup:btn-donate-momo', 'popup:btn-open-map', 'popup:select-map-provider', 'popup:btn-open-route-hub',
   'popup:btn-open-importer', 'popup:btn-wish-open-paimon', 'popup:btn-paimon-wish',
   'popup:btn-paimon-timeline', 'popup:btn-paimon-achievement', 'popup:btn-switch-game',
-  'route:POST /quick_switch', 'callback:on_quick_switch',
-  'tray:on_open_map', 'tray:on_open_diagnostics', 'tray:on_open_config_dir', 'tray:on_open_support',
-  'tray:on_set_language', 'tray:on_toggle_mini_hud', 'tray:on_toggle_radar', 'tray:on_toggle_engine',
-  'tray:on_launch_borderless', 'tray:on_quit'];
+  'popup:toggle-autostart', 'route:POST /set_autostart', 'callback:on_set_autostart',
+  'event:AUTOSTART_UPDATED', 'route:POST /quick_switch', 'callback:on_quick_switch',
+  'tray:on_open_world_map', 'tray:on_toggle_engine', 'tray:on_quit'];
 // Offline browser: external URLs create targets whose URL we inspect, without ever loading them.
 export const world = { session: 'sess_20261127_011306', url: null, offline: true };
 
@@ -98,6 +95,7 @@ export async function run(w, t) {
     for (const [prov, url] of [
       ['kongying', 'https://v3.yuanshen.site/'],
       ['appsample', 'https://genshin-impact-map.appsample.com/'],
+      ['miyoushe', 'https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2'],
       ['hoyolab', 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2'],
     ]) {
       popup = await openConnected(w);
@@ -129,6 +127,32 @@ export async function run(w, t) {
       await expectTarget(`${sel} opens ${url}`, () => click(popup, sel), url);
     }
 
+    // Tools tab: Start with Windows toggle round-trips via POST /set_autostart and persists on reopen.
+    popup = await openConnected(w);
+    await click(popup, '#tab-btn-tools');
+    await untilPage(popup, `(() => {
+      const el = document.querySelector('#toggle-autostart');
+      return Boolean(el && !el.disabled && el.checked === true);
+    })()`, 3000, 'enabled autostart toggle');
+    let autoReq = w.link.log.length;
+    await flip(popup, 'toggle-autostart');
+    await waitReq(w, '/set_autostart', autoReq);
+    t.check('autostart toggle turns off via POST /set_autostart',
+      await waitUntil(async () => (await (await fetch(`http://127.0.0.1:${app.port}/status`)).json()).autostart_enabled === false, 3000, 40));
+    await closePopup(w);
+    popup = await openConnected(w);
+    await click(popup, '#tab-btn-tools');
+    await untilPage(popup, `(() => {
+      const el = document.querySelector('#toggle-autostart');
+      return Boolean(el && !el.disabled && el.checked === false);
+    })()`, 3000, 'autostart toggle persisted off');
+    autoReq = w.link.log.length;
+    await flip(popup, 'toggle-autostart');
+    await waitReq(w, '/set_autostart', autoReq);
+    t.check('autostart toggle turns back on via POST /set_autostart',
+      await waitUntil(async () => (await (await fetch(`http://127.0.0.1:${app.port}/status`)).json()).autostart_enabled === true, 3000, 40));
+    await closePopup(w);
+
     // Switch to Game button emits focus -> game and closes popup.
     popup = await openConnected(w);
     await app.desktop({ focus: 'browser', game_open: true });
@@ -138,38 +162,10 @@ export async function run(w, t) {
     t.check('Switch to Game button focuses the game window', focused.window === 'game', focused);
     t.check('no script error in the popup', !popup.errors.length, popup.errors);
 
-    // ---- 2. System tray actions ----
-    const expectTrayOpen = async (label, action, check) => {
-      const since = app.mark();
-      await app.tray(action);
-      const ev = await app.waitEvent((e) => e.ev === 'opened', 3000, `opened event for tray ${action}`, since);
-      t.check(label, check(ev.target), ev);
-    };
-
-    await expectTrayOpen('tray open_map opens HoYoLAB map', 'open_map',
-      (u) => u === 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2');
-    await expectTrayOpen('tray open_diagnostics opens diagnostics folder', 'open_diagnostics',
-      (p) => p.toLowerCase() === join(app.roaming, 'diagnostics').toLowerCase());
-    await expectTrayOpen('tray open_config_dir opens config directory', 'open_config_dir',
-      (p) => p.toLowerCase() === app.roaming.toLowerCase());
-    await expectTrayOpen('tray open_support in Vietnamese opens README.vi donate anchor', 'open_support',
-      (u) => u.startsWith('https://github.com/tuanminh26596/Genshin-helper/blob/main/README.vi.md#'));
-
-    // Tray language switch: VI -> EN (support link switches to Ko-fi!) -> VI.
-    await app.tray('lang:en');
-    t.check('tray lang:en switches app language to en', await waitUntil(() => app.config().language === 'en', 2000, 40), app.config().language);
-    await expectTrayOpen('tray open_support in English opens Ko-fi', 'open_support',
-      (u) => u === 'https://ko-fi.com/minmories');
-    await app.tray('lang:vi');
-    t.check('tray lang:vi switches app language back to vi', await waitUntil(() => app.config().language === 'vi', 2000, 40), app.config().language);
-
-    // Tray Radar toggle.
-    await app.tray('toggle_radar');
-    t.check('tray toggle_radar shows Radar and saves true',
-      Boolean(await until('radar', (o) => o, 4000, 'Radar shown by tray')) && await waitUntil(() => app.config().radar_enabled === true, 1500, 40));
-    await app.tray('toggle_radar');
-    t.check('tray toggle_radar hides Radar and saves false',
-      Boolean(await until('radar', (o) => !o, 2000, 'Radar hidden by tray')) && await waitUntil(() => app.config().radar_enabled === false, 1500, 40));
+    // ---- 2. Minimal System tray actions ----
+    await app.tray('open_world_map');
+    t.check('tray open_world_map opens the World Map surface',
+      Boolean(await until('world_map', (o) => o, 5000, 'World Map opened by tray')));
 
     // Tray Engine toggle (Standby / Resume).
     await app.tray('toggle_engine');
@@ -181,22 +177,6 @@ export async function run(w, t) {
     t.check('tray toggle_engine resumes engine and restores Mini-HUD',
       await app.until((s) => s.engine_active, 1500, 'engine resumed') && Boolean(await until('nav_hud', (o) => o, 4000, 'Mini-HUD back after tray resume')));
     await app.waitEvent((e) => e.ev === 'play_done', 8000, 'resume walk', resumePlay);
-
-    // Tray Mini-HUD toggle.
-    await app.tray('toggle_mini_hud');
-    t.check('tray toggle_mini_hud hides Mini-HUD and saves false',
-      Boolean(await until('nav_hud', (o) => !o, 2000, 'Mini-HUD hidden by tray')) && await waitUntil(() => app.config().nav_hud_enabled === false, 1500, 40));
-    await app.tray('toggle_mini_hud');
-    t.check('tray toggle_mini_hud saves true when switched back on', await waitUntil(() => app.config().nav_hud_enabled === true, 1500, 40), app.config().nav_hud_enabled);
-    const trayHudBack = await waitUntil(async () => (await app.state()).surfaces.find((s) => s.name === 'nav_hud' && s.visible), 2500, 50);
-    t.check('tray toggle_mini_hud restores the Mini-HUD immediately after hiding it', Boolean(trayHudBack), { nav_hud_enabled: app.config().nav_hud_enabled, visible: Boolean(trayHudBack) });
-
-    // Tray Launch Borderless while virtual game is open: never launches real game, notifies already running.
-    await until('toast', (o) => !o, 5000, 'any old toast leaving');
-    const sinceBorderless = app.mark();
-    await app.tray('launch_borderless');
-    await app.waitEvent((e) => e.ev === 'shown' && e.surface === 'toast', 3000, 'already-running borderless toast', sinceBorderless);
-    t.check('tray launch_borderless notices game is already running', await untilReads(app, 'toast', 'đang chạy'), await app.read('toast'));
 
     // Tray Quit stops the app cleanly.
     await app.tray('quit');

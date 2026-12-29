@@ -11,6 +11,7 @@ pub mod diag_annotate;
 pub mod fonts;
 #[cfg_attr(not(windows), path = "layered_linux.rs")]
 pub mod layered;
+pub mod map_viewport;
 #[cfg(target_os = "linux")]
 mod wayland_presenter;
 pub mod mmap_overlay;
@@ -18,6 +19,8 @@ pub mod nav_hud;
 pub mod radar_map;
 pub(crate) mod star_dart;
 pub mod toast;
+pub mod ui_theme;
+pub mod world_map;
 
 pub use radar_map::{
     RADAR_LEASE_MS, RADAR_MAX_SIZE, RADAR_MIN_SIZE, RadarAssetSource, RadarEditPlaceholder,

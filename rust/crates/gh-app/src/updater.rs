@@ -963,33 +963,6 @@ impl AppState {
         self.server.broadcast(payload, false, false);
     }
 
-    fn sync_tray_update_indicator(&self) {
-        let (available_ver, progress_pct, verifying, ready) = {
-            let g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let ver = g
-                .latest_check
-                .as_ref()
-                .filter(|r| r.has_update)
-                .map(|r| r.latest_version.clone());
-            let pct = if g.phase == UpdatePhase::Downloading {
-                Some(compute_progress_pct(g.downloaded_bytes, g.total_bytes, g.phase))
-            } else {
-                None
-            };
-            let verifying = g.phase == UpdatePhase::Verifying;
-            let ready = g.phase == UpdatePhase::ReadyToInstall && g.verified_installer.is_some();
-            (ver, pct, verifying, ready)
-        };
-        if let Some(tray) = self
-            .tray
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            tray.set_update_progress(available_ver.as_deref(), progress_pct, verifying, ready);
-        }
-    }
-
     /// Reconciles post-update state & spawns the cancellable startup + 6-hour background update loop.
     pub fn spawn_app_update_scheduler(
         self: &Arc<Self>,
@@ -1274,7 +1247,6 @@ impl AppState {
                 }
                 self.updater.notify_state_change();
 
-                self.sync_tray_update_indicator();
                 self.broadcast_app_update_state();
 
                 let mode = self.current_app_update_mode();
@@ -1551,7 +1523,6 @@ impl AppState {
                                 g.checked_at = Some(unix_now_secs());
                             }
                             st.updater.notify_state_change();
-                            st.sync_tray_update_indicator();
                             st.broadcast_app_update_state();
                             return Ok(DownloadStepOutcome::UpToDate);
                         }
@@ -1682,7 +1653,6 @@ impl AppState {
                     let mut last_emit = Instant::now()
                         .checked_sub(Duration::from_secs(1))
                         .unwrap_or_else(Instant::now);
-                    let mut last_tray_emit = last_emit;
                     let verified = client.download_verified_installer(
                         &installer,
                         &resolved_sha,
@@ -1707,10 +1677,6 @@ impl AppState {
                             if last_emit.elapsed() >= Duration::from_millis(180) || is_done {
                                 last_emit = Instant::now();
                                 st_prog.broadcast_app_update_state();
-                            }
-                            if last_tray_emit.elapsed() >= Duration::from_millis(500) || is_done {
-                                last_tray_emit = Instant::now();
-                                st_prog.sync_tray_update_indicator();
                             }
                         },
                     )?;
@@ -1747,7 +1713,6 @@ impl AppState {
                             g.last_error = None;
                         }
                         st.updater.notify_state_change();
-                        st.sync_tray_update_indicator();
                         st.broadcast_app_update_state();
 
                         if auto_install {
@@ -1779,7 +1744,6 @@ impl AppState {
                             }
                         }
                         st.updater.notify_state_change();
-                        st.sync_tray_update_indicator();
                         st.broadcast_app_update_state();
                         if !was_cancelled && show_toasts {
                             let rect = st
@@ -1954,8 +1918,8 @@ impl AppState {
         }
     }
 
-    /// Handles System Tray "Check for Updates / Restart to Update" clicks cleanly.
-    pub fn handle_tray_update_click(self: &Arc<Self>) {
+    /// Handles "Check for Updates / Download & Install / Restart to Update" action clicks cleanly.
+    pub fn handle_update_action_click(self: &Arc<Self>) {
         let (phase, can_one_click, has_update) = {
             let g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -3027,12 +2991,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let st_worker = Arc::clone(&state);
         let handle = std::thread::spawn(move || {
-            st_worker.handle_tray_update_click();
+            st_worker.handle_update_action_click();
             let _ = tx.send(());
         });
 
         rx.recv_timeout(std::time::Duration::from_secs(2))
-            .expect("handle_tray_update_click deadlocked on updater.inner mutex");
+            .expect("handle_update_action_click deadlocked on updater.inner mutex");
         handle.join().expect("tray click worker panicked");
 
         // Verify /status and /app_update snapshots still acquire updater.inner immediately.
@@ -3105,6 +3069,65 @@ mod tests {
         let snap = res.expect("should return current snapshot when already installing");
         assert_eq!(snap["phase"], "installing");
 
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_map_check_update_preserves_in_progress_phase_without_deadlock() {
+        let root = temp_root("wm_check_update_phase");
+        let state = make_test_state_with_db(&root, None, None, None);
+
+        for phase in [
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading,
+            UpdatePhase::Verifying,
+            UpdatePhase::Installing,
+        ] {
+            {
+                let mut g = state.updater.inner.lock().unwrap();
+                g.phase = phase;
+            }
+            state.handle_world_map_action(gh_hud::world_map::WorldMapAction::CheckAppUpdate);
+            assert_eq!(state.updater.phase(), phase);
+        }
+
+        // With Available + verified SHA-256 asset present, CheckAppUpdate starts Downloading
+        // instead of re-checking (stops cleanly on missing URL after transitioning or keeps phase).
+        {
+            let mut g = state.updater.inner.lock().unwrap();
+            g.phase = UpdatePhase::Available;
+            g.latest_check = Some(UpdateCheckResult {
+                current_version: "5.7.0".to_owned(),
+                latest_version: "5.8.0".to_owned(),
+                has_update: true,
+                release_url: "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0".to_owned(),
+                release_name: "v5.8.0".to_owned(),
+                release_notes: String::new(),
+                published_at: String::new(),
+                installer_asset: Some(gh_net::update_check::ReleaseAsset {
+                    name: "GenshinHelper-Setup-v5.8.0.exe".to_owned(),
+                    download_url: "https://127.0.0.1:1/invalid.exe".to_owned(),
+                    size: 1024,
+                    digest_sha256: None,
+                }),
+                checksum_asset_url: Some("https://127.0.0.1:1/SHA256SUMS.txt".to_owned()),
+                expected_sha256: Some("0".repeat(64)),
+                checksum_verified_present: true,
+            });
+        }
+        state.handle_world_map_action(gh_hud::world_map::WorldMapAction::CheckAppUpdate);
+        assert_ne!(
+            state.updater.phase(),
+            UpdatePhase::Checking,
+            "Available update with checksum must not fall back to Checking"
+        );
+
+        state.updater.cancel_download();
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

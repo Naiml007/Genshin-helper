@@ -149,6 +149,14 @@ pub trait ServerCallbacks: Send + Sync {
     fn on_engine_state_change(&self, active: bool) -> CoreResult<bool>;
     fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool>;
     fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool>;
+    fn on_set_autostart(&self, _enabled: bool) -> CoreResult<Value> {
+        Ok(serde_json::json!({
+            "ok": false,
+            "autostart_supported": false,
+            "autostart_enabled": false,
+            "reason": "unconfigured"
+        }))
+    }
     fn on_action_feedback(&self, payload: &Value) -> CoreResult<Value>;
     fn on_quick_switch(&self) -> CoreResult<String>;
     fn on_shutdown(&self);
@@ -177,6 +185,7 @@ pub trait ServerCallbacks: Send + Sync {
         Ok(serde_json::json!({"ok": false, "error": "Provider calibration not configured"}))
     }
     fn on_active_provider_change(&self, _provider_id: &str) {}
+    fn on_active_owner_change(&self, _owner_tab_id: Option<&str>, _provider_id: &str) {}
     fn on_set_gamepad(&self, _payload: &Value) -> CoreResult<Value> {
         Ok(serde_json::json!({"ok": true}))
     }
@@ -191,5 +200,8 @@ pub trait ServerCallbacks: Send + Sync {
     }
     fn on_guide_video_frame(&self, _meta: &Value, _jpeg_bytes: &[u8]) -> CoreResult<Value> {
         Ok(serde_json::json!({"ok": false, "error": "guide_video_unconfigured"}))
+    }
+    fn on_local_sync(&self, _method: &str, _payload: &Value) -> CoreResult<Value> {
+        Ok(serde_json::json!({"ok": false, "error": "local_sync_unconfigured"}))
     }
 }

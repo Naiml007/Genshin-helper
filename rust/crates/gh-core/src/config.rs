@@ -11,6 +11,7 @@ use std::path::Path;
 
 pub const VALID_LANGUAGES: [&str; 6] = ["auto", "vi", "en", "ja", "ru", "zh-hans"];
 pub const VALID_GUIDE_ZOOM_MODES: [&str; 3] = ["cycle", "compact", "large"];
+pub const VALID_GUIDE_SOURCES: [&str; 3] = ["auto", "community", "hoyolab"];
 pub const VALID_MMAP_OVERLAY_MODES: [&str; 3] = ["full", "minimal", "off"];
 pub const VALID_AUTO_UPDATE_MODES: [&str; 3] = ["auto_download", "notify_only", "off"];
 pub const VALID_APP_UPDATE_MODES: [&str; 3] = ["auto", "notify", "off"];
@@ -37,6 +38,8 @@ pub const DEFAULT_HOTKEY_ROUTE_STOP: &str = "alt+f7";
 pub const DEFAULT_HOTKEY_NAV_DETOUR: &str = "alt+v";
 /// B = Basement / underground floor cycle & lock; trigger-key suppression blocks Inventory in game.
 pub const DEFAULT_HOTKEY_NAV_FLOOR: &str = "alt+b";
+/// M = World Map (pure-Rust No Browser); trigger-key suppression blocks in-game M-Map while open/in front.
+pub const DEFAULT_HOTKEY_WORLD_MAP_TOGGLE: &str = "alt+m";
 pub const DEFAULT_RADAR_ZOOM: f64 = -0.45;
 pub const RADAR_ZOOM_MIN: f64 = -1.2;
 pub const RADAR_ZOOM_MAX: f64 = 2.8;
@@ -403,6 +406,7 @@ pub struct AppConfig {
     pub hotkey_route_stop: String,
     pub hotkey_nav_detour: String,
     pub hotkey_nav_floor: String,
+    pub hotkey_world_map_toggle: String,
     /// Schema version for hotkey default migration (`2` = Shift-free left-hand defaults).
     pub hotkey_profile_version: u32,
     pub hotkey_suppress_conflicts: bool,
@@ -424,6 +428,8 @@ pub struct AppConfig {
     /// Size of the Mini-HUD and its cards (`0.8..=2.0`, default `1.0`).
     pub nav_hud_scale: f64,
     pub nav_hud_guide_zoom_mode: String,
+    /// Preferred `Alt+H` guide source: `"auto"` (HoYoLAB with community fallback), `"community"`, or `"hoyolab"`.
+    pub nav_hud_guide_source: String,
     /// Opt-in in-game Pin Video Guide inside `Alt+H` (default `false` = zero extra browser/HUD work).
     pub nav_hud_guide_video_enabled: bool,
     pub mmap_overlay_mode: String,
@@ -452,6 +458,9 @@ pub struct AppConfig {
     /// Opt-in: automatically steer to an uncollected same-floor off-route pin within 15m while
     /// walking along a route (cleared back to route after marking or walking away).
     pub route_auto_detour_nearby: bool,
+    /// When no browser map tab is connected, fall back to the local pure-Rust pin store + SyncJournal.
+    #[serde(default = "default_true")]
+    pub no_browser_fallback_enabled: bool,
     pub gamepad: GamepadConfig,
     pub hoyolab_sync: HoyolabSyncConfig,
     pub instructions: String,
@@ -476,6 +485,7 @@ impl Default for AppConfig {
             hotkey_route_stop: DEFAULT_HOTKEY_ROUTE_STOP.to_owned(),
             hotkey_nav_detour: DEFAULT_HOTKEY_NAV_DETOUR.to_owned(),
             hotkey_nav_floor: DEFAULT_HOTKEY_NAV_FLOOR.to_owned(),
+            hotkey_world_map_toggle: DEFAULT_HOTKEY_WORLD_MAP_TOGGLE.to_owned(),
             hotkey_profile_version: CURRENT_HOTKEY_PROFILE_VERSION,
             hotkey_suppress_conflicts: true,
             audio_enabled: true,
@@ -493,6 +503,7 @@ impl Default for AppConfig {
             nav_hud_custom_pos: None,
             nav_hud_scale: 1.0,
             nav_hud_guide_zoom_mode: "cycle".to_owned(),
+            nav_hud_guide_source: "auto".to_owned(),
             nav_hud_guide_video_enabled: false,
             mmap_overlay_mode: "full".to_owned(),
             radar_enabled: false,
@@ -506,6 +517,7 @@ impl Default for AppConfig {
             auto_check_app_updates: cfg!(windows),
             route_auto_pass_farm: true,
             route_auto_detour_nearby: false,
+            no_browser_fallback_enabled: true,
             gamepad: GamepadConfig::default(),
             hoyolab_sync: HoyolabSyncConfig::default(),
             instructions: DEFAULT_INSTRUCTIONS_VI.to_owned(),
@@ -559,6 +571,10 @@ impl AppConfig {
             parse_string_or(map.get("hotkey_nav_detour"), &cfg.hotkey_nav_detour);
         cfg.hotkey_nav_floor =
             parse_string_or(map.get("hotkey_nav_floor"), &cfg.hotkey_nav_floor);
+        cfg.hotkey_world_map_toggle = parse_string_or(
+            map.get("hotkey_world_map_toggle"),
+            &cfg.hotkey_world_map_toggle,
+        );
 
         // Migrate unmodified legacy v1 hotkey defaults (which used `Shift` = Genshin Sprint
         // and right-hand `K`/`N`) to the v2 left-hand `Alt`-only defaults, while preserving
@@ -647,6 +663,10 @@ impl AppConfig {
             map.get("nav_hud_guide_zoom_mode"),
             &cfg.nav_hud_guide_zoom_mode,
         );
+        cfg.nav_hud_guide_source = parse_string_or(
+            map.get("nav_hud_guide_source"),
+            &cfg.nav_hud_guide_source,
+        );
         cfg.nav_hud_guide_video_enabled = parse_bool_or(
             map.get("nav_hud_guide_video_enabled"),
             cfg.nav_hud_guide_video_enabled,
@@ -678,6 +698,10 @@ impl AppConfig {
             parse_bool_or(map.get("route_auto_pass"), cfg.route_auto_pass_farm);
         cfg.route_auto_detour_nearby =
             parse_bool_or(map.get("route_auto_detour_nearby"), cfg.route_auto_detour_nearby);
+        cfg.no_browser_fallback_enabled = parse_bool_or(
+            map.get("no_browser_fallback_enabled"),
+            cfg.no_browser_fallback_enabled,
+        );
 
         if let Some(gp_obj) = map.get("gamepad").and_then(Value::as_object) {
             cfg.gamepad = GamepadConfig::from_json_map(gp_obj);
@@ -718,6 +742,10 @@ impl AppConfig {
             non_empty_or(&self.hotkey_nav_detour, DEFAULT_HOTKEY_NAV_DETOUR);
         self.hotkey_nav_floor =
             non_empty_or(&self.hotkey_nav_floor, DEFAULT_HOTKEY_NAV_FLOOR);
+        self.hotkey_world_map_toggle = non_empty_or(
+            &self.hotkey_world_map_toggle,
+            DEFAULT_HOTKEY_WORLD_MAP_TOGGLE,
+        );
         if self.hotkey_profile_version < CURRENT_HOTKEY_PROFILE_VERSION {
             self.hotkey_profile_version = CURRENT_HOTKEY_PROFILE_VERSION;
         }
@@ -769,6 +797,13 @@ impl AppConfig {
             gzm
         } else {
             "cycle".to_owned()
+        };
+
+        let gs = self.nav_hud_guide_source.trim().to_ascii_lowercase();
+        self.nav_hud_guide_source = if VALID_GUIDE_SOURCES.contains(&gs.as_str()) {
+            gs
+        } else {
+            "auto".to_owned()
         };
 
         let mmo = self.mmap_overlay_mode.trim().to_ascii_lowercase();
@@ -887,7 +922,7 @@ impl AppConfig {
 }
 
 /// Every hotkey binding in `cfg`, for duplicate checks.
-fn all_hotkeys(cfg: &AppConfig) -> [&str; 16] {
+fn all_hotkeys(cfg: &AppConfig) -> [&str; 17] {
     [
         &cfg.hotkey_debug,
         &cfg.hotkey_switch,
@@ -905,6 +940,7 @@ fn all_hotkeys(cfg: &AppConfig) -> [&str; 16] {
         &cfg.hotkey_route_stop,
         &cfg.hotkey_nav_detour,
         &cfg.hotkey_nav_floor,
+        &cfg.hotkey_world_map_toggle,
     ]
 }
 
@@ -1129,6 +1165,7 @@ mod tests {
         assert_eq!(cfg.hotkey_route_stop, "alt+f7");
         assert_eq!(cfg.hotkey_nav_detour, "alt+v");
         assert_eq!(cfg.hotkey_nav_floor, "alt+b");
+        assert_eq!(cfg.hotkey_world_map_toggle, "alt+m");
         assert!(cfg.route_auto_pass_farm);
         assert!(!cfg.route_auto_detour_nearby);
         assert_eq!(cfg.hotkey_profile_version, CURRENT_HOTKEY_PROFILE_VERSION);
@@ -1264,6 +1301,24 @@ mod tests {
         assert!(!serialized.contains("\\u"));
         let reparsed = AppConfig::from_json_str(&serialized).expect("reparse config");
         assert_eq!(cfg, reparsed);
+    }
+
+    #[test]
+    fn nav_hud_guide_source_roundtrip_and_validation() {
+        assert_eq!(AppConfig::default().nav_hud_guide_source, "auto");
+        for (raw_val, expected) in [
+            ("COMMUNITY", "community"),
+            (" hoyolab ", "hoyolab"),
+            ("auto", "auto"),
+            ("invalid_source", "auto"),
+        ] {
+            let raw = serde_json::json!({ "nav_hud_guide_source": raw_val }).to_string();
+            let cfg = AppConfig::from_json_str(&raw).expect("valid config json");
+            assert_eq!(cfg.nav_hud_guide_source, expected, "raw={raw_val}");
+            let saved = cfg.to_json_pretty().expect("serialize");
+            let reparsed = AppConfig::from_json_str(&saved).expect("reparse");
+            assert_eq!(reparsed.nav_hud_guide_source, expected);
+        }
     }
 
     #[test]
