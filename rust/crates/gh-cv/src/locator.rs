@@ -101,6 +101,12 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "впадина змея",
             "层岩巨渊",
             "地下矿区",
+            "underground mines",
+            "unterirdische minen",
+            "mines souterraines",
+            "minas subterraneas",
+            "tambang bawah tanah",
+            "地下礦區",
         ],
     ),
     (
@@ -141,6 +147,18 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "обветшалый замок",
             "капитолий",
             "旧日之海",
+            "sea of bygone eras",
+            "bygone eras",
+            "initium iani",
+            "hortus euergetis",
+            "clivus capitolinus",
+            "collegium phonascorum",
+            "alta semita",
+            "舊日之海",
+            "meer der alten tage",
+            "mer d antan",
+            "mar de antano",
+            "mar antigo",
         ],
     ),
     (
@@ -159,6 +177,27 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "алтарь огня",
             "великий вулкан тулан",
             "远古圣山",
+            "ancient sacred mountain",
+            "sacred mountain",
+            "flame melding",
+            "sea of shifting sentience",
+            "shifting sentience",
+            "nhanh bien nhan thuc",
+            "sanh trieu kien",
+            "集炎の祭場",
+            "知を授ける海",
+            "受命の殿",
+            "алтарь сбора пламени",
+            "море переменчивого сознания",
+            "зал призыва",
+            "遠古聖山",
+            "聚火祭验所",
+            "分流识海",
+            "候召的厅堂",
+            "uralter heiliger berg",
+            "montagne sacree ancienne",
+            "montana sagrada ancestral",
+            "montanha sagrada antiga",
         ],
     ),
     (
@@ -230,6 +269,35 @@ const SUBMAP_KEYWORDS: &[(i32, &[&str])] = &[
             "обратная сторона луны",
             "темная сторона луны",
             "лунное нагорье",
+            "lunar highlands",
+            "lunar highland",
+            "moontide sea",
+            "moontide",
+            "wayfarer s crater",
+            "archaeolune",
+            "curtain form blackbody",
+            "blackbody containment",
+            "ho va cham",
+            "bao co nguyet",
+            "月の高地",
+            "遊月の海",
+            "лунное море",
+            "月之暗面",
+            "月之高地",
+            "月荡海",
+            "月蕩海",
+            "dunkle seite des mondes",
+            "mondanhohe",
+            "mondgezeitenmeer",
+            "face cachee de la lune",
+            "plateau lunaire",
+            "mer marelune",
+            "cara oculta de la luna",
+            "tierras altas de la luna",
+            "mar marealunar",
+            "lado oculto da lua",
+            "terras altas lunares",
+            "mar das mares lunares",
         ],
     ),
 ];
@@ -938,6 +1006,12 @@ pub(crate) fn compute_cave_viewport_stats(frame_gray: ArrayView2<'_, u8>) -> Cav
         vy1,
         total_bright_s2,
     }
+}
+
+fn cave_viewport_bright_frac(stats: &CaveViewportStats) -> f64 {
+    let nx = stats.vx1.saturating_sub(stats.vx0).div_ceil(2);
+    let ny = stats.vy1.saturating_sub(stats.vy0).div_ceil(2);
+    stats.total_bright_s2 as f64 / (nx * ny).max(1) as f64
 }
 
 struct TerrainQuery<'a> {
@@ -2327,7 +2401,8 @@ impl MapLocator {
             12,
             true,
         );
-        let cave_align = self.score_cave_mask_alignment(
+        let cave_stats = compute_cave_viewport_stats(frame_gray);
+        let cave_align = self.score_cave_mask_alignment_with_stats(
             frame_gray,
             map_id,
             scale,
@@ -2335,6 +2410,7 @@ impl MapLocator {
             t_vec[1],
             probe_screen,
             total_floors,
+            &cave_stats,
         );
         if let Some((ts, surf_frac, tex_surf_frac)) = t_cov {
             let low_surface = has_low_visible_surface(surf_frac, tex_surf_frac);
@@ -2351,13 +2427,45 @@ impl MapLocator {
                 .is_some_and(|u| u >= BRIGHT_BASE_TERRAIN_FALLBACK_THRESH)
             };
             if inliers.len() <= 2 {
+                let mut ts_eff = ts;
+                if inliers.len() == 2
+                    && let Some(ss) = strict_scale
+                    && ss.is_finite()
+                    && ss > 0.0
+                    && (scale - ss).abs() / ss > 0.01
+                {
+                    let tx_s = 0.5
+                        * ((inliers[0].1.x_pos - ss * inliers[0].0.0)
+                            + (inliers[1].1.x_pos - ss * inliers[1].0.0));
+                    let ty_s = 0.5
+                        * ((inliers[0].1.y_pos - ss * inliers[0].0.1)
+                            + (inliers[1].1.y_pos - ss * inliers[1].0.1));
+                    if let Some(ts_strict) = self.score_terrain_alignment_checked_ug(
+                        Some(frame_gray),
+                        map_id,
+                        ss,
+                        tx_s,
+                        ty_s,
+                        12,
+                        true,
+                    ) {
+                        ts_eff = ts_eff.max(ts_strict);
+                    }
+                }
                 let giant_cave_ok =
                     low_surface && cave_align.is_some_and(|(iou, delta, _)| iou >= 0.65 && delta >= 40.0);
-                if ts < 0.16 && !giant_cave_ok {
+                if ts_eff < 0.16 && !giant_cave_ok {
                     return false;
                 }
+                let bright_frac = cave_viewport_bright_frac(&cave_stats);
+                let has_pg_inlier = inliers.iter().any(|(_, wp)| wp.point_group.is_some());
+                let dark_unrevealed_cave_ok = bright_frac < 0.01
+                    && ts_eff >= 0.24
+                    && self.has_cave_bbox_at(map_id, probe_wx, probe_wy, 40.0)
+                    && (has_pg_inlier || cave_align.is_some_and(|(_, _, fm)| fm));
                 if !self.shared.cave_masks.is_empty()
-                    && ts < 0.35
+                    && ts_eff < 0.35
+                    && !dark_unrevealed_cave_ok
                     && (!self.has_cave_bbox_at(map_id, probe_wx, probe_wy, 40.0)
                         || cave_align.is_some_and(|(iou, delta, _)| iou < 0.25 || delta < 20.0))
                 {
@@ -5463,17 +5571,50 @@ impl MapLocator {
                             )
                         });
                         if let Some((ts, surf_frac, tex_surf_frac)) = t_cov {
+                            let mut ts_eff = ts;
+                            if inl_2p.len() == 2
+                                && let Some(ss) = strict_scale
+                                && ss.is_finite()
+                                && ss > 0.0
+                                && (sc_2p - ss).abs() / ss > 0.01
+                            {
+                                let tx_s = 0.5
+                                    * ((inl_2p[0].1.x_pos - ss * inl_2p[0].0.0)
+                                        + (inl_2p[1].1.x_pos - ss * inl_2p[1].0.0));
+                                let ty_s = 0.5
+                                    * ((inl_2p[0].1.y_pos - ss * inl_2p[0].0.1)
+                                        + (inl_2p[1].1.y_pos - ss * inl_2p[1].0.1));
+                                if let Some(ts_strict) = self.score_terrain_alignment_checked_ug(
+                                    frame_gray,
+                                    map_id,
+                                    ss,
+                                    tx_s,
+                                    ty_s,
+                                    pad_2p,
+                                    true,
+                                ) {
+                                    ts_eff = ts_eff.max(ts_strict);
+                                }
+                            }
                             let low_surface = has_low_visible_surface(surf_frac, tex_surf_frac);
                             let giant_cave_ok = low_surface
                                 && cave_align
                                     .is_some_and(|(iou, delta, _)| iou >= 0.65 && delta >= 40.0);
-                            if (!low_surface && ts < 0.16)
-                                || (low_surface && ts < 0.14 && !giant_cave_ok)
+                            if (!low_surface && ts_eff < 0.16)
+                                || (low_surface && ts_eff < 0.14 && !giant_cave_ok)
                             {
                                 continue;
                             }
+                            let dark_unrevealed_cave_ok = cave_stats
+                                .as_ref()
+                                .is_some_and(|st| cave_viewport_bright_frac(st) < 0.01)
+                                && ts_eff >= 0.24
+                                && self.has_cave_bbox_at(map_id, pwx, pwy, 40.0)
+                                && (inl_2p.iter().any(|(_, wp)| wp.point_group.is_some())
+                                    || cave_align.is_some_and(|(_, _, fm)| fm));
                             if !self.shared.cave_masks.is_empty()
-                                && ts < 0.35
+                                && ts_eff < 0.35
+                                && !dark_unrevealed_cave_ok
                                 && (!self.has_cave_bbox_at(map_id, pwx, pwy, 40.0)
                                     || cave_align
                                         .is_some_and(|(iou, delta, _)| iou < 0.25 || delta < 20.0))
@@ -12466,6 +12607,191 @@ mod tests {
     }
 
     #[test]
+    fn passes_underground_weak_match_guard_handles_dark_unrevealed_cave() {
+        let base = make_temp_dir("ug_guard_dark_unrevealed");
+        let mm_path = base.join("multimap.json");
+        std::fs::write(
+            &mm_path,
+            r#"{
+                "version": "4.0.0",
+                "maps": {
+                    "40": {
+                        "id": 40,
+                        "name": "Frost Moon",
+                        "waypoints": [
+                            {"id": 1, "label_id": 3, "is_primary": true, "x_pos": 1950.0, "y_pos": 700.0, "area_id": 15, "point_group": {"group_id": 212, "floor_id": 306}},
+                            {"id": 2, "label_id": 3, "is_primary": true, "x_pos": 2050.0, "y_pos": 860.0, "area_id": 15}
+                        ],
+                        "point_groups": [
+                            {
+                                "id": 212,
+                                "map_id": 40,
+                                "name": "UnrevealedCave",
+                                "floors": [
+                                    {
+                                        "id": 306,
+                                        "floor_name": "B1",
+                                        "floor_name_short": "B1",
+                                        "overlay": {"url": "", "l_x": 1800.0, "l_y": 500.0, "r_x": 2200.0, "r_y": 900.0}
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cm_path = base.join("cave_masks.npz");
+        let mut mask = vec![0u8; 100 * 100];
+        for y in 20..80usize {
+            for x in 20..80usize {
+                mask[y * 100 + x] = 255;
+            }
+        }
+        let mut npz = NpzArchive::new();
+        npz.arrays
+            .insert("40_212_306".to_owned(), NpyArray::from_u8(vec![100, 100], mask).unwrap());
+        npz.write_file_atomic(&cm_path).unwrap();
+
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(cm_path),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        let raster = Arc::new(build_synthetic_terrain_raster(900, 2200));
+        let mut tmap = BTreeMap::new();
+        tmap.insert(40, Arc::clone(&raster));
+        loc.set_terrain_data(tmap);
+
+        let m40 = loc.map_meta(40).unwrap();
+        let inl = vec![
+            ((950.0, 700.0, 400), &m40.waypoints[0]),
+            ((1050.0, 860.0, 400), &m40.waypoints[1]),
+        ];
+
+        // 1. Dimmed correlated surface terrain (ts in [0.24, 0.35)) with NO bright cave overlay -> accept.
+        let base_gray = render_frame_gray_from_terrain(&raster, 2000, 1400, 1.0, 1000.0, 0.0, 0.0);
+        let mut fg_corr = Array2::<u8>::zeros((1400, 2000));
+        for y in 0..1400usize {
+            for x in 0..2000usize {
+                // Smoothly blend correlated terrain with a 180-deg-rotated decoy so
+                // 0.24 <= ts < 0.35 (exercises dark_unrevealed_cave_ok instead of ts >= 0.35 bypass).
+                let mix = 0.52 * base_gray[[y, x]] as f64
+                    + 0.48 * base_gray[[1399 - y, 1999 - x]] as f64;
+                let v = mix * 0.30 + 24.0;
+                fg_corr[[y, x]] = v.round().clamp(18.0, 80.0) as u8;
+            }
+        }
+        let st_dark = compute_cave_viewport_stats(fg_corr.view());
+        let bf_dark = cave_viewport_bright_frac(&st_dark);
+        let ts_corr = loc
+            .score_terrain_alignment_checked_ug(Some(fg_corr.view()), 40, 1.0, 1000.0, 0.0, 12, true)
+            .expect("correlated terrain score");
+        assert!(bf_dark < 0.01, "expected dark unrevealed viewport, got bf={bf_dark:.4}");
+        assert!(
+            (0.24..0.35).contains(&ts_corr),
+            "expected correlated dimmed terrain in [0.24, 0.35), got ts={ts_corr:.3}"
+        );
+        assert!(
+            loc.passes_underground_weak_match_guard(
+                fg_corr.view(),
+                40,
+                &inl,
+                1.0,
+                [1000.0, 0.0],
+                (1000.0, 700.0),
+                2,
+                None,
+                Some(1.0),
+                80.0,
+                200.0,
+            ),
+            "guard must accept dark unrevealed cave when dimmed surface correlates (ts={ts_corr:.3})"
+        );
+
+        // 2. Dimmed uncorrelated 180-deg-rotated decoy terrain -> still reject.
+        let mut fg_bad = Array2::<u8>::zeros((1400, 2000));
+        for y in 0..1400usize {
+            for x in 0..2000usize {
+                fg_bad[[y, x]] = (base_gray[[1399 - y, 1999 - x]] as f64 * 0.30 + 24.0)
+                    .round()
+                    .clamp(18.0, 80.0) as u8;
+            }
+        }
+        let ts_bad = loc
+            .score_terrain_alignment_checked_ug(Some(fg_bad.view()), 40, 1.0, 1000.0, 0.0, 12, true)
+            .expect("decoy terrain score");
+        assert!(ts_bad < 0.16, "expected uncorrelated decoy ts < 0.16, got {ts_bad:.3}");
+        assert!(
+            !loc.passes_underground_weak_match_guard(
+                fg_bad.view(),
+                40,
+                &inl,
+                1.0,
+                [1000.0, 0.0],
+                (1000.0, 700.0),
+                2,
+                None,
+                Some(1.0),
+                80.0,
+                200.0,
+            ),
+            "guard must reject dark unrevealed cave when dimmed surface disagrees (ts={ts_bad:.3})"
+        );
+
+        // 3. Bright cave overlay rendered elsewhere on screen (bright_frac >= 0.01, misaligned) -> still reject.
+        let mut fg_elsewhere = fg_corr.clone();
+        for y in 260..520usize {
+            for x in 320..620usize {
+                fg_elsewhere[[y, x]] = 205;
+            }
+        }
+        let st_bright = compute_cave_viewport_stats(fg_elsewhere.view());
+        let bf_bright = cave_viewport_bright_frac(&st_bright);
+        let ts_elsewhere = loc
+            .score_terrain_alignment_checked_ug(
+                Some(fg_elsewhere.view()),
+                40,
+                1.0,
+                1000.0,
+                0.0,
+                12,
+                true,
+            )
+            .expect("bright-elsewhere terrain score");
+        assert!(bf_bright >= 0.01, "expected bright overlay elsewhere, got bf={bf_bright:.4}");
+        assert!(
+            ts_elsewhere < 0.35,
+            "expected ts < 0.35 so bright-elsewhere guard is exercised, got ts={ts_elsewhere:.3}"
+        );
+        assert!(
+            !loc.passes_underground_weak_match_guard(
+                fg_elsewhere.view(),
+                40,
+                &inl,
+                1.0,
+                [1000.0, 0.0],
+                (1000.0, 700.0),
+                2,
+                None,
+                Some(1.0),
+                80.0,
+                200.0,
+            ),
+            "guard must reject misaligned bright cave overlay when bright_frac={bf_bright:.4} and ts={ts_elsewhere:.3}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn bgr_predicates_match_proc_px_exhaustively() {
         #[inline(always)]
         fn ref_hsv_gray(b: u8, g: u8, r: u8) -> (u8, u8, u8, u8) {
@@ -13267,6 +13593,17 @@ mod tests {
             ("旧日之海", 34, None),
             ("远古圣山", 36, None),
             ("霜月", 40, None),
+            ("Lunar Highlands", 40, None),
+            ("Moontide Sea", 40, None),
+            ("月の高地", 40, None),
+            ("遊月の海", 40, None),
+            ("Лунное море", 40, None),
+            ("月之高地", 40, None),
+            ("月荡海", 40, None),
+            ("Tierras Altas de la Luna", 40, None),
+            ("Plateau lunaire", 40, None),
+            ("Ancient Sacred Mountain", 36, None),
+            ("Sea of Bygone Eras", 34, None),
         ] {
             assert_eq!(
                 MapLocator::match_region_keywords(sample),
@@ -13274,6 +13611,11 @@ mod tests {
                 "unexpected RU match for {sample:?}"
             );
         }
+        assert_ne!(
+            MapLocator::match_region_keywords("Dunanna Pit").0,
+            Some(40),
+            "Dunanna Pit is a Map 2 region and must not collide with Map 40"
+        );
     }
 
     #[test]
