@@ -138,14 +138,28 @@ def verify_extension_i18n_and_manifest() -> None:
     )
     background = manifest.get("background", {})
     assert background.get("service_worker") == "background.js"
-    scripts = background.get("scripts", [])
-    assert "background.js" in scripts, (
-        "Firefox needs background.scripts alongside service_worker"
+    assert "scripts" not in background, (
+        "extension/manifest.json must stay Chromium-clean without background.scripts "
+        "(Chromium MV3 warns on it); scripts/build_firefox_xpi.py injects it for Firefox"
     )
-    assert "providers_registry.js" in scripts, (
+    scripts_dir = os.path.join(PROJECT_ROOT, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from build_firefox_xpi import build_firefox_manifest
+
+    ff_manifest = build_firefox_manifest(manifest)
+    ff_bg = ff_manifest.get("background", {})
+    assert "service_worker" not in ff_bg, "Firefox manifest must strip background.service_worker"
+    ff_scripts = ff_bg.get("scripts", [])
+    assert "background.js" in ff_scripts, "Firefox manifest must include background.js"
+    assert "providers_registry.js" in ff_scripts, (
         "Firefox background.scripts must load providers_registry.js before background.js"
     )
-    assert scripts.index("providers_registry.js") < scripts.index("background.js")
+    assert ff_scripts.index("providers_registry.js") < ff_scripts.index("background.js")
+    assert "key" not in ff_manifest, "Firefox manifest must strip Chromium-only key"
+    assert "offscreen" not in ff_manifest.get("permissions", []), (
+        "Firefox manifest must strip Chromium-only offscreen permission"
+    )
 
     # Verify i18n wiring: bridge in the isolated world, i18n.js before page_main.js in MAIN.
     cs = manifest.get("content_scripts", [])

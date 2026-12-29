@@ -34,13 +34,13 @@ def _create_temp_ext_dir(root: Path, *, version: str = "1.2.3") -> Path:
         "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw==",
         "background": {
             "service_worker": "background.js",
-            "scripts": ["background.js"],
         },
         "browser_specific_settings": {
             "gecko": {"id": "genshin-helper@tuanminh26596.github.io"}
         },
     }
     (ext_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (ext_dir / "providers_registry.js").write_text("// stub\n", encoding="utf-8")
     (ext_dir / "background.js").write_text("console.log('ok');\n", encoding="utf-8")
     return ext_dir
 
@@ -85,6 +85,41 @@ def _b64url_decode(part: str) -> bytes:
 
 
 class TestBuildFirefoxXpiAmoFetch(unittest.TestCase):
+    def test_build_firefox_manifest_injects_scripts_from_service_worker(self) -> None:
+        raw = {
+            "manifest_version": 3,
+            "name": "Test",
+            "version": "1.2.3",
+            "key": "dummy-key",
+            "permissions": ["storage", "offscreen"],
+            "background": {"service_worker": "background.js"},
+            "browser_specific_settings": {
+                "gecko": {"id": "genshin-helper@tuanminh26596.github.io"}
+            },
+        }
+        ff = fx.build_firefox_manifest(raw)
+        self.assertNotIn("key", ff)
+        self.assertNotIn("offscreen", ff["permissions"])
+        self.assertEqual(
+            ff["background"],
+            {"scripts": ["providers_registry.js", "background.js"]},
+        )
+
+        real_raw = json.loads((ROOT_DIR / "extension" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("scripts", real_raw["background"])
+        real_ff = fx.build_firefox_manifest(real_raw)
+        self.assertNotIn("key", real_ff)
+        self.assertNotIn("offscreen", real_ff["permissions"])
+        self.assertEqual(
+            real_ff["background"],
+            {"scripts": ["providers_registry.js", "background.js"]},
+        )
+
+        for bad_bg in (None, {}):
+            bad_mf = {**raw, "background": bad_bg}
+            with self.assertRaises(ValueError):
+                fx.build_firefox_manifest(bad_mf)
+
     def test_make_amo_jwt_hs256_claims_and_signature(self) -> None:
         token = fx.make_amo_jwt("user:12345:678", "super-secret-value", now=1_700_000_000, ttl=90)
         parts = token.split(".")

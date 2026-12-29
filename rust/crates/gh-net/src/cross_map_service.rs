@@ -12,7 +12,7 @@ use std::io::{BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::guide_video::{is_kongying_video_extra_item, kongying_video_extra_file_name};
 use crate::hoyo_pts_stream::StreamedHoyoPoints;
@@ -33,7 +33,10 @@ use gh_core::map_bridge::{
 };
 use gh_core::{CoreError, CoreResult};
 use reqwest::{Client, Url, redirect};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, HeaderMap, HeaderName, HeaderValue,
+    USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -49,6 +52,10 @@ const ALLOWED_CROSSMAP_HOSTS: &[&str] = &[
 ];
 
 const HOYOLAB_CACHE_TTL_SECS: u64 = 12 * 3600;
+const HOYOLAB_POINT_LIST_MAX_ATTEMPTS: usize = 3;
+const HOYOLAB_POINT_LIST_TIMEOUT: Duration = Duration::from_secs(60);
+const HOYOLAB_POINT_LIST_RETRY_BUDGET: Duration = Duration::from_secs(90);
+const HOYOLAB_POINT_LIST_RETRY_BASE_DELAY: Duration = Duration::from_millis(800);
 const KONGYING_REF_CACHE_TTL_SECS: u64 = 24 * 3600;
 const MAX_UNDO_SNAPSHOTS: usize = 10;
 const MAX_UNDO_SNAPSHOT_MAPS: usize = 32;
@@ -102,10 +109,12 @@ fn build_http_client_with_redirect(policy: redirect::Policy) -> CoreResult<Clien
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0",
         ),
     );
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
     Client::builder()
         .default_headers(headers)
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(25))
         .timeout(Duration::from_secs(30))
         .redirect(policy)
         .build()
@@ -142,25 +151,28 @@ async fn read_limited_response_bytes(
             status.as_u16()
         )));
     }
-    if let Some(cl) = resp.content_length()
+    let content_encoding = crate::http_encoding::extract_content_encoding(resp.headers());
+    let expected_wire_len = resp.content_length();
+    if let Some(cl) = expected_wire_len
         && cl > max_bytes as u64
     {
         return Err(CoreError::Sync(format!(
             "{label}: content length {cl} exceeds cap {max_bytes}"
         )));
     }
-    let init_cap = resp
-        .content_length()
+    let init_cap = expected_wire_len
         .and_then(|cl| usize::try_from(cl).ok())
         .unwrap_or(8192)
         .min(max_bytes)
         .min(256 * 1024);
     let mut out = Vec::with_capacity(init_cap);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CoreError::Sync(format!("{label}: read failed: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        CoreError::Sync(format!(
+            "{label}: read failed after {} bytes: {}",
+            out.len(),
+            crate::http_encoding::format_reqwest_error_chain(&e)
+        ))
+    })? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(CoreError::Sync(format!(
                 "{label}: response exceeded size cap {max_bytes}"
@@ -168,7 +180,35 @@ async fn read_limited_response_bytes(
         }
         out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    if let Some(cl) = expected_wire_len
+        && (out.len() as u64) != cl
+    {
+        return Err(CoreError::Sync(format!(
+            "{label}: truncated response body ({} of {cl} bytes)",
+            out.len()
+        )));
+    }
+    if crate::http_encoding::is_gzip_encoding(content_encoding.as_deref()) && out.len() >= 64 * 1024
+    {
+        let lbl = label.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::http_encoding::decode_response_body_bounded(
+                out,
+                content_encoding.as_deref(),
+                max_bytes,
+                &lbl,
+            )
+        })
+        .await
+        .map_err(|e| CoreError::Sync(format!("{label}: gzip worker failed: {e}")))?
+    } else {
+        crate::http_encoding::decode_response_body_bounded(
+            out,
+            content_encoding.as_deref(),
+            max_bytes,
+            label,
+        )
+    }
 }
 
 fn file_is_fresh(path: &Path, ttl_secs: u64) -> bool {
@@ -244,11 +284,39 @@ fn streamed_to_hoyolab_points_lite(
     Ok(out)
 }
 
+fn is_valid_hoyo_points(parsed: &StreamedHoyoPoints) -> bool {
+    parsed.retcode.unwrap_or(0) == 0 && parsed.point_list.is_some()
+}
+
+fn is_retryable_hoyolab_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 async fn fetch_hoyolab_map_points_cached(
     client: &Client,
     cache_dir: &Path,
     map_id: i64,
 ) -> CoreResult<Vec<HoyolabPointLite>> {
+    fetch_hoyolab_map_points_from_base(
+        client,
+        cache_dir,
+        map_id,
+        HOYOLAB_STATIC_BASE,
+        HOYOLAB_POINT_LIST_RETRY_BASE_DELAY,
+    )
+    .await
+}
+
+async fn fetch_hoyolab_map_points_from_base(
+    client: &Client,
+    cache_dir: &Path,
+    map_id: i64,
+    static_base: &str,
+    retry_base_delay: Duration,
+) -> CoreResult<Vec<HoyolabPointLite>> {
+    let static_base = static_base.trim_end_matches('/');
     let pt_cache = cache_dir.join(format!("crossmap_hoyo_pts_map{map_id}_v1.json"));
     let tree_cache = cache_dir.join(format!("crossmap_hoyo_tree_map{map_id}_v1.json"));
 
@@ -258,6 +326,7 @@ async fn fetch_hoyolab_map_points_cached(
             .await
             .ok()
             .flatten()
+            .filter(is_valid_hoyo_points)
     } else {
         None
     };
@@ -266,24 +335,112 @@ async fn fetch_hoyolab_map_points_cached(
         parsed
     } else {
         let url = format!(
-            "{HOYOLAB_STATIC_BASE}/v2/map/point/list?map_id={map_id}&app_sn=ys_obc&lang=en-us"
+            "{static_base}/v2/map/point/list?map_id={map_id}&app_sn=ys_obc&lang=en-us"
         );
-        let resp = client
-            .get(&url)
-            .header(HEADER_RPC_MAP_VERSION, HeaderValue::from_static("4.5"))
-            .send()
-            .await
-            .map_err(|e| CoreError::Sync(format!("HoYoLAB point/list map={map_id}: {e}")))?;
-        let bytes = read_limited_response_bytes(
-            resp,
-            MAX_HOYOLAB_POINTS_BYTES,
-            &format!("HoYoLAB point/list map={map_id}"),
-        )
-        .await?;
-        let parsed: StreamedHoyoPoints = serde_json::from_slice(&bytes)?;
-        let _ = create_dir_all_no_reparse(cache_dir);
-        let _ = write_bytes_atomic(&pt_cache, &bytes);
-        parsed
+        let label = format!("HoYoLAB point/list map={map_id}");
+        let started = Instant::now();
+        let mut live_pts: Option<StreamedHoyoPoints> = None;
+        let mut last_err: Option<CoreError> = None;
+
+        for attempt in 0..HOYOLAB_POINT_LIST_MAX_ATTEMPTS {
+            let mut req = client
+                .get(&url)
+                .header(HEADER_RPC_MAP_VERSION, HeaderValue::from_static("4.5"))
+                .header(ACCEPT, HeaderValue::from_static("application/json"))
+                .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
+                .timeout(HOYOLAB_POINT_LIST_TIMEOUT);
+            if attempt > 0 {
+                req = req.header(CONNECTION, HeaderValue::from_static("close"));
+            }
+
+            let mut should_retry = true;
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        should_retry = is_retryable_hoyolab_status(status);
+                        last_err = Some(CoreError::Sync(format!(
+                            "{label}: HTTP {}",
+                            status.as_u16()
+                        )));
+                    } else {
+                        match read_limited_response_bytes(resp, MAX_HOYOLAB_POINTS_BYTES, &label)
+                            .await
+                        {
+                            Ok(bytes) => match serde_json::from_slice::<StreamedHoyoPoints>(&bytes)
+                            {
+                                Ok(parsed) if is_valid_hoyo_points(&parsed) => {
+                                    let _ = create_dir_all_no_reparse(cache_dir);
+                                    let _ = write_bytes_atomic(&pt_cache, &bytes);
+                                    live_pts = Some(parsed);
+                                    break;
+                                }
+                                Ok(parsed) => {
+                                    let detail = match parsed.retcode {
+                                        Some(rc) if rc != 0 => format!("retcode={rc}"),
+                                        _ => "missing point_list array".to_owned(),
+                                    };
+                                    last_err = Some(CoreError::Sync(format!(
+                                        "{label}: invalid payload ({detail})"
+                                    )));
+                                }
+                                Err(e) => {
+                                    last_err = Some(CoreError::Sync(format!(
+                                        "{label}: JSON parse failed: {e}"
+                                    )));
+                                }
+                            },
+                            Err(e) => {
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(CoreError::Sync(format!(
+                        "{label}: {}",
+                        crate::http_encoding::format_reqwest_error_chain(&e)
+                    )));
+                }
+            }
+
+            if !should_retry
+                || attempt + 1 >= HOYOLAB_POINT_LIST_MAX_ATTEMPTS
+                || started.elapsed() >= HOYOLAB_POINT_LIST_RETRY_BUDGET
+            {
+                break;
+            }
+            let delay = retry_base_delay.saturating_mul(1u32 << attempt);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+
+        match live_pts {
+            Some(parsed) => parsed,
+            None => {
+                let p = pt_cache.clone();
+                let stale = tokio::task::spawn_blocking(move || read_cached_hoyo_points_stream(&p))
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(is_valid_hoyo_points);
+                if let Some(parsed) = stale {
+                    eprintln!(
+                        "[gh-net::cross_map_service] using stale HoYoLAB point/list cache for map={map_id} after live fetch failed: {}",
+                        last_err
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "unknown error".to_owned())
+                    );
+                    parsed
+                } else {
+                    return Err(last_err.unwrap_or_else(|| {
+                        CoreError::Sync(format!("{label}: fetch failed"))
+                    }));
+                }
+            }
+        }
     };
 
     let cached_tree: Option<Value> = if file_is_fresh(&tree_cache, HOYOLAB_CACHE_TTL_SECS) {
@@ -292,6 +449,7 @@ async fn fetch_hoyolab_map_points_cached(
             .await
             .ok()
             .flatten()
+            .filter(|v| v.get("retcode").and_then(Value::as_i64).unwrap_or(0) == 0)
     } else {
         None
     };
@@ -300,11 +458,13 @@ async fn fetch_hoyolab_map_points_cached(
         Some(v)
     } else {
         let url = format!(
-            "{HOYOLAB_STATIC_BASE}/v1/map/label/tree?map_id={map_id}&app_sn=ys_obc&lang=en-us"
+            "{static_base}/v1/map/label/tree?map_id={map_id}&app_sn=ys_obc&lang=en-us"
         );
-        match client
+        let fetched = match client
             .get(&url)
             .header(HEADER_RPC_MAP_VERSION, HeaderValue::from_static("4.5"))
+            .header(ACCEPT, HeaderValue::from_static("application/json"))
+            .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
             .send()
             .await
         {
@@ -316,16 +476,26 @@ async fn fetch_hoyolab_map_points_cached(
             .await
             {
                 Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(v) => {
+                    Ok(v) if v.get("retcode").and_then(Value::as_i64).unwrap_or(0) == 0 => {
                         let _ = create_dir_all_no_reparse(cache_dir);
                         let _ = write_bytes_atomic(&tree_cache, &bytes);
                         Some(v)
                     }
-                    Err(_) => None,
+                    _ => None,
                 },
                 Err(_) => None,
             },
             Err(_) => None,
+        };
+        if fetched.is_some() {
+            fetched
+        } else {
+            let p = tree_cache.clone();
+            tokio::task::spawn_blocking(move || read_cached_json_bounded(&p))
+                .await
+                .ok()
+                .flatten()
+                .filter(|v| v.get("retcode").and_then(Value::as_i64).unwrap_or(0) == 0)
         }
     };
 
@@ -2704,5 +2874,351 @@ mod tests {
         assert_eq!(res["ok"], false, "offline Kongying export must fail cleanly, got {res}");
         assert_eq!(res["error_code"], "kongying_catalog_unavailable");
         assert!(res["payload"].is_null(), "must not return an empty Data_KYJG file on catalog failure");
+    }
+
+    fn gzip_test_bytes(data: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn make_test_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gh_crossmap_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn hoyolab_point_list_gzip_decode_and_caches_plain_json() {
+        use axum::Router;
+        use axum::http::HeaderMap as AxumHeaders;
+        use axum::http::header::CONTENT_ENCODING;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        crate::assert_test_listener("127.0.0.1", 0, 8765);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let saw_gzip_header = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_gz = Arc::clone(&saw_gzip_header);
+
+        let pt_json = json!({
+            "retcode": 0,
+            "message": "OK",
+            "data": {
+                "point_list": [
+                    { "id": 1001, "label_id": 17, "x_pos": 12.5, "y_pos": -34.0 }
+                ],
+                "label_list": [
+                    { "id": 17, "name": "Common Chest" }
+                ]
+            }
+        });
+        let pt_gz = Arc::new(gzip_test_bytes(&serde_json::to_vec(&pt_json).unwrap()));
+        let tree_gz = Arc::new(gzip_test_bytes(
+            &serde_json::to_vec(&json!({ "retcode": 0, "data": { "tree": [] } })).unwrap(),
+        ));
+
+        let app = Router::new()
+            .route(
+                "/v2/map/point/list",
+                get({
+                    let pt_gz = Arc::clone(&pt_gz);
+                    move |headers: AxumHeaders| {
+                        let saw_gz = Arc::clone(&saw_gz);
+                        let pt_gz = Arc::clone(&pt_gz);
+                        async move {
+                            if headers
+                                .get(ACCEPT_ENCODING)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.contains("gzip"))
+                            {
+                                saw_gz.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            ([(CONTENT_ENCODING, "gzip")], (*pt_gz).clone()).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/map/label/tree",
+                get({
+                    let tree_gz = Arc::clone(&tree_gz);
+                    move || {
+                        let tree_gz = Arc::clone(&tree_gz);
+                        async move {
+                            ([(CONTENT_ENCODING, "gzip")], (*tree_gz).clone()).into_response()
+                        }
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = make_test_temp_dir("hoyo_gz");
+        let client = build_http_client().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let pts = fetch_hoyolab_map_points_from_base(&client, &tmp, 2, &base, Duration::from_millis(5))
+            .await
+            .expect("gzip point/list should decode");
+        assert!(saw_gzip_header.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].id, 1001);
+        assert_eq!(pts[0].label_id, 17);
+
+        let cached_raw = std::fs::read(tmp.join("crossmap_hoyo_pts_map2_v1.json")).unwrap();
+        let cached_val: Value = serde_json::from_slice(&cached_raw).expect("cache must be plain JSON");
+        assert_eq!(cached_val["retcode"], 0);
+        assert_eq!(cached_val["data"]["point_list"][0]["id"], 1001);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gzip_bomb_exceeding_cap_is_rejected() {
+        let bomb = gzip_test_bytes(&vec![b'x'; 256 * 1024]);
+        assert!(bomb.len() < 2048);
+        let err = crate::http_encoding::decode_response_body_bounded(
+            bomb,
+            Some("gzip"),
+            8192,
+            "HoYoLAB point/list map=2",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("exceeded size cap"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn hoyolab_point_list_retries_after_mid_stream_drop_with_connection_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        crate::assert_test_listener("127.0.0.1", 0, 8765);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_saw_close = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ac = Arc::clone(&attempt_count);
+        let rsc = Arc::clone(&retry_saw_close);
+        let ok_body = Arc::new(gzip_test_bytes(
+            &serde_json::to_vec(&json!({
+                "retcode": 0,
+                "data": {
+                    "point_list": [
+                        { "id": 2002, "label_id": 17, "x_pos": 1.0, "y_pos": 2.0 }
+                    ],
+                    "label_list": [{ "id": 17, "name": "Common Chest" }]
+                }
+            }))
+            .unwrap(),
+        ));
+
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 512];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if req_buf.len() > 16 * 1024 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let is_tree = req_str.contains("/v1/map/label/tree");
+                if is_tree {
+                    let body = b"{\"retcode\":0,\"data\":{\"tree\":[]}}";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    break;
+                }
+                let n = ac.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if n == 0 {
+                    // Send incomplete chunked body and abruptly close
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{\"retcode\":0")
+                        .await;
+                    drop(sock);
+                } else {
+                    if req_str.to_ascii_lowercase().contains("connection: close") {
+                        rsc.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ok_body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&ok_body).await;
+                }
+            }
+        });
+
+        let tmp = make_test_temp_dir("hoyo_retry");
+        let client = build_http_client().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let pts = fetch_hoyolab_map_points_from_base(&client, &tmp, 2, &base, Duration::from_millis(5))
+            .await
+            .expect("retry after mid-stream drop should succeed");
+        assert_eq!(attempt_count.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert!(retry_saw_close.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].id, 2002);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn hoyolab_point_list_falls_back_to_stale_cache_when_upstream_fails() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        crate::assert_test_listener("127.0.0.1", 0, 8765);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/v2/map/point/list",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "upstream down") }),
+            )
+            .route(
+                "/v1/map/label/tree",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "upstream down") }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = make_test_temp_dir("hoyo_stale");
+        let pt_path = tmp.join("crossmap_hoyo_pts_map2_v1.json");
+        let stale_json = serde_json::to_vec(&json!({
+            "retcode": 0,
+            "data": {
+                "point_list": [
+                    { "id": 3003, "label_id": 17, "x_pos": 5.0, "y_pos": 6.0 }
+                ],
+                "label_list": [{ "id": 17, "name": "Common Chest" }]
+            }
+        }))
+        .unwrap();
+        std::fs::write(&pt_path, stale_json).unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&pt_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert!(!file_is_fresh(&pt_path, HOYOLAB_CACHE_TTL_SECS));
+
+        let client = build_http_client().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let pts = fetch_hoyolab_map_points_from_base(&client, &tmp, 2, &base, Duration::from_millis(5))
+            .await
+            .expect("stale cache fallback should succeed");
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].id, 3003);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn hoyolab_point_list_nonzero_retcode_does_not_poison_cache_and_reports_source_chain() {
+        use axum::Router;
+        use axum::routing::get;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Non-zero retcode must fail and must never write cache
+        crate::assert_test_listener("127.0.0.1", 0, 8765);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/v2/map/point/list",
+            get(|| async { axum::Json(json!({ "retcode": -1, "message": "busy", "data": { "point_list": [] } })) }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = make_test_temp_dir("hoyo_poison");
+        let client = build_http_client().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let err = fetch_hoyolab_map_points_from_base(&client, &tmp, 2, &base, Duration::from_millis(5))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("retcode=-1"), "unexpected error: {err}");
+        assert!(!tmp.join("crossmap_hoyo_pts_map2_v1.json").exists());
+
+        // 2. Mid-stream EOF must report byte count and underlying source cause
+        let eof_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let eof_port = eof_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..HOYOLAB_POINT_LIST_MAX_ATTEMPTS {
+                let Ok((mut sock, _)) = eof_listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = Vec::with_capacity(512);
+                let mut buf = [0u8; 256];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&buf[..n]);
+                            if req_buf.len() > 8192 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{\"retcode\":0")
+                    .await;
+                drop(sock);
+            }
+        });
+        let eof_base = format!("http://127.0.0.1:{eof_port}");
+        let eof_err =
+            fetch_hoyolab_map_points_from_base(&client, &tmp, 2, &eof_base, Duration::from_millis(5))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            eof_err.contains("read failed after "),
+            "expected byte count in error: {eof_err}"
+        );
+        assert!(
+            !eof_err.ends_with("error decoding response body"),
+            "expected source cause beyond bare reqwest Kind::Decode message: {eof_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

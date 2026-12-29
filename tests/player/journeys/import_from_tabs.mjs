@@ -9,13 +9,15 @@ export const title = 'Trình nhập đọc tiến độ trực tiếp từ tab H
 export const covers = [
   'importer:btn-read-hoyolab', 'importer:btn-read-appsample',
   'importer:btn-open-source', 'importer:btn-open-hoyolab',
-  'importer:btn-swap-direction',
-  'route:POST /cross_map_import_preview',
+  'importer:btn-swap-direction', 'importer:btn-start-sync',
+  'route:POST /cross_map_import_preview', 'route:POST /cross_map_import_history',
 ];
 
 // 8 real Map 2 common chests pre-marked on the fake HoYoLAB account (zero files involved).
 const HOYO_MARKED = [106870, 106902, 96051, 96050, 96049, 96048, 96047, 96046];
-export const world = { session: 'sess_20261127_011306', account: { marked: { 2: HOYO_MARKED } } };
+// Enkanomiya chests 22852 and 22745 correspond to AppSample 25579 and 25496.
+const ENKANOMIYA = [22852, 22745];
+export const world = { session: 'sess_20261127_011306', account: { marked: { 2: HOYO_MARKED, 7: ENKANOMIYA } } };
 
 // The link log keeps only the first 20 KB of the catalog. The progress IDs precede it.
 function hasProgress(req, source, ids) {
@@ -120,9 +122,21 @@ export async function run(w, t) {
     await untilPage(page, "document.querySelector('#dot-engine.is-ok') && document.querySelector('#dot-source.is-ok')", 8000, 'source ready after swap');
 
     // 5. Read directly from the open fake-account HoYoLAB tab (#btn-read-hoyolab) -> preview against AppSample.
+    // Keep the real Teyvat catalog and progress UI, with cloud writes confined to the guest tab.
+    await asTab.eval(`(() => {
+      const { progress } = window.__GH_BRIDGE__.getContext();
+      window.__testMarks = new Set();
+      const cloud = {
+        auth: { currentUser: { uid: 'virtual-player' } },
+        loadFound: async () => new Set(window.__testMarks),
+        replaceFound: async (_, ids) => { window.__testMarks = new Set(ids); }
+      };
+      progress.deps.ensureCloud = async () => cloud;
+    })()`);
+    const expected = HOYO_MARKED.length + ENKANOMIYA.length;
     const prevHoyoBefore = w.link.log.length;
     await click(page, '#btn-read-hoyolab');
-    await untilPage(page, `!document.querySelector('#preview-body').hidden && Number(document.querySelector('#kpi-source').textContent.trim()) === ${HOYO_MARKED.length}`, 25000, 'HoYoLAB tab read preview');
+    await untilPage(page, `!document.querySelector('#preview-body').hidden && Number(document.querySelector('#kpi-source').textContent.trim()) === ${expected}`, 25000, 'HoYoLAB tab read preview');
     const hoyoReq = w.link.requests('/cross_map_import_preview', prevHoyoBefore).find((r) => r.status === 200);
     const hoyoKpi = await page.eval(`({
       src: Number(document.querySelector('#kpi-source').textContent.trim()),
@@ -130,9 +144,24 @@ export async function run(w, t) {
       already: Number(document.querySelector('#kpi-already').textContent.trim()),
       banner: document.querySelector('#source-banner').textContent.trim(),
     })`);
-    t.check('#btn-read-hoyolab reads all 8 marked pins from the open HoYoLAB tab and matches them to AppSample',
-      hasProgress(hoyoReq, 'hoyolab', HOYO_MARKED) && hoyoKpi.src === HOYO_MARKED.length && (hoyoKpi.sel + hoyoKpi.already) >= 6, hoyoKpi);
+    t.check('#btn-read-hoyolab reads Teyvat and Enkanomiya pins and matches them to AppSample',
+      hasProgress(hoyoReq, 'hoyolab', HOYO_MARKED) && hoyoKpi.src === expected && (hoyoKpi.sel + hoyoKpi.already) >= 8, hoyoKpi);
     await photographPopup(page, t.dir, 'from_hoyolab_tab');
+
+    // A mark made between preview and sync must survive Undo.
+    await asTab.eval(`window.__testMarks.add('25496'); true`);
+    await untilPage(page, `!document.querySelector('#btn-start-sync').disabled`, 5000, 'AppSample signed in');
+    await click(page, '#btn-start-sync');
+    await click(page, '#btn-start-sync');
+    await untilPage(page, `document.querySelector('#sync-banner.is-success') && document.querySelector('#history-list .history-row button')`, 10000, 'AppSample sync');
+    const written = await asTab.eval(`[...window.__testMarks]`);
+    t.check('Teyvat tab writes Enkanomiya pins and keeps existing marks',
+      written.includes('25579') && written.includes('25496') && written.length === hoyoKpi.sel, written);
+    await click(page, '#history-list .history-row button');
+    await click(page, '#history-list .history-row button');
+    await untilPage(page, `document.querySelector('#history-list .badge-reverted')`, 10000, 'AppSample undo');
+    const kept = await asTab.eval(`[...window.__testMarks]`);
+    t.check('AppSample Undo preserves the pin added after preview', kept.length === 1 && kept[0] === '25496', kept);
   } finally {
     if (asTab) await asTab.send('Page.close').catch((err) => void err);
     await page.send('Page.close').catch((err) => void err);

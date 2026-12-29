@@ -1,7 +1,8 @@
 // Headless Firefox MV3 extension smoke test (no npm dependencies; Node >= 22).
 //
-// Installs extension/ temporarily via Firefox Marionette in a throwaway headless profile,
-// resolves its internal moz-extension://<uuid>/ URL, then verifies:
+// Stages a Firefox-packaged copy via stageFirefox and installs it temporarily via Firefox
+// Marionette in a throwaway headless profile, resolves its internal moz-extension://<uuid>/ URL,
+// then verifies:
 //   * Manifest gecko metadata & background scripts load without errors
 //   * popup.html Tab 1: #btn-open-map .btn-label updates on #select-map-provider change (VI & EN),
 //     zero horizontal overflow in .session-main / .popup-shell, and clean #select-map-provider width
@@ -19,9 +20,9 @@ import { createServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stageFirefox } from './firefox_bidi.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const EXT_DIR = join(ROOT, 'extension');
 const EXPECTED_GECKO_ID = 'genshin-helper@tuanminh26596.github.io';
 const CMD_TIMEOUT_MS = 15000;
 const WATCHDOG_MS = 120000;
@@ -198,6 +199,9 @@ async function run() {
 
   const port = await getFreePort();
   const profileDir = mkdtempSync(join(tmpdir(), 'gh-ff-smoke-'));
+  const stageWork = mkdtempSync(join(tmpdir(), 'gh-ff-stage-'));
+  const stagedExtDir = join(stageWork, 'ext');
+  stageFirefox(stageWork, stagedExtDir);
   writeFileSync(
     join(profileDir, 'user.js'),
     [
@@ -232,7 +236,7 @@ async function run() {
     assert.strictEqual(hs.applicationType, 'gecko', 'Expected gecko Marionette handshake');
 
     await client.send('WebDriver:NewSession', { capabilities: {} });
-    const installedRes = await client.send('Addon:Install', { path: EXT_DIR, temporary: true });
+    const installedRes = await client.send('Addon:Install', { path: stagedExtDir, temporary: true });
     const installedId = (installedRes && typeof installedRes === 'object')
       ? (installedRes.value ?? installedRes.id)
       : installedRes;
@@ -478,6 +482,7 @@ async function run() {
     try { proc.kill('SIGKILL'); } catch {}
     await sleep(300);
     try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
+    try { rmSync(stageWork, { recursive: true, force: true }); } catch {}
   }
 }
 

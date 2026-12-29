@@ -10,6 +10,7 @@ gh-core.workspace = true
 tokio.workspace = true
 axum.workspace = true
 reqwest.workspace = true
+flate2.workspace = true
 image.workspace = true
 subtle.workspace = true
 rand.workspace = true

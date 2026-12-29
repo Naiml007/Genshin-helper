@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build a Firefox-clean unsigned extension archive ready for AMO submission (`web-ext sign` / Developer Hub).
 
-Leaves `extension/` untouched for Chromium (where `key` and `background.service_worker` are
-required), strips Chromium-only manifest fields in the staged Firefox bundle, ensures required
+Leaves `extension/` Chromium-clean (with `key` and `background.service_worker` only, avoiding
+Chromium's `'background.scripts' requires manifest version of 2 or lower` warning), strips
+Chromium-only manifest fields (`key`, `offscreen`, `background.service_worker`), injects
+Firefox's `background.scripts` (`providers_registry.js`, `background.js`), ensures required
 `browser_specific_settings.gecko` metadata (`strict_min_version >= 140.0`, `data_collection_permissions`,
 and optional `update_url` for self-hosted auto-updates), and packages a deterministic `.zip` archive.
 """
@@ -34,6 +36,7 @@ DEFAULT_AMO_API_BASE = "https://addons.mozilla.org"
 EXCLUDED_FILENAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 EXCLUDED_SUFFIXES = {".bak", ".orig", ".tmp", ".xpi", ".zip"}
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+FIREFOX_BACKGROUND_SCRIPTS = ("providers_registry.js", "background.js")
 _LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -48,11 +51,21 @@ def build_firefox_manifest(
     mf.pop("key", None)
 
     bg = mf.get("background")
-    if isinstance(bg, dict):
-        bg.pop("service_worker", None)
-        scripts = bg.get("scripts")
-        if not isinstance(scripts, list) or not scripts:
-            raise ValueError("Firefox manifest requires non-empty background.scripts")
+    if not isinstance(bg, dict):
+        raise ValueError("Firefox manifest requires a background object")
+    sw = bg.pop("service_worker", None)
+    scripts = bg.get("scripts")
+    if isinstance(scripts, list) and scripts:
+        pass
+    elif isinstance(sw, str) and sw.strip():
+        sw_clean = sw.strip()
+        bg["scripts"] = (
+            list(FIREFOX_BACKGROUND_SCRIPTS) if sw_clean == "background.js" else [sw_clean]
+        )
+    else:
+        raise ValueError(
+            "Firefox manifest requires non-empty background.scripts or background.service_worker"
+        )
 
     # Firefox has no offscreen documents: the pin video player runs in the background page there.
     mf["permissions"] = [p for p in mf.get("permissions", []) if p != "offscreen"]
