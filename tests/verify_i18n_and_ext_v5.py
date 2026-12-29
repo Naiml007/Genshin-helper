@@ -1126,7 +1126,12 @@ const routeHarness = new Function(
   assert.strictEqual(LS.extractHoyolabRawAccountCookie('foo=1; account_id=5566; bar=2'), '5566');
   assert.strictEqual(LS.extractHoyolabRawAccountCookie('foo=1; bar=2'), '');
   assert.strictEqual(await LS.readHoyolabAccountHash('ltuid_v2=998877'), await LS.hashAccountId('hoyolab', '998877'));
+  const mhyHash = await LS.readHoyolabAccountHash('ltuid_v2=998877', 'miyoushe');
+  assert(/^miyoushe:[0-9a-f]{16}$/.test(mhyHash), `Bad miyoushe hash: ${mhyHash}`);
+  assert.notStrictEqual(mhyHash, await LS.readHoyolabAccountHash('ltuid_v2=998877', 'hoyolab'));
   assert.strictEqual(LS.normalizeProviderPinId('hoyolab', '12345'), '12345');
+  assert.strictEqual(LS.normalizeProviderPinId('miyoushe', '107596'), '107596');
+  assert.strictEqual(LS.normalizeProviderPinId('miyoushe', 'hoyolab:107596'), null);
   assert.strictEqual(LS.normalizeProviderPinId('hoyolab', 'appsample:12345'), null);
   assert.strictEqual(LS.normalizeProviderPinId('hoyolab', '-5'), null);
   assert.strictEqual(LS.normalizeProviderPinId('kongying', '777'), 'kongying:777');

@@ -3559,20 +3559,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'HOYOLAB_GET_MARKED') {
     (async () => {
-      // `anyOfficialMap`: the ids answer for either site, so read whichever one the player uses.
-      const siteId = msg.anyOfficialMap && activeMapProvider() === 'miyoushe' ? 'miyoushe' : officialSiteId(msg);
-      const site = GHMapProviders.getProvider(siteId);
-      const tabs = await new Promise((res) => {
-        chrome.tabs.query({ url: site.tabQueryUrl }, (list) => {
-          void chrome.runtime.lastError;
-          res(Array.isArray(list) ? list : []);
+      // `anyOfficialMap`: the ids answer for either site, so prefer the active one and fall back
+      // to the other official map tab when only that tab is open.
+      const primarySiteId = msg.anyOfficialMap && activeMapProvider() === 'miyoushe' ? 'miyoushe' : officialSiteId(msg);
+      const candidateSiteIds = msg.anyOfficialMap
+        ? [primarySiteId, primarySiteId === 'miyoushe' ? 'hoyolab' : 'miyoushe']
+        : [primarySiteId];
+      let siteId = primarySiteId;
+      let site = GHMapProviders.getProvider(siteId);
+      let mapTab = null;
+      for (const candId of candidateSiteIds) {
+        const candSite = GHMapProviders.getProvider(candId);
+        const tabs = await new Promise((res) => {
+          chrome.tabs.query({ url: candSite.tabQueryUrl }, (list) => {
+            void chrome.runtime.lastError;
+            res(Array.isArray(list) ? list : []);
+          });
         });
-      });
-      const mapTab =
-        tabs.find((t) => t && t.active && typeof t.url === 'string' && t.url.includes('/interactive-map/')) ||
-        tabs.find((t) => t && typeof t.url === 'string' && t.url.includes('/interactive-map/'));
+        const found =
+          tabs.find((t) => t && t.active && typeof t.url === 'string' && t.url.includes('/interactive-map/')) ||
+          tabs.find((t) => t && typeof t.url === 'string' && t.url.includes('/interactive-map/'));
+        if (found && typeof found.id === 'number') {
+          siteId = candId;
+          site = candSite;
+          mapTab = found;
+          break;
+        }
+      }
       if (!mapTab || typeof mapTab.id !== 'number') {
-        return { ok: false, noTab: true, error: `No open ${site.shortName} Interactive Map tab found` };
+        return {
+          ok: false,
+          noTab: true,
+          error: msg.anyOfficialMap
+            ? 'No open HoYoLAB / Miyoushe Interactive Map tab found'
+            : `No open ${site.shortName} Interactive Map tab found`
+        };
       }
       const mapIds = Array.isArray(msg.mapIds) && msg.mapIds.length > 0
         ? msg.mapIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
@@ -3582,9 +3603,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         world: 'MAIN',
         args: [mapIds, site.apiBase, siteId],
         func: async (ids, base, provider) => {
+          const apiLang = provider === 'miyoushe' ? 'zh-cn' : 'en-us';
           const markedByMap = {};
           for (const mid of ids) {
-            const url = `${base}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=en-us`;
+            const url = `${base}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${apiLang}`;
             const resp = await fetch(url, {
               method: 'GET',
               credentials: 'include',
@@ -3702,9 +3724,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               return { ok: false, error: 'account_mismatch' };
             }
           }
+          const apiLang = provider === 'miyoushe' ? 'zh-cn' : 'en-us';
           const t0 = performance.now();
           const resp = await fetch(
-            `${apiBase}/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=en-us`,
+            `${apiBase}/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=${apiLang}`,
             {
               method: 'POST',
               credentials: 'include',
@@ -3715,7 +3738,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               body: JSON.stringify({
                 map_id: mid,
                 app_sn: 'ys_obc',
-                lang: 'en-us',
+                lang: apiLang,
                 list: ids.map((id) => ({ point_id: id, is_delete: del }))
               })
             }

@@ -9962,7 +9962,7 @@
                 return;
             }
             const nativeDrawerOpen = Boolean(document.querySelector('.route-detail'));
-            if (nativeDrawerOpen && routeStatus.provider === 'hoyolab') {
+            if (nativeDrawerOpen && (routeStatus.provider === 'hoyolab' || routeStatus.provider === 'miyoushe')) {
                 clearTspRouteFromMap();
                 return;
             }
@@ -10843,7 +10843,7 @@
         const prevRouteKey = _routeIdentityKey(activeWebRoute);
         const hadActiveRoute = Boolean(activeWebRoute && activeWebRoute.active);
         const hadActiveHoyolabRoute = Boolean(
-            hadActiveRoute && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab')
+            hadActiveRoute && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab' || activeWebRoute.provider === 'miyoushe')
         );
         activeWebRoute = (statusData && statusData.active) ? statusData : null;
         const nextRouteKey = _routeIdentityKey(activeWebRoute);
@@ -11653,7 +11653,7 @@
                         }
                         if (!routeDetailWasOpen) {
                             routeDetailWasOpen = true;
-                            if (activeWebRoute && activeWebRoute.active && activeWebRoute.provider === 'hoyolab') {
+                            if (activeWebRoute && activeWebRoute.active && (activeWebRoute.provider === 'hoyolab' || activeWebRoute.provider === 'miyoushe')) {
                                 renderWebRouteOverlay(activeWebRoute);
                             }
                         }
@@ -12097,8 +12097,8 @@
     };
     if (window.__GHLocalSync && typeof window.__GHLocalSync.createController === 'function') {
         localSyncCtrl = window.__GHLocalSync.createController({
-            provider: 'hoyolab',
-            displayName: 'HoYoLAB',
+            provider: MAP_PROVIDER_ID,
+            displayName: mapSiteName(),
             requestLocalSync: async (method, body) => {
                 try {
                     const data = await extRequest('/local_sync', { method, body });
@@ -12113,7 +12113,7 @@
                 }
             },
             getAuthContext: async () => {
-                const accountHash = await window.__GHLocalSync.readHoyolabAccountHash();
+                const accountHash = await window.__GHLocalSync.readHoyolabAccountHash(undefined, MAP_PROVIDER_ID);
                 return { loggedIn: Boolean(accountHash), accountHash };
             },
             getSnapshot: async (opts = {}) => {

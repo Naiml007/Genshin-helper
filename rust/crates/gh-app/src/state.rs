@@ -1161,6 +1161,16 @@ pub struct AppState {
     pub start_instant: Instant,
 }
 
+#[inline]
+fn is_official_web_provider(provider: &str) -> bool {
+    matches!(provider, "hoyolab" | "miyoushe")
+}
+
+#[inline]
+fn is_official_sync_provider(provider: SyncProvider) -> bool {
+    matches!(provider, SyncProvider::Hoyolab | SyncProvider::Miyoushe)
+}
+
 impl AppState {
     pub fn record_diag_event(&self, kind: &str, detail: &str) {
         let up = self.start_instant.elapsed().as_secs_f64();
@@ -8119,7 +8129,7 @@ impl AppState {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| server_provider.clone());
-        if payload_provider != "hoyolab" || server_provider != "hoyolab" {
+        if !is_official_web_provider(&server_provider) || payload_provider != server_provider {
             return false;
         }
 
@@ -8177,7 +8187,7 @@ impl AppState {
 
         let (changed, active_web_change) = self.apply_live_web_filters(
             eff_owner,
-            "hoyolab",
+            &server_provider,
             map_id,
             labels.clone(),
             parsed_area_id,
@@ -8234,7 +8244,7 @@ impl AppState {
         labels.hash(&mut h);
         let new_hash = h.finish();
         // Read offline-edit state before locking `live_web_filters` to keep lock ordering flat.
-        let has_offline_edit = provider == "hoyolab"
+        let has_offline_edit = is_official_web_provider(provider)
             && self
                 .local_filters_edited_offline
                 .lock()
@@ -8282,7 +8292,7 @@ impl AppState {
             st.web_filter_hash_by_map.insert(map_id, new_hash);
             let is_first_for_map = is_new_scope || !st.filters_by_map.contains_key(&map_id);
             let mut preserved_local = false;
-            if is_first_for_map && provider == "hoyolab" && has_offline_edit {
+            if is_first_for_map && is_official_web_provider(provider) && has_offline_edit {
                 consume_offline = true;
                 if let Some(local_cur) = local_cur_opt
                     && !local_cur.is_empty()
@@ -8304,7 +8314,8 @@ impl AppState {
                 st.active_area_id = area_id;
                 changed = true;
             }
-            let active_web_change = provider == "hoyolab" && !is_first_for_map && web_hash_changed;
+            let active_web_change =
+                is_official_web_provider(provider) && !is_first_for_map && web_hash_changed;
             st.filters_by_map.insert(map_id, labels);
             (changed, active_web_change)
         };
@@ -8320,9 +8331,8 @@ impl AppState {
     /// Returns whether the active HoYoLAB live filter set for `map_id` is currently overridden by
     /// an App Map edit (either made live or preserved across reconnect).
     pub fn is_hoyolab_live_filter_overridden(&self, map_id: i32) -> bool {
-        if self.pin_source_mode() != "browser_live"
-            || self.server.active_provider() != "hoyolab"
-        {
+        let cur_prov = self.server.active_provider();
+        if self.pin_source_mode() != "browser_live" || !is_official_web_provider(&cur_prov) {
             return false;
         }
         let active_owner = self.server.active_owner_tab_id();
@@ -8333,7 +8343,7 @@ impl AppState {
         let Some(st) = guard.as_ref() else {
             return false;
         };
-        if st.provider != "hoyolab" {
+        if st.provider != cur_prov {
             return false;
         }
         if let Some(ref cur_owner) = active_owner
@@ -8346,9 +8356,10 @@ impl AppState {
 
     /// Returns the active owner HoYoLAB Web Map's synced Teyvat `area_id` (0 = All Teyvat).
     pub fn active_hoyolab_live_area_id(&self, map_id: i32) -> Option<i32> {
+        let cur_prov = self.server.active_provider();
         if map_id != 2
             || self.pin_source_mode() != "browser_live"
-            || self.server.active_provider() != "hoyolab"
+            || !is_official_web_provider(&cur_prov)
         {
             return None;
         }
@@ -8358,7 +8369,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let st = guard.as_ref()?;
-        if st.provider != "hoyolab" || st.local_override_by_map.contains_key(&map_id) {
+        if st.provider != cur_prov || st.local_override_by_map.contains_key(&map_id) {
             return None;
         }
         if let Some(ref cur_owner) = active_owner
@@ -8378,7 +8389,8 @@ impl AppState {
         if self.pin_source_mode() != "browser_live" {
             return None;
         }
-        if self.server.active_provider() != "hoyolab" {
+        let cur_prov = self.server.active_provider();
+        if !is_official_web_provider(&cur_prov) {
             return None;
         }
         let active_owner = self.server.active_owner_tab_id();
@@ -8387,7 +8399,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let st = guard.as_ref()?;
-        if st.provider != "hoyolab" {
+        if st.provider != cur_prov {
             return None;
         }
         if let Some(ref cur_owner) = active_owner
@@ -8698,6 +8710,7 @@ impl AppState {
                 && !matches!(
                     active.provider,
                     gh_core::sync_journal::SyncProvider::Hoyolab
+                        | gh_core::sync_journal::SyncProvider::Miyoushe
                         | gh_core::sync_journal::SyncProvider::Offline
                 )
             {
@@ -9073,7 +9086,7 @@ impl AppState {
                     journal.save_atomic(&self.paths.sync_journal_path())?;
                     out
                 };
-                if provider == SyncProvider::Hoyolab
+                if is_official_sync_provider(provider)
                     && !outcome.account_mismatch
                     && !active_labels.is_empty()
                 {
@@ -9085,10 +9098,11 @@ impl AppState {
                             self.server.active_owner_tab_id()
                         }
                     };
-                    if self.server.active_provider() == "hoyolab" {
+                    let cur_prov = self.server.active_provider();
+                    if cur_prov == provider.as_str() {
                         let _ = self.apply_live_web_filters(
                             owner_opt,
-                            "hoyolab",
+                            &cur_prov,
                             map_id,
                             active_labels.clone(),
                             None,
@@ -9878,7 +9892,7 @@ impl AppState {
         let active_provider = self.server.active_provider();
         let live_web_labels = self.active_hoyolab_live_filters(map_id);
         let foreign_live_provider =
-            pin_source_mode == "browser_live" && active_provider != "hoyolab";
+            pin_source_mode == "browser_live" && !is_official_web_provider(&active_provider);
         let (active_labels, presets, show_marked) = {
             let f = self.local_filters.lock().unwrap_or_else(|e| e.into_inner());
             let names: Vec<String> = f
@@ -9963,7 +9977,7 @@ impl AppState {
                 .map(|(_, list)| Arc::clone(list))
         };
         if pin_source_mode == "browser_live"
-            && active_provider == "hoyolab"
+            && is_official_web_provider(&active_provider)
             && let Some(ref rpins) = live_radar_pins
         {
             for rp in rpins.iter() {
@@ -10181,7 +10195,7 @@ impl AppState {
         } else {
             let mut raw_pins: Vec<RadarPin> = Vec::new();
             let use_live_radar_exact = pin_source_mode == "browser_live"
-                && active_provider == "hoyolab"
+                && is_official_web_provider(&active_provider)
                 && !web_explicitly_empty
                 && live_radar_pins
                     .as_ref()
@@ -11353,7 +11367,7 @@ impl AppState {
                             .live_web_filters
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            && st.provider == "hoyolab"
+                            && is_official_web_provider(&st.provider)
                         {
                             st.local_override_by_map.insert(map_id, updated);
                             st.updated_at = Instant::now();
@@ -11403,7 +11417,7 @@ impl AppState {
                             .live_web_filters
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            && st.provider == "hoyolab"
+                            && is_official_web_provider(&st.provider)
                         {
                             st.local_override_by_map
                                 .insert(map_id, std::collections::BTreeSet::new());
@@ -11433,7 +11447,7 @@ impl AppState {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         if let Some(ref mut st) = *guard
-                            && st.provider == "hoyolab"
+                            && is_official_web_provider(&st.provider)
                         {
                             st.local_override_by_map.remove(&map_id);
                             st.updated_at = Instant::now();
@@ -11518,7 +11532,7 @@ impl AppState {
                             .live_web_filters
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            && st.provider == "hoyolab"
+                            && is_official_web_provider(&st.provider)
                         {
                             st.local_override_by_map.insert(map_id, preset_labels);
                             st.updated_at = Instant::now();
@@ -11564,6 +11578,9 @@ impl AppState {
             }
             WorldMapAction::OpenWebMap => {
                 let url = match self.server.active_provider().as_str() {
+                    "miyoushe" => {
+                        "https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2"
+                    }
                     "kongying" => "https://v3.yuanshen.site/",
                     "appsample" => "https://genshin-impact-map.appsample.com/",
                     _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",

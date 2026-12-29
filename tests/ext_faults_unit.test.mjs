@@ -3196,6 +3196,122 @@ await test('route_bar_rapid_next_prev_steps_two_sections_in_page_main_and_provid
   }
 });
 
+await test('HOYOLAB_GET_MARKED anyOfficialMap falls back to Miyoushe tab and uses lang=zh-cn', async () => {
+  const onMsgListeners = [];
+  const fetchCalls = [];
+  const queriedUrls = [];
+  const miyousheTab = {
+    id: 42,
+    active: true,
+    url: 'https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2',
+  };
+  const sandbox = {
+    console: { log: () => {}, warn: () => {}, error: () => {}, info: () => {} },
+    Map,
+    Set,
+    Promise,
+    JSON,
+    RegExp,
+    URL,
+    URLSearchParams,
+    AbortController,
+    TextEncoder,
+    Uint8Array,
+    performance: { now: () => 1 },
+    document: { cookie: 'ltuid_v2=777' },
+    crypto: {
+      subtle: {
+        digest: async () => new Uint8Array(32).fill(0xab).buffer,
+      },
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    importScripts: () => {},
+    self: {},
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url: String(url), body: opts && opts.body ? JSON.parse(opts.body) : null });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ retcode: 0, data: { list: [{ point_id: 107596 }] } }),
+      };
+    },
+    chrome: {
+      runtime: {
+        id: 'test-ext',
+        lastError: null,
+        getURL: (p) => `chrome-extension://test-ext/${p}`,
+        getManifest: () => ({ version: EXT_VERSION }),
+        onConnect: { addListener: () => {} },
+        onMessage: { addListener: (fn) => onMsgListeners.push(fn) },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+      },
+      action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {}, setBadgeTextColor: () => {} },
+      alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+      tabs: {
+        query: (q, cb) => {
+          queriedUrls.push(q.url);
+          cb(String(q.url).includes('act.mihoyo.com') ? [miyousheTab] : []);
+        },
+        onActivated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      windows: { onFocusChanged: { addListener: () => {} }, getLastFocused: (_o, cb) => cb && cb(null) },
+      storage: { local: { get: (_k, cb) => cb && cb({}), set: (_v, cb) => cb && cb() }, onChanged: { addListener: () => {} } },
+      scripting: {
+        executeScript: async ({ func, args }) => [{ result: await func(...args) }],
+      },
+    },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(PROVIDERS_REGISTRY_JS, sandbox, { filename: 'extension/providers_registry.js' });
+  vm.runInContext(BACKGROUND_JS, sandbox, { filename: 'extension/background.js' });
+
+  const sendMsg = (msg) => new Promise((resolve) => {
+    let handled = false;
+    for (const fn of onMsgListeners) {
+      if (fn(msg, { id: 'test-ext', url: 'chrome-extension://test-ext/importer.html' }, (resp) => { handled = true; resolve(resp); })) {
+        return;
+      }
+    }
+    if (!handled) resolve(null);
+  });
+
+  // Strict provider lookup without anyOfficialMap must NOT fall back to Miyoushe.
+  const strictRes = await sendMsg({ kind: 'HOYOLAB_GET_MARKED', mapIds: [2] });
+  assert.equal(strictRes.noTab, true, 'strict HoYoLAB query must not fall back to Miyoushe');
+
+  // anyOfficialMap: true falls back from default HoYoLAB to open Miyoushe tab with lang=zh-cn.
+  const anyRes = await sendMsg({ kind: 'HOYOLAB_GET_MARKED', anyOfficialMap: true, mapIds: [2] });
+  assert.equal(anyRes.ok, true, `expected fallback ok, got ${JSON.stringify(anyRes)}`);
+  assert.match(anyRes.accountId, /^miyoushe:[0-9a-f]{16}$/);
+  assert.deepEqual(Array.from(anyRes.markedByMap['2']), [107596]);
+  assert.ok(
+    fetchCalls.some((c) => c.url.includes('api-takumi.mihoyo.com') && c.url.includes('lang=zh-cn')),
+    `expected Miyoushe lang=zh-cn fetch, got ${JSON.stringify(fetchCalls)}`
+  );
+
+  // Batch mark on Miyoushe sends lang=zh-cn in both query string and JSON body.
+  fetchCalls.length = 0;
+  const batchRes = await sendMsg({
+    kind: 'HOYOLAB_BATCH_MARK',
+    provider: 'miyoushe',
+    tabId: 42,
+    mapId: 2,
+    pointIds: [107596],
+    isDelete: false,
+  });
+  assert.equal(batchRes.ok, true);
+  assert.equal(fetchCalls.length, 1);
+  assert.ok(fetchCalls[0].url.includes('api-takumi.mihoyo.com') && fetchCalls[0].url.includes('lang=zh-cn'));
+  assert.equal(fetchCalls[0].body.lang, 'zh-cn');
+  assert.ok(queriedUrls.some((u) => u.includes('act.hoyolab.com')) && queriedUrls.some((u) => u.includes('act.mihoyo.com')));
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\nExt/docs fault tests: ${results.length - failed.length} passed, ${failed.length} failed`);
 process.exit(failed.length === 0 ? 0 : 1);

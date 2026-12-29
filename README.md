@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/media/logo.png" alt="Genshin-Helper Icon" width="92" height="92" />
   <h1>Genshin-Helper</h1>
-  <p><strong>100% Passive Computer Vision Map Sync, 60 fps Live Radar &amp; 360° Navigation Overlay for HoYoLAB, AppSample &amp; Kongying Tavern</strong></p>
+  <p><strong>100% Passive Computer Vision Map Sync, 60 fps Live Radar &amp; 360° Navigation Overlay for HoYoLAB, Miyoushe, AppSample &amp; Kongying Tavern</strong></p>
   <p>
     <strong>English</strong> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a> | <a href="README.zh-Hans.md">简体中文</a>
   </p>
@@ -75,10 +75,10 @@
 
 **Genshin-Helper** is a local-only, **100% passive Computer Vision** companion for **Genshin Impact (Windows 10/11 x64)** — pure Rust (`0` external DLLs, `~2%` CPU, `0%` in Standby) that tracks your real-time position & 360° camera without reading game memory, injecting DLLs, or sending fake inputs.
 
-- **Multi-Map 60 Hz Sync (`VI / EN / JA / RU / 简`), Temple of Space & Manual Floor Lock:** Instant sync across HoYoLAB, AppSample & Kongying (including Temple of Space / Map 37) with full localization, smooth 60 fps tracking + HDR tonemapping, automatic map-data recovery, teleport-destination recognition (the web map switches during the loading screen), and `Alt + B` / `Shift + Right-Click` underground floor lock.
+- **Multi-Map 60 Hz Sync (`VI / EN / JA / RU / 简`), Temple of Space & Manual Floor Lock:** Instant sync across HoYoLAB, Miyoushe, AppSample & Kongying (including Temple of Space / Map 37) with full localization, smooth 60 fps tracking + HDR tonemapping, automatic map-data recovery, teleport-destination recognition (the web map switches during the loading screen), and `Alt + B` / `Shift + Right-Click` underground floor lock.
 - **Dynamic Focus Mode (`★` Stars) & 4K Live Radar (``Alt + ` ``):** Star categories inside the web map filter panel so Mini-HUD & Live Radar guide strictly to focused targets (other visible pins stay reachable with `Alt + V`); default-OFF 60 fps radar scales cleanly for 4K/HiDPI with snow contrast casing, official icons, `▲`/`▼`/`↕` floor badges, and fullscreen Map (`M`) route projection.
 - **Pin Videos Inside the Game (`Alt + H`, opt-in):** Watch how to get a chest or solve a puzzle right on the Mini-HUD: the video plays only the part for the pin you are heading to and repeats it, with pause, seek bar and sound while you hold `Alt` (videos come from AppSample comments and Kongying).
-- **Route Center (16 Oculi Packs & Character Search), 12-Way Sync & Paimon.moe:** 16 one-click auto-ordered Oculi/Offering packs (skipping marked HoYoLAB pins, Surface/Underground preview), expanded BetterGI catalogs (Ingredients, Wood, Fishing + 6 curated packs), character-name search (`Furina`, `Mavuika`, `Neuvillette`…), pagination, farm spots that check themselves off as you reach them, sections that restart once respawned (`12h`/`24h`/`48h`/`72h`), 12-way pin migrator (+ Overwolf Travel Guide `.ldb`/`.log`/`.json`), one-click export of all your own HoYoLAB / AppSample pins (`.ghpins.json`), and Paimon.moe wish import without PowerShell.
+- **Route Center (16 Oculi Packs & Character Search), 12-Way Sync & Paimon.moe:** 16 one-click auto-ordered Oculi/Offering packs (skipping marked HoYoLAB / Miyoushe pins, Surface/Underground preview), expanded BetterGI catalogs (Ingredients, Wood, Fishing + 6 curated packs), character-name search (`Furina`, `Mavuika`, `Neuvillette`…), pagination, farm spots that check themselves off as you reach them, sections that restart once respawned (`12h`/`24h`/`48h`/`72h`), 12-way pin migrator (+ Overwolf Travel Guide `.ldb`/`.log`/`.json`), one-click export of all your own HoYoLAB / Miyoushe / AppSample pins (`.ghpins.json`), and Paimon.moe wish import without PowerShell.
 - **Control Center, Full Dark Tray, OBS-Private Alerts & Gamepad:** Redesigned zero-scroll Popup with a language dropdown and Auto-Save for both Keyboard & Gamepad hotkeys, Full Dark Windows System Tray (left-click menu, HUD/Radar toggles, language switch, live update progress), OBS-respecting toast alerts + `Esc` to exit `Alt + F3` edit mode, Mini-HUD resizing with the mouse wheel (80–200%), live minimap crop preview in Bug Report, and read-only `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
 - **Mobile LAN Companion (`:8766`), Signed `.xpi` & Verified Updates:** Wi-Fi QR mobile map with 6-digit PIN auto-submit, bottom-sheet Floor Picker & thumb-zone action dock, Mozilla-signed Firefox `.xpi`, `SHA256SUMS.txt` + GitHub build provenance, silent auto-update recovery, and zero-UAC Scheduled Task (`GenshinHelper_Elevated`).
 
@@ -227,7 +227,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 +----------------------------------+          localhost:8765 (HTTP)         +-----------------------------------------+
 | Genshin-Helper Pure-Rust (Win64) | <====================================> | Chrome / Edge / Brave / Firefox (140+)  |
 |  GenshinHelper.exe (0 ext DLLs)  |   Lossless /poll?since=<seq> ring buf  |  Extension (MV3 + Signed Firefox .xpi)  |
-|  - Passive WGC HDR / GDI SRCCOPY |                                        |  - HoYoLAB, AppSample & Kongying Bridge |
+|  - Passive WGC HDR / GDI SRCCOPY |                                        |  - HoYoLAB/Miyoushe/AppSample/Kongying  |
 |  - Pure-Rust Map M + Minimap CV  |        Native Messaging (stdio)        |  - 12-Way Cross-Map Sync & Undo Rollback|
 |  - Mini-HUD, Live Radar & M-Map  | <------------------------------------> |  - Zero-Throttle Sync & Pin Exporter    |
 |  - Local Cache (%LOCALAPPDATA%)  |    GenshinHelperHost.exe (pinned ID)   +-----------------------------------------+

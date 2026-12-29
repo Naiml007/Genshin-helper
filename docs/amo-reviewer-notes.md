@@ -19,11 +19,11 @@ Genshin Helper is an open-source (MIT) Windows desktop companion app + browser e
 
 3. Why `"world": "MAIN"` content scripts are required (`route_hook.js`, `i18n.js`, `coord_transform.js`, `provider_runtime.js`, `page_main.js`):
    - Supported interactive map SPAs (`act.hoyolab.com`, `act.mihoyo.com`, `v3.yuanshen.site`, `genshin-impact-map.appsample.com`) hold their Leaflet `map` instance, custom map tile projections, Vue/Redux filter state, and route-planning state inside page JS objects that are inaccessible from an isolated content script world.
-   - Injecting `world: "MAIN"` scripts strictly on those 3 interactive map hosts lets the extension pan/center the page's Leaflet map, read active filter categories, and trigger native in-page marker state toggles on hotkey commands while communicating with the extension background script via `window.postMessage` proxied through `content_bridge.js`.
+   - Injecting `world: "MAIN"` scripts strictly on those 4 interactive map hosts lets the extension pan/center the page's Leaflet map, read active filter categories, and trigger native in-page marker state toggles on hotkey commands while communicating with the extension background script via `window.postMessage` proxied through `content_bridge.js`.
 
 4. Why `activeTab`, `tabs`, `scripting`, `alarms`, and `storage` are required:
    - `storage`: Persists user popup UI preferences (selected map provider, UI language, toggle states).
-   - `tabs` & `scripting`: Detects open interactive map tabs across the 3 allowed map domains so hotkeys route to the active map tab, and re-injects `content_bridge.js` on reconnect/extension reload.
+   - `tabs` & `scripting`: Detects open interactive map tabs across the 4 allowed map domains so hotkeys route to the active map tab, and re-injects `content_bridge.js` on reconnect/extension reload.
    - `alarms`: Keeps MV3 background polling alive while a game/map session is active, and closes an unused pin video player.
    - `activeTab`: Optional captureVisibleTab screenshot helper when the user triggers a diagnostic bug-report capture (`Alt+F12`) or cross-map tab read (`importer.js` requests optional host permissions at runtime only after user click).
 

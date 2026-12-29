@@ -34,6 +34,7 @@ const MAX_TAB_ID_BYTES: usize = 128;
 #[serde(rename_all = "snake_case")]
 pub enum SyncProvider {
     Hoyolab,
+    Miyoushe,
     Appsample,
     Kongying,
     Offline,
@@ -43,6 +44,7 @@ impl SyncProvider {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Hoyolab => "hoyolab",
+            Self::Miyoushe => "miyoushe",
             Self::Appsample => "appsample",
             Self::Kongying => "kongying",
             Self::Offline => "offline",
@@ -52,6 +54,7 @@ impl SyncProvider {
     pub fn parse(raw: &str) -> CoreResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "hoyolab" => Ok(Self::Hoyolab),
+            "miyoushe" => Ok(Self::Miyoushe),
             "appsample" => Ok(Self::Appsample),
             "kongying" => Ok(Self::Kongying),
             "offline" => Ok(Self::Offline),
@@ -384,7 +387,10 @@ impl SyncJournalStore {
             }
         }
         let mut num_set = HashSet::new();
-        if matches!(account.provider, SyncProvider::Hoyolab | SyncProvider::Offline) {
+        if matches!(
+            account.provider,
+            SyncProvider::Hoyolab | SyncProvider::Miyoushe | SyncProvider::Offline
+        ) {
             num_set.reserve(set.len());
             for pid in &set {
                 if let Ok(n) = pid.parse::<u64>() {
@@ -410,9 +416,10 @@ impl SyncJournalStore {
                     "pin_id namespace mismatch for appsample account: {clean_pid}"
                 )));
             }
-            SyncProvider::Hoyolab if clean_pid.contains(':') => {
+            SyncProvider::Hoyolab | SyncProvider::Miyoushe if clean_pid.contains(':') => {
                 return Err(CoreError::InvalidArgument(format!(
-                    "pin_id namespace mismatch for hoyolab account: {clean_pid}"
+                    "pin_id namespace mismatch for {} account: {clean_pid}",
+                    provider.as_str()
                 )));
             }
             _ => {}
@@ -1632,5 +1639,29 @@ mod tests {
         let discarded = j.discard_offline_ops();
         assert_eq!(discarded, 1);
         assert!(!j.baselines.contains_key(&offline.storage_key()));
+    }
+
+    #[test]
+    fn miyoushe_account_isolates_from_hoyolab_and_adopts_offline_numeric_marks() {
+        let mut j = SyncJournalStore::new();
+        let offline = AccountKey::offline_local();
+        let hoyo = AccountKey::new(SyncProvider::Hoyolab, "hoyolab:1111111111111111").unwrap();
+        let mhy = AccountKey::new(SyncProvider::Miyoushe, "miyoushe:1111111111111111").unwrap();
+
+        assert!(AccountKey::new(SyncProvider::Miyoushe, "local").is_err());
+        assert!(AccountKey::new(SyncProvider::Miyoushe, "hoyolab:1111111111111111").is_err());
+        assert!(j.record_local_op_for_account(&mhy, 2, "appsample:9", PinOpAction::Mark, 10).is_err());
+
+        j.record_local_op_for_account(&offline, 2, "501", PinOpAction::Mark, 100)
+            .unwrap();
+        let out = j
+            .ingest_web_snapshot(mhy.clone(), 2, ["101".into()].into_iter().collect(), true, 200)
+            .unwrap();
+        assert_eq!(out.flush_decision, FlushDecision::ConfirmAdoptOffline { count: 1 });
+        assert_eq!(j.adopt_offline_ops_into(&mhy, 210).unwrap(), 1);
+        assert_eq!(j.pending_ops_for_account(&mhy), 1);
+        assert_eq!(j.pending_ops_for_account(&hoyo), 0);
+        assert!(j.effective_marked_set(&mhy, 2).contains("501"));
+        assert!(!j.effective_marked_set(&hoyo, 2).contains("501"));
     }
 }

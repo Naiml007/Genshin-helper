@@ -338,7 +338,8 @@ pub(crate) fn ensure_hoyolab_cache_blocking(cache_dir: &Path, map_id: i64) -> Co
         .build()
         .map_err(|e| CoreError::Sync(format!("local catalog runtime init failed: {e}")))?;
     rt.block_on(async {
-        let _ = fetch_hoyolab_map_points_cached(&client, cache_dir, map_id).await?;
+        let _ = fetch_hoyolab_map_points_cached(&client, cache_dir, map_id, OfficialMapSite::Hoyolab)
+            .await?;
         Ok(())
     })
 }
@@ -399,6 +400,11 @@ async fn fetch_hoyolab_map_points_from_base(
     retry_base_delay: Duration,
 ) -> CoreResult<Vec<HoyolabPointLite>> {
     let static_base = static_base.trim_end_matches('/');
+    let api_lang = if static_base == MIYOUSHE_STATIC_BASE {
+        "zh-cn"
+    } else {
+        "en-us"
+    };
     let pt_cache = cache_dir.join(format!("crossmap_hoyo_pts_map{map_id}_v1.json"));
     let tree_cache = cache_dir.join(format!("crossmap_hoyo_tree_map{map_id}_v1.json"));
 
@@ -417,7 +423,7 @@ async fn fetch_hoyolab_map_points_from_base(
         parsed
     } else {
         let url = format!(
-            "{static_base}/v2/map/point/list?map_id={map_id}&app_sn=ys_obc&lang=en-us"
+            "{static_base}/v2/map/point/list?map_id={map_id}&app_sn=ys_obc&lang={api_lang}"
         );
         let label = format!("HoYoLAB point/list map={map_id}");
         let started = Instant::now();
@@ -540,7 +546,7 @@ async fn fetch_hoyolab_map_points_from_base(
         Some(v)
     } else {
         let url = format!(
-            "{static_base}/v1/map/label/tree?map_id={map_id}&app_sn=ys_obc&lang=en-us"
+            "{static_base}/v1/map/label/tree?map_id={map_id}&app_sn=ys_obc&lang={api_lang}"
         );
         let fetched = match client
             .get(&url)

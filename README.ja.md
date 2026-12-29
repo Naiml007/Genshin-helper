@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/media/logo.png" alt="Genshin-Helper アイコン" width="92" height="92" />
   <h1>Genshin-Helper</h1>
-  <p><strong>HoYoLAB・AppSample・Kongying Tavern 対応 — 100%受動型コンピュータビジョン マップ同期・60fps ライブレーダー・360° ナビゲーションオーバーレイ</strong></p>
+  <p><strong>HoYoLAB・Miyoushe・AppSample・Kongying Tavern 対応 — 100%受動型コンピュータビジョン マップ同期・60fps ライブレーダー・360° ナビゲーションオーバーレイ</strong></p>
   <p>
     <a href="README.md">English</a> | <a href="README.vi.md">Tiếng Việt</a> | <strong>日本語</strong> | <a href="README.ru.md">Русский</a> | <a href="README.zh-Hans.md">简体中文</a>
   </p>
@@ -75,10 +75,10 @@
 
 **Genshin-Helper** は、**原神 (Windows 10/11 64-bit)** 向けのローカル完結・**100%受動型コンピュータビジョン (CV)** コンパニオンです。Pure Rust 製（外部DLL `0` 個、CPU負荷約 `2%`、待機時 `0%`）で画面ピクセルのみを参照し、ゲームメモリの読み書き、DLLインジェクション、偽装キー送信 (`SendInput`) を一切行いません。
 
-- **マルチマップ 60Hz 同期 (`VI / EN / JA / RU / 简`)・空間の神殿 & 手動階層ロック:** HoYoLAB・AppSample・Kongying に対応（空間の神殿 / Map 37 含む）、滑らかな 60fps 追従＆HDR・自動データ復旧、`M` で選んだワープ先の認識（ロード中に Web マップも切替）、`Alt + B` / `Shift + 右クリック` で階層を即固定。
+- **マルチマップ 60Hz 同期 (`VI / EN / JA / RU / 简`)・空間の神殿 & 手動階層ロック:** HoYoLAB・Miyoushe・AppSample・Kongying に対応（空間の神殿 / Map 37 含む）、滑らかな 60fps 追従＆HDR・自動データ復旧、`M` で選んだワープ先の認識（ロード中に Web マップも切替）、`Alt + B` / `Shift + 右クリック` で階層を即固定。
 - **フォーカスモード (`★` 星印) & 4K ライブレーダー (``Alt + ` ``):** マップのフィルター内で `★` を付けた種類のみミニHUD＆レーダーが案内（他は `Alt + V` で即寄り道）。既定 OFF の 60fps レーダーは 4K/HiDPI スケーリング・雪地高コントラスト縁取り・公式アイコン・`▲/▼/↕` 階層バッジ・全体マップ (`M`) ルート重畳に対応。
 - **ゲーム内ピン動画（`Alt + H`・任意で有効化）:** 宝箱の取り方や仕掛けの解き方をミニHUD上で視聴。向かっているピンの部分だけを繰り返し再生し、`Alt` を押しながら一時停止・シーク・音声を操作できます（動画は AppSample のコメントと Kongying から）。
-- **ルートセンター（神の瞳16種＆キャラ名検索）・12方向同期 & Paimon.moe:** 既取得除外・地上/地下プレビュー付きの瞳・奉納16種自動TSPパック、BetterGI 拡張（食材・木材・釣り＋厳選6パック）、キャラ名検索（フリーナ・マーヴィカ等）、ページング、地点に着くと自動で完了・復活した区間は自動で最初から（`12h`/`24h`/`48h`/`72h`）、12方向同期（Overwolf Travel Guide 対応）、HoYoLAB / AppSample の自作ピン一括書き出し（`.ghpins.json`）、PowerShell 不要の祈願取込。
+- **ルートセンター（神の瞳16種＆キャラ名検索）・12方向同期 & Paimon.moe:** 既取得除外・地上/地下プレビュー付きの瞳・奉納16種自動TSPパック、BetterGI 拡張（食材・木材・釣り＋厳選6パック）、キャラ名検索（フリーナ・マーヴィカ等）、ページング、地点に着くと自動で完了・復活した区間は自動で最初から（`12h`/`24h`/`48h`/`72h`）、12方向同期（Overwolf Travel Guide 対応）、HoYoLAB / Miyoushe / AppSample の自作ピン一括書き出し（`.ghpins.json`）、PowerShell 不要の祈願取込。
 - **新Popup・ダークトレイ・OBS配慮通知 & パッド:** 言語選択ドロップダウン＆キーボード／パッド自動保存、左クリック対応のダークタスクトレイ（HUD/レーダー切替・言語・更新進捗）、OBS非表示連動トースト＆`Esc` で `Alt + F3` 配置編集終了、ホイールでミニHUD のサイズ変更（80～200%）、不具合報告のミニマップ切抜プレビュー、`XInput`＋HID (`DualSense` / `Switch Pro`)。
 - **モバイル LAN (`:8766`)・署名済み `.xpi` & SHA-256 自動更新:** 6桁PIN自動送信・ボトムシート階層選択・下部操作バー付きスマホマップ、Mozilla 署名済み `.xpi`、`SHA256SUMS.txt`＋GitHub来歴検証、UACなし昇格タスクを搭載。
 
@@ -229,7 +229,7 @@ Shift/Ctrl 不要・左手中心の `Alt` コンボ（**拡張機能ポップア
 +----------------------------------+          localhost:8765 (HTTP)         +-----------------------------------------+
 | Genshin-Helper Pure-Rust (Win64) | <====================================> | Chrome / Edge / Brave / Firefox (140+)  |
 |  GenshinHelper.exe (0 ext DLLs)  |   Lossless /poll?since=<seq> ring buf  |  Extension (MV3 + Signed Firefox .xpi)  |
-|  - Passive WGC HDR / GDI SRCCOPY |                                        |  - HoYoLAB, AppSample & Kongying Bridge |
+|  - Passive WGC HDR / GDI SRCCOPY |                                        |  - HoYoLAB/Miyoushe/AppSample/Kongying  |
 |  - Pure-Rust Map M + Minimap CV  |        Native Messaging (stdio)        |  - 12-Way Cross-Map Sync & Undo Rollback|
 |  - Mini-HUD, Live Radar & M-Map  | <------------------------------------> |  - Zero-Throttle Sync & Pin Exporter    |
 |  - Local Cache (%LOCALAPPDATA%)  |    GenshinHelperHost.exe (pinned ID)   +-----------------------------------------+

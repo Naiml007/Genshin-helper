@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/media/logo.png" alt="Genshin-Helper 图标" width="92" height="92" />
   <h1>Genshin-Helper</h1>
-  <p><strong>100% 被动计算机视觉地图同步、60 fps 实时雷达与 360° 导航浮窗，支持 HoYoLAB、AppSample 与空荧酒馆</strong></p>
+  <p><strong>100% 被动计算机视觉地图同步、60 fps 实时雷达与 360° 导航浮窗，支持 HoYoLAB、米游社、AppSample 与空荧酒馆</strong></p>
   <p>
     <a href="README.md">English</a> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a> | <strong>简体中文</strong>
   </p>
@@ -75,10 +75,10 @@
 
 **Genshin-Helper** 是仅在本地运行、**100% 被动计算机视觉**的**原神（Windows 10/11 x64）**辅助工具。它采用纯 Rust 编写（`0` 个外部 DLL，约 `2%` CPU，待机时 `0%`），实时追踪你的位置和 360° 镜头朝向，不读取游戏内存、不注入 DLL，也不发送模拟输入。
 
-- **多地图 60 Hz 同步（`VI / EN / JA / RU / 简`）、空之神殿与手动楼层锁定：** 在 HoYoLAB、AppSample 与空荧酒馆间即时同步（包括空之神殿/地图 37），完整本地化，流畅的 60 fps 追踪 + HDR 色调映射，自动恢复地图数据，识别传送目的地（网页地图在加载画面期间即切换），并可用 `Alt + B` / `Shift + 右键点击` 锁定地下楼层。
+- **多地图 60 Hz 同步（`VI / EN / JA / RU / 简`）、空之神殿与手动楼层锁定：** 在 HoYoLAB、米游社、AppSample 与空荧酒馆间即时同步（包括空之神殿/地图 37），完整本地化，流畅的 60 fps 追踪 + HDR 色调映射，自动恢复地图数据，识别传送目的地（网页地图在加载画面期间即切换），并可用 `Alt + B` / `Shift + 右键点击` 锁定地下楼层。
 - **动态专注模式（`★`）与 4K 实时雷达（``Alt + ` ``）：** 在网页地图筛选面板中为分类加星，迷你 HUD 与雷达就只引导专注的目标（其他可见点位仍可用 `Alt + V` 前往）；默认关闭的 60 fps 雷达可清晰适配 4K/HiDPI，带雪地对比描边、官方图标、`▲`/`▼`/`↕` 楼层标识，并可在全屏地图 (`M`) 上投射路线。
 - **游戏内点位视频（`Alt + H`，可选开启）：** 直接在迷你 HUD 上观看宝箱获取或解谜方法：只循环播放当前点位的片段，按住 `Alt` 可暂停、拖动进度或开启声音（视频来自 AppSample 评论与空荧酒馆）。
-- **路线中心（16 个神瞳路线包与角色搜索）、12 向同步与 Paimon.moe：** 16 个一键自动排序的神瞳/供奉物路线包（跳过 HoYoLAB 已标记点位，可预览地表/地下），扩充的 BetterGI 目录（食材、木材、钓鱼 + 6 个精选包），角色名搜索（`芙宁娜`、`玛薇卡`、`那维莱特`…），分页，走到采集点即自动计为完成，已刷新的路段自动重新开始（`12h`/`24h`/`48h`/`72h`），12 向点位迁移（+ Overwolf Travel Guide `.ldb`/`.log`/`.json`），一键导出你在 HoYoLAB / AppSample 上的全部自建点位（`.ghpins.json`），以及无需 PowerShell 的 Paimon.moe 祈愿导入。
+- **路线中心（16 个神瞳路线包与角色搜索）、12 向同步与 Paimon.moe：** 16 个一键自动排序的神瞳/供奉物路线包（跳过 HoYoLAB / 米游社已标记点位，可预览地表/地下），扩充的 BetterGI 目录（食材、木材、钓鱼 + 6 个精选包），角色名搜索（`芙宁娜`、`玛薇卡`、`那维莱特`…），分页，走到采集点即自动计为完成，已刷新的路段自动重新开始（`12h`/`24h`/`48h`/`72h`），12 向点位迁移（+ Overwolf Travel Guide `.ldb`/`.log`/`.json`），一键导出你在 HoYoLAB / 米游社 / AppSample 上的全部自建点位（`.ghpins.json`），以及无需 PowerShell 的 Paimon.moe 祈愿导入。
 - **控制中心、全深色托盘、OBS 隐私提示与手柄：** 无需滚动的弹窗，带语言下拉菜单，键盘与手柄热键自动保存；全深色 Windows 系统托盘（左键菜单、HUD/雷达开关、语言切换、实时更新进度）；遵循 OBS 设置的提示消息，`Esc` 退出 `Alt + F3` 编辑模式；滚轮缩放迷你 HUD（80–200%）；问题报告中的实时小地图裁剪预览；只读的 `XInput` + HID（`DualSense`、`DualShock 4`、`Switch Pro`）。
 - **手机局域网副屏（`:8766`）、已签名 `.xpi` 与经校验的更新：** Wi-Fi 二维码手机地图，6 位 PIN 自动提交，底部楼层选择面板与拇指操作栏，Mozilla 签名的 Firefox `.xpi`，`SHA256SUMS.txt` + GitHub 构建来源证明，静默自动更新恢复，以及免 UAC 的计划任务（`GenshinHelper_Elevated`）。
 
@@ -228,7 +228,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 +----------------------------------+          localhost:8765 (HTTP)         +-----------------------------------------+
 | Genshin-Helper Pure-Rust (Win64) | <====================================> | Chrome / Edge / Brave / Firefox (140+)  |
 |  GenshinHelper.exe (0 ext DLLs)  |   Lossless /poll?since=<seq> ring buf  |  Extension (MV3 + Signed Firefox .xpi)  |
-|  - Passive WGC HDR / GDI SRCCOPY |                                        |  - HoYoLAB, AppSample & Kongying Bridge |
+|  - Passive WGC HDR / GDI SRCCOPY |                                        |  - HoYoLAB/Miyoushe/AppSample/Kongying  |
 |  - Pure-Rust Map M + Minimap CV  |        Native Messaging (stdio)        |  - 12-Way Cross-Map Sync & Undo Rollback|
 |  - Mini-HUD, Live Radar & M-Map  | <------------------------------------> |  - Zero-Throttle Sync & Pin Exporter    |
 |  - Local Cache (%LOCALAPPDATA%)  |    GenshinHelperHost.exe (pinned ID)   +-----------------------------------------+

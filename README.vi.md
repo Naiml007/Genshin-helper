@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/media/logo.png" alt="Biểu tượng Genshin-Helper" width="92" height="92" />
   <h1>Genshin-Helper</h1>
-  <p><strong>Trợ lý Định vị Thị giác Máy tính Thụ động 100%, Bản đồ Radar 60 fps &amp; Mini-HUD Điều hướng 360° cho HoYoLAB, AppSample &amp; Kongying Tavern</strong></p>
+  <p><strong>Trợ lý Định vị Thị giác Máy tính Thụ động 100%, Bản đồ Radar 60 fps &amp; Mini-HUD Điều hướng 360° cho HoYoLAB, Miyoushe, AppSample &amp; Kongying Tavern</strong></p>
   <p>
     <a href="README.md">English</a> | <strong>Tiếng Việt</strong> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a> | <a href="README.zh-Hans.md">简体中文</a>
   </p>
@@ -75,10 +75,10 @@
 
 **Genshin-Helper** là công cụ đồng bộ bản đồ chạy cục bộ hoàn toàn bằng **Thị giác Máy tính (Computer Vision) thụ động 100%** cho **Genshin Impact (Windows 10/11 64-bit)** — viết thuần Rust (`0` DLL ngoài, `~2%` CPU, `0%` khi Standby), không đọc RAM, không inject DLL và không gửi phím giả vào game.
 
-- **Đa bản đồ 60 Hz (`VI / EN / JA / RU / 简`), Thần Điện Không Gian & Khóa tầng:** Đồng bộ HoYoLAB, AppSample & Kongying (gồm cả Thần Điện Không Gian / Map 37) kèm tên ghim đủ 5 ngôn ngữ, bám 60 fps mượt + HDR, tự khôi phục dữ liệu bản đồ, nhận nơi dịch chuyển ngay khi chọn trên `M` (web chuyển map trong lúc tải) và **`Alt + B`** / **`Shift + Chuột phải`** để khóa tầng hang ngầm.
+- **Đa bản đồ 60 Hz (`VI / EN / JA / RU / 简`), Thần Điện Không Gian & Khóa tầng:** Đồng bộ HoYoLAB, Miyoushe, AppSample & Kongying (gồm cả Thần Điện Không Gian / Map 37) kèm tên ghim đủ 5 ngôn ngữ, bám 60 fps mượt + HDR, tự khôi phục dữ liệu bản đồ, nhận nơi dịch chuyển ngay khi chọn trên `M` (web chuyển map trong lúc tải) và **`Alt + B`** / **`Shift + Chuột phải`** để khóa tầng hang ngầm.
 - **Chế độ Tập trung động (`★` gắn sao) & Live Radar 4K (``Alt + ` ``):** Gắn sao `★` cạnh loại ghim ngay trong bảng lọc web để Mini-HUD & Radar chỉ dẫn tới mục tiêu đã chọn (ghim khác vẫn rẽ nhanh bằng `Alt + V`); Radar 60 fps mặc định TẮT (`0%` tải), scale sắc nét 4K/HiDPI, viền tương phản tuyết, icon chính chủ và phủ tuyến lên bản đồ `M`.
 - **Video hướng dẫn ngay trong game (`Alt + H`, tự chọn bật):** Xem cách lấy rương hay giải câu đố ngay trên Mini-HUD: video chỉ phát đúng đoạn của ghim bạn đang tới rồi lặp lại; giữ `Alt` để tạm dừng, tua hoặc bật tiếng (video lấy từ bình luận AppSample và Kongying).
-- **Trung tâm Route (16 gói Thần Đồng & Tìm theo nhân vật), Đồng bộ 12 chiều & Paimon.moe:** 16 gói Thần Đồng & vật phẩm hiến tế tự sắp đường ngắn nhất (tự bỏ qua ghim đã nhặt, xem trước Mặt đất/Hang ngầm), kho BetterGI mở rộng (Nấu ăn, Gỗ, Câu cá + 6 gói tuyển chọn), tìm theo tên nhân vật (`Furina`, `Mavuika`, `Neuvillette`…), phân trang, tới điểm farm là tự tính xong, chặng đã hồi sinh tự chạy lại từ đầu (`12h`/`24h`/`48h`/`72h`), đồng bộ 12 chiều (+ Overwolf Travel Guide `.ldb`/`.log`/`.json`), xuất toàn bộ ghim tự tạo trên HoYoLAB / AppSample (`.ghpins.json`) và nhập Wish không cần PowerShell.
+- **Trung tâm Route (16 gói Thần Đồng & Tìm theo nhân vật), Đồng bộ 12 chiều & Paimon.moe:** 16 gói Thần Đồng & vật phẩm hiến tế tự sắp đường ngắn nhất (tự bỏ qua ghim đã nhặt, xem trước Mặt đất/Hang ngầm), kho BetterGI mở rộng (Nấu ăn, Gỗ, Câu cá + 6 gói tuyển chọn), tìm theo tên nhân vật (`Furina`, `Mavuika`, `Neuvillette`…), phân trang, tới điểm farm là tự tính xong, chặng đã hồi sinh tự chạy lại từ đầu (`12h`/`24h`/`48h`/`72h`), đồng bộ 12 chiều (+ Overwolf Travel Guide `.ldb`/`.log`/`.json`), xuất toàn bộ ghim tự tạo trên HoYoLAB / Miyoushe / AppSample (`.ghpins.json`) và nhập Wish không cần PowerShell.
 - **Control Center, Khay hệ thống tối (Dark Tray), Toast bảo mật OBS & Tay cầm:** Popup không cuộn mới (menu thả xuống để chọn ngôn ngữ, tự động lưu cả phím bàn phím & tay cầm), menu chuột trái Khay hệ thống tối (bật/tắt HUD/Radar, đổi ngôn ngữ, tiến độ tải update), Toast tuân theo công tắc OBS + `Esc` thoát chỉnh bố cục `Alt + F3`, lăn chuột đổi cỡ Mini-HUD (80–200%), xem trước vùng cắt Minimap trong Báo lỗi và hỗ trợ `XInput` + HID (`DualSense`, `DualShock 4`, `Switch Pro`).
 - **LAN Companion (`:8766`), Firefox `.xpi` đã ký & Tự cập nhật SHA-256:** Bản đồ điện thoại qua QR với tự gửi PIN 6 số, chọn tầng bottom-sheet & thanh thao tác ngón cái, gói `.xpi` ký bởi Mozilla, xác thực `SHA256SUMS.txt` + GitHub provenance và chạy nền không hiện UAC.
 
@@ -226,7 +226,7 @@ Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực ti�
 +----------------------------------+          localhost:8765 (HTTP)         +-----------------------------------------+
 |  Genshin-Helper Thuần Rust (x64) | <====================================> | Chrome / Edge / Brave / Firefox (140+)  |
 |  GenshinHelper.exe (0 DLL ngoài) |  Ring buffer /poll?since=<seq> lossless|  Extension (MV3 + Firefox .xpi đã ký)   |
-|  - Chụp WGC HDR / GDI SRCCOPY    |                                        |  - Cầu nối HoYoLAB, AppSample, Kongying |
+|  - Chụp WGC HDR / GDI SRCCOPY    |                                        |  - HoYoLAB/Miyoushe/AppSample/Kongying  |
 |  - Định vị Map M & Minimap Rust  |        Native Messaging (stdio)        |  - Đồng bộ tiến độ 12 chiều & Hoàn tác  |
 |  - Mini-HUD, Live Radar & Map M  | <------------------------------------> |  - Đồng bộ nền không giảm nhịp & Export |
 |  - Cache cục bộ (%LOCALAPPDATA%) |   GenshinHelperHost.exe (ID cố định)   +-----------------------------------------+

@@ -698,7 +698,7 @@
         <img class="hero-logo" src="extension/icons/icon128.png" alt="Genshin Helper" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='../extension/icons/icon128.png';}else{this.style.display='none';}">
         <div>
           <h1 id="hero-title">Genshin Helper — Browser Extension Setup (v5.15.1)</h1>
-          <p id="hero-sub">One-time setup • Works with HoYoLAB, AppSample &amp; Kongying Tavern</p>
+          <p id="hero-sub">One-time setup • Works with HoYoLAB, Miyoushe, AppSample &amp; Kongying Tavern</p>
         </div>
       </div>
       <div class="hero-right">
@@ -903,7 +903,7 @@
         <h2 id="crossmap-head">6-Way Cross-Map Progress Sync &amp; Underground Auto-Track</h2>
         <div class="steps-two">
           <div class="step">
-            <h3 id="cm1-title">HoYoLAB ↔ AppSample ↔ Kongying v3</h3>
+            <h3 id="cm1-title">HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying v3</h3>
             <p id="cm1-body"></p>
           </div>
           <div class="step">
@@ -965,7 +965,7 @@
       var STR = {
         en: {
           title: 'Genshin Helper — Browser Extension Setup (v5.15.1)',
-          sub: 'One-time setup • Works with HoYoLAB, AppSample & Kongying Tavern',
+          sub: 'One-time setup • Works with HoYoLAB, Miyoushe, AppSample & Kongying Tavern',
           disclaimer: 'Genshin-Helper is an unofficial, fan-made tool. It is not affiliated with or endorsed by HoYoverse. Genshin Impact and HoYoLAB are trademarks of their respective owners.',
           chipTitle: 'Click to re-check Desktop Server',
           checking: 'Checking Desktop App...',
@@ -1013,7 +1013,7 @@
           openMiyoushe: 'Miyoushe Map (CN)',
           openAppsample: 'AppSample Map',
           openKongying: 'Kongying Tavern v3',
-          mapsNote: 'Need to migrate marked pins between maps? Open the Extension Popup → Tab 2 (Tools) → Cross-Map Progress Sync (supports 6-way sync across HoYoLAB ↔ AppSample ↔ Kongying with 1-click Undo).',
+          mapsNote: 'Need to migrate marked pins between maps? Open the Extension Popup → Tab 2 (Tools) → Cross-Map Progress Sync (supports 12-way sync across HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying with 1-click Undo).',
           playHead: 'Start Using Genshin-Helper (30 Seconds)',
           p1t: '1. Pin & Check Green ON Badge',
           p1b: 'Click the puzzle icon (🧩) on your browser toolbar and pin Genshin Helper. Open any supported map tab (press F5 if already open) and confirm the badge turns green (ON).',
@@ -1037,13 +1037,13 @@
           btnSwitchGuideInline: 'Quick Guide & Hotkeys →',
           encyKicker: 'FULL ILLUSTRATED WEB MANUAL',
           encyHead: 'Open the Complete Illustrated Encyclopedia (GitHub Pages)',
-          encyBody: 'Browse detailed visual chapters and 13 interactive video guides covering the Control Deck, Mini-HUD, Live Radar, M-Map Route Overlay & Personal .ghroute.json Export, Underground Layers, Cross-Map 6-Way Sync, Controller Combos, and LAN Companion.',
+          encyBody: 'Browse detailed visual chapters and 13 interactive video guides covering the Control Deck, Mini-HUD, Live Radar, M-Map Route Overlay & Personal .ghroute.json Export, Underground Layers, Cross-Map 12-Way Sync, Controller Combos, and LAN Companion.',
           btnEncy: 'Open Illustrated Encyclopedia',
           btnRepo: 'View GitHub Repository',
           guideHotkeysHead: 'Default Left-Hand Alt Hotkeys (16 Shortcuts)',
           crossmapHead: 'Key Capabilities Beyond Basic Tracking',
-          cm1t: 'Cross-Map 6-Way Progress Sync',
-          cm1b: 'Open Popup → Tools → Cross-Map Progress Sync to transfer collected pins across HoYoLAB ↔ AppSample ↔ Kongying v3 with live preview, confidence tiers, and 1-click Undo Rollback.',
+          cm1t: 'Cross-Map 12-Way Progress Sync',
+          cm1b: 'Open Popup → Tools → Cross-Map Progress Sync to transfer collected pins across HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying v3 with live preview, confidence tiers, and 1-click Undo Rollback.',
           cm2t: 'Live Radar, M-Map Routes & LAN Companion',
           cm2b: 'Press Alt + ` for the rotatable Live Radar, M for real-time M-Map route/icon overlay, or scan the QR code in Popup to turn a phone/tablet into a live second-screen map.',
           btnGuideSupport: 'Support the Project',
@@ -1072,7 +1072,7 @@
         },
         vi: {
           title: 'Genshin Helper — Cài đặt Browser Extension (v5.15.1)',
-          sub: 'Cài 1 lần duy nhất • Hỗ trợ HoYoLAB, AppSample & Kongying Tavern',
+          sub: 'Cài 1 lần duy nhất • Hỗ trợ HoYoLAB, Miyoushe, AppSample & Kongying Tavern',
           disclaimer: 'Genshin-Helper là công cụ không chính thức do người chơi làm, không liên kết với HoYoverse và không được HoYoverse bảo trợ. Genshin Impact và HoYoLAB là nhãn hiệu của chủ sở hữu tương ứng.',
           chipTitle: 'Nhấn để kiểm tra lại Desktop Server',
           checking: 'Đang kiểm tra Desktop App...',
@@ -1115,12 +1115,12 @@
           ff1b: 'Tải file GenshinHelper-Firefox-v5.15.1.xpi từ GitHub Releases rồi kéo thả vào cửa sổ Firefox, hoặc mở about:addons → biểu tượng bánh răng → Install Add-on From File... và chọn file .xpi.',
           ff2t: '2. Cho phép trang bản đồ & ghim biểu tượng',
           ff2b: 'Mở about:addons → chọn Genshin Helper → mục Quyền (Permissions) và bật cho phép các trang bản đồ bạn dùng. Sau đó bấm biểu tượng mảnh ghép (🧩) trên thanh công cụ để ghim tiện ích.',
-          mapsHead: 'Mở Bản đồ Tương tác (Hỗ trợ cả 3 nền tảng)',
+          mapsHead: 'Mở Bản đồ Tương tác (Hỗ trợ cả 4 nền tảng)',
           openMap: 'Mở HoYoLAB Interactive Map',
           openMiyoushe: 'Mở Miyoushe Map (Trung Quốc)',
           openAppsample: 'Mở AppSample Map',
           openKongying: 'Mở Kongying Tavern v3',
-          mapsNote: 'Muốn chuyển ghim đã nhặt giữa các web? Mở Extension Popup → Tab 2 (Công cụ) → Đồng bộ tiến độ đa bản đồ (hỗ trợ 6 chiều HoYoLAB ↔ AppSample ↔ Kongying kèm Hoàn tác 1-click).',
+          mapsNote: 'Muốn chuyển ghim đã nhặt giữa các web? Mở Extension Popup → Tab 2 (Công cụ) → Đồng bộ tiến độ đa bản đồ (hỗ trợ 12 chiều HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying kèm Hoàn tác 1-click).',
           playHead: 'Bắt đầu sử dụng (30 giây)',
           p1t: '1. Ghim icon & kiểm tra chữ ON xanh',
           p1b: 'Bấm biểu tượng mảnh ghép (🧩) trên thanh công cụ trình duyệt để ghim Genshin Helper. Mở 1 trong 3 trang bản đồ trên (nhấn F5 nếu đang mở sẵn) và kiểm tra badge hiện ON màu xanh lá.',
@@ -1149,8 +1149,8 @@
           btnRepo: 'Xem GitHub Repository',
           guideHotkeysHead: 'Bảng 16 Phím Tắt Alt Tay Trái Mặc Định',
           crossmapHead: 'Tính năng nâng cao ngoài đồng bộ cơ bản',
-          cm1t: 'Đồng bộ tiến độ 6 chiều (Cross-Map Sync)',
-          cm1b: 'Mở Popup → Công cụ → Đồng bộ tiến độ đa bản đồ để chuyển ghim đã nhặt giữa HoYoLAB ↔ AppSample ↔ Kongying v3 kèm xem trước, phân tầng độ tin cậy và Hoàn tác 1-click.',
+          cm1t: 'Đồng bộ tiến độ 12 chiều (Cross-Map Sync)',
+          cm1b: 'Mở Popup → Công cụ → Đồng bộ tiến độ đa bản đồ để chuyển ghim đã nhặt giữa HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying v3 kèm xem trước, phân tầng độ tin cậy và Hoàn tác 1-click.',
           cm2t: 'Live Radar, Tuyến đường M-Map & LAN Companion',
           cm2b: 'Nhấn Alt + ` bật Live Radar xoay theo góc nhìn, mở Map M xem tuyến đường/ghim tức thì, hoặc quét mã QR trong Popup để biến điện thoại/iPad thành bản đồ phụ thời gian thực.',
           btnGuideSupport: 'Ủng hộ tác giả',
@@ -1179,7 +1179,7 @@
         },
         ja: {
           title: 'Genshin Helper — ブラウザ拡張機能セットアップ (v5.15.1)',
-          sub: '初回1回のみ設定 • HoYoLAB・AppSample・Kongying Tavern 対応',
+          sub: '初回1回のみ設定 • HoYoLAB・Miyoushe・AppSample・Kongying Tavern 対応',
           disclaimer: 'Genshin-Helper はファンによる非公式ツールであり、HoYoverse との提携や同社による承認はありません。Genshin Impact および HoYoLAB は各権利者の商標です。',
           chipTitle: 'クリックしてデスクトップサーバーを再確認',
           checking: 'デスクトップアプリを確認中...',
@@ -1227,7 +1227,7 @@
           openMiyoushe: 'Miyoushe マップ（中国版）',
           openAppsample: 'AppSample マップ',
           openKongying: 'Kongying Tavern v3',
-          mapsNote: '別マップの標記済みピンを移行したい場合は、拡張機能ポップアップ → Tab 2 (ツール) →「マップ間進捗同期」(HoYoLAB ↔ AppSample ↔ Kongying 6方向・1クリック復元対応) をご利用ください。',
+          mapsNote: '別マップの標記済みピンを移行したい場合は、拡張機能ポップアップ → Tab 2 (ツール) →「マップ間進捗同期」(HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying 12方向・1クリック復元対応) をご利用ください。',
           playHead: '使い方スタートガイド (30秒)',
           p1t: '1. ピン留め＆緑色の ON バッジを確認',
           p1b: 'ツールバーのパズルアイコン (🧩) から Genshin Helper を固定します。対応マップを開き (開済みの場合は F5)、バッジが緑色の「ON」になることを確認してください。',
@@ -1251,13 +1251,13 @@
           btnSwitchGuideInline: 'クイックガイド＆ホットキー一覧 →',
           encyKicker: '図解版 Web マニュアル完備',
           encyHead: '完全図解ガイドブックを開く (GitHub Pages)',
-          encyBody: 'コントロール画面・ミニHUD・ライブレーダー・Mマップルート＆個人ルート書出し (.ghroute.json)・地下階層判定・6方向マップ同期・コントローラー・LANコンパニオンを13本の図解動画で確認できます。',
+          encyBody: 'コントロール画面・ミニHUD・ライブレーダー・Mマップルート＆個人ルート書出し (.ghroute.json)・地下階層判定・12方向マップ同期・コントローラー・LANコンパニオンを13本の図解動画で確認できます。',
           btnEncy: '図解ガイドブックを開く',
           btnRepo: 'GitHub リポジトリを見る',
           guideHotkeysHead: '既定の左手 Alt ホットキー (16種)',
           crossmapHead: '位置同期以外の便利機能',
-          cm1t: '6方向マップ間進捗同期 (Cross-Map Sync)',
-          cm1b: 'ポップアップ → ツール →「マップ間進捗同期」で HoYoLAB ↔ AppSample ↔ Kongying v3 間の標記を一括移行できます (事前照合＆1クリック元に戻す対応)。',
+          cm1t: '12方向マップ間進捗同期 (Cross-Map Sync)',
+          cm1b: 'ポップアップ → ツール →「マップ間進捗同期」で HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying v3 間の標記を一括移行できます (事前照合＆1クリック元に戻す対応)。',
           cm2t: 'ライブレーダー・Mルート表示・LANコンパニオン',
           cm2b: 'Alt + ` で拡大対応ライブレーダー、M で全体マップ上にルート描画、ポップアップ内QRでスマホをサブ画面マップにできます。',
           btnGuideSupport: 'プロジェクトを支援',
@@ -1286,7 +1286,7 @@
         },
         ru: {
           title: 'Genshin Helper — Настройка расширения (v5.15.1)',
-          sub: 'Разовая настройка • HoYoLAB, AppSample и Kongying Tavern',
+          sub: 'Разовая настройка • HoYoLAB, Miyoushe, AppSample и Kongying Tavern',
           disclaimer: 'Genshin-Helper — неофициальный фанатский инструмент. Он не связан с HoYoverse и не одобрен ею. Genshin Impact и HoYoLAB являются товарными знаками соответствующих правообладателей.',
           chipTitle: 'Нажмите для повторной проверки приложения',
           checking: 'Проверка приложения...',
@@ -1334,7 +1334,7 @@
           openMiyoushe: 'Карта Miyoushe (Китай)',
           openAppsample: 'Карта AppSample',
           openKongying: 'Kongying Tavern v3',
-          mapsNote: 'Нужно перенести отметки между картами? Откройте окно расширения → Утилиты → Межкарточная синхронизация (6 направлений HoYoLAB ↔ AppSample ↔ Kongying с откатом в 1 клик).',
+          mapsNote: 'Нужно перенести отметки между картами? Откройте окно расширения → Утилиты → Межкарточная синхронизация (12 направлений HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying с откатом в 1 клик).',
           playHead: 'Быстрый старт (30 секунд)',
           p1t: '1. Закрепите значок и проверьте зелёный статус',
           p1b: 'Нажмите на значок пазла (🧩) на панели браузера и закрепите Genshin Helper. Откройте любую карту из списка (нажмите F5, если уже открыта) и убедитесь, что индикатор зелёный (ВКЛ).',
@@ -1358,13 +1358,13 @@
           btnSwitchGuideInline: 'Краткий гид и клавиши →',
           encyKicker: 'ПОЛНАЯ ИЛЛЮСТРИРОВАННАЯ ИНСТРУКЦИЯ',
           encyHead: 'Открыть Иллюстрированную Энциклопедию (GitHub Pages)',
-          encyBody: 'Подробные разделы и 13 видеогидов: панель управления, мини-HUD, радар-карта, оверлей карты M и экспорт личных маршрутов (.ghroute.json), подземные слои, синхронизация в 6 направлений, геймпад и LAN-компаньон.',
+          encyBody: 'Подробные разделы и 13 видеогидов: панель управления, мини-HUD, радар-карта, оверлей карты M и экспорт личных маршрутов (.ghroute.json), подземные слои, синхронизация в 12 направлений, геймпад и LAN-компаньон.',
           btnEncy: 'Открыть Энциклопедию',
           btnRepo: 'Открыть репозиторий GitHub',
           guideHotkeysHead: 'Леворучные горячие клавиши Alt по умолчанию (16 шт.)',
           crossmapHead: 'Ключевые возможности помимо базового трекинга',
-          cm1t: 'Межкарточная синхронизация в 6 направлений',
-          cm1b: 'Откройте окно расширения → Утилиты → Межкарточная синхронизация для переноса меток между HoYoLAB ↔ AppSample ↔ Kongying v3 с предпросмотром и откатом в 1 клик.',
+          cm1t: 'Межкарточная синхронизация в 12 направлений',
+          cm1b: 'Откройте окно расширения → Утилиты → Межкарточная синхронизация для переноса меток между HoYoLAB ↔ Miyoushe ↔ AppSample ↔ Kongying v3 с предпросмотром и откатом в 1 клик.',
           cm2t: 'Радар-карта, маршруты M-Map и LAN-компаньон',
           cm2b: 'Нажмите Alt + ` для поворотного радара, M для оверлея маршрутов на карте или отсканируйте QR-код в расширении, чтобы превратить телефон/планшет во второй экран.',
           btnGuideSupport: 'Поддержать проект',
@@ -1393,7 +1393,7 @@
         },
         'zh-hans': {
           title: 'Genshin Helper — 浏览器扩展安装 (v5.15.1)',
-          sub: '只需设置一次 • 支持 HoYoLAB、AppSample 与空荧酒馆',
+          sub: '只需设置一次 • 支持 HoYoLAB、米游社、AppSample 与空荧酒馆',
           disclaimer: 'Genshin-Helper 是玩家制作的非官方工具，与 HoYoverse 无关联，也未获其认可。Genshin Impact 和 HoYoLAB 是其各自所有者的商标。',
           chipTitle: '点击重新检查桌面服务',
           checking: '正在检查桌面应用...',
@@ -1441,7 +1441,7 @@
           openMiyoushe: '米游社大地图',
           openAppsample: 'AppSample 地图',
           openKongying: '空荧酒馆 v3',
-          mapsNote: '需要在地图之间迁移已标记点位？打开扩展弹窗 → 第 2 个标签（工具）→ 跨地图进度同步（支持 HoYoLAB ↔ AppSample ↔ 空荧酒馆 6 个方向，可一键撤销）。',
+          mapsNote: '需要在地图之间迁移已标记点位？打开扩展弹窗 → 第 2 个标签（工具）→ 跨地图进度同步（支持 HoYoLAB ↔ 米游社 ↔ AppSample ↔ 空荧酒馆 12 个方向，可一键撤销）。',
           playHead: '开始使用 Genshin-Helper（30 秒）',
           p1t: '1. 固定图标并确认绿色 ON',
           p1b: '点击浏览器工具栏的拼图图标 (🧩)，固定 Genshin Helper。打开任一支持的地图标签页（已打开则按 F5），确认徽标变为绿色 (ON)。',
@@ -1471,7 +1471,7 @@
           guideHotkeysHead: '默认左手 Alt 热键（16 个）',
           crossmapHead: '基础追踪之外的主要功能',
           cm1t: '6 向跨地图进度同步',
-          cm1b: '打开 弹窗 → 工具 → 跨地图进度同步，在 HoYoLAB ↔ AppSample ↔ 空荧酒馆 v3 之间转移已收集点位，支持实时预览、置信度分级和一键撤销。',
+          cm1b: '打开 弹窗 → 工具 → 跨地图进度同步，在 HoYoLAB ↔ 米游社 ↔ AppSample ↔ 空荧酒馆 v3 之间转移已收集点位，支持实时预览、置信度分级和一键撤销。',
           cm2t: '实时雷达、大地图路线与局域网副屏',
           cm2b: '按 Alt + ` 打开实时雷达，按 M 查看实时路线/图标叠加，或扫描弹窗中的二维码，把手机/平板变成实时副屏地图。',
           btnGuideSupport: '支持本项目',

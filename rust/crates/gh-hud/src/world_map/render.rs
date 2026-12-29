@@ -220,9 +220,16 @@ fn guide_source_label(lang: &str, mode: &str) -> String {
     }
 }
 
-fn web_provider_display_name(provider: &str) -> &'static str {
+fn web_provider_display_name(lang: &str, provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
         "hoyolab" => "HoYoLAB",
+        "miyoushe" => {
+            if lang == "zh-hans" {
+                "米游社"
+            } else {
+                "Miyoushe"
+            }
+        }
         "appsample" => "AppSample",
         "kongying" => "Kongying",
         _ => "Web Map",
@@ -3826,9 +3833,9 @@ fn render_left_sidebar(
 
     let mut list_y = chip_y + 28.0;
     if snap.pin_source_mode == "browser_live" {
-        let src_name = web_provider_display_name(&snap.active_web_provider);
-        let is_foreign =
-            !snap.active_web_provider.is_empty() && snap.active_web_provider != "hoyolab";
+        let src_name = web_provider_display_name(lang, &snap.active_web_provider);
+        let is_foreign = !snap.active_web_provider.is_empty()
+            && !matches!(snap.active_web_provider.as_str(), "hoyolab" | "miyoushe");
         let is_override = !is_foreign && snap.web_filter_overridden;
         let bar_h = if is_override { 24.0 } else { 20.0 };
         let notice_rect = LogicalRect::new(inner_x, list_y, inner_w, bar_h);

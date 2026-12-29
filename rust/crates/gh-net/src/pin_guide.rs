@@ -3961,6 +3961,7 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use tokio::net::TcpListener;
 
     #[test]
@@ -5894,6 +5895,76 @@ mod tests {
         assert!(cached.ok);
         assert_eq!(cached.image_bytes.as_deref(), Some(&[0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4][..]));
         assert_eq!(fetches.load(AtomicOrdering::SeqCst), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_cache_isolates_hoyolab_and_miyoushe_for_same_pin_id_and_language() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh_pin_guide_sites_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let make_fetcher = |site: OfficialMapSite| {
+            let f = PinGuideFetcher::with_config(PinGuideConfig {
+                lang_getter: Arc::new(|| "zh-hans".to_owned()),
+                cache_dir: Some(dir.clone()),
+                fetch_json: Some(Arc::new(move |url: &str| {
+                    let (text, img) = if url.starts_with(MIYOUSHE_API_BASE) {
+                        ("米游社说明", "https://act-upload.mihoyo.com/cn.png")
+                    } else {
+                        ("HoYoLAB 中文", "https://upload-os-bbs.hoyolab.com/os.png")
+                    };
+                    Ok(json!({
+                        "retcode": 0,
+                        "data": { "info": { "content": text, "img": img } }
+                    }))
+                })),
+                fetch_bytes: Some(Arc::new(|url: &str| {
+                    if url.contains("mihoyo") {
+                        Ok(b"CN_IMG".to_vec())
+                    } else {
+                        Ok(b"OS_IMG".to_vec())
+                    }
+                })),
+                ..Default::default()
+            });
+            f.set_official_site(site);
+            f
+        };
+
+        let hl = make_fetcher(OfficialMapSite::Hoyolab);
+        let g_hl = hl.fetch_sync("1", 2, Some("zh-hans"));
+        assert_eq!(g_hl.description, "HoYoLAB 中文");
+        assert!(dir.join("g_zh-cn_1.bin").is_file());
+
+        let mhy = make_fetcher(OfficialMapSite::Miyoushe);
+        assert!(
+            mhy.get_cached("1", Some("zh-hans")).is_none(),
+            "Miyoushe must never read HoYoLAB's disk cache file"
+        );
+        let g_mhy = mhy.fetch_sync("1", 2, Some("zh-hans"));
+        assert_eq!(g_mhy.description, "米游社说明");
+        assert!(dir.join("g_miyoushe_zh-cn_1.bin").is_file());
+
+        // Switching site drops RAM and reads only that site's disk cache with 0 network calls.
+        let offline_fail = PinGuideFetcher::with_config(PinGuideConfig {
+            lang_getter: Arc::new(|| "zh-hans".to_owned()),
+            cache_dir: Some(dir.clone()),
+            fetch_json: Some(Arc::new(|_| Err("must hit disk cache".to_owned()))),
+            ..Default::default()
+        });
+        assert_eq!(offline_fail.get_cached("1", Some("zh-hans")).unwrap().description, "HoYoLAB 中文");
+        offline_fail.set_official_site(OfficialMapSite::Miyoushe);
+        assert_eq!(offline_fail.get_cached("1", Some("zh-hans")).unwrap().description, "米游社说明");
+        offline_fail.set_official_site(OfficialMapSite::Hoyolab);
+        assert_eq!(offline_fail.get_cached("1", Some("zh-hans")).unwrap().image_bytes.as_deref(), Some(&b"OS_IMG"[..]));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

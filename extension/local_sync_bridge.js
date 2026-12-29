@@ -99,20 +99,23 @@
     return '';
   }
 
-  async function readHoyolabAccountHash(cookieStr) {
+  async function readHoyolabAccountHash(cookieStr, provider = 'hoyolab') {
+    const prov = String(provider || 'hoyolab').trim().toLowerCase() === 'miyoushe'
+      ? 'miyoushe'
+      : 'hoyolab';
     const src = typeof cookieStr === 'string'
       ? cookieStr
       : (typeof document !== 'undefined' ? (document.cookie || '') : '');
     const rawUid = extractHoyolabRawAccountCookie(src);
     if (!rawUid) return null;
-    return hashAccountId('hoyolab', rawUid);
+    return hashAccountId(prov, rawUid);
   }
 
   function normalizeProviderPinId(provider, rawPinId) {
     const prov = String(provider || '').trim().toLowerCase();
     const text = rawPinId !== undefined && rawPinId !== null ? String(rawPinId).trim() : '';
     if (!text) return null;
-    if (prov === 'hoyolab') {
+    if (prov === 'hoyolab' || prov === 'miyoushe') {
       if (text.includes(':')) return null;
       const n = Number(text);
       return Number.isInteger(n) && n > 0 ? String(n) : null;
