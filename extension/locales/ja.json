@@ -336,6 +336,7 @@
   "popup.hotkeys.nav_detour_title": "寄り道ピン固定",
   "popup.hotkeys.nav_floor_title": "地下階層を切替",
   "popup.hotkeys.radar_toggle_title": "レーダー切替",
+  "popup.hotkeys.world_map_toggle_title": "全体マップ (No Browser)",
   "popup.hotkeys.route_prev_title": "前のルート区間",
   "popup.hotkeys.route_next_title": "次のルート区間",
   "popup.hotkeys.route_stop_title": "ルートを停止",
@@ -924,6 +925,7 @@
   "popup.hotkeys.tip.nav_floor": "地下などの多層エリアで表示階層を手動で切り替えます",
   "popup.hotkeys.tip.nav_toggle": "ゲーム内のミニHUDオーバーレイを表示/非表示にします",
   "popup.hotkeys.tip.radar_toggle": "右下の60fpsライブレーダーマップを表示/非表示にします",
+  "popup.hotkeys.tip.world_map_toggle": "Rust製全体マップを開く・前面表示・閉じる（ブラウザ不要）",
   "popup.hotkeys.tip.route_prev": "実行中ルートの前の区間へ移動します",
   "popup.hotkeys.tip.route_next": "実行中ルートの次の区間へ移動します",
   "popup.hotkeys.tip.route_stop": "HUD・レーダー・Webマップ上のルート誘導を停止します",
@@ -940,5 +942,8 @@
   "importer.err.permission_retry_btn": "権限を許可してプレビュー",
   "importer.sync.confirm_btn": "{target} へ {count} 件を書き込む？（再クリック）",
   "importer.history.undo_confirm_btn": "{target} から {count} 件を解除？（再クリック）",
-  "importer.history.undo_cancelled": "{done}/{total} 件で元に戻す処理を中断しました。履歴は保持されます。"
+  "importer.history.undo_cancelled": "{done}/{total} 件で元に戻す処理を中断しました。履歴は保持されます。",
+  "page.local_sync.adopt_offline_prompt": "ブラウザ未接続時にローカルで記録したピンが {count} 件あります。この {provider} アカウントに同期しますか？",
+  "page.local_sync.adopt_offline_btn": "{count} 件を同期",
+  "page.local_sync.adopt_offline_discard_btn": "破棄"
 }

@@ -324,6 +324,54 @@ pub(crate) fn ensure_hoyolab_cache_blocking(cache_dir: &Path, map_id: i64) -> Co
     })
 }
 
+/// Fetches only the lightweight HoYoLAB `label/tree` cache first so sidebar categories appear
+/// immediately while `point/list` downloads separately.
+pub(crate) fn ensure_hoyolab_tree_cache_blocking(cache_dir: &Path, map_id: i64) -> CoreResult<()> {
+    let client = build_http_client()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CoreError::Sync(format!("local tree runtime init failed: {e}")))?;
+    rt.block_on(async {
+        let tree_cache = cache_dir.join(format!("crossmap_hoyo_tree_map{map_id}_v1.json"));
+        if file_is_fresh(&tree_cache, HOYOLAB_CACHE_TTL_SECS) {
+            return Ok(());
+        }
+        let url = format!(
+            "{HOYOLAB_STATIC_BASE}/v1/map/label/tree?map_id={map_id}&app_sn=ys_obc&lang=en-us"
+        );
+        let resp = client
+            .get(&url)
+            .header(HEADER_RPC_MAP_VERSION, HeaderValue::from_static("4.5"))
+            .header(ACCEPT, HeaderValue::from_static("application/json"))
+            .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::Sync(format!(
+                    "HoYoLAB label/tree map={map_id}: {}",
+                    crate::http_encoding::format_reqwest_error_chain(&e)
+                ))
+            })?;
+        let bytes = read_limited_response_bytes(
+            resp,
+            MAX_KONGYING_API_BYTES,
+            &format!("HoYoLAB label/tree map={map_id}"),
+        )
+        .await?;
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| CoreError::Sync(format!("HoYoLAB label/tree map={map_id}: {e}")))?;
+        if parsed.get("retcode").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            return Err(CoreError::Sync(format!(
+                "HoYoLAB label/tree map={map_id}: non-zero retcode"
+            )));
+        }
+        let _ = create_dir_all_no_reparse(cache_dir);
+        let _ = write_bytes_atomic(&tree_cache, &bytes);
+        Ok(())
+    })
+}
+
 async fn fetch_hoyolab_map_points_from_base(
     client: &Client,
     cache_dir: &Path,

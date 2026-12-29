@@ -1930,6 +1930,23 @@ impl Host {
                 let hit = self.state.world_map.virtual_click(lx, ly);
                 Ok(json!({ "hit": hit, "state": self.state.world_map.ui_state_json() }))
             }
+            "wm_rclick" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).ok_or("wm_rclick needs x")? as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).ok_or("wm_rclick needs y")? as f32;
+                let hit = self.state.world_map.virtual_right_click(lx, ly);
+                Ok(json!({ "hit": hit, "state": self.state.world_map.ui_state_json() }))
+            }
+            "wm_dblclick" => {
+                let lx = cmd.get("x").and_then(Value::as_f64).ok_or("wm_dblclick needs x")? as f32;
+                let ly = cmd.get("y").and_then(Value::as_f64).ok_or("wm_dblclick needs y")? as f32;
+                let hit = self.state.world_map.virtual_double_click(lx, ly);
+                Ok(json!({ "hit": hit, "state": self.state.world_map.ui_state_json() }))
+            }
+            "wm_set_fg" => {
+                let fg = cmd.get("fg").and_then(Value::as_bool).unwrap_or(false);
+                self.state.world_map.set_virtual_foreground(fg);
+                Ok(self.state.world_map.ui_state_json())
+            }
             "wm_type" => {
                 let txt = text("text").ok_or("wm_type needs text")?;
                 self.state.world_map.virtual_type(txt);

@@ -396,6 +396,7 @@ impl ServerCallbacks for AppServerCallbacks {
             hotkey_route_stop,
             hotkey_nav_detour,
             hotkey_nav_floor,
+            hotkey_world_map_toggle,
             route_auto_pass_farm,
             route_auto_detour_nearby,
             audio_cues_json,
@@ -427,6 +428,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 cfg.hotkey_route_stop.clone(),
                 cfg.hotkey_nav_detour.clone(),
                 cfg.hotkey_nav_floor.clone(),
+                cfg.hotkey_world_map_toggle.clone(),
                 cfg.route_auto_pass_farm,
                 cfg.route_auto_detour_nearby,
                 cfg.audio_cues.to_json_value(),
@@ -539,6 +541,14 @@ impl ServerCallbacks for AppServerCallbacks {
             m.insert(
                 "display_name_nav_floor".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_floor")),
+            );
+            m.insert(
+                "hotkey_world_map_toggle".into(),
+                Value::String(hotkey_world_map_toggle),
+            );
+            m.insert(
+                "display_name_world_map_toggle".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("world_map_toggle")),
             );
             m.insert("gamepad".into(), self.state.gamepad_status_json());
             m.insert(
@@ -984,17 +994,21 @@ impl ServerCallbacks for AppServerCallbacks {
             });
 
         let count = norm_pins.len();
-        let (any_unmarked, cur_for_fallback) = {
+        let (any_unmarked, cur_for_fallback, focus_keys_changed, target_changed) = {
             let mut nav = self
                 .state
                 .nav_controller
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let before = nav.collected_ids.len();
-            if let Some(fkeys) = focus_keys_opt {
-                nav.set_focus_keys(fkeys);
-            }
+            let prev_tgt = nav.current_target_peek().map(|p| p.id.clone());
+            let fk_changed = if let Some(fkeys) = focus_keys_opt {
+                nav.set_focus_keys(fkeys)
+            } else {
+                false
+            };
             nav.set_pins(norm_pins, filter_changed, coverage);
+            let next_tgt = nav.current_target_peek().map(|p| p.id.clone());
             let cur_fb = if any_new_community {
                 nav.current_target()
                     .filter(|p| p.stop_kind.is_some() && p.image_url.is_empty())
@@ -1002,8 +1016,11 @@ impl ServerCallbacks for AppServerCallbacks {
             } else {
                 None
             };
-            (nav.collected_ids.len() < before, cur_fb)
+            (nav.collected_ids.len() < before, cur_fb, fk_changed, prev_tgt != next_tgt)
         };
+        let live_filters_changed = self
+            .state
+            .sync_live_web_filters_from_payload(payload, false);
         if any_unmarked {
             self.state.persist_active_route_state();
             if !self.state.sync_active_route_progress_update() {
@@ -1011,6 +1028,14 @@ impl ServerCallbacks for AppServerCallbacks {
             }
         } else {
             self.state.push_lan_snapshot(false);
+        }
+        if filter_changed
+            || live_filters_changed
+            || any_unmarked
+            || focus_keys_changed
+            || target_changed
+        {
+            self.state.refresh_world_map_if_open();
         }
         self.state.broadcast_active_target_state(false);
         if let Some(cur) = cur_for_fallback {
@@ -1096,6 +1121,7 @@ impl ServerCallbacks for AppServerCallbacks {
             self.state.broadcast_target_lock_state();
             self.state.push_lan_snapshot(true);
             self.state.broadcast_active_target_state(false);
+            self.state.refresh_world_map_if_open();
             let mut switched_to: Option<String> = None;
             if !self.suppress_window_switch && json_truthy(req.get("auto_switch"), false) {
                 switched_to = self.on_quick_switch().ok();
@@ -1132,6 +1158,7 @@ impl ServerCallbacks for AppServerCallbacks {
             self.state.broadcast_target_lock_state();
             self.state.push_lan_snapshot(true);
             self.state.broadcast_active_target_state(false);
+            self.state.refresh_world_map_if_open();
             return Ok(json!({
                 "ok": true,
                 "action": "unlock_target",
@@ -1207,6 +1234,7 @@ impl ServerCallbacks for AppServerCallbacks {
             };
             self.state.push_lan_snapshot(true);
             self.state.broadcast_active_target_state(false);
+            self.state.refresh_world_map_if_open();
             return Ok(json!({
                 "ok": true,
                 "action": act_str,
@@ -1334,6 +1362,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 }
                 self.state.push_lan_snapshot(true);
                 self.state.broadcast_active_target_state(false);
+                self.state.refresh_world_map_if_open();
                 Ok(json!({
                     "ok": true,
                     "action": action.as_str(),
@@ -1463,6 +1492,7 @@ impl ServerCallbacks for AppServerCallbacks {
         }
         self.state.push_lan_snapshot(true);
         self.state.broadcast_active_target_state(false);
+        self.state.refresh_world_map_if_open();
 
         Ok(route_val)
     }
@@ -1470,6 +1500,15 @@ impl ServerCallbacks for AppServerCallbacks {
     fn on_route_command(&self, payload: &Value) -> CoreResult<Value> {
         self.state.record_web_input("on_route_command", payload);
         let res = self.state.handle_route_command(payload)?;
+        let act = payload
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(act.as_str(), "" | "status" | "list" | "export" | "parse_share_url") {
+            self.state.refresh_world_map_if_open();
+        }
         self.state.maybe_spawn_route_guide_enrichment();
         Ok(res)
     }
@@ -1639,6 +1678,18 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_active_provider_change(&self, provider_id: &str) {
         self.state.record_diag_event("provider_switch", provider_id);
+        self.state.clear_live_web_filters();
+        let cleared_pins = {
+            let mut rp = self
+                .state
+                .radar_pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rp.take().is_some()
+        };
+        if cleared_pins {
+            self.state.radar_pins_gen.fetch_add(1, Ordering::Release);
+        }
         let had_lock = {
             let mut nav = self
                 .state
@@ -1659,6 +1710,11 @@ impl ServerCallbacks for AppServerCallbacks {
         }
         self.state.broadcast_active_target_state(false);
         self.state.push_lan_snapshot(true);
+        self.state.refresh_world_map_if_open();
+    }
+
+    fn on_active_owner_change(&self, owner_tab_id: Option<&str>, provider_id: &str) {
+        self.state.on_active_owner_changed(owner_tab_id, provider_id);
     }
 }
 

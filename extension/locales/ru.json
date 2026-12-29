@@ -336,6 +336,7 @@
   "popup.hotkeys.nav_detour_title": "Метка по пути",
   "popup.hotkeys.nav_floor_title": "Сменить этаж",
   "popup.hotkeys.radar_toggle_title": "Радар-карта",
+  "popup.hotkeys.world_map_toggle_title": "Карта мира (No Browser)",
   "popup.hotkeys.route_prev_title": "Пред. этап маршр.",
   "popup.hotkeys.route_next_title": "След. этап маршр.",
   "popup.hotkeys.route_stop_title": "Стоп маршрут",
@@ -924,6 +925,7 @@
   "popup.hotkeys.tip.nav_floor": "Переключить подземный этаж в многоуровневой пещере",
   "popup.hotkeys.tip.nav_toggle": "Показать или скрыть оверлей мини-HUD в игре",
   "popup.hotkeys.tip.radar_toggle": "Включить/выключить живую радар-карту 60 fps справа снизу",
+  "popup.hotkeys.tip.world_map_toggle": "Открыть, вывести на передний план или закрыть карту Rust (без браузера)",
   "popup.hotkeys.tip.route_prev": "Перейти к предыдущему этапу активного маршрута",
   "popup.hotkeys.tip.route_next": "Перейти к следующему этапу активного маршрута",
   "popup.hotkeys.tip.route_stop": "Остановить маршрут на HUD, радаре и веб-карте",
@@ -940,5 +942,8 @@
   "importer.err.permission_retry_btn": "Выдать доступ и проверить",
   "importer.sync.confirm_btn": "Записать {count} меток в {target}?",
   "importer.history.undo_confirm_btn": "Удалить {count} меток из {target}?",
-  "importer.history.undo_cancelled": "Откат остановлен на {done}/{total}. Снимок сохранён для повтора."
+  "importer.history.undo_cancelled": "Откат остановлен на {done}/{total}. Снимок сохранён для повтора.",
+  "page.local_sync.adopt_offline_prompt": "Найдено {count} локальных отметок, сделанных без браузера. Синхронизировать их с аккаунтом {provider}?",
+  "page.local_sync.adopt_offline_btn": "Синхр. {count}",
+  "page.local_sync.adopt_offline_discard_btn": "Пропустить"
 }

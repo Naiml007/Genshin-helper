@@ -2187,6 +2187,10 @@ impl DiagnosticManager {
             },
         });
         if let Some(m) = config_report.as_object_mut() {
+            m.insert(
+                "hotkey_world_map_toggle".to_owned(),
+                Value::String(cfg_snap.hotkey_world_map_toggle),
+            );
             m.insert("audio_cues".to_owned(), cfg_snap.audio_cues.to_json_value());
             m.insert("nav_hud_scale".to_owned(), json!(cfg_snap.nav_hud_scale));
             m.insert(
@@ -3117,6 +3121,7 @@ mod tests {
             "hotkey_route_stop",
             "hotkey_nav_detour",
             "hotkey_nav_floor",
+            "hotkey_world_map_toggle",
         ] {
             assert!(
                 cfg_rep.get(key).is_some(),

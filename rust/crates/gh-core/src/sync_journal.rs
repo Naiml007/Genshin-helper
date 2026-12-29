@@ -14,8 +14,9 @@ use crate::atomic_io;
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const SYNC_JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SNAPSHOT_IDS_PER_MAP: usize = 200_000;
@@ -228,6 +229,9 @@ pub enum FlushDecision {
     RequireUserConfirm {
         count: usize,
     },
+    ConfirmAdoptOffline {
+        count: usize,
+    },
     BlockedAccountMismatch {
         expected_hash: String,
         actual_hash: String,
@@ -250,6 +254,8 @@ pub struct SnapshotIngestOutcome {
     pub baseline_count: usize,
     pub pruned_ops: usize,
     pub retained_pending_ops: usize,
+    #[serde(default)]
+    pub offline_pending_ops: usize,
     pub account_mismatch: bool,
     pub flush_decision: FlushDecision,
 }
@@ -291,6 +297,8 @@ struct SyncJournalDisk {
     ops: Vec<JournalOp>,
 }
 
+type EffectiveMarkedCacheEntry = (Arc<BTreeSet<String>>, Arc<HashSet<u64>>);
+
 /// Event-sourced local progress baseline + pending cloud flush journal.
 #[derive(Debug, Clone)]
 pub struct SyncJournalStore {
@@ -300,7 +308,7 @@ pub struct SyncJournalStore {
     baselines: BTreeMap<String, ProviderBaseline>,
     ops: Vec<JournalOp>,
     active_lease: Option<ActiveFlushLease>,
-    effective_cache: HashMap<(String, i32), BTreeSet<String>>,
+    effective_cache: HashMap<(String, i32), EffectiveMarkedCacheEntry>,
     conflict_count: u64,
     last_error_code: Option<String>,
 }
@@ -352,7 +360,11 @@ impl SyncJournalStore {
         self.effective_cache.remove(&(account.storage_key(), map_id));
     }
 
-    fn build_effective_set(&self, account: &AccountKey, map_id: i32) -> BTreeSet<String> {
+    fn build_effective_pair(
+        &self,
+        account: &AccountKey,
+        map_id: i32,
+    ) -> (Arc<BTreeSet<String>>, Arc<HashSet<u64>>) {
         let mut set = self
             .baselines
             .get(&account.storage_key())
@@ -371,28 +383,72 @@ impl SyncJournalStore {
                 }
             }
         }
-        set
+        let mut num_set = HashSet::new();
+        if matches!(account.provider, SyncProvider::Hoyolab | SyncProvider::Offline) {
+            num_set.reserve(set.len());
+            for pid in &set {
+                if let Ok(n) = pid.parse::<u64>() {
+                    num_set.insert(n);
+                }
+            }
+        }
+        (Arc::new(set), Arc::new(num_set))
+    }
+
+    fn validate_pin_id_for_provider(provider: SyncProvider, pin_id: &str) -> CoreResult<String> {
+        let clean_pid = validate_pin_id(pin_id)?;
+        // Guard cross-provider namespace integrity: never mix raw numeric HoYoLAB IDs with
+        // Kongying or AppSample prefixed IDs across accounts.
+        match provider {
+            SyncProvider::Kongying if !clean_pid.starts_with("kongying:") => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "pin_id namespace mismatch for kongying account: {clean_pid}"
+                )));
+            }
+            SyncProvider::Appsample if !clean_pid.starts_with("appsample:") => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "pin_id namespace mismatch for appsample account: {clean_pid}"
+                )));
+            }
+            SyncProvider::Hoyolab if clean_pid.contains(':') => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "pin_id namespace mismatch for hoyolab account: {clean_pid}"
+                )));
+            }
+            _ => {}
+        }
+        Ok(clean_pid)
+    }
+
+    pub fn effective_marked_arcs(
+        &mut self,
+        account: &AccountKey,
+        map_id: i32,
+    ) -> (Arc<BTreeSet<String>>, Arc<HashSet<u64>>) {
+        let key = (account.storage_key(), map_id);
+        if let Some(cached) = self.effective_cache.get(&key) {
+            return (Arc::clone(&cached.0), Arc::clone(&cached.1));
+        }
+        let built = self.build_effective_pair(account, map_id);
+        self.effective_cache
+            .insert(key, (Arc::clone(&built.0), Arc::clone(&built.1)));
+        built
     }
 
     pub fn effective_marked_set(&mut self, account: &AccountKey, map_id: i32) -> BTreeSet<String> {
-        let key = (account.storage_key(), map_id);
-        if let Some(cached) = self.effective_cache.get(&key) {
-            return cached.clone();
-        }
-        let built = self.build_effective_set(account, map_id);
-        self.effective_cache.insert(key, built.clone());
-        built
+        let (arc, _) = self.effective_marked_arcs(account, map_id);
+        (*arc).clone()
     }
 
     pub fn is_effectively_marked(&mut self, map_id: i32, pin_id: &str) -> bool {
         let key = (self.active_account.storage_key(), map_id);
         if !self.effective_cache.contains_key(&key) {
-            let built = self.build_effective_set(&self.active_account, map_id);
+            let built = self.build_effective_pair(&self.active_account, map_id);
             self.effective_cache.insert(key.clone(), built);
         }
         self.effective_cache
             .get(&key)
-            .is_some_and(|s| s.contains(pin_id))
+            .is_some_and(|(s, _)| s.contains(pin_id))
     }
 
     pub fn knows_pin(&self, map_id: i32, pin_id: &str) -> bool {
@@ -405,6 +461,24 @@ impl SyncJournalStore {
             .get(&self.active_account.storage_key())
             .and_then(|b| b.marked_by_map.get(&map_id))
             .is_some_and(|s| s.contains(pin_id))
+    }
+
+    /// Mirrors a live browser mark/unmark into the active account's in-memory baseline without
+    /// queueing a duplicate offline pending op.
+    pub fn apply_live_baseline_override(&mut self, map_id: i32, pin_id: &str, marked: bool) {
+        let acct = self.active_account.clone();
+        if map_id <= 0 || Self::validate_pin_id_for_provider(acct.provider, pin_id).is_err() {
+            return;
+        }
+        if let Some(baseline) = self.baselines.get_mut(&acct.storage_key()) {
+            let set = baseline.marked_by_map.entry(map_id).or_default();
+            if marked {
+                set.insert(pin_id.to_owned());
+            } else {
+                set.remove(pin_id);
+            }
+            self.invalidate_cache(&acct, map_id);
+        }
     }
 
     fn expire_stale_lease(&mut self, now_ms: u64) {
@@ -434,11 +508,24 @@ impl SyncJournalStore {
         action: PinOpAction,
         now_ms: u64,
     ) -> CoreResult<LocalOpOutcome> {
+        let acct = self.active_account.clone();
+        self.record_local_op_for_account(&acct, map_id, pin_id, action, now_ms)
+    }
+
+    pub fn record_local_op_for_account(
+        &mut self,
+        account: &AccountKey,
+        map_id: i32,
+        pin_id: &str,
+        action: PinOpAction,
+        now_ms: u64,
+    ) -> CoreResult<LocalOpOutcome> {
         if map_id <= 0 {
             return Err(CoreError::InvalidArgument(format!("invalid map_id: {map_id}")));
         }
-        let clean_pid = validate_pin_id(pin_id)?;
-        let acct = self.active_account.clone();
+        account.validate()?;
+        let clean_pid = Self::validate_pin_id_for_provider(account.provider, pin_id)?;
+        let acct = account.clone();
         if acct.provider == SyncProvider::Offline {
             let entry = self
                 .baselines
@@ -537,7 +624,7 @@ impl SyncJournalStore {
         }
         let mut clean_ids = BTreeSet::new();
         for pid in marked_ids {
-            clean_ids.insert(validate_pin_id(&pid)?);
+            clean_ids.insert(Self::validate_pin_id_for_provider(account.provider, &pid)?);
         }
 
         // Check for pending ops belonging to the same provider under a DIFFERENT account hash.
@@ -562,6 +649,7 @@ impl SyncJournalStore {
                 baseline_count: 0,
                 pruned_ops: 0,
                 retained_pending_ops: pending_count,
+                offline_pending_ops: 0,
                 account_mismatch: true,
                 flush_decision: FlushDecision::BlockedAccountMismatch {
                     expected_hash: existing_pending,
@@ -633,19 +721,182 @@ impl SyncJournalStore {
             });
         }
 
-        // Adopt offline baseline only? Never mix Offline marks into a cloud account silently.
+        // Never mix `offline:local` marks into a cloud account silently; surface count for explicit consent.
         self.active_account = account.clone();
         self.invalidate_cache(&account, map_id);
+        let offline_pending_ops = if account.provider == SyncProvider::Offline {
+            0
+        } else {
+            self.count_adoptable_offline_marks(&account)
+        };
         let retained_pending_ops = self.pending_ops_for_account(&account);
-        let flush_decision = self.evaluate_flush_policy(&account);
+        let mut flush_decision = self.evaluate_flush_policy(&account);
+        if flush_decision == FlushDecision::NothingToFlush && offline_pending_ops > 0 {
+            flush_decision = FlushDecision::ConfirmAdoptOffline {
+                count: offline_pending_ops,
+            };
+        }
         Ok(SnapshotIngestOutcome {
             map_id,
             baseline_count,
             pruned_ops,
             retained_pending_ops,
+            offline_pending_ops,
             account_mismatch: false,
             flush_decision,
         })
+    }
+
+    fn count_adoptable_offline_marks(&self, target: &AccountKey) -> usize {
+        if target.provider == SyncProvider::Offline {
+            return 0;
+        }
+        let offline_key = AccountKey::offline_local().storage_key();
+        let Some(offline_base) = self.baselines.get(&offline_key) else {
+            return 0;
+        };
+        let target_base = self.baselines.get(&target.storage_key());
+        let mut count = 0usize;
+        for (&mid, pids) in &offline_base.marked_by_map {
+            let existing = target_base.and_then(|b| b.marked_by_map.get(&mid));
+            for pid in pids {
+                if Self::validate_pin_id_for_provider(target.provider, pid).is_err() {
+                    continue;
+                }
+                if existing.is_some_and(|s| s.contains(pid)) {
+                    continue;
+                }
+                if self.ops.iter().any(|op| {
+                    &op.account == target
+                        && op.map_id == mid
+                        && &op.pin_id == pid
+                        && op.action == PinOpAction::Mark
+                }) {
+                    continue;
+                }
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// Explicitly queues `offline:local` marks that fit `target.provider` into `self.ops` for
+    /// `target` (never called automatically). Returns how many marks were queued.
+    pub fn adopt_offline_ops_into(&mut self, target: &AccountKey, now_ms: u64) -> CoreResult<usize> {
+        target.validate()?;
+        if target.provider == SyncProvider::Offline {
+            return Err(CoreError::InvalidArgument("cannot adopt offline marks into offline account".into()));
+        }
+        if target != &self.active_account {
+            return Err(CoreError::Sync("account_mismatch".into()));
+        }
+        if self
+            .ops
+            .iter()
+            .any(|op| op.account.provider == target.provider && &op.account != target)
+        {
+            return Err(CoreError::Sync("account_mismatch".into()));
+        }
+        let offline_key = AccountKey::offline_local().storage_key();
+        let offline_maps = match self.baselines.get(&offline_key) {
+            Some(b) => b.marked_by_map.clone(),
+            None => return Ok(0),
+        };
+        let target_maps = self
+            .baselines
+            .get(&target.storage_key())
+            .map(|b| b.marked_by_map.clone())
+            .unwrap_or_default();
+        let mut adopted = 0usize;
+        let mut migrated: Vec<(i32, String)> = Vec::new();
+        let mut touched_maps: BTreeSet<i32> = BTreeSet::new();
+        for (mid, pids) in offline_maps {
+            let existing = target_maps.get(&mid);
+            for pid in pids {
+                if Self::validate_pin_id_for_provider(target.provider, &pid).is_err() {
+                    continue;
+                }
+                if existing.is_some_and(|s| s.contains(&pid)) {
+                    migrated.push((mid, pid));
+                    touched_maps.insert(mid);
+                    continue;
+                }
+                if self.ops.iter().any(|op| {
+                    &op.account == target
+                        && op.map_id == mid
+                        && op.pin_id == pid
+                        && op.action == PinOpAction::Mark
+                }) {
+                    migrated.push((mid, pid));
+                    touched_maps.insert(mid);
+                    continue;
+                }
+                if self.ops.len() >= MAX_JOURNAL_OPS {
+                    break;
+                }
+                let op_id = self.next_op_id;
+                self.next_op_id = self.next_op_id.saturating_add(1);
+                self.ops.push(JournalOp {
+                    op_id,
+                    account: target.clone(),
+                    map_id: mid,
+                    pin_id: pid.clone(),
+                    action: PinOpAction::Mark,
+                    created_at_ms: now_ms,
+                    status: OpStatus::Queued,
+                });
+                migrated.push((mid, pid));
+                touched_maps.insert(mid);
+                adopted = adopted.saturating_add(1);
+            }
+        }
+        if let Some(entry) = self.baselines.get_mut(&offline_key) {
+            for (mid, pid) in migrated {
+                if let Some(set) = entry.marked_by_map.get_mut(&mid) {
+                    set.remove(&pid);
+                    if set.is_empty() {
+                        entry.marked_by_map.remove(&mid);
+                    }
+                }
+            }
+            if entry.marked_by_map.is_empty() {
+                self.baselines.remove(&offline_key);
+            }
+        }
+        let offline_acct = AccountKey::offline_local();
+        for mid in touched_maps {
+            self.invalidate_cache(&offline_acct, mid);
+            self.invalidate_cache(target, mid);
+        }
+        Ok(adopted)
+    }
+
+    /// Removes all stored `offline:local` marks and any stray offline ops after user declines adoption.
+    pub fn discard_offline_ops(&mut self) -> usize {
+        let offline_acct = AccountKey::offline_local();
+        let offline_key = offline_acct.storage_key();
+        let mut removed = 0usize;
+        let mut touched_maps: BTreeSet<i32> = BTreeSet::new();
+        if let Some(entry) = self.baselines.remove(&offline_key) {
+            for (mid, pids) in entry.marked_by_map {
+                removed = removed.saturating_add(pids.len());
+                touched_maps.insert(mid);
+            }
+        }
+        let before = self.ops.len();
+        self.ops.retain(|op| {
+            if op.account == offline_acct {
+                touched_maps.insert(op.map_id);
+                false
+            } else {
+                true
+            }
+        });
+        removed = removed.saturating_add(before.saturating_sub(self.ops.len()));
+        for mid in touched_maps {
+            self.invalidate_cache(&offline_acct, mid);
+        }
+        removed
     }
 
     pub fn evaluate_flush_policy(&self, account: &AccountKey) -> FlushDecision {
@@ -890,11 +1141,7 @@ impl SyncJournalStore {
         PathBuf::from(s)
     }
 
-    pub fn save_atomic(&self, path: &Path) -> CoreResult<()> {
-        if path.is_file() {
-            let bak = Self::backup_path(path);
-            let _ = atomic_io::copy_file_no_follow(path, &bak);
-        }
+    pub fn serialize_disk_bytes(&self) -> CoreResult<Vec<u8>> {
         let ops: Vec<JournalOp> = self
             .ops
             .iter()
@@ -919,7 +1166,20 @@ impl SyncJournalStore {
                 "serialized sync journal exceeds size cap {MAX_JOURNAL_FILE_BYTES}"
             )));
         }
-        atomic_io::write_bytes_atomic(path, &encoded)
+        Ok(encoded)
+    }
+
+    pub fn write_serialized_atomic(path: &Path, encoded: &[u8], write_backup: bool) -> CoreResult<()> {
+        if write_backup && path.is_file() {
+            let bak = Self::backup_path(path);
+            let _ = atomic_io::copy_file_no_follow(path, &bak);
+        }
+        atomic_io::write_bytes_atomic(path, encoded)
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> CoreResult<()> {
+        let encoded = self.serialize_disk_bytes()?;
+        Self::write_serialized_atomic(path, &encoded, true)
     }
 
     fn from_disk(disk: SyncJournalDisk) -> CoreResult<Self> {
@@ -944,7 +1204,7 @@ impl SyncJournalStore {
                     return Err(CoreError::InvalidData("invalid baseline map entry".into()));
                 }
                 for pid in ids {
-                    let _ = validate_pin_id(pid)?;
+                    let _ = Self::validate_pin_id_for_provider(b.account.provider, pid)?;
                 }
             }
             if let Some(ref code) = b.last_sync_error_code {
@@ -959,7 +1219,7 @@ impl SyncJournalStore {
             if op.map_id <= 0 {
                 return Err(CoreError::InvalidData("invalid journal op map_id".into()));
             }
-            op.pin_id = validate_pin_id(&op.pin_id)?;
+            op.pin_id = Self::validate_pin_id_for_provider(op.account.provider, &op.pin_id)?;
             if matches!(op.status, OpStatus::InFlight { .. }) {
                 op.status = OpStatus::Queued;
             }
@@ -1266,5 +1526,111 @@ mod tests {
         assert!(!diag_str.contains("0123456789abcdef"));
         assert!(!diag_str.contains("777"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_namespace_enforced_across_ingest_override_disk_and_num_set() {
+        let mut j = SyncJournalStore::new();
+        let ky = AccountKey::new(SyncProvider::Kongying, "local").unwrap();
+        let app_s =
+            AccountKey::new(SyncProvider::Appsample, "appsample:0123456789abcdef").unwrap();
+        let hoyo = hoyo_acct("0123456789abcdef");
+
+        // Reject cross-provider IDs on ingest_web_snapshot.
+        assert!(
+            j.ingest_web_snapshot(ky.clone(), 2, ["12345".into()].into_iter().collect(), true, 1000)
+                .is_err()
+        );
+        assert!(
+            j.ingest_web_snapshot(
+                app_s.clone(),
+                2,
+                ["kongying:123".into()].into_iter().collect(),
+                true,
+                1000
+            )
+            .is_err()
+        );
+        assert!(
+            j.ingest_web_snapshot(
+                hoyo.clone(),
+                2,
+                ["appsample:123".into()].into_iter().collect(),
+                true,
+                1000
+            )
+            .is_err()
+        );
+
+        // Valid Kongying ingest succeeds, override ignores foreign pin_ids, num_set stays empty for foreign providers.
+        j.ingest_web_snapshot(
+            ky.clone(),
+            2,
+            ["kongying:101".into()].into_iter().collect(),
+            true,
+            1000,
+        )
+        .unwrap();
+        j.apply_live_baseline_override(2, "99999", true);
+        assert!(!j.is_effectively_marked(2, "99999"));
+        let (_, num_set) = j.effective_marked_arcs(&ky, 2);
+        assert!(num_set.is_empty(), "foreign provider num_set must remain empty");
+
+        // from_disk rejects mismatched baseline pin_id namespaces.
+        let bad_disk = SyncJournalDisk {
+            schema_version: SYNC_JOURNAL_SCHEMA_VERSION,
+            active_account: ky.clone(),
+            next_op_id: 1,
+            baselines: vec![ProviderBaseline {
+                account: ky,
+                marked_by_map: [(2, ["99999".into()].into_iter().collect())]
+                    .into_iter()
+                    .collect(),
+                snapshot_at_ms: 1000,
+                last_flush_at_ms: None,
+                last_sync_error_code: None,
+            }],
+            ops: Vec::new(),
+        };
+        assert!(SyncJournalStore::from_disk(bad_disk).is_err());
+    }
+
+    #[test]
+    fn offline_local_ops_require_explicit_adoption_and_never_mix_silently() {
+        let mut j = SyncJournalStore::new();
+        let offline = AccountKey::offline_local();
+        let hoyo = AccountKey::new(SyncProvider::Hoyolab, "hoyolab:1111111111111111").unwrap();
+        let hoyo_other = AccountKey::new(SyncProvider::Hoyolab, "hoyolab:2222222222222222").unwrap();
+
+        // Mark two numeric pins and one foreign-namespace pin while offline.
+        j.record_local_op_for_account(&offline, 2, "101", PinOpAction::Mark, 100)
+            .unwrap();
+        j.record_local_op_for_account(&offline, 2, "102", PinOpAction::Mark, 101)
+            .unwrap();
+        j.record_local_op_for_account(&offline, 2, "appsample:55", PinOpAction::Mark, 102)
+            .unwrap();
+
+        // First cloud login snapshot already has 101 marked: only 102 is adoptable (appsample:55 skipped).
+        let out = j
+            .ingest_web_snapshot(hoyo.clone(), 2, ["101".into()].into_iter().collect(), true, 200)
+            .unwrap();
+        assert_eq!(out.offline_pending_ops, 1);
+        assert_eq!(out.flush_decision, FlushDecision::ConfirmAdoptOffline { count: 1 });
+        assert_eq!(j.pending_ops_for_account(&hoyo), 0, "must never auto-queue offline marks");
+
+        // Wrong account cannot adopt into active account.
+        assert!(j.adopt_offline_ops_into(&hoyo_other, 210).is_err());
+
+        // Explicit adoption queues 102 for hoyo, removes 101+102 from offline, leaves appsample:55 untouched.
+        let adopted = j.adopt_offline_ops_into(&hoyo, 220).unwrap();
+        assert_eq!(adopted, 1);
+        assert_eq!(j.pending_ops_for_account(&hoyo), 1);
+        assert_eq!(j.count_adoptable_offline_marks(&hoyo), 0);
+        assert!(j.baselines.get(&offline.storage_key()).unwrap().marked_by_map[&2].contains("appsample:55"));
+
+        // Discard clears remaining offline marks cleanly.
+        let discarded = j.discard_offline_ops();
+        assert_eq!(discarded, 1);
+        assert!(!j.baselines.contains_key(&offline.storage_key()));
     }
 }

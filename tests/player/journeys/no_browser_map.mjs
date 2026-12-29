@@ -42,8 +42,8 @@ function localHttp(port, method, path, body) {
 }
 
 export const id = 'no-browser-map';
-export const title = 'No Browser Map: Bản đồ hợp nhất kiểu HoYoLAB thuần Rust — lọc "than dong", thu gọn thanh bên, kéo/zoom/về NV, ngăn ghim & Cài đặt 3 tab, 02_native_ui.png, đóng sạch 0 MB';
-export const covers = ['tray:on_open_world_map'];
+export const title = 'No Browser Map: Bản đồ hợp nhất kiểu HoYoLAB thuần Rust — Alt+M mở/đóng 3 trạng thái, lọc "than dong", thu gọn thanh bên, kéo/zoom/về NV, chuột phải ghim nhanh, ngăn ghim & Cài đặt 3 tab, 02_native_ui.png, đóng sạch 0 MB';
+export const covers = ['tray:on_open_world_map', 'hotkey:world_map_toggle'];
 export const world = {
   session: 'sess_20261127_011306',
   browser: false,
@@ -162,6 +162,28 @@ export async function run(w, t) {
 
   await w.app.play(290, 315);
 
+  // Verify Alt+M opens, brings to front when unfocused, and closes cleanly when foreground.
+  await w.app.press('alt+m');
+  const wmByHk = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return st.open === true ? st : null;
+  }, 5000, 60);
+  t.check('Alt+M opens World Map from closed state', Boolean(wmByHk));
+  await w.app.send('wm_set_fg', { fg: false });
+  await w.app.press('alt+m');
+  const wmFocusedByHk = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return st.open === true ? st : null;
+  }, 5000, 60);
+  t.check('Alt+M brings unfocused World Map to front without closing', Boolean(wmFocusedByHk));
+  await w.app.send('wm_set_fg', { fg: true });
+  await w.app.press('alt+m');
+  const wmClosedByHk = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return st.open === false && Number(st.perf?.surface_bytes || 0) === 0 ? st : null;
+  }, 5000, 60);
+  t.check('Alt+M closes World Map to 0 bytes when foreground', Boolean(wmClosedByHk));
+
   // Open unified pure-Rust World Map via tray menu.
   await w.app.send('tray', { action: 'open_world_map' });
   const wmOpen = await w.app.send('wm_state');
@@ -171,7 +193,7 @@ export async function run(w, t) {
     Boolean(wmSurf && wmSurf.visible && wmSurf.presents >= 1 && wmOpen.open === true),
     { wmSurf, open: wmOpen.open, perf: wmOpen.perf });
 
-  // Sidebar search with Vietnamese diacritic folding + enable category 5.
+  // Sidebar search with Vietnamese diacritic folding + enable category 5 + Focus Star toggle/clear.
   await clickWmTarget(w.app, 'FocusSearch');
   await w.app.send('wm_type', { text: 'than dong' });
   const afterType = await w.app.send('wm_state');
@@ -181,14 +203,35 @@ export async function run(w, t) {
     afterType.search_query === 'than dong' && hasLabel5 && filteredOut17,
     { q: afterType.search_query, hasLabel5, filteredOut17 });
   await clickWmTarget(w.app, 'ToggleLabel(5)');
+  await clickWmTarget(w.app, 'ToggleFocusLabel(5)');
+  const afterFocus = await w.app.send('wm_state');
+  t.check('Focus Star pins label 5 in focused_label_ids',
+    Array.isArray(afterFocus.focused_label_ids) && afterFocus.focused_label_ids.includes(5),
+    { focused: afterFocus.focused_label_ids });
+  await clickWmTarget(w.app, 'ClearFocusKeys');
+  const afterClearFocus = await w.app.send('wm_state');
+  t.check('ClearFocusKeys empties focused_label_ids',
+    Array.isArray(afterClearFocus.focused_label_ids) && afterClearFocus.focused_label_ids.length === 0,
+    { focused: afterClearFocus.focused_label_ids });
 
-  // Collapse & expand sidebar.
+  // Collapse & expand sidebar; verify outer Active-Categories Rail keeps Focus Star accessible when collapsed!
   await clickWmTarget(w.app, 'ToggleSidebar');
   const collapsed = await w.app.send('wm_state');
-  t.check('ToggleSidebar collapses left pin sidebar', collapsed.sidebar_collapsed === true, collapsed);
+  const railStarWhileCollapsed = (collapsed.hits || []).some((h) => h.target === 'ToggleFocusLabel(5)');
+  t.check('ToggleSidebar collapses left pin sidebar and keeps outer Focus Star rail visible',
+    collapsed.sidebar_collapsed === true && railStarWhileCollapsed,
+    { collapsed: collapsed.sidebar_collapsed, railStarWhileCollapsed });
   await clickWmTarget(w.app, 'ToggleSidebar');
   const expanded = await w.app.send('wm_state');
   t.check('ToggleSidebar re-expands left pin sidebar', expanded.sidebar_collapsed === false, expanded);
+
+  // Toggle Waypoints button in bottom-left dock.
+  await clickWmTarget(w.app, 'ToggleWaypoints');
+  const wpOff = await w.app.send('wm_state');
+  t.check('ToggleWaypoints turns waypoints off', wpOff.show_waypoints === false, wpOff);
+  await clickWmTarget(w.app, 'ToggleWaypoints');
+  const wpOn = await w.app.send('wm_state');
+  t.check('ToggleWaypoints turns waypoints back on', wpOn.show_waypoints === true, wpOn);
 
   // Drag-pan disables follow and shows floating Recenter pill.
   const beforeDrag = expanded;
@@ -212,7 +255,61 @@ export async function run(w, t) {
   const afterCenter = await w.app.send('wm_state');
   t.check('CenterPlayer re-enables follow_player', afterCenter.follow_player === true, afterCenter);
 
-  // Wait for pin 900101 hit region & open Pin Inspector Drawer.
+  // Switch to another map (Enkanomiya, map 7) via HoYoLAB-style Region Switcher popup -> Recenter returns to Map 2.
+  await clickWmTarget(w.app, 'ToggleRegionPicker');
+  const pickerOpen = await w.app.send('wm_state');
+  t.check('ToggleRegionPicker opens nation & sub-map switcher popup',
+    pickerOpen.region_picker_open === true && (pickerOpen.hits || []).some((h) => h.target === 'SelectMap(7)'),
+    { region_picker_open: pickerOpen.region_picker_open });
+  await clickWmTarget(w.app, 'SelectMap(7)');
+  const onMap7 = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return st.viewed_map_id === 7 && (st.hits || []).some((h) => h.target === 'CenterPlayer') ? st : null;
+  }, 5000, 80);
+  t.check('switching to another map (7) shows Recenter pill to return to player map', Boolean(onMap7), {
+    viewed: onMap7?.viewed_map_id,
+    follow: onMap7?.follow_player,
+  });
+  await clickWmTarget(w.app, 'CenterPlayer');
+  const backOnMap2 = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return st.viewed_map_id === 2 && st.follow_player === true ? st : null;
+  }, 5000, 80);
+  t.check('clicking Recenter on map 7 switches back to player map 2 with follow_player=true', Boolean(backOnMap2), {
+    viewed: backOnMap2?.viewed_map_id,
+    follow: backOnMap2?.follow_player,
+  });
+
+  // Save & delete a filter preset via the sidebar `×` button.
+  await clickWmTarget(w.app, 'SavePreset');
+  const withPreset = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return (st.hits || []).some((h) => h.target.startsWith('DeletePreset(')) ? st : null;
+  }, 4000, 80);
+  t.check('SavePreset creates deletable preset chip with DeletePreset hit', Boolean(withPreset));
+  if (withPreset) {
+    const delHit = withPreset.hits.find((h) => h.target.startsWith('DeletePreset('));
+    await clickWmTarget(w.app, delHit.target);
+    const afterDelPreset = await waitUntil(async () => {
+      const st = await w.app.send('wm_state');
+      return !(st.hits || []).some((h) => h.target === delHit.target) ? st : null;
+    }, 4000, 80);
+    t.check('DeletePreset removes saved preset cleanly', Boolean(afterDelPreset));
+  }
+
+  // Right-click on empty map opens Web Map-style manual location context menu, and clicking empty canvas closes it.
+  await w.app.send('wm_rclick', { x: 900, y: 200 });
+  const ctxOpen = await w.app.send('wm_state');
+  const hasCtxSet = (ctxOpen.hits || []).some((h) => h.target === 'CtxSetManual { lock_floor: false }');
+  t.check('right-click on empty map opens manual location context menu',
+    ctxOpen.context_menu_open === true && hasCtxSet,
+    { context_menu_open: ctxOpen.context_menu_open, hasCtxSet });
+  await w.app.send('wm_click', { x: 980, y: 120 });
+  const ctxClosed = await w.app.send('wm_state');
+  t.check('clicking outside context menu closes it cleanly', ctxClosed.context_menu_open === false);
+
+  // Wait for pin 900101 hit region, quick-mark pin 900202 via right-click, then unmark it,
+  // and open Pin Inspector Drawer on pin 900101.
   const hasPinHit = await waitUntil(async () => {
     const st = await w.app.send('wm_state');
     return (st.hits || []).some((h) => h.target === `PinHit("${SEED_PIN_ID}")`) ? st : null;
@@ -220,6 +317,22 @@ export async function run(w, t) {
   t.check('pin 900101 rendered with clickable hit region after sidebar toggle', Boolean(hasPinHit), {
     pinHits: (afterCenter.hits || []).filter((h) => h.target.startsWith('PinHit')).map((h) => h.target),
   });
+  // Ensure synthetic baseline POST's 10s mark_client_poll window expires so offline journal ops run.
+  const offlineReady = await waitUntil(async () => {
+    const r = await localHttp(w.app.port, 'GET', '/local_sync').catch(() => null);
+    return r && r.status === 200 && r.body.mode === 'no_browser_local' ? r.body : null;
+  }, 15000, 200);
+  t.check('app is in no_browser_local mode before offline pin marks', Boolean(offlineReady), offlineReady);
+
+  // Right-click quick-mark pin 900202, then open Pin Inspector Drawer on pin 900101.
+  const pin202 = (hasPinHit?.hits || []).find((h) => h.target === 'PinHit("900202")');
+  if (pin202) {
+    await w.app.send('wm_rclick', { x: pin202.x + pin202.w * 0.5, y: pin202.y + pin202.h * 0.5 });
+    const afterRclick = await localHttp(w.app.port, 'GET', '/local_sync');
+    t.check('right-click on pin 900202 quick-marks it into SyncJournalStore',
+      afterRclick.status === 200 && Number(afterRclick.body.pending_ops || 0) >= 1,
+      afterRclick.body);
+  }
 
   await clickWmTarget(w.app, `PinHit("${SEED_PIN_ID}")`);
   const withPinDrawer = await w.app.send('wm_state');
@@ -237,6 +350,46 @@ export async function run(w, t) {
   const isLocked = String(lockedState?.nav?.locked_target_id || '') === String(SEED_PIN_ID)
     && String(lockedState?.nav?.user_locked_id || '') === String(SEED_PIN_ID);
   t.check('Lock button locks pin 900101 on Mini-HUD', isLocked, { nav: lockedState?.nav });
+
+  // Floating Target Lock Pill unlocks the locked target cleanly, then Alt+E re-locks live on map.
+  const withLockPill = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return (st.hits || []).some((h) => h.target === 'UnlockTarget') ? st : null;
+  }, 5000, 80);
+  t.check('floating Target Lock Pill appears when pin is locked', Boolean(withLockPill), {
+    target_id: withPinDrawer.target_id,
+    target_display_name: withPinDrawer.target_display_name,
+  });
+  await clickWmTarget(w.app, 'UnlockTarget');
+  const afterPillUnlock = await w.app.state();
+  t.check('Target Lock Pill Unlock clears locked target',
+    !String(afterPillUnlock?.nav?.user_locked_id || ''),
+    { nav: afterPillUnlock?.nav });
+  await w.app.press('alt+e');
+  const afterAltE = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return st.target_id ? st : null;
+  }, 5000, 80);
+  const appAfterAltE = await w.app.state();
+  t.check('Alt+E locks pin live and updates World Map target pill',
+    Boolean(afterAltE && afterAltE.target_display_name && String(appAfterAltE?.nav?.user_locked_id || '')),
+    { target_id: afterAltE?.target_id, display: afterAltE?.target_display_name, nav: appAfterAltE?.nav });
+
+  // Manual Pick mode sets manual location on canvas click.
+  await clickWmTarget(w.app, 'ToggleManualPick');
+  const pickArmed = await w.app.send('wm_state');
+  t.check('ToggleManualPick arms manual location pick mode', pickArmed.manual_pick_mode === true);
+  await w.app.send('wm_click', { x: 640, y: 390 });
+  const pickDone = await w.app.send('wm_state');
+  t.check('clicking canvas in manual pick mode anchors location and disarms pick mode',
+    pickDone.manual_pick_mode === false,
+    { manual_pick_mode: pickDone.manual_pick_mode, center_wx: pickDone.center_wx });
+
+  // Check render frame time stays responsive in headless sim.
+  const p90 = Number(pickDone.perf?.paint_ms_p90 ?? pickDone.perf?.last_paint_ms ?? 0);
+  t.check('World Map paint_ms_p90 stays responsive (< 250 ms in sim)',
+    Number.isFinite(p90) && p90 < 250,
+    { paint_ms_p90: p90, perf: pickDone.perf });
 
   // Mark pin 900101 via Drawer button -> verify pending_ops >= 1 in /local_sync.
   await clickWmTarget(w.app, `DrawerToggleMark("${SEED_PIN_ID}")`);
@@ -304,6 +457,47 @@ export async function run(w, t) {
   await clickWmTarget(w.app, `PinHit("${SEED_PIN_ID}")`);
   await clickWmTarget(w.app, `DrawerToggleMark("${SEED_PIN_ID}")`);
   await clickWmTarget(w.app, 'ToggleShowMarked');
+
+  // Open Native Routes Drawer (pin 900101 is unmarked & visible), build a TSP route from visible pins,
+  // toggle Auto-Pass/Auto-Detour, verify it appears in Library & activates, then 2-click delete it.
+  await clickWmTarget(w.app, 'ToggleRoutesDrawer');
+  const stRoutesOpen = await w.app.send('wm_state');
+  t.check('Routes drawer opens from top-right Routes pill',
+    stRoutesOpen.right_drawer === 'routes_library' || stRoutesOpen.right_drawer === 'routes_community',
+    { drawer: stRoutesOpen.right_drawer });
+  if (stRoutesOpen.right_drawer !== 'routes_library') {
+    await clickWmTarget(w.app, 'RoutesTab(Library)');
+  }
+  const stLib = await w.app.send('wm_state');
+  t.check('Routes Library tab renders BuildTspFromVisiblePins button',
+    stLib.right_drawer === 'routes_library'
+    && (stLib.hits || []).some((h) => h.target === 'BuildTspFromVisiblePins'),
+    { drawer: stLib.right_drawer });
+  await clickWmTarget(w.app, 'BuildTspFromVisiblePins');
+  const afterTsp = await waitUntil(async () => {
+    const st = await w.app.send('wm_state');
+    return (st.hits || []).some((h) => h.target.startsWith('DeleteSavedRoute(')) ? st : null;
+  }, 5000, 80);
+  t.check('BuildTspFromVisiblePins creates and activates saved route in Library', Boolean(afterTsp));
+  await clickWmTarget(w.app, 'ToggleRouteSectionsDrawer');
+  const secDrawerOpen = await w.app.send('wm_state');
+  t.check('Route bar S{n} button opens Web-style Section Picker drawer',
+    secDrawerOpen.right_drawer === 'route_sections',
+    { drawer: secDrawerOpen.right_drawer });
+  await clickWmTarget(w.app, 'FocusActiveRouteSection');
+  await clickWmTarget(w.app, 'ToggleRoutesDrawer');
+  await clickWmTarget(w.app, 'ToggleRouteAutoPass');
+  await clickWmTarget(w.app, 'ToggleRouteAutoDetour');
+  if (afterTsp) {
+    const delHit = afterTsp.hits.find((h) => h.target.startsWith('DeleteSavedRoute('));
+    await clickWmTarget(w.app, delHit.target);
+    await clickWmTarget(w.app, delHit.target);
+    const afterDelRoute = await waitUntil(async () => {
+      const st = await w.app.send('wm_state');
+      return !(st.hits || []).some((h) => h.target === delHit.target) ? st : null;
+    }, 5000, 80);
+    t.check('2-click DeleteSavedRoute removes built route from Library', Boolean(afterDelRoute));
+  }
 
   // Close unified World Map and verify full teardown (surface removed, 0 surface_bytes, 0 cache_bytes).
   await w.app.send('wm_close');

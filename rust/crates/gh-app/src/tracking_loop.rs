@@ -595,9 +595,15 @@ fn web_sync_payload(state: &AppState, lang: &str, place: &WebPlace) -> Value {
     build_sync_position_only_payload_with_catalog(&res, lang, &state.maps_db(), &state.label_catalog)
 }
 
-/// While the loading screen of a teleport is up, sends the web page to the destination read off the
-/// teleport panel. The page needs a while to load another map; this way it is done on arrival.
-fn send_web_ahead(state: &AppState, rt: &mut LoopRuntimeState, ts: f64, emit_ui: bool) -> Option<Value> {
+/// While the loading screen of a teleport is up, sends the web page (and/or App Map) to the
+/// destination read off the teleport panel so both are already loaded on arrival.
+fn send_web_ahead(
+    state: &Arc<AppState>,
+    rt: &mut LoopRuntimeState,
+    ts: f64,
+    emit_ui: bool,
+    broadcast_web: bool,
+) -> Option<Value> {
     let dest = {
         let mut tracker = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
         tracker.as_mut()?.0.take_departure(ts)?
@@ -612,6 +618,27 @@ fn send_web_ahead(state: &AppState, rt: &mut LoopRuntimeState, ts: f64, emit_ui:
         let short = state.localize_floor(dest.map_id, Some(fid), "", None, true, &lang).short;
         (Some(fid), maps_db.resolve_floor_group_id(dest.map_id, fid), short)
     });
+    if emit_ui && state.world_map.is_open() {
+        let floor_short = floor
+            .as_ref()
+            .map(|(_, _, s)| s.clone())
+            .unwrap_or_default();
+        state.prefetch_underground_overlays_around(dest.map_id, dest.x, dest.y);
+        let _ = state.push_world_map_player_ex(
+            dest.map_id,
+            dest.x,
+            dest.y,
+            Some(0.0),
+            Some(0.0),
+            dest.floor_id.is_some(),
+            dest.floor_id,
+            floor_short,
+            true,
+        );
+    }
+    if !broadcast_web {
+        return None;
+    }
     let payload = web_sync_payload(
         state,
         &lang,
@@ -2127,9 +2154,16 @@ fn apply_tick_output_inner(
                         rt.hide_nav_hud(state, emit_ui);
                     }
                     rt.gate_reject_streak += 1;
-                    if cfg_snap.auto_sync_m && pose.match_method == "paimon_pause" {
-                        summary.web_ahead_payload =
-                            send_web_ahead(state, rt, tick_out.tick_ts, emit_ui);
+                    if (cfg_snap.auto_sync_m || state.world_map.is_open())
+                        && matches!(pose.match_method.as_str(), "paimon_pause" | "loading_pause")
+                    {
+                        summary.web_ahead_payload = send_web_ahead(
+                            state,
+                            rt,
+                            tick_out.tick_ts,
+                            emit_ui,
+                            cfg_snap.auto_sync_m,
+                        );
                     }
                     if rt.gate_reject_streak >= 3 {
                         rt.hide_nav_hud(state, emit_ui);
@@ -2305,6 +2339,9 @@ fn apply_tick_output_inner(
                         if emit_ui {
                             state.broadcast_active_target_state(false);
                             state.push_lan_snapshot(false);
+                            if state.world_map.is_open() {
+                                state.refresh_world_map_if_open();
+                            }
                         }
                     }
 
@@ -2365,7 +2402,14 @@ fn apply_tick_output_inner(
                             cfg_snap.nav_hud_capture_visible && !ctx.session_rec_active,
                         );
                     }
-                    if emit_ui && state.world_map.is_open() && (pose.lat.is_some() || use_fallback) {
+                    if emit_ui
+                        && (pose.lat.is_some() || use_fallback)
+                        && (state.world_map.is_visible_on_screen()
+                            || (state.world_map.is_open()
+                                && state
+                                    .world_map
+                                    .is_teleport_jump(eff_map_id, eff_lng, eff_lat)))
+                    {
                         state.push_world_map_player(
                             eff_map_id,
                             eff_lng,
@@ -2406,6 +2450,9 @@ fn apply_tick_output_inner(
                     if emit_ui {
                         state.broadcast_active_target_state(false);
                         state.push_lan_snapshot(false);
+                        if state.world_map.is_open() {
+                            state.refresh_world_map_if_open();
+                        }
                     }
                 }
                 if cfg_snap.nav_hud_enabled && state.nav_hud.is_user_enabled() {
@@ -2968,6 +3015,9 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         }
         state.suppress_ctx.set_game_hwnd(Some(hwnd));
         state.suppress_ctx.set_nav_hud_hwnd(state.nav_hud.hwnd());
+        if !cfg!(test) && gh_win32::virtual_desktop::active().is_none() {
+            state.maybe_show_restored_route_notice(Some(game_rect));
+        }
 
         if width < 800 || height < 500 {
             state
@@ -2990,7 +3040,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 captures_released_idle = true;
             }
             let closed_since = *mmap_closed_since.get_or_insert(now_idle);
-            if !mmap_idle_released && now_idle.duration_since(closed_since) >= Duration::from_secs(30)
+            if !mmap_idle_released && now_idle.duration_since(closed_since) >= Duration::from_secs(10)
             {
                 if let Some(engine) = state.mmap_view.as_ref() {
                     engine.release_idle_resources();
@@ -3149,7 +3199,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 captures_released_idle = true;
             }
             let closed_since = *mmap_closed_since.get_or_insert(now_idle);
-            if !mmap_idle_released && now_idle.duration_since(closed_since) >= Duration::from_secs(30)
+            if !mmap_idle_released && now_idle.duration_since(closed_since) >= Duration::from_secs(10)
             {
                 if let Some(engine) = state.mmap_view.as_ref() {
                     engine.release_idle_resources();
@@ -3253,7 +3303,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         };
         let has_live_heading_consumer = (cfg_snap.nav_hud_enabled
             && state.nav_hud.is_user_enabled())
-            || state.is_radar_active();
+            || state.is_radar_active()
+            || state.world_map.is_visible_on_screen();
         let base_fast_ok = should_run_heading_fast(
             in_closed_state,
             minimap_active,
@@ -3611,11 +3662,11 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .state();
-        if cur_state == MapState::Closed {
+        if cur_state == MapState::Closed || !route_needs_mmap {
             let now_mono = Instant::now();
             let closed_since = *mmap_closed_since.get_or_insert(now_mono);
             if !mmap_idle_released
-                && now_mono.duration_since(closed_since) >= Duration::from_secs(30)
+                && now_mono.duration_since(closed_since) >= Duration::from_secs(10)
             {
                 if let Some(engine) = state.mmap_view.as_ref() {
                     engine.release_idle_resources();

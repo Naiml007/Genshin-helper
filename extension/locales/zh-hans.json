@@ -336,6 +336,7 @@
   "popup.hotkeys.nav_detour_title": "顺路绕行点位",
   "popup.hotkeys.nav_floor_title": "切换洞穴楼层",
   "popup.hotkeys.radar_toggle_title": "开关雷达地图",
+  "popup.hotkeys.world_map_toggle_title": "大地图 (No Browser)",
   "popup.hotkeys.route_prev_title": "上一路段",
   "popup.hotkeys.route_next_title": "下一路段",
   "popup.hotkeys.route_stop_title": "停止路线",
@@ -924,6 +925,7 @@
   "popup.hotkeys.tip.nav_floor": "在多层洞穴内手动切换地下楼层",
   "popup.hotkeys.tip.nav_toggle": "显示或隐藏游戏内的迷你 HUD",
   "popup.hotkeys.tip.radar_toggle": "开关 60 fps 悬浮雷达地图（右下角）",
+  "popup.hotkeys.tip.world_map_toggle": "打开、置顶或关闭纯 Rust 大地图（无需浏览器）",
   "popup.hotkeys.tip.route_prev": "跳到当前采集路线的上一段",
   "popup.hotkeys.tip.route_next": "跳到当前采集路线的下一段",
   "popup.hotkeys.tip.route_stop": "在 HUD、雷达和网页地图上停止当前采集路线",
@@ -940,5 +942,8 @@
   "importer.err.permission_retry_btn": "授予权限并预览",
   "importer.sync.confirm_btn": "确认写入 {count} 个点位 → {target}？",
   "importer.history.undo_confirm_btn": "确认从 {target} 移除 {count} 个点位？",
-  "importer.history.undo_cancelled": "撤销停在 {done}/{total} 个点位。快照已保留，稍后可重试。"
+  "importer.history.undo_cancelled": "撤销停在 {done}/{total} 个点位。快照已保留，稍后可重试。",
+  "page.local_sync.adopt_offline_prompt": "检测到 {count} 个在未打开浏览器时本地标记的标点，是否同步到此 {provider} 账号？",
+  "page.local_sync.adopt_offline_btn": "同步 {count} 个",
+  "page.local_sync.adopt_offline_discard_btn": "忽略"
 }

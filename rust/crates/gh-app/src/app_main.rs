@@ -38,7 +38,7 @@ use gh_net::hoyolab_sync::{
     HoyolabSyncClient, StartupUpdateOutcome, check_and_apply_startup_update,
 };
 use gh_net::lan_companion::{LanCompanionConfig, LanCompanionServer};
-use gh_net::pin_guide::{HoYoLABLabelCatalog, LabelCatalogConfig, PinGuideFetcher, PinIconCache};
+use gh_net::pin_guide::{HoYoLABLabelCatalog, LabelCatalogConfig, PinGuideConfig, PinGuideFetcher, PinIconCache};
 use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer, SyncServerConfig};
 use gh_win32::audio::AudioFeedback;
 use gh_win32::capture::{DIB_POOL_SLOTS, ScreenCapturer};
@@ -513,7 +513,11 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             "[Startup] Desktop sandbox mode active (no window focus changes, no global input hooks)"
         );
     }
-    let guide_fetcher = PinGuideFetcher::new(Arc::new(get_language));
+    let guide_fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+        lang_getter: Arc::new(get_language),
+        cache_dir: Some(paths.cache_dir.join("pin_guides")),
+        ..Default::default()
+    });
 
     let label_hud_holder: Arc<Mutex<Option<Arc<NavMiniHud>>>> = Arc::new(Mutex::new(None));
     let label_hud_ref = Arc::clone(&label_hud_holder);
@@ -530,6 +534,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             {
                 st.refresh_last_sync_localization(loaded_lang);
                 st.push_lan_snapshot(true);
+                st.refresh_world_map_if_open();
             }
         })),
         ..Default::default()
@@ -727,11 +732,25 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         label_catalog,
         local_catalog,
         local_filters: Mutex::new(local_filters_init),
+        local_filters_edited_offline: Mutex::new(std::collections::BTreeSet::new()),
+        live_web_filters: Mutex::new(None),
         sync_journal: Mutex::new(sync_journal_init),
         local_pin_feed: Mutex::new(crate::state::LocalPinFeedCache::default()),
         world_map: Arc::new(gh_hud::world_map::WorldMapHandle::new()),
         wm_selected_map_id: std::sync::atomic::AtomicI32::new(2),
+        wm_selected_area_id: std::sync::atomic::AtomicI32::new(0),
+        wm_show_waypoints: AtomicBool::new(true),
         wm_selected_pin_id: Mutex::new(None),
+        wm_disk_meta_cache: Mutex::new(None),
+        wm_disk_meta_refreshing: AtomicBool::new(false),
+        wm_pins_cache: Mutex::new(None),
+        wm_snapshot_rev: std::sync::atomic::AtomicU64::new(0),
+        wm_refresh_pending: AtomicBool::new(false),
+        wm_comm_skip_marked: AtomicBool::new(true),
+        wm_action_tx: Mutex::new(None),
+        sync_journal_writer: Mutex::new(None),
+        restored_route_notice_pending: Mutex::new(None),
+        wm_routes: Mutex::new(crate::state::WmRoutesRuntimeState::default()),
         live_assets: Arc::new(RwLock::new(crate::state::LiveMapAssets {
             locator: Some(locator),
             maps_db: Arc::clone(&maps_db),
@@ -763,6 +782,10 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         state.apply_radar_enabled(true);
     }
     state.sync_toast_top_clearance();
+    let st_wm_hwnd = Arc::clone(&state);
+    state.world_map.set_on_hwnd_changed(Some(Arc::new(move |hwnd| {
+        st_wm_hwnd.suppress_ctx.set_world_map_hwnd(hwnd);
+    })));
     let st_wm_diag = Arc::clone(&state);
     state
         .diagnostics
@@ -1105,13 +1128,20 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
                 }
             })),
             on_open_diagnostics: Some(Arc::new(move || {
-                let _ = std::fs::create_dir_all(&st_diag.paths.diagnostics_dir);
-                open_shell_target(&st_diag.paths.diagnostics_dir.to_string_lossy());
+                let _ = st_diag.diagnostics.open_diagnostics_folder(None);
             })),
             on_open_config_dir: Some(Arc::new(move || {
                 let dir = st_cfg.config_path.parent().unwrap_or(st_cfg.paths.config_dir());
-                let _ = std::fs::create_dir_all(dir);
-                open_shell_target(&dir.to_string_lossy());
+                if gh_core::atomic_io::create_dir_all_no_reparse(dir).is_ok() {
+                    #[cfg(windows)]
+                    {
+                        let _ = gh_win32::sys_info::reveal_path_in_explorer(dir);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = gh_linux::sys_info::reveal_path_in_explorer(dir);
+                    }
+                }
             })),
             on_quit: Some(Arc::new(move || {
                 let _ = st_quit.stop_tx.send(true);
@@ -1182,6 +1212,19 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
                     &sub,
                     gh_hud::toast::ToastKind::Info,
                     5000,
+                    None,
+                );
+            } else if !args.minimized
+                && !args.no_tray
+                && gh_win32::virtual_desktop::active().is_none()
+                && !state.server.has_active_client(10.0)
+            {
+                let wm_hk = state.hotkey_mgr.get_display_name("world_map_toggle");
+                state.hud_toast.show_toast(
+                    &t("toast.ready_no_browser.title", &[]),
+                    &t("toast.ready_no_browser.detail", &[("wm_hk", &wm_hk)]),
+                    gh_hud::toast::ToastKind::Info,
+                    4000,
                     None,
                 );
             }
@@ -1351,6 +1394,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     state.updater.cancel_download();
     state.shutdown_radar();
     state.close_world_map();
+    state.flush_sync_journal_sync();
     state.mmap_overlay.close();
     state.nav_hud.close();
     state.hud_toast.close();

@@ -336,6 +336,7 @@
   "popup.hotkeys.nav_detour_title": "Rẽ bắt ghim gần",
   "popup.hotkeys.nav_floor_title": "Đổi tầng hang",
   "popup.hotkeys.radar_toggle_title": "Bật/Tắt Radar Map",
+  "popup.hotkeys.world_map_toggle_title": "Bản đồ lớn (No Browser)",
   "popup.hotkeys.route_prev_title": "Đoạn Route trước",
   "popup.hotkeys.route_next_title": "Đoạn Route sau",
   "popup.hotkeys.route_stop_title": "Tắt tuyến Route",
@@ -924,6 +925,7 @@
   "popup.hotkeys.tip.nav_floor": "Chuyển nhanh giữa các tầng hang ngầm khi ở khu vực nhiều tầng",
   "popup.hotkeys.tip.nav_toggle": "Ẩn hoặc hiện toàn bộ Mini-HUD trong game",
   "popup.hotkeys.tip.radar_toggle": "Bật hoặc tắt Bản đồ nổi Live (Radar 60 fps góc dưới-phải)",
+  "popup.hotkeys.tip.world_map_toggle": "Mở, đưa lên trước hoặc đóng Bản đồ lớn thuần Rust (0 MB trình duyệt)",
   "popup.hotkeys.tip.route_prev": "Lùi về chặng (section) trước đó của tuyến đường đang chạy",
   "popup.hotkeys.tip.route_next": "Chuyển sang chặng (section) tiếp theo của tuyến đường đang chạy",
   "popup.hotkeys.tip.route_stop": "Dừng tuyến đường đang dẫn trên HUD, Radar và bản đồ web",
@@ -940,5 +942,8 @@
   "importer.err.permission_retry_btn": "Cấp quyền & Xem trước",
   "importer.sync.confirm_btn": "Xác nhận ghi {count} ghim → {target}?",
   "importer.history.undo_confirm_btn": "Xác nhận gỡ {count} ghim khỏi {target}?",
-  "importer.history.undo_cancelled": "Đã dừng hoàn tác ở {done}/{total} ghim. Snapshot vẫn được giữ lại để hoàn tác sau."
+  "importer.history.undo_cancelled": "Đã dừng hoàn tác ở {done}/{total} ghim. Snapshot vẫn được giữ lại để hoàn tác sau.",
+  "page.local_sync.adopt_offline_prompt": "Có {count} ghim đã đánh dấu cục bộ khi chưa mở trình duyệt. Bạn có muốn đồng bộ lên tài khoản {provider} này?",
+  "page.local_sync.adopt_offline_btn": "Đồng bộ {count} ghim",
+  "page.local_sync.adopt_offline_discard_btn": "Bỏ qua"
 }

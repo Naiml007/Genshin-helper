@@ -204,6 +204,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 
 - **100% Passive Design — Honest Risk Notice:** Built and used daily by the author with **zero game memory reads/writes**, **zero DLL injection**, **zero DirectX hooks**, and **zero `SendInput`** sent to the game. Still, this is an **unofficial third-party tool** not affiliated with HoYoverse — nobody can guarantee 0% ban risk; **use at your own discretion and responsibility.**
 - **Zero Login / Zero Telemetry:** Never reads HoYoLAB/AppSample/Kongying passwords or browser cookies outside explicit user-triggered map actions; binds locally to `127.0.0.1:8765`; diagnostic bundles (`Alt + F12`) auto-blur the UID corner.
+- **Zero Bundled Game Assets & Attribution:** Strictly free, open-source, and non-commercial. Bundles zero HoYoverse map tiles, icons, or pin databases (the user's machine caches public map and guide data locally on demand). Not affiliated with HoYoverse / COGNOSPHERE PTE. LTD., AppSample, or Kongying Tavern; community routes credit [BetterGI (`babalae/bettergi-scripts-list`)](https://github.com/babalae/bettergi-scripts-list). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices and takedown contact.
 - **Open Build & SmartScreen:** Unsigned open-source binaries with global hotkeys (`WH_KEYBOARD_LL`) may trigger Windows SmartScreen. Official releases include `SHA256SUMS.txt` + GitHub build provenance attestations and can be audited or built cleanly from source.
 
 <details>

@@ -711,15 +711,16 @@ impl WindowFinder {
         Some((pt.x, pt.y))
     }
 
-    pub fn is_window_foreground(hwnd: isize) -> bool {
+    pub fn foreground_window() -> isize {
         if let Some(desk) = crate::virtual_desktop::active() {
-            return desk.foreground() == hwnd;
+            return desk.foreground();
         }
-        let Some(target) = to_hwnd(hwnd) else {
-            return false;
-        };
-        // SAFETY: Comparing foreground HWND against `target`.
-        unsafe { GetForegroundWindow() == target }
+        // SAFETY: Querying current Win32 foreground window handle.
+        unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    pub fn is_window_foreground(hwnd: isize) -> bool {
+        hwnd != 0 && Self::foreground_window() == hwnd
     }
 
     /// Returns true if the current foreground window is the game window or one of our own overlays.
@@ -1136,6 +1137,8 @@ impl WindowFinder {
             }
             if fg_tid != 0
                 && target_tid != 0
+                && fg_tid != cur_tid
+                && target_tid != cur_tid
                 && fg_tid != target_tid
                 && AttachThreadInput(fg_tid, target_tid, true).as_bool()
             {

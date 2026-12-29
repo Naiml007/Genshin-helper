@@ -41,8 +41,8 @@ pub const UG_NEARBY_HIGHLIGHT_PAD_W: f64 = 100.0;
 pub const UG_LOWE_RATIO: f32 = 0.78;
 /// Maximum allowed rotation magnitude (degrees) in `LockDirection` (north-up) mode.
 pub const UG_MAX_NORTH_UP_ROT_DEG: f64 = 10.0;
-/// Default memory ceiling (64 MiB) for lazily cached underground floor feature sets.
-pub const DEFAULT_UG_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory ceiling (24 MiB) for lazily cached underground floor feature sets.
+pub const DEFAULT_UG_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 const OPAQUE_ALPHA_MIN: u8 = 24;
 const MAX_OVERLAY_DIM: u32 = 4096;
@@ -874,7 +874,7 @@ struct CachedFloorEntry {
     last_used: u64,
 }
 
-/// Memory-bounded lazy LRU cache of per-floor underground RootSIFT features (`<= 64 MiB` default).
+/// Memory-bounded lazy LRU cache of per-floor underground RootSIFT features (`<= 24 MiB` default).
 pub struct UgLayeredSiftCache {
     max_ram_bytes: usize,
     ram_bytes: usize,

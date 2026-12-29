@@ -327,7 +327,8 @@ document.addEventListener('DOMContentLoaded', () => {
     route_stop: ['alt+f7', 'Alt + F7'],
     nav_unlock: ['alt+f2', 'Alt + F2'],
     nav_detour: ['alt+v', 'Alt + V'],
-    nav_floor: ['alt+b', 'Alt + B']
+    nav_floor: ['alt+b', 'Alt + B'],
+    world_map_toggle: ['alt+m', 'Alt + M']
   };
   for (const [navKey, [navVal, navDisp]] of Object.entries(NAV_HOTKEY_DEFAULTS)) {
     const box = document.getElementById(`rec-box-${navKey}`);

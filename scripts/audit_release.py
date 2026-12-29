@@ -96,6 +96,10 @@ COPYRIGHTED_IP_FILENAMES = {
     "paimon_master.png",
 }
 
+BANNED_LEGACY_BRAND_FILENAMES = {
+    "app_compass_origin.png",
+}
+
 
 def tracked_files(root: Path) -> list[Path]:
     """Return all git-tracked files under root."""
@@ -159,6 +163,11 @@ def inspect_file(
     ip_reason = is_copyrighted_ip_asset(path, root=root)
     if ip_reason is not None:
         warnings.append(ip_reason)
+
+    if path.name.lower() in BANNED_LEGACY_BRAND_FILENAMES:
+        failures.append(
+            "banned legacy compass brand icon — use the official cat logo (extension/icons/icon128.png)"
+        )
 
     try:
         data = path.read_bytes()

@@ -812,7 +812,97 @@ fn main() {
                     ui.right_drawer = gh_hud::world_map::RightDrawerMode::Settings(tab);
                     write_shot(&format!("{lang}_100_settings_{slug}.png"), &snap, &ui, dw, dh, 1.0);
                 }
+                for (rtab, slug) in [
+                    (gh_hud::world_map::RoutesDrawerTab::Library, "library"),
+                    (gh_hud::world_map::RoutesDrawerTab::Import, "import"),
+                    (gh_hud::world_map::RoutesDrawerTab::Community, "community"),
+                ] {
+                    let mut ui = gh_hud::world_map::WorldMapUiState::default();
+                    ui.sync_to_player(&snap, true);
+                    ui.right_drawer = gh_hud::world_map::RightDrawerMode::Routes(rtab);
+                    write_shot(&format!("{lang}_100_routes_{slug}.png"), &snap, &ui, dw, dh, 1.0);
+                }
             }
+            let snap_vi_extra = gh_hud::world_map::sample_snapshot("vi", false);
+            let mut ui_rp = gh_hud::world_map::WorldMapUiState::default();
+            ui_rp.sync_to_player(&snap_vi_extra, true);
+            ui_rp.region_picker_open = true;
+            write_shot("vi_100_region_picker.png", &snap_vi_extra, &ui_rp, dw, dh, 1.0);
+
+            let mut ui_rs = gh_hud::world_map::WorldMapUiState::default();
+            ui_rs.sync_to_player(&snap_vi_extra, true);
+            ui_rs.right_drawer = gh_hud::world_map::RightDrawerMode::RouteSections;
+            write_shot("vi_100_route_sections.png", &snap_vi_extra, &ui_rs, dw, dh, 1.0);
+
+            let mut ui_rr = gh_hud::world_map::WorldMapUiState::default();
+            ui_rr.sync_to_player(&snap_vi_extra, true);
+            ui_rr.route_reset_menu_open = true;
+            write_shot("vi_100_route_reset_menu.png", &snap_vi_extra, &ui_rr, dw, dh, 1.0);
+
+            let mut ui_ctrl_bot = gh_hud::world_map::WorldMapUiState::default();
+            ui_ctrl_bot.sync_to_player(&snap_vi_extra, true);
+            ui_ctrl_bot.right_drawer =
+                gh_hud::world_map::RightDrawerMode::Settings(gh_hud::world_map::SettingsTab::Control);
+            ui_ctrl_bot.drawer_scroll_y = 9999.0;
+            write_shot("vi_100_settings_control_bottom.png", &snap_vi_extra, &ui_ctrl_bot, dw, dh, 1.0);
+
+            let mut ui_lang = gh_hud::world_map::WorldMapUiState::default();
+            ui_lang.sync_to_player(&snap_vi_extra, true);
+            ui_lang.lang_menu_open = true;
+            write_shot("vi_100_lang_menu.png", &snap_vi_extra, &ui_lang, dw, dh, 1.0);
+
+            let mut snap_vi_empty = gh_hud::world_map::sample_snapshot("vi", false);
+            snap_vi_empty.pins = std::sync::Arc::new(Vec::new());
+            snap_vi_empty.target = None;
+            snap_vi_empty.pin_source_mode = "no_browser_local".to_owned();
+            let ui_empty = gh_hud::world_map::WorldMapUiState::default();
+            write_shot("vi_100_empty_onboarding.png", &snap_vi_empty, &ui_empty, dw, dh, 1.0);
+            write_shot("vi_100_empty_onboarding_min.png", &snap_vi_empty, &ui_empty, 900.0, 600.0, 1.0);
+            let mut snap_en_empty = gh_hud::world_map::sample_snapshot("en", false);
+            snap_en_empty.pins = std::sync::Arc::new(Vec::new());
+            snap_en_empty.target = None;
+            snap_en_empty.pin_source_mode = "no_browser_local".to_owned();
+            write_shot("en_100_empty_onboarding_min.png", &snap_en_empty, &ui_empty, 900.0, 600.0, 1.0);
+
+            let mut snap_vi_live_ov = gh_hud::world_map::sample_snapshot("vi", false);
+            snap_vi_live_ov.pin_source_mode = "browser_live".to_owned();
+            snap_vi_live_ov.active_web_provider = "hoyolab".to_owned();
+            snap_vi_live_ov.web_filter_overridden = true;
+            let mut ui_live_ov = gh_hud::world_map::WorldMapUiState::default();
+            ui_live_ov.sync_to_player(&snap_vi_live_ov, true);
+            write_shot("vi_100_live_override.png", &snap_vi_live_ov, &ui_live_ov, dw, dh, 1.0);
+
+            let mut snap_vi_prev = gh_hud::world_map::sample_snapshot("vi", false);
+            snap_vi_prev.comm_preview = Some(gh_hud::world_map::CommunityPreviewUiData {
+                pack_id: "pack_a".to_owned(),
+                source: "bettergi".to_owned(),
+                title: "Nấm Philia".to_owned(),
+                map_id: 2,
+                branches: vec![gh_hud::world_map::CommunityPreviewBranchRow {
+                    label: "Mondstadt".to_owned(),
+                    segments: vec![
+                        gh_hud::world_map::CommunityPreviewSegRow {
+                            rel_path: "a/seg1.json".to_owned(),
+                            label: "Thanh Tuyền Trấn".to_owned(),
+                            spot_count_hint: 12,
+                            default_selected: true,
+                        },
+                        gh_hud::world_map::CommunityPreviewSegRow {
+                            rel_path: "a/seg2.json".to_owned(),
+                            label: "Tửu Trang Dawn".to_owned(),
+                            spot_count_hint: 8,
+                            default_selected: false,
+                        },
+                    ],
+                }],
+            });
+            let mut ui_comm_prev = gh_hud::world_map::WorldMapUiState::default();
+            ui_comm_prev.sync_to_player(&snap_vi_prev, true);
+            ui_comm_prev.right_drawer = gh_hud::world_map::RightDrawerMode::Routes(
+                gh_hud::world_map::RoutesDrawerTab::Community,
+            );
+            ui_comm_prev.comm_preview_pack_key = Some("bettergi:pack_a".to_owned());
+            write_shot("vi_100_routes_comm_preview.png", &snap_vi_prev, &ui_comm_prev, dw, dh, 1.0);
             let snap_vi = gh_hud::world_map::sample_snapshot("vi", false);
             let mut ui_col = gh_hud::world_map::WorldMapUiState::default();
             ui_col.sync_to_player(&snap_vi, true);

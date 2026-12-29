@@ -7055,6 +7055,7 @@
           const markedSet = kongyingReadMarkedSet();
           const wantMarked = batch.action !== 'unmark';
           for (const pid of batch.pin_ids) {
+            if (typeof pid !== 'string' || !pid.startsWith('kongying:')) continue;
             const raw = ls.stripProviderPrefix('kongying', pid);
             if (!raw) continue;
             if (wantMarked) markedSet.add(raw);
@@ -7076,7 +7077,12 @@
           const failedOps = [];
           for (let i = 0; i < batch.op_ids.length; i++) {
             const opId = batch.op_ids[i];
-            const raw = ls.stripProviderPrefix('appsample', batch.pin_ids[i]);
+            const pid = batch.pin_ids[i];
+            if (typeof pid !== 'string' || !pid.startsWith('appsample:')) {
+              failedOps.push({ op_id: opId, error_code: 'invalid_pin_id' });
+              continue;
+            }
+            const raw = ls.stripProviderPrefix('appsample', pid);
             if (!raw) {
               failedOps.push({ op_id: opId, error_code: 'invalid_pin_id' });
               continue;
@@ -7157,7 +7163,7 @@
       syncActiveRouteMarkedIds(ctx);
       reportState();
       pushNearbyPins(ctx, { force: false, userInitiated: false });
-      if (localSyncCtrl && isActiveOwnerTab) localSyncCtrl.scheduleSnapshot();
+      if (localSyncCtrl && isActiveOwnerTab && !document.hidden) localSyncCtrl.scheduleSnapshot();
     }
   }, 4000);
 

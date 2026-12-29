@@ -396,9 +396,24 @@ impl AtomicTempFile {
     }
 
     pub fn commit(mut self, retries: usize, retry_delay: Duration) -> CoreResult<()> {
+        self.commit_inner(retries, retry_delay, true)
+    }
+
+    pub fn commit_nosync(mut self, retries: usize, retry_delay: Duration) -> CoreResult<()> {
+        self.commit_inner(retries, retry_delay, false)
+    }
+
+    fn commit_inner(
+        &mut self,
+        retries: usize,
+        retry_delay: Duration,
+        fsync: bool,
+    ) -> CoreResult<()> {
         if let Some(mut file) = self.file.take() {
             file.flush()?;
-            file.sync_all()?;
+            if fsync {
+                file.sync_all()?;
+            }
             drop(file);
         }
         ensure_no_reparse_in_path(&self.dst)?;
@@ -425,6 +440,14 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> CoreResult<()> {
         DEFAULT_REPLACE_RETRIES,
         DEFAULT_REPLACE_RETRY_DELAY,
     )
+}
+
+/// Atomically replaces `path` via temp-file + rename WITHOUT `sync_all()`.
+/// Strictly for rebuildable HTTP/tile disk caches (never user state or configs).
+pub fn write_bytes_atomic_nosync(path: &Path, data: &[u8]) -> CoreResult<()> {
+    let mut tmp = AtomicTempFile::new(path, "cache")?;
+    tmp.as_file_mut()?.write_all(data)?;
+    tmp.commit_nosync(DEFAULT_REPLACE_RETRIES, DEFAULT_REPLACE_RETRY_DELAY)
 }
 
 /// Atomically writes `data` to `path` with configurable replace retry policy.

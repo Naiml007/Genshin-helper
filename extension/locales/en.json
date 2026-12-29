@@ -336,6 +336,7 @@
   "popup.hotkeys.nav_detour_title": "Quick detour pin",
   "popup.hotkeys.nav_floor_title": "Cycle cave floor",
   "popup.hotkeys.radar_toggle_title": "Toggle Radar Map",
+  "popup.hotkeys.world_map_toggle_title": "World Map (No Browser)",
   "popup.hotkeys.route_prev_title": "Prev route section",
   "popup.hotkeys.route_next_title": "Next route section",
   "popup.hotkeys.route_stop_title": "Stop route",
@@ -924,6 +925,7 @@
   "popup.hotkeys.tip.nav_floor": "Cycle underground floor layers manually when inside multi-floor caves",
   "popup.hotkeys.tip.nav_toggle": "Show or hide the in-game Mini-HUD overlay",
   "popup.hotkeys.tip.radar_toggle": "Toggle the live 60 fps floating Radar Map (bottom-right)",
+  "popup.hotkeys.tip.world_map_toggle": "Open, focus, or close the pure-Rust World Map (0 MB browser)",
   "popup.hotkeys.tip.route_prev": "Jump to the previous section of the active farming route",
   "popup.hotkeys.tip.route_next": "Jump to the next section of the active farming route",
   "popup.hotkeys.tip.route_stop": "Stop the active farming route across HUD, Radar, and Web Map",
@@ -940,5 +942,8 @@
   "importer.err.permission_retry_btn": "Grant access & Preview",
   "importer.sync.confirm_btn": "Confirm write {count} pins → {target}?",
   "importer.history.undo_confirm_btn": "Confirm remove {count} pins from {target}?",
-  "importer.history.undo_cancelled": "Undo stopped at {done}/{total} pins. The snapshot is kept so you can retry later."
+  "importer.history.undo_cancelled": "Undo stopped at {done}/{total} pins. The snapshot is kept so you can retry later.",
+  "page.local_sync.adopt_offline_prompt": "Found {count} pin(s) marked locally before opening the browser. Sync them to this {provider} account?",
+  "page.local_sync.adopt_offline_btn": "Sync {count} pin(s)",
+  "page.local_sync.adopt_offline_discard_btn": "Discard"
 }

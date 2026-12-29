@@ -891,6 +891,34 @@ impl HudFonts {
         metrics
     }
 
+    /// Single-pass truncated draw using `cosmic_text::Ellipsize::End` (1 shaping pass instead of
+    /// binary-search `truncate_line` + `draw_text`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_truncated_line(
+        &mut self,
+        pixmap: &mut PixmapMut<'_>,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        align: TextAlign,
+        style: TextStyle,
+    ) {
+        if text.is_empty() || max_width <= 2.0 || !is_safe_draw_coord(x) || !is_safe_draw_coord(y) {
+            return;
+        }
+        let max_w = sanitize_max_width(Some(max_width));
+        let buffer = self.shape_buffer(
+            text,
+            style,
+            max_w,
+            align.to_cosmic(),
+            Wrap::None,
+            Ellipsize::End(cosmic_text::EllipsizeHeightLimit::Lines(1)),
+        );
+        self.rasterize_buffer_pass(pixmap, &buffer, x, y, style.color);
+    }
+
     /// Renders pre-wrapped lines onto `pixmap` spaced by `style.line_height_px`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_lines(

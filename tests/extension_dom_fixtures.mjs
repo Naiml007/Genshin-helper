@@ -839,6 +839,8 @@ async function main() {
           const kbStopRect = kbStopBox ? kbStopBox.getBoundingClientRect() : null;
           const kbFloorBox = document.getElementById('rec-box-nav_floor');
           const kbFloorRect = kbFloorBox ? kbFloorBox.getBoundingClientRect() : null;
+          const kbWmBox = document.getElementById('rec-box-world_map_toggle');
+          const kbWmRect = kbWmBox ? kbWmBox.getBoundingClientRect() : null;
           const kbScrollH = document.documentElement.scrollHeight;
 
           document.getElementById('hk-mode-gp').click();
@@ -868,6 +870,7 @@ async function main() {
             hasKbDetour: Boolean(kbBox && kbRect && kbRect.width > 0 && kbRect.height > 0),
             hasKbRouteStop: Boolean(kbStopBox && kbStopRect && kbStopRect.width > 0 && kbStopRect.height > 0),
             hasKbNavFloor: Boolean(kbFloorBox && kbFloorRect && kbFloorRect.width > 0 && kbFloorRect.height > 0),
+            hasKbWorldMapToggle: Boolean(kbWmBox && kbWmRect && kbWmRect.width > 0 && kbWmRect.height > 0),
             kbScrollH,
             hasGpDetour: Boolean(gpBox && gpRect && gpRect.width > 0 && gpRect.height > 0),
             hasGpRouteStop: Boolean(gpStopBox && gpStopRect && gpStopRect.width > 0 && gpStopRect.height > 0),
@@ -892,8 +895,8 @@ async function main() {
       if (res.errors.length > 0) throw new Error('Uncaught popup hotkeys errors: ' + res.errors.join('; '));
       for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
         const cur = res.perLang[lang];
-        if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop || !cur.hasKbNavFloor || !cur.hasGpNavFloor) {
-          throw new Error(`Missing nav_detour, route_stop, or nav_floor control in popup [${lang}]: ` + JSON.stringify(cur));
+        if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop || !cur.hasKbNavFloor || !cur.hasGpNavFloor || !cur.hasKbWorldMapToggle) {
+          throw new Error(`Missing nav_detour, route_stop, nav_floor, or world_map_toggle control in popup [${lang}]: ` + JSON.stringify(cur));
         }
         if (cur.kbScrollH > 580 || cur.gpScrollH > 580) {
           throw new Error(`Popup Tab 3 overflowed 580px in [${lang}]: kb=${cur.kbScrollH} gp=${cur.gpScrollH}`);

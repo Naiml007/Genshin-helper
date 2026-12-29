@@ -1238,7 +1238,7 @@ function syncStatusCacheFromApi(path, ok, data, statusStartMutSeq = apiMutationS
   } else if (path.startsWith('/set_hotkey') && data.results && typeof data.results === 'object') {
     apiMutationSeq += 1;
     const next = { ...(lastStatus || {}) };
-    for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'nav_floor', 'radar_toggle', 'route_prev', 'route_next', 'route_stop']) {
+    for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'nav_floor', 'radar_toggle', 'route_prev', 'route_next', 'route_stop', 'world_map_toggle']) {
       const r = data.results[act];
       if (r && r.ok) {
         if (r.hotkey) next[`hotkey_${act}`] = r.hotkey;
@@ -1901,6 +1901,10 @@ chrome.runtime.onConnect.addListener((port) => {
         void err;
       }
     };
+    const noTabsRemaining = ports.size === 0;
+    if (noTabsRemaining) {
+      stopPolling();
+    }
     if (tabId !== null && !stillConnected) {
       const closingAuthTabId = getAuthoritativeTabId(tabId);
       if (closingAuthTabId) {
@@ -1913,7 +1917,8 @@ chrome.runtime.onConnect.addListener((port) => {
             visible: false,
             focused: false,
             interacted: false,
-            closing: true
+            closing: true,
+            no_tabs_remaining: noTabsRemaining
           },
           4000,
           { 'X-GH-Caller-Tier': 'map-tab' }
@@ -1925,9 +1930,6 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     } else if (wasPrimary) {
       notifyNextPrimary();
-    }
-    if (ports.size === 0) {
-      stopPolling();
     }
   });
 

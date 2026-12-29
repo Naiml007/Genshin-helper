@@ -9,6 +9,7 @@
 pub mod audio;
 pub mod authenticode;
 pub mod capture;
+pub mod file_dialog;
 pub mod game_settings;
 pub mod gamepad;
 pub mod gamepad_db;

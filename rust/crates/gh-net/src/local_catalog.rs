@@ -12,20 +12,80 @@ use gh_core::local_pins::{CompactPin, CompactPinIndex, LabelTree};
 use gh_core::sha256::sha256_bytes;
 use gh_core::{CoreError, CoreResult, WorkerPriority, apply_worker_priority};
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 const MAX_LOADED_MAPS: usize = 2;
 const MAX_LOADED_TREES: usize = 4;
 const MAX_SOURCE_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LABEL_TREE_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_META_JSON_BYTES: usize = 4096;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PinIndexMeta {
+    json_len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    fingerprint_hex: String,
+}
+
+fn bytes_to_hex(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn hex_to_bytes32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn file_len_and_mtime(path: &Path) -> Option<(u64, u64, u32)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if gh_core::atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    let dur = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((meta.len(), dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn read_index_meta(path: &Path) -> Option<PinIndexMeta> {
+    let raw = read_bytes_no_follow_bounded(path, MAX_META_JSON_BYTES).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_index_meta(path: &Path, json_len: u64, mtime_secs: u64, mtime_nanos: u32, fp: &[u8; 32]) {
+    let meta = PinIndexMeta {
+        json_len,
+        mtime_secs,
+        mtime_nanos,
+        fingerprint_hex: bytes_to_hex(fp),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&meta) {
+        let _ = gh_core::atomic_io::write_bytes_atomic(path, &bytes);
+    }
+}
+
+type ReadyCallback = Arc<dyn Fn(i32) + Send + Sync>;
 
 #[derive(Default)]
 struct CatalogInner {
     loaded_indices: VecDeque<(i32, Arc<CompactPinIndex>)>,
     loaded_trees: VecDeque<(i32, Arc<LabelTree>)>,
     inflight_loads: HashSet<i32>,
+    inflight_callbacks: HashMap<i32, Vec<ReadyCallback>>,
+    default_on_ready: Option<ReadyCallback>,
     last_error: Option<String>,
 }
 
@@ -67,6 +127,10 @@ impl LocalCatalogManager {
         self.cache_dir.join(format!("pin_index_m{map_id}_v1.bin"))
     }
 
+    fn pin_index_meta_path(&self, map_id: i32) -> PathBuf {
+        self.cache_dir.join(format!("pin_index_m{map_id}_v1.meta"))
+    }
+
     /// O(1) non-blocking lookup for the tracking loop hot path.
     pub fn get_loaded_index(&self, map_id: i32) -> Option<Arc<CompactPinIndex>> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -84,6 +148,46 @@ impl LocalCatalogManager {
             .iter()
             .find(|(mid, _)| *mid == map_id)
             .map(|(_, t)| Arc::clone(t))
+    }
+
+    pub fn is_loading(&self, map_id: i32) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inflight_loads
+            .contains(&map_id)
+    }
+
+    pub fn set_default_on_ready(&self, cb: ReadyCallback) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.default_on_ready = Some(cb);
+    }
+
+    fn notify_ready(&self, map_id: i32, fire: bool, remove_inflight: bool) {
+        let (cbs, def_cb) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let cbs = if remove_inflight {
+                guard.inflight_loads.remove(&map_id);
+                guard.inflight_callbacks.remove(&map_id).unwrap_or_default()
+            } else {
+                guard
+                    .inflight_callbacks
+                    .get(&map_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let def_cb = guard.default_on_ready.clone();
+            (cbs, def_cb)
+        };
+        if !fire {
+            return;
+        }
+        for cb in cbs {
+            cb(map_id);
+        }
+        if let Some(def_cb) = def_cb {
+            def_cb(map_id);
+        }
     }
 
     fn store_index_lru(&self, map_id: i32, index: Arc<CompactPinIndex>) {
@@ -121,11 +225,33 @@ impl LocalCatalogManager {
         if !json_path.is_file() {
             return Ok(None);
         }
+        let bin_path = self.pin_index_bin_path(map_id);
+        let meta_path = self.pin_index_meta_path(map_id);
+        let json_stat = file_len_and_mtime(&json_path);
+
+        // Fast path: if JSON (len, mtime) matches sidecar metadata and the compact binary passes
+        // payload SHA-256 verification, skip reading and hashing the ~30 MB source JSON.
+        if let Some((jlen, msec, mnsec)) = json_stat
+            && let Some(meta) = read_index_meta(&meta_path)
+            && meta.json_len == jlen
+            && meta.mtime_secs == msec
+            && meta.mtime_nanos == mnsec
+            && let Some(fp) = hex_to_bytes32(&meta.fingerprint_hex)
+            && let Some(cached) = CompactPinIndex::load_if_matching(&bin_path, map_id, &fp)
+        {
+            let arc = Arc::new(cached);
+            self.store_index_lru(map_id, Arc::clone(&arc));
+            let _ = self.load_label_tree_from_disk(map_id);
+            return Ok(Some(arc));
+        }
+
         let json_bytes = read_bytes_no_follow_bounded(&json_path, MAX_SOURCE_JSON_BYTES)?;
         let fingerprint = sha256_bytes(&json_bytes);
-        let bin_path = self.pin_index_bin_path(map_id);
 
         if let Some(cached) = CompactPinIndex::load_if_matching(&bin_path, map_id, &fingerprint) {
+            if let Some((jlen, msec, mnsec)) = json_stat {
+                write_index_meta(&meta_path, jlen, msec, mnsec, &fingerprint);
+            }
             let arc = Arc::new(cached);
             self.store_index_lru(map_id, Arc::clone(&arc));
             let _ = self.load_label_tree_from_disk(map_id);
@@ -188,7 +314,11 @@ impl LocalCatalogManager {
         }
 
         let index = CompactPinIndex::from_pins(map_id, fingerprint, compact)?;
-        let _ = index.save_atomic(&bin_path);
+        if index.save_atomic(&bin_path).is_ok()
+            && let Some((jlen, msec, mnsec)) = json_stat
+        {
+            write_index_meta(&meta_path, jlen, msec, mnsec, &fingerprint);
+        }
         let arc = Arc::new(index);
         self.store_index_lru(map_id, Arc::clone(&arc));
         let _ = self.load_label_tree_from_disk(map_id);
@@ -217,15 +347,30 @@ impl LocalCatalogManager {
     pub fn ensure_map_loading_async(
         self: &Arc<Self>,
         map_id: i32,
-        on_ready: Option<Arc<dyn Fn(i32) + Send + Sync>>,
+        on_ready: Option<ReadyCallback>,
     ) {
         if !Self::is_allowed_map_id(map_id) || self.get_loaded_index(map_id).is_some() {
             return;
         }
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.inflight_loads.insert(map_id) {
+            if guard.inflight_loads.contains(&map_id) {
+                if let Some(cb) = on_ready {
+                    guard
+                        .inflight_callbacks
+                        .entry(map_id)
+                        .or_default()
+                        .push(cb);
+                }
                 return;
+            }
+            guard.inflight_loads.insert(map_id);
+            if let Some(cb) = on_ready {
+                guard
+                    .inflight_callbacks
+                    .entry(map_id)
+                    .or_default()
+                    .push(cb);
             }
         }
         let this = Arc::clone(self);
@@ -233,6 +378,21 @@ impl LocalCatalogManager {
             .name(format!("gh-local-cat-{map_id}"))
             .spawn(move || {
                 apply_worker_priority(WorkerPriority::BelowNormal);
+                // Fetch & surface lightweight label/tree first so sidebar categories show immediately
+                // while the much larger point/list downloads in the same worker.
+                if this.get_loaded_tree(map_id).is_none() {
+                    let tree_ready = this.load_label_tree_from_disk(map_id).is_some()
+                        || (!this.offline
+                            && crate::cross_map_service::ensure_hoyolab_tree_cache_blocking(
+                                &this.cache_dir,
+                                i64::from(map_id),
+                            )
+                            .is_ok()
+                            && this.load_label_tree_from_disk(map_id).is_some());
+                    if tree_ready {
+                        this.notify_ready(map_id, true, false);
+                    }
+                }
                 let result = match this.load_or_build_from_disk(map_id) {
                     Ok(Some(_)) => Ok(true),
                     Ok(None) if !this.offline => {
@@ -255,17 +415,12 @@ impl LocalCatalogManager {
                         false
                     }
                 };
-                {
-                    let mut guard = this.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.inflight_loads.remove(&map_id);
-                }
-                if ready && let Some(cb) = on_ready {
-                    cb(map_id);
-                }
+                this.notify_ready(map_id, ready, true);
             });
         if spawned.is_err() {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.inflight_loads.remove(&map_id);
+            guard.inflight_callbacks.remove(&map_id);
         }
     }
 
@@ -393,10 +548,25 @@ mod tests {
         assert_eq!(m2.pin_count(), 1);
         assert!(!m2.get_by_id(1001).unwrap().is_underground());
         assert!(dir.join("pin_index_m2_v1.bin").is_file());
+        assert!(dir.join("pin_index_m2_v1.meta").is_file());
 
         let tree = mgr.get_loaded_tree(2).unwrap();
         assert_eq!(tree.lookup_name(5), Some("Anemoculus"));
         assert_eq!(tree.lookup_icon_url(1), None);
+
+        // Sidecar fast path loads matching binary index cleanly without rewriting it.
+        let bin_mtime_before = std::fs::metadata(dir.join("pin_index_m2_v1.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mgr_fast = LocalCatalogManager::new(dir.clone(), true);
+        let m2_fast = mgr_fast.load_or_build_from_disk(2).unwrap().unwrap();
+        assert_eq!(m2_fast.pin_count(), 1);
+        let bin_mtime_after = std::fs::metadata(dir.join("pin_index_m2_v1.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(bin_mtime_before, bin_mtime_after);
 
         // Changing source JSON invalidates the old .bin fingerprint and triggers rebuild.
         write_sample_map(&dir, 2, 1002, 1);
@@ -411,6 +581,57 @@ mod tests {
         assert!(mgr2.get_loaded_index(2).is_none());
         assert!(mgr2.get_loaded_index(7).is_some());
         assert!(mgr2.get_loaded_index(9).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_catalog_coalesces_concurrent_on_ready_callbacks_and_fires_default_listener() {
+        let dir = temp_dir("coalesce");
+        write_sample_map(&dir, 37, 2001, 0);
+        let mgr = Arc::new(LocalCatalogManager::new(dir.clone(), true));
+
+        let (def_tx, def_rx) = std::sync::mpsc::channel();
+        mgr.set_default_on_ready(Arc::new(move |mid| {
+            let _ = def_tx.send(mid);
+        }));
+
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        mgr.ensure_map_loading_async(
+            37,
+            Some(Arc::new(move |mid| {
+                let _ = tx1.send(mid);
+            })),
+        );
+        mgr.ensure_map_loading_async(
+            37,
+            Some(Arc::new(move |mid| {
+                let _ = tx2.send(mid);
+            })),
+        );
+
+        assert_eq!(
+            rx1.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            37
+        );
+        assert_eq!(
+            rx2.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            37
+        );
+        assert_eq!(
+            def_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            37
+        );
+        // Wait for worker cleanup so `inflight_loads` is cleared and index is loaded.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while mgr.is_loading(37) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(mgr.get_loaded_index(37).is_some());
+        assert!(!mgr.is_loading(37));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -557,6 +557,62 @@
       );
     }
 
+    function showAdoptOfflineBanner(count, auth) {
+      lastPendingCount = count;
+      lastAuthSnapshot = auth;
+      clearRetryTimer();
+      const adoptBtn = makeButton(
+        'gh-local-sync-adopt-btn',
+        tr('page.local_sync.adopt_offline_btn', { count }),
+        'gh-ls-btn-primary',
+        async () => {
+          adoptBtn.disabled = true;
+          discardBtn.disabled = true;
+          const res = await callLocalSync('POST', {
+            action: 'adopt_offline_ops',
+            provider,
+            account_hash: auth.accountHash,
+            tab_visible: typeof document !== 'undefined' ? !document.hidden : false,
+            tab_focused: typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false
+          });
+          if (!res.ok || !res.data || res.data.ignored_secondary_tab || res.data.ignored_secondary_client) {
+            adoptBtn.disabled = false;
+            discardBtn.disabled = false;
+            return;
+          }
+          const adopted = Number(res.data.adopted || 0);
+          if (adopted > 0) {
+            updateBannerProgress(0, adopted);
+            await runFlushLoop({ allowConfirmedLarge: true, auth, totalHint: adopted });
+          } else {
+            hideBanner();
+          }
+        }
+      );
+      const discardBtn = makeButton(
+        'gh-local-sync-discard-offline-btn',
+        tr('page.local_sync.adopt_offline_discard_btn'),
+        '',
+        async () => {
+          adoptBtn.disabled = true;
+          discardBtn.disabled = true;
+          await callLocalSync('POST', {
+            action: 'discard_offline_ops',
+            provider,
+            account_hash: auth.accountHash,
+            tab_visible: typeof document !== 'undefined' ? !document.hidden : false,
+            tab_focused: typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false
+          });
+          hideBanner();
+        }
+      );
+      renderBanner(
+        'adopt-offline',
+        tr('page.local_sync.adopt_offline_prompt', { count, provider: displayName }),
+        [adoptBtn, discardBtn]
+      );
+    }
+
     function showRetryBanner(count, auth, allowConfirmedLarge, notLoggedIn) {
       lastPendingCount = count;
       lastAllowConfirmedLarge = Boolean(allowConfirmedLarge);
@@ -854,12 +910,24 @@
       lastDecision = decision;
 
       if (decision.kind === 'nothing_to_flush') {
-        if (bannerState === 'confirm-large' || bannerState === 'mismatch' || bannerState === 'retry') {
+        if (bannerState === 'confirm-large' || bannerState === 'mismatch' || bannerState === 'retry' || bannerState === 'adopt-offline') {
           hideBanner();
+        }
+      } else if (decision.kind === 'confirm_adopt_offline') {
+        const count = Number(decision.count || res.data.offline_pending_ops || 0);
+        if (count > 0) {
+          showAdoptOfflineBanner(count, auth);
         }
       } else if (decision.kind === 'auto_flush') {
         const count = Number(decision.count || res.data.retained_pending_ops || 0);
-        await runFlushLoop({ allowConfirmedLarge: false, auth, totalHint: count });
+        if (bannerState === 'retry' && retryTimer) {
+          // Respect active retry backoff after a transient cloud failure; wait for retryTimer
+          // or an explicit click on the Retry button instead of hammering the API immediately.
+          lastPendingCount = count;
+          lastAuthSnapshot = auth;
+        } else {
+          await runFlushLoop({ allowConfirmedLarge: false, auth, totalHint: count });
+        }
       } else if (decision.kind === 'require_user_confirm') {
         const count = Number(decision.count || res.data.retained_pending_ops || 0);
         showConfirmLargeBanner(count, auth);
