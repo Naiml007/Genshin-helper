@@ -19,6 +19,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const API_BASE: &str = "https://sg-public-api.hoyolab.com/common/map_user/ys_obc";
+/// Same API for miHoYo's Chinese map (Miyoushe): same pin ids and coordinates, its own (Chinese)
+/// descriptions, which it has for far more pins than HoYoLAB does.
+pub const MIYOUSHE_API_BASE: &str = "https://api-takumi.mihoyo.com/common/map_user/ys_obc";
 pub const MAX_CACHE: usize = 64;
 pub const MAX_CACHE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -390,18 +393,51 @@ fn fast_webp_image_url(url: &str) -> String {
     format!("{url}{sep}{IMAGE_FAST_WEBP_QS}")
 }
 
-fn guide_disk_path(cache_dir: &Path, lang_tag: &str, pin_id: &str) -> Option<PathBuf> {
+/// The official map whose pin guides are shown for bare numeric pin ids (both maps share those ids).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficialMapSite {
+    #[default]
+    Hoyolab,
+    Miyoushe,
+}
+
+impl OfficialMapSite {
+    /// Third-party maps borrow HoYoLAB guides, so everything but `miyoushe` is HoYoLAB.
+    pub fn from_provider(provider: &str) -> Self {
+        if provider.trim().eq_ignore_ascii_case("miyoushe") {
+            Self::Miyoushe
+        } else {
+            Self::Hoyolab
+        }
+    }
+}
+
+fn guide_disk_path(
+    cache_dir: &Path,
+    site: OfficialMapSite,
+    lang_tag: &str,
+    pin_id: &str,
+) -> Option<PathBuf> {
     if !PinGuideFetcher::is_fetchable_id(pin_id) {
         return None;
     }
     if !matches!(lang_tag, "vi-vn" | "en-us" | "ja-jp" | "ru-ru" | "zh-cn") {
         return None;
     }
-    Some(cache_dir.join(format!("g_{lang_tag}_{pin_id}.bin")))
+    let filename = match site {
+        OfficialMapSite::Hoyolab => format!("g_{lang_tag}_{pin_id}.bin"),
+        OfficialMapSite::Miyoushe => format!("g_miyoushe_{lang_tag}_{pin_id}.bin"),
+    };
+    Some(cache_dir.join(filename))
 }
 
-fn read_guide_disk_cache(cache_dir: &Path, lang_tag: &str, pin_id: &str) -> Option<PinGuide> {
-    let path = guide_disk_path(cache_dir, lang_tag, pin_id)?;
+fn read_guide_disk_cache(
+    cache_dir: &Path,
+    site: OfficialMapSite,
+    lang_tag: &str,
+    pin_id: &str,
+) -> Option<PinGuide> {
+    let path = guide_disk_path(cache_dir, site, lang_tag, pin_id)?;
     let raw = gh_core::atomic_io::read_bytes_no_follow_bounded(&path, MAX_IMAGE_BYTES + 64 * 1024)
         .ok()?;
     if raw.len() < GUIDE_DISK_MAGIC.len() + 12 || &raw[..GUIDE_DISK_MAGIC.len()] != GUIDE_DISK_MAGIC
@@ -446,7 +482,12 @@ fn read_guide_disk_cache(cache_dir: &Path, lang_tag: &str, pin_id: &str) -> Opti
     })
 }
 
-fn write_guide_disk_cache(cache_dir: &Path, guide: &PinGuide) -> bool {
+fn write_guide_disk_cache(
+    cache_dir: &Path,
+    site: OfficialMapSite,
+    lang_tag: &str,
+    guide: &PinGuide,
+) -> bool {
     if !guide.ok || (guide.description.is_empty() && guide.image_url.is_empty()) {
         return false;
     }
@@ -455,7 +496,7 @@ fn write_guide_disk_cache(cache_dir: &Path, guide: &PinGuide) -> bool {
     {
         return false;
     }
-    let Some(path) = guide_disk_path(cache_dir, &guide.lang, &guide.pin_id) else {
+    let Some(path) = guide_disk_path(cache_dir, site, lang_tag, &guide.pin_id) else {
         return false;
     };
     if gh_core::atomic_io::create_dir_all_no_reparse(cache_dir).is_err() {
@@ -572,7 +613,7 @@ impl Default for PinGuideConfig {
 }
 
 enum GuideJobKind {
-    Hoyolab { map_id: i32 },
+    Official { map_id: i32, site: OfficialMapSite },
     Inline { description: String, image_url: String },
     Community {
         source: CommunitySource,
@@ -619,6 +660,7 @@ struct PinGuideState {
     active_workers: usize,
     stopped: bool,
     disk_writes: u64,
+    official_site: OfficialMapSite,
     community_sources: HashMap<String, CommunitySource>,
     community_threads: HashMap<(String, String), CommunityThread>,
 }
@@ -716,6 +758,20 @@ impl PinGuideFetcher {
         !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit())
     }
 
+    /// Switches which official map answers for numeric pin ids. Their cached guides are dropped:
+    /// the same id has another text on the other map.
+    pub fn set_official_site(&self, site: OfficialMapSite) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.official_site == site {
+            return;
+        }
+        st.official_site = site;
+        st.cache.retain(|((_, pid), _)| !Self::is_fetchable_id(pid));
+        st.cache_image_bytes = st.cache.iter().map(|(_, g)| guide_image_bytes(g)).sum();
+        st.pending
+            .retain(|(_, _, kind, _)| !matches!(kind, GuideJobKind::Official { .. }));
+    }
+
     fn active_lang_tag(&self, lang: Option<&str>) -> &'static str {
         match lang {
             Some(l) => hoyolab_lang_tag(Some(l)),
@@ -729,16 +785,20 @@ impl PinGuideFetcher {
     pub fn get_cached(&self, pin_id: &str, lang: Option<&str>) -> Option<PinGuide> {
         let lang_tag = self.active_lang_tag(lang);
         let key = (lang_tag.to_owned(), pin_id.trim().to_owned());
-        {
+        let site = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = pop_promote_cache(&mut st, &key) {
                 return Some(hit);
             }
-        }
+            st.official_site
+        };
         if let Some(ref dir) = self.inner.cache_dir
-            && let Some(disk_hit) = read_guide_disk_cache(dir, lang_tag, &key.1)
+            && let Some(disk_hit) = read_guide_disk_cache(dir, site, lang_tag, &key.1)
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.official_site != site {
+                return None;
+            }
             insert_guide_into_cache(&mut st, key, disk_hit.clone());
             return Some(disk_hit);
         }
@@ -766,14 +826,22 @@ impl PinGuideFetcher {
             return false;
         }
         let lang_tag = self.active_lang_tag(lang).to_owned();
+        let site = {
+            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stopped {
+                return false;
+            }
+            st.official_site
+        };
         if let Some(ref dir) = self.inner.cache_dir
-            && guide_disk_path(dir, &lang_tag, &pid).is_some_and(|p| p.is_file())
+            && guide_disk_path(dir, site, &lang_tag, &pid).is_some_and(|p| p.is_file())
         {
             return false;
         }
         let cache_key = (lang_tag.clone(), pid.clone());
         let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped
+            || st.official_site != site
             || st.pending.len() >= MAX_GUIDE_PREFETCH_PENDING
             || st.cache.iter().any(|(k, _)| k == &cache_key)
             || st.inflight.contains(&cache_key)
@@ -787,7 +855,12 @@ impl PinGuideFetcher {
         }
         self.enqueue_locked(
             st,
-            (lang_tag, pid, GuideJobKind::Hoyolab { map_id }, Box::new(|_| {})),
+            (
+                lang_tag,
+                pid,
+                GuideJobKind::Official { map_id, site },
+                Box::new(|_| {}),
+            ),
             false,
         )
     }
@@ -826,9 +899,10 @@ impl PinGuideFetcher {
         if st.inflight.contains(&cache_key) {
             return false;
         }
+        let site = st.official_site;
         self.enqueue_locked(
             st,
-            (lang_tag, pid, GuideJobKind::Hoyolab { map_id }, on_done),
+            (lang_tag, pid, GuideJobKind::Official { map_id, site }, on_done),
             true,
         )
     }
@@ -1150,6 +1224,7 @@ impl PinGuideFetcher {
         }
 
         let cache_key = (lang_tag.clone(), pid.clone());
+        let site;
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = pop_promote_cache(&mut st, &cache_key) {
@@ -1190,6 +1265,7 @@ impl PinGuideFetcher {
                 };
             }
             st.sync_inflight.insert(cache_key.clone());
+            site = st.official_site;
         }
 
         struct SyncInflightGuard<'a> {
@@ -1210,13 +1286,39 @@ impl PinGuideFetcher {
             key: cache_key.clone(),
         };
 
-        let guide = fetch_sync_inner(&self.inner, &pid, map_id, &lang_tag);
+        let (guide, from_disk) = if let Some(ref dir) = self.inner.cache_dir
+            && let Some(hit) = read_guide_disk_cache(dir, site, &lang_tag, &pid)
+        {
+            (hit, true)
+        } else {
+            (fetch_sync_inner(&self.inner, &pid, map_id, &lang_tag, site), false)
+        };
         let should_cache = guide.ok
             && (guide.image_url.is_empty()
                 || guide.image_bytes.as_ref().is_some_and(|b| !b.is_empty()));
         if should_cache {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            insert_guide_into_cache(&mut st, cache_key, guide.clone());
+            let allow_disk = !from_disk
+                && self.inner.cache_dir.is_some()
+                && self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).official_site == site;
+            let wrote_disk = if allow_disk && let Some(ref dir) = self.inner.cache_dir {
+                write_guide_disk_cache(dir, site, &lang_tag, &guide)
+            } else {
+                false
+            };
+            let mut need_prune = false;
+            {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if wrote_disk {
+                    st.disk_writes = st.disk_writes.saturating_add(1);
+                    need_prune = st.disk_writes.is_multiple_of(GUIDE_DISK_PRUNE_EVERY);
+                }
+                if st.official_site == site {
+                    insert_guide_into_cache(&mut st, cache_key, guide.clone());
+                }
+            }
+            if need_prune && let Some(ref dir) = self.inner.cache_dir {
+                prune_guide_disk_cache(dir);
+            }
         }
         guide
     }
@@ -1333,61 +1435,69 @@ fn parse_point_info(env: &Value, api_base: &str) -> (String, String) {
 
 fn fetch_point_info(
     inner: &PinGuideInner,
+    api_base: &str,
     map_id: i32,
     encoded_pid: &str,
     lang_tag: &str,
 ) -> Option<(String, String)> {
-    let url = point_info_url(&inner.api_base, map_id, encoded_pid, lang_tag);
+    let url = point_info_url(api_base, map_id, encoded_pid, lang_tag);
     let env = fetch_json_with_limit(inner, &url, MAX_POINT_INFO_JSON_BYTES).ok()?;
     if !is_retcode_ok(&env) {
         return None;
     }
-    Some(parse_point_info(&env, &inner.api_base))
+    Some(parse_point_info(&env, api_base))
 }
 
-fn fetch_sync_inner(
+/// Text, image and text language of a pin on one of the official maps.
+type OfficialPoint = (String, String, String);
+
+/// Miyoushe's own description first. Its text is Chinese only, so a player reading another language
+/// gets HoYoLAB's text for the same pin where the HUD language rule drops the Chinese one. A Chinese
+/// reader is never sent to HoYoLAB for a pin that simply has no text: that host is slow or blocked in
+/// mainland China and would only delay the picture.
+fn miyoushe_point(
     inner: &PinGuideInner,
-    pin_id: &str,
     map_id: i32,
+    encoded_pid: &str,
     lang_tag: &str,
-) -> PinGuide {
-    let encoded_pid = url_encode_component(pin_id);
-    let primary_url = point_info_url(&inner.api_base, map_id, &encoded_pid, lang_tag);
-
-    let Ok(env) = fetch_json_with_limit(inner, &primary_url, MAX_POINT_INFO_JSON_BYTES) else {
-        return PinGuide {
-            pin_id: pin_id.to_owned(),
-            description: String::new(),
-            image_url: String::new(),
-            image_bytes: None,
-            ok: false,
-            lang: lang_tag.to_owned(),
-            suggestion: None,
-            video_url: None,
-        };
+) -> Option<OfficialPoint> {
+    let Some((cn_desc, cn_img)) =
+        fetch_point_info(inner, MIYOUSHE_API_BASE, map_id, encoded_pid, "zh-cn")
+    else {
+        return hoyolab_point(inner, map_id, encoded_pid, lang_tag);
     };
-
-    if !is_retcode_ok(&env) {
-        return PinGuide {
-            pin_id: pin_id.to_owned(),
-            description: String::new(),
-            image_url: String::new(),
-            image_bytes: None,
-            ok: false,
-            lang: lang_tag.to_owned(),
-            suggestion: None,
-            video_url: None,
-        };
+    let desc = text_for_hud_lang(&cn_desc, lang_tag);
+    if lang_tag == "zh-cn" || (!desc.is_empty() && !cn_img.is_empty()) {
+        return Some((desc, cn_img, "zh-cn".to_owned()));
     }
+    let Some((hl_desc, hl_img, hl_lang)) = hoyolab_point(inner, map_id, encoded_pid, lang_tag)
+    else {
+        return Some((desc, cn_img, "zh-cn".to_owned()));
+    };
+    let img = if cn_img.is_empty() { hl_img } else { cn_img };
+    if desc.is_empty() {
+        Some((hl_desc, img, hl_lang))
+    } else {
+        Some((desc, img, "zh-cn".to_owned()))
+    }
+}
 
-    let (mut desc, mut img_url) = parse_point_info(&env, &inner.api_base);
+fn hoyolab_point(
+    inner: &PinGuideInner,
+    map_id: i32,
+    encoded_pid: &str,
+    lang_tag: &str,
+) -> Option<OfficialPoint> {
+    let from_hoyolab =
+        |lang: &str| fetch_point_info(inner, &inner.api_base, map_id, encoded_pid, lang);
+    let (mut desc, mut img_url) = from_hoyolab(lang_tag)?;
     let mut effective_lang = lang_tag;
 
     // Tier 2 (en-us point/info): backfill missing description and/or screenshot when requested
     // language lacks either field.
     if (desc.is_empty() || img_url.is_empty())
         && lang_tag != "en-us"
-        && let Some((en_desc, en_img)) = fetch_point_info(inner, map_id, &encoded_pid, "en-us")
+        && let Some((en_desc, en_img)) = from_hoyolab("en-us")
     {
         if desc.is_empty() && !en_desc.is_empty() {
             desc = en_desc;
@@ -1409,7 +1519,7 @@ fn fetch_sync_inner(
             if fallback_lang == lang_tag {
                 continue;
             }
-            if let Some((_, fb_img)) = fetch_point_info(inner, map_id, &encoded_pid, fallback_lang)
+            if let Some((_, fb_img)) = from_hoyolab(fallback_lang)
                 && !fb_img.is_empty()
             {
                 img_url = fb_img;
@@ -1417,6 +1527,33 @@ fn fetch_sync_inner(
             }
         }
     }
+    Some((desc, img_url, effective_lang.to_owned()))
+}
+
+fn fetch_sync_inner(
+    inner: &PinGuideInner,
+    pin_id: &str,
+    map_id: i32,
+    lang_tag: &str,
+    site: OfficialMapSite,
+) -> PinGuide {
+    let encoded_pid = url_encode_component(pin_id);
+    let point = match site {
+        OfficialMapSite::Hoyolab => hoyolab_point(inner, map_id, &encoded_pid, lang_tag),
+        OfficialMapSite::Miyoushe => miyoushe_point(inner, map_id, &encoded_pid, lang_tag),
+    };
+    let Some((desc, img_url, effective_lang)) = point else {
+        return PinGuide {
+            pin_id: pin_id.to_owned(),
+            description: String::new(),
+            image_url: String::new(),
+            image_bytes: None,
+            ok: false,
+            lang: lang_tag.to_owned(),
+            suggestion: None,
+            video_url: None,
+        };
+    };
 
     let mut image_bytes = None;
     if !img_url.is_empty() && is_allowed_image_url_for_base(&img_url, &inner.api_base) {
@@ -1473,7 +1610,7 @@ fn fetch_sync_inner(
         image_url: img_url,
         image_bytes,
         ok: true,
-        lang: effective_lang.to_owned(),
+        lang: effective_lang,
         suggestion: None,
         video_url: None,
     }
@@ -1704,16 +1841,19 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
             (lt, p, kind, callback)
         };
 
-        let is_hoyolab = matches!(job_kind, GuideJobKind::Hoyolab { .. });
-        let guide = if is_hoyolab
+        let job_site = match &job_kind {
+            GuideJobKind::Official { site, .. } => Some(*site),
+            _ => None,
+        };
+        let (guide, from_disk) = if let Some(site) = job_site
             && let Some(ref dir) = inner.cache_dir
-            && let Some(hit) = read_guide_disk_cache(dir, &lang_tag, &pid)
+            && let Some(hit) = read_guide_disk_cache(dir, site, &lang_tag, &pid)
         {
-            hit
+            (hit, true)
         } else {
-            match job_kind {
-                GuideJobKind::Hoyolab { map_id } => {
-                    fetch_sync_inner(&inner, &pid, map_id, &lang_tag)
+            let fetched = match job_kind {
+                GuideJobKind::Official { map_id, site } => {
+                    fetch_sync_inner(&inner, &pid, map_id, &lang_tag, site)
                 }
                 GuideJobKind::Inline {
                     description,
@@ -1733,7 +1873,8 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
                     &official_image,
                     advance,
                 ),
-            }
+            };
+            (fetched, false)
         };
         let cache_key = (lang_tag, pid);
 
@@ -1741,20 +1882,35 @@ fn worker_loop(inner: Arc<PinGuideInner>) {
             && (guide.image_url.is_empty()
                 || guide.image_bytes.as_ref().is_some_and(|b| !b.is_empty()));
         let mut need_prune = false;
-        if should_cache
-            && is_hoyolab
+        let wrote_disk = if should_cache
+            && !from_disk
+            && let Some(site) = job_site
             && let Some(ref dir) = inner.cache_dir
-            && write_guide_disk_cache(dir, &guide)
+        {
+            let still_wanted_for_disk = inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .official_site
+                == site;
+            if still_wanted_for_disk {
+                write_guide_disk_cache(dir, site, &cache_key.0, &guide)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.disk_writes = st.disk_writes.saturating_add(1);
-            need_prune = st.disk_writes.is_multiple_of(GUIDE_DISK_PRUNE_EVERY);
+            if wrote_disk {
+                st.disk_writes = st.disk_writes.saturating_add(1);
+                need_prune = st.disk_writes.is_multiple_of(GUIDE_DISK_PRUNE_EVERY);
+            }
             st.inflight.remove(&cache_key);
-            insert_guide_into_cache(&mut st, cache_key, guide.clone());
-        } else {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.inflight.remove(&cache_key);
-            if should_cache {
+            // The map was switched while this ran: the text belongs to the other site.
+            let still_wanted = job_site.is_none_or(|site| site == st.official_site);
+            if should_cache && still_wanted {
                 insert_guide_into_cache(&mut st, cache_key, guide.clone());
             }
         }
@@ -3839,6 +3995,108 @@ mod tests {
             resized_image_url("https://example.com/a.png"),
             "https://example.com/a.png"
         );
+    }
+
+    /// Answers like the two live sites: pin 1 has Chinese text on Miyoushe and other text on HoYoLAB,
+    /// pin 2 has only a picture on Miyoushe.
+    fn two_site_fetcher(miyoushe_up: bool) -> (PinGuideFetcher, Arc<Mutex<Vec<String>>>) {
+        let urls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&urls);
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(move |url| {
+                seen.lock().unwrap().push(url.to_owned());
+                let (text, img) = if url.starts_with(MIYOUSHE_API_BASE) {
+                    if !miyoushe_up {
+                        return Err("timed out".to_owned());
+                    }
+                    let text = if url.contains("point_id=1&") { "树上，神瞳旁边" } else { "" };
+                    (text, "https://act-upload.mihoyo.com/cn.png")
+                } else if url.contains("lang=zh-cn") {
+                    ("HoYoLAB 中文", "https://upload-os-bbs.hoyolab.com/os.png")
+                } else {
+                    ("On the tree", "https://upload-os-bbs.hoyolab.com/os.png")
+                };
+                Ok(json!({"retcode": 0, "data": {"info": {"content": text, "img": img}}}))
+            })),
+            fetch_bytes: Some(Arc::new(|_| Ok(b"PNG_DATA".to_vec()))),
+            ..Default::default()
+        });
+        (fetcher, urls)
+    }
+
+    #[test]
+    fn miyoushe_pins_show_its_own_text_and_a_chinese_reader_never_waits_for_hoyolab() {
+        let (fetcher, urls) = two_site_fetcher(true);
+        fetcher.set_official_site(OfficialMapSite::from_provider(" Miyoushe "));
+
+        let g = fetcher.fetch_sync("1", 2, Some("zh-hans"));
+        assert!(g.ok);
+        assert_eq!(g.description, "树上，神瞳旁边");
+        assert_eq!(g.image_url, "https://act-upload.mihoyo.com/cn.png");
+        assert_eq!(g.lang, "zh-cn");
+        // No text on Miyoushe: the picture alone is the answer.
+        let g = fetcher.fetch_sync("2", 2, Some("zh-hans"));
+        assert!(g.ok && g.description.is_empty() && g.image_bytes.is_some());
+        let seen = urls.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.iter().all(|u| u.starts_with(MIYOUSHE_API_BASE)), "{seen:?}");
+    }
+
+    #[test]
+    fn miyoushe_pins_borrow_hoyolab_text_for_other_languages_and_when_the_site_is_down() {
+        let (fetcher, _) = two_site_fetcher(true);
+        fetcher.set_official_site(OfficialMapSite::Miyoushe);
+        let g = fetcher.fetch_sync("1", 2, Some("en"));
+        assert_eq!(g.description, "On the tree", "an English HUD never shows Chinese text");
+        assert_eq!(g.image_url, "https://act-upload.mihoyo.com/cn.png");
+        assert_eq!(g.lang, "en-us");
+
+        let (fetcher, _) = two_site_fetcher(false);
+        fetcher.set_official_site(OfficialMapSite::Miyoushe);
+        let g = fetcher.fetch_sync("1", 2, Some("zh-hans"));
+        assert!(g.ok);
+        assert_eq!(g.description, "HoYoLAB 中文");
+    }
+
+    #[test]
+    fn switching_official_map_drops_guides_of_the_other_one() {
+        let (fetcher, _) = two_site_fetcher(true);
+        assert_eq!(fetcher.fetch_sync("1", 2, Some("zh-hans")).description, "HoYoLAB 中文");
+        fetcher.register_inline_guide("appsample:9", "tip", "", Some("zh-hans"));
+
+        fetcher.set_official_site(OfficialMapSite::Hoyolab);
+        assert!(fetcher.get_cached("1", Some("zh-hans")).is_some(), "no switch, cache kept");
+        fetcher.set_official_site(OfficialMapSite::Miyoushe);
+        assert!(fetcher.get_cached("1", Some("zh-hans")).is_none());
+        assert!(fetcher.get_cached("appsample:9", Some("zh-hans")).is_some());
+        assert_eq!(fetcher.fetch_sync("1", 2, Some("zh-hans")).description, "树上，神瞳旁边");
+        // Third-party maps borrow HoYoLAB guides again.
+        fetcher.set_official_site(OfficialMapSite::from_provider("kongying"));
+        assert_eq!(fetcher.fetch_sync("1", 2, Some("zh-hans")).description, "HoYoLAB 中文");
+    }
+
+    #[test]
+    fn a_guide_still_loading_when_the_map_is_switched_is_not_cached() {
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new((started_tx, go_rx));
+        let fetcher = PinGuideFetcher::with_config(PinGuideConfig {
+            fetch_json: Some(Arc::new(move |_| {
+                let gate = gate.lock().unwrap();
+                gate.0.send(()).unwrap();
+                gate.1.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(json!({"retcode": 0, "data": {"info": {"content": "old site", "img": ""}}}))
+            })),
+            ..Default::default()
+        });
+        fetcher.set_official_site(OfficialMapSite::Miyoushe);
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(fetcher.request("1", 2, move |g| done_tx.send(g).unwrap(), Some("zh-hans")));
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        fetcher.set_official_site(OfficialMapSite::Hoyolab);
+        go_tx.send(()).unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap().description, "old site");
+        assert!(fetcher.get_cached("1", Some("zh-hans")).is_none());
     }
 
     #[test]

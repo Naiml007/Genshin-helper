@@ -3,13 +3,21 @@
 
     window.__gh_runtime_mode = 'extension';
 
+    // HoYoLAB and Miyoushe (miHoYo's Chinese site) serve the same map front end with the same pin ids
+    // and coordinates, so this file drives both. Only the account, the API host and the pin
+    // descriptions differ.
     const _ghHost = String(window.location.hostname || '').toLowerCase();
+    const _ghIsMiyoushe = _ghHost === 'act.mihoyo.com';
     if (
-        (_ghHost !== 'hoyolab.com' && !_ghHost.endsWith('.hoyolab.com')) ||
+        (_ghHost !== 'hoyolab.com' && !_ghHost.endsWith('.hoyolab.com') && !_ghIsMiyoushe) ||
         !window.location.pathname.includes('/interactive-map/')
     ) {
         return;
     }
+    const MAP_PROVIDER_ID = _ghIsMiyoushe ? 'miyoushe' : 'hoyolab';
+    const MAP_API_BASE = _ghIsMiyoushe
+        ? 'https://api-takumi.mihoyo.com/common/map_user/ys_obc'
+        : 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
 
     const SCRIPT_VERSION = 'v5.15.1';
     const SCRIPT_BUILD = '5.15.1-r1';
@@ -292,9 +300,15 @@
 
     function tr(key, params) {
         if (window.GHI18n && typeof window.GHI18n.t === 'function') {
-            return window.GHI18n.t(key, params);
+            return window.GHI18n.t(key, { site: mapSiteName(), ...(params || {}) });
         }
         return key;
+    }
+
+    // Name of this map site in the page's own messages ({site}).
+    function mapSiteName() {
+        if (MAP_PROVIDER_ID !== 'miyoushe') return 'HoYoLAB';
+        return window.GHI18n && window.GHI18n.getLang() === 'zh-hans' ? '米游社' : 'Miyoushe';
     }
 
     console.log(`%c[Genshin Helper ${SCRIPT_BUILD}] Loaded (i18n ${window.GHI18n ? 'ok' : 'MISSING'}) (In-Place Dual Marker + Drag Auto-Unpin + Safe Compact UI)`, 'color: #38bdf8; font-size: 16px; font-weight: bold;');
@@ -3963,7 +3977,7 @@
             method: 'POST',
             body: {
                 tab_id: GH_TAB_ID,
-                provider_id: 'hoyolab',
+                provider_id: MAP_PROVIDER_ID,
                 visible: isVisible,
                 focused: isFocused,
                 interacted: Boolean(opts && opts.interacted),
@@ -4070,7 +4084,7 @@
                 method: 'POST',
                 body: {
                     tab_id: GH_TAB_ID,
-                    provider_id: 'hoyolab',
+                    provider_id: MAP_PROVIDER_ID,
                     tab_visible: tabVisible,
                     tab_focused: tabFocused,
                     center: [center.lat, center.lng],
@@ -4117,7 +4131,7 @@
                         const atId = data.active_target.id !== undefined && data.active_target.id !== null
                             ? String(data.active_target.id)
                             : '';
-                        const provOk = !data.active_map_provider || String(data.active_map_provider).toLowerCase() === 'hoyolab';
+                        const provOk = !data.active_map_provider || String(data.active_map_provider).toLowerCase() === MAP_PROVIDER_ID;
                         if (atId && !atId.includes(':') && provOk) {
                             setActiveNavTarget(data.active_target);
                         } else if (!data.locked_target) {
@@ -4587,7 +4601,7 @@
 
         const isEventForThisHoyolabTab = (ev) => {
             if (!ev || typeof ev !== 'object') return true;
-            if (ev.target_provider && String(ev.target_provider).toLowerCase() !== 'hoyolab') return false;
+            if (ev.target_provider && String(ev.target_provider).toLowerCase() !== MAP_PROVIDER_ID) return false;
             if (ev.owner_tab_id && String(ev.owner_tab_id) !== GH_TAB_ID) return false;
             return true;
         };
@@ -4595,7 +4609,7 @@
         if (data.type === 'TARGET_LOCK_UPDATED') {
             const locked = data.locked_target || null;
             const lockedId = locked && locked.id !== undefined && locked.id !== null ? String(locked.id) : '';
-            if (locked && (lockedId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab'))) {
+            if (locked && (lockedId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== MAP_PROVIDER_ID))) {
                 setActiveLockedPin(null);
             } else {
                 setActiveLockedPin(locked);
@@ -4606,7 +4620,7 @@
         if (data.type === 'NAV_TARGET_UPDATED') {
             const tgt = data.target || null;
             const tgtId = tgt && tgt.id !== undefined && tgt.id !== null ? String(tgt.id) : '';
-            if (!tgt || !tgtId || tgtId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab')) {
+            if (!tgt || !tgtId || tgtId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== MAP_PROVIDER_ID)) {
                 setActiveNavTarget(null);
             } else {
                 setActiveNavTarget(tgt);
@@ -4615,7 +4629,7 @@
         }
 
         if (data.type === 'TSP_ROUTE_UPDATED') {
-            if (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab') {
+            if (data.target_provider && String(data.target_provider).toLowerCase() !== MAP_PROVIDER_ID) {
                 clearTspRouteFromMap();
                 return;
             }
@@ -6084,7 +6098,7 @@
                     floor_name: layer.floor_name,
                     lock_floor: Boolean(lockFloor),
                     tab_id: GH_TAB_ID,
-                    provider_id: 'hoyolab',
+                    provider_id: MAP_PROVIDER_ID,
                     user_initiated: true
                 }
             });
@@ -6117,7 +6131,7 @@
                 body: {
                     action: 'unlock_manual_floor',
                     tab_id: GH_TAB_ID,
-                    provider_id: 'hoyolab',
+                    provider_id: MAP_PROVIDER_ID,
                     user_initiated: true
                 }
             });
@@ -6410,6 +6424,8 @@
     }
 
     function _ghHoyolabApiLang() {
+        // Miyoushe has Chinese data only.
+        if (MAP_PROVIDER_ID === 'miyoushe') return 'zh-cn';
         const lang = window.GHI18n && typeof window.GHI18n.getLang === 'function' ? window.GHI18n.getLang() : 'en';
         if (lang === 'vi') return 'vi-vn';
         if (lang === 'ja') return 'ja-jp';
@@ -6426,7 +6442,7 @@
             return { ok: true, retcode: 0 };
         }
         const apiLang = _ghHoyolabApiLang();
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `${MAP_API_BASE}/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         try {
             const resp = await fetch(url, {
                 method: 'POST',
@@ -6512,7 +6528,7 @@
             ? parseInt(targetMapId, 10)
             : curMid;
         const apiLang = _ghHoyolabApiLang();
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `${MAP_API_BASE}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         try {
             const env = await _fetchHoyolabOriginJson(url);
             if (!_isSuccessfulMarkedEnvelope(env)) {
@@ -6616,7 +6632,7 @@
     async function handleNavMarkPin(data) {
         const rawPinId = (data && data.pin_id !== undefined && data.pin_id !== null) ? String(data.pin_id) : '';
         if (rawPinId.includes(':')) return;
-        if (data && data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab') return;
+        if (data && data.target_provider && String(data.target_provider).toLowerCase() !== MAP_PROVIDER_ID) return;
         if (data && data.owner_tab_id && String(data.owner_tab_id) !== GH_TAB_ID) return;
         const task = navMarkChain.then(async () => {
             const action = (data && data.action === 'unmark') ? 'unmark' : 'mark';
@@ -7126,7 +7142,7 @@
             return inflight.then(runQueued, runQueued);
         }
         const apiLang = _ghHoyolabApiLang();
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `${MAP_API_BASE}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         const p = _fetchHoyolabOriginJson(url)
             .then((env) => {
                 if (_isSuccessfulMarkedEnvelope(env)) {
@@ -7355,7 +7371,7 @@
         if (labelNamesByKey.has(key)) return Promise.resolve(labelNamesByKey.get(key));
         if (labelFetchInFlight.has(key)) return labelFetchInFlight.get(key);
         const apiLang = key.split('|')[1];
-        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/label/tree?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        const url = `${MAP_API_BASE}/v1/map/label/tree?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
         const p = _fetchHoyolabOriginJson(url)
             .then((env) => {
                 const names = new Map();
@@ -8344,7 +8360,7 @@
                 : null;
             const nearbyBody = {
                 tab_id: GH_TAB_ID,
-                provider_id: 'hoyolab',
+                provider_id: MAP_PROVIDER_ID,
                 tab_visible: !document.hidden,
                 tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
                 user_initiated: userInitiated,
@@ -8599,7 +8615,7 @@
             const categories = Array.from(catMap.values()).sort((a, b) => b.count - a.count || a.id - b.id);
             const lanPinsBody = {
                 tab_id: GH_TAB_ID,
-                provider_id: 'hoyolab',
+                provider_id: MAP_PROVIDER_ID,
                 tab_visible: !document.hidden,
                 tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
                 user_initiated: (typeof userInitiated === 'boolean') ? userInitiated : Boolean(force),
@@ -9447,14 +9463,13 @@
         const fmt = normalizedFmt;
         const mapId = getCurrentWebMapId();
         const apiLang = _ghHoyolabApiLang();
-        const apiBase = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
 
         exportInProgress = true;
         setLog(tr('page.export.fetching', { format: fmt }), '#38bdf8');
         try {
             // Fetch FULL point/list WITHOUT narrow label_ids filter so hidden categories are never dropped
-            const pointListUrl = `${apiBase}/v2/map/point/list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
-            const markedListUrl = `${apiBase}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+            const pointListUrl = `${MAP_API_BASE}/v2/map/point/list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+            const markedListUrl = `${MAP_API_BASE}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mapId)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
 
             const [pointListEnvelope, markedListEnvelope] = await Promise.all([
                 _fetchHoyolabOriginJson(pointListUrl),
@@ -9462,11 +9477,11 @@
             ]);
 
             if (markedListEnvelope && typeof markedListEnvelope.retcode === 'number' && markedListEnvelope.retcode !== 0) {
-                if (markedListEnvelope.retcode === -100 || markedListEnvelope.retcode === 10001) {
+                if ([-100, -2004, 10001].includes(markedListEnvelope.retcode)) {
                     setLog(tr('page.export.login_required'), '#f59e0b');
-                    return { ok: false, error: 'HoYoLAB login required' };
+                    return { ok: false, error: `${mapSiteName()} login required` };
                 }
-                throw new Error(markedListEnvelope.message || `HoYoLAB retcode ${markedListEnvelope.retcode}`);
+                throw new Error(markedListEnvelope.message || `${mapSiteName()} retcode ${markedListEnvelope.retcode}`);
             }
 
             const res = await extRequest('/cross_map_export', {
@@ -11753,7 +11768,7 @@
         const ctx = findMapContext();
         const mapId = getCurrentWebMapId();
         if (!ctx) {
-            return { ok: false, provider: 'hoyolab', map_id: mapId, mode: 'visible', pins: [], error: 'HoYoLAB map context not ready' };
+            return { ok: false, provider: MAP_PROVIDER_ID, map_id: mapId, mode: 'visible', pins: [], error: `${mapSiteName()} map context not ready` };
         }
         _ensureLabelNames(mapId);
         let centerLat = 0;
@@ -11783,7 +11798,7 @@
             is_custom: false
         })).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
 
-        return { ok: true, provider: 'hoyolab', map_id: mapId, mode: 'visible', pins, truncated: rawPins.length > maxPins };
+        return { ok: true, provider: MAP_PROVIDER_ID, map_id: mapId, mode: 'visible', pins, truncated: rawPins.length > maxPins };
     }
 
     window.__GH_BRIDGE__ = Object.freeze({

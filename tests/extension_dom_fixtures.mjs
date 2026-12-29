@@ -978,6 +978,8 @@ async function main() {
         const _labelNameFor = () => 'Chests';
         const extRequest = (path, opts) => { reqCalls.push({ path, body: opts.body }); return Promise.resolve({ ok: true }); };
         const GH_TAB_ID = 'tab_dom_test';
+        const MAP_PROVIDER_ID = 'hoyolab';
+        const MAP_API_BASE = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
         const renderRouteBar = () => {};
         const clearTspRouteFromMap = () => { overlayCalls.push('clear'); };
         const renderTspRouteOnMap = (p) => { overlayCalls.push(p); };
@@ -1087,6 +1089,8 @@ async function main() {
         const NEARBY_QUERY_RADIUS = 260;
         const NEARBY_QUERY_LIMIT = 40;
         const GH_TAB_ID = 'tab_ja_test';
+        const MAP_PROVIDER_ID = 'hoyolab';
+        const MAP_API_BASE = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
         let mockRouteState = null;
         let curLabel = '精巧な宝箱';
         const _labelNameFor = (lid) => (Number(lid) === 18 ? curLabel : '');

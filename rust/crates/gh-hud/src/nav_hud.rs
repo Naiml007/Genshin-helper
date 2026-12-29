@@ -300,7 +300,8 @@ impl HudPalette {
 
 /// Name of the map site a pin's guide comes from, for the Guide card's loading / empty / error text.
 /// Third-party pins are namespaced (`appsample:<id>`, `kongying:<id>`) and carry their own inline
-/// guide; everything else is a HoYoLAB pin fetched by `PinGuideFetcher`.
+/// guide; a bare number is an official pin fetched by `PinGuideFetcher` from HoYoLAB, or from
+/// Miyoushe while that map is active.
 /// The suggestion position to show, only while its pin is still the target.
 fn guide_suggestion_for_target(
     raw: Option<&(String, usize, usize)>,
@@ -311,13 +312,17 @@ fn guide_suggestion_for_target(
     (target.id == *pid).then_some((*index, *total))
 }
 
-pub fn guide_source_name(pin_id: &str) -> &'static str {
+pub fn guide_source_name(pin_id: &str, map_provider: &str, lang: &str) -> &'static str {
     if pin_id.starts_with("appsample:") {
         "AppSample"
     } else if pin_id.starts_with("kongying:") {
         "Kongying"
-    } else {
+    } else if map_provider != "miyoushe" {
         "HoYoLAB"
+    } else if gh_core::i18n::is_simplified_chinese_tag(lang) {
+        "米游社"
+    } else {
+        "Miyoushe"
     }
 }
 
@@ -1909,6 +1914,8 @@ pub struct NavRenderOptions<'a> {
     pub guide_suggestion: Option<(usize, usize)>,
     /// Display name of the "next guide suggestion" hotkey.
     pub guide_next_hotkey_label: &'a str,
+    /// Active map provider id; decides which official map a bare numeric pin id is named after.
+    pub map_provider: &'a str,
     pub flash_text: &'a str,
     pub flash_kind: HudPalette,
     pub edit_mode: bool,
@@ -1935,6 +1942,7 @@ impl Default for NavRenderOptions<'_> {
             guide_frame_index: 0,
             guide_suggestion: None,
             guide_next_hotkey_label: "",
+            map_provider: "",
             flash_text: "",
             flash_kind: HudPalette::Info,
             edit_mode: false,
@@ -4181,7 +4189,7 @@ impl NavHudRenderer {
                 && !t.image_url.is_empty()
                 && (opts.guide_status == "loading" || opts.guide_status.is_empty());
             if t.description.is_empty() && guide_media.is_none() && !video_active {
-                let source = [("source", guide_source_name(&t.id))];
+                let source = [("source", guide_source_name(&t.id, opts.map_provider, &eff_lang))];
                 if opts.guide_status == "error" {
                     guide_placeholder = t_lang("hud.guide.image_failed", Some(&eff_lang), &source);
                 } else if guide_loading {
@@ -5350,6 +5358,7 @@ struct NavHudShared {
     /// `(pin_id, index, total)` of the community guide suggestion currently shown.
     guide_suggestion: Option<(String, usize, usize)>,
     guide_next_hotkey_label: String,
+    map_provider: String,
     guide_video: GuideVideoHudState,
     on_guide_video_action: Option<GuideVideoActionCallback>,
     flash: Option<FlashState>,
@@ -5487,6 +5496,7 @@ struct OffscreenInputs {
     guide_status: String,
     guide_suggestion: Option<(String, usize, usize)>,
     guide_next_label: String,
+    map_provider: String,
     edit_mode: bool,
     label_resolver: (Option<LabelResolver>, u64),
 }
@@ -5622,6 +5632,7 @@ impl NavHudOffscreen {
             guide_frame_index: 0,
             guide_suggestion: guide_suggestion_for_target(s.guide_suggestion.as_ref(), &guidance),
             guide_next_hotkey_label: &s.guide_next_label,
+            map_provider: &s.map_provider,
             flash_text: flash.as_ref().map(|(text, _)| text.as_str()).unwrap_or(""),
             flash_kind: flash.as_ref().map(|(_, kind)| *kind).unwrap_or(HudPalette::Info),
             edit_mode: s.edit_mode,
@@ -5676,6 +5687,7 @@ struct CachedNavSnapshot {
     guide_status: String,
     guide_suggestion: Option<(String, usize, usize)>,
     guide_next_label: String,
+    map_provider: String,
     guide_video: GuideVideoHudState,
     edit_mode: bool,
 }
@@ -5970,6 +5982,7 @@ impl NavHandler {
                     guide_status: g.guide_status.clone(),
                     guide_suggestion: g.guide_suggestion.clone(),
                     guide_next_label: g.guide_next_hotkey_label.clone(),
+                    map_provider: g.map_provider.clone(),
                     guide_video: g.guide_video.clone(),
                     edit_mode: g.edit_mode,
                 })
@@ -6129,6 +6142,7 @@ impl NavHandler {
             guide_frame_index,
             guide_suggestion: guide_suggestion_for_target(snap.guide_suggestion.as_ref(), guidance),
             guide_next_hotkey_label: &snap.guide_next_label,
+            map_provider: &snap.map_provider,
             flash_text: snap.flash.as_ref().map(|f| f.text.as_str()).unwrap_or(""),
             flash_kind: snap.flash.as_ref().map(|f| f.kind).unwrap_or(HudPalette::Info),
             edit_mode: snap.edit_mode,
@@ -6459,6 +6473,7 @@ impl NavMiniHud {
             guide_status: String::new(),
             guide_suggestion: None,
             guide_next_hotkey_label: String::new(),
+            map_provider: String::new(),
             guide_video: GuideVideoHudState::default(),
             on_guide_video_action: None,
             flash: None,
@@ -7059,6 +7074,7 @@ impl NavMiniHud {
                 guide_status: g.guide_status.clone(),
                 guide_suggestion: g.guide_suggestion.clone(),
                 guide_next_label: g.guide_next_hotkey_label.clone(),
+                map_provider: g.map_provider.clone(),
                 edit_mode: g.edit_mode,
                 label_resolver: (g.label_resolver.clone(), g.resolver_version),
             }
@@ -7147,6 +7163,15 @@ impl NavMiniHud {
         let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
         if g.guide_next_hotkey_label != label {
             g.guide_next_hotkey_label = label.to_owned();
+            g.state_version += 1;
+        }
+    }
+
+    /// Remembers the active map provider for the Guide card's source name.
+    pub fn set_map_provider(&self, provider: &str) {
+        let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
+        if g.map_provider != provider {
+            g.map_provider = provider.to_owned();
             g.state_version += 1;
         }
     }
@@ -9504,9 +9529,12 @@ mod tests {
 
     #[test]
     fn guide_text_names_the_pin_source_for_third_party_pins() {
-        assert_eq!(guide_source_name("107596"), "HoYoLAB");
-        assert_eq!(guide_source_name("appsample:15130"), "AppSample");
-        assert_eq!(guide_source_name("kongying:560"), "Kongying");
+        assert_eq!(guide_source_name("107596", "hoyolab", "zh-hans"), "HoYoLAB");
+        assert_eq!(guide_source_name("107596", "", "en"), "HoYoLAB");
+        assert_eq!(guide_source_name("107596", "miyoushe", "zh-hans"), "米游社");
+        assert_eq!(guide_source_name("107596", "miyoushe", "en"), "Miyoushe");
+        assert_eq!(guide_source_name("appsample:15130", "miyoushe", "en"), "AppSample");
+        assert_eq!(guide_source_name("kongying:560", "kongying", "en"), "Kongying");
         for lang in ["vi", "en"] {
             for key in ["hud.guide.empty", "hud.guide.loading", "hud.guide.image_failed"] {
                 let s = gh_core::i18n::t_lang(key, Some(lang), &[("source", "AppSample")]);
@@ -9848,6 +9876,7 @@ mod tests {
             guide_status: String::new(),
             guide_suggestion: None,
             guide_next_label: String::new(),
+            map_provider: String::new(),
             edit_mode: false,
             label_resolver: (None, 0),
         }

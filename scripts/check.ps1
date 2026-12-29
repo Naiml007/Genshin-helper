@@ -61,7 +61,7 @@ Use only with explicit user approval; usage is always logged.
 Include `web-bench` (requires port 8765 to be free; close GenshinHelper first).
 
 .PARAMETER ProviderLive
-Include `provider-live` (runs `tests/provider_live_smoke.mjs` against live AppSample, Kongying v3, and HoYoLAB in headless Chromium; requires network).
+Include `provider-live` (runs `tests/provider_live_smoke.mjs` against live AppSample, Kongying v3, and HoYoLAB, then `tests/miyoushe_live_smoke.mjs` against live Miyoushe, in headless Chromium; requires network).
 
 .PARAMETER LongSession
 Include `player-long` (runs `tests/player/long_session.mjs` pre-release soak across all 18 recordings in one app and browser without restarting).
@@ -2830,6 +2830,9 @@ function Build-RealExecutors {
                 return
             }
             $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\provider_live_smoke.mjs'))
+            if ($outcome.ExitCode -eq 0) {
+                $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @((Join-Path $repoRoot 'tests\miyoushe_live_smoke.mjs'))
+            }
         }.GetNewClosure()
 
         'player-long' = {

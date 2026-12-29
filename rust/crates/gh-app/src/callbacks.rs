@@ -18,7 +18,9 @@ use gh_core::tsp_route::{
 use gh_core::{CoreError, CoreResult};
 use gh_hud::toast::ToastKind;
 use gh_net::community_guide::{CommunitySource, text_for_hud_lang};
-use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuideFetcher, clean_guide_text, hoyolab_lang_tag};
+use gh_net::pin_guide::{
+    HoYoLABLabelCatalog, OfficialMapSite, PinGuideFetcher, clean_guide_text, hoyolab_lang_tag,
+};
 use gh_net::sync_server::HOTKEY_ACTIONS;
 use gh_net::wish_validator::{WishValidationOutcome, validate_wish_url_blocking};
 use gh_win32::capture::WindowFinder;
@@ -1690,6 +1692,10 @@ impl ServerCallbacks for AppServerCallbacks {
         if cleared_pins {
             self.state.radar_pins_gen.fetch_add(1, Ordering::Release);
         }
+        self.state
+            .guide_fetcher
+            .set_official_site(OfficialMapSite::from_provider(provider_id));
+        self.state.nav_hud.set_map_provider(provider_id);
         let had_lock = {
             let mut nav = self
                 .state
@@ -2781,7 +2787,31 @@ mod tests {
             json_urls.lock().unwrap()
         );
         assert!(byte_urls.lock().unwrap().iter().any(|u| u == AS_IMG));
-        assert_eq!(gh_hud::nav_hud::guide_source_name(&t2.id), "AppSample");
+        assert_eq!(
+            gh_hud::nav_hud::guide_source_name(&t2.id, "appsample", "en"),
+            "AppSample"
+        );
+
+        // 4. Miyoushe shares HoYoLAB's pin ids: the same pin now loads Miyoushe's own guide.
+        let (code, _) = post(
+            "/nearby_pins",
+            json!({
+                "tab_id": "cn_tab", "provider_id": "miyoushe", "tab_visible": true,
+                "tab_focused": true, "user_initiated": true, "map_id": 2,
+                "pins": [{"id": "107596", "name": "宝箱", "lat": 100.0, "lng": 200.3, "map_id": 2}]
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(state.server.active_provider(), "miyoushe");
+        assert_eq!(tick_target(&state).expect("Miyoushe target").id, "107596");
+        assert!(wait_guide(&state, "107596").ok);
+        assert!(
+            json_urls.lock().unwrap()[hoyolab_calls]
+                .starts_with(gh_net::pin_guide::MIYOUSHE_API_BASE),
+            "{:?}",
+            json_urls.lock().unwrap()
+        );
 
         state.server.set_callbacks(None);
         state.server.stop().await;

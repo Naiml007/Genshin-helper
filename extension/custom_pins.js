@@ -1,4 +1,4 @@
-// Reads the pins a player created on their own account (HoYoLAB "My pins", AppSample "My markers").
+// Reads the pins a player created on their own account (HoYoLAB / Miyoushe "My pins", AppSample "My markers").
 // Injected on demand into the map tab's MAIN world by background.js, never as a content script, so
 // it costs nothing until the player asks for an export. Coordinates are canonical HoYoLAB CRS.
 //
@@ -11,7 +11,12 @@
   'use strict';
 
   const MAP_IDS = [2, 7, 9, 34, 36, 37, 40];
-  const HOYOLAB_API = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
+  // The official maps: same API, separate accounts.
+  const OFFICIAL_API = {
+    hoyolab: 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc',
+    miyoushe: 'https://api-takumi.mihoyo.com/common/map_user/ys_obc'
+  };
+  const OFFICIAL_HOSTS = { 'act.hoyolab.com': 'hoyolab', 'act.mihoyo.com': 'miyoushe' };
   const APPSAMPLE_CDN = 'https://game-cdn.appsample.com';
   const KIND_BATCH = 20;
   const MAP_CONCURRENCY = 3;
@@ -36,16 +41,17 @@
 
   function createReader(env) {
     const provider = env.provider;
+    const officialApi = Object.prototype.hasOwnProperty.call(OFFICIAL_API, provider) ? OFFICIAL_API[provider] : '';
 
     // ---- HoYoLAB ----
     async function hoyolabCall(path, params, body) {
-      const q = new URLSearchParams({ ...params, app_sn: 'ys_obc', lang: HOYOLAB_LANGS[env.lang] || 'en-us' });
+      const q = new URLSearchParams({ ...params, app_sn: 'ys_obc', lang: provider === 'miyoushe' ? 'zh-cn' : (HOYOLAB_LANGS[env.lang] || 'en-us') });
       let lastErr = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
           const headers = { 'x-rpc-map_version': '4.5' };
           if (body) headers['Content-Type'] = 'application/json';
-          const res = await env.fetch(`${HOYOLAB_API}${path}?${q}`, {
+          const res = await env.fetch(`${officialApi}${path}?${q}`, {
             method: body ? 'POST' : 'GET',
             credentials: 'include',
             // A tab restored with the browser session answers from the HTTP cache until it has finished
@@ -266,13 +272,13 @@
 
     async function scan(mapIds) {
       const ids = Array.isArray(mapIds) && mapIds.length > 0 ? mapIds : MAP_IDS;
-      if (provider === 'hoyolab') return scanHoyolab(ids);
+      if (officialApi) return scanHoyolab(ids);
       if (provider === 'appsample') return scanAppsample(ids);
       return { ok: false, provider, unsupported: true, error: 'This map has no player-created pins', pins: [] };
     }
 
     async function details(refs) {
-      return provider === 'hoyolab' ? hoyolabDetails(refs) : { ok: true, provider, items: {}, failed: [] };
+      return officialApi ? hoyolabDetails(refs) : { ok: true, provider, items: {}, failed: [] };
     }
 
     return { scan, details };
@@ -281,7 +287,7 @@
   function currentReader() {
     const bridge = root.__GH_BRIDGE__ || {};
     const host = String((root.location && root.location.hostname) || '');
-    const provider = host === 'act.hoyolab.com' ? 'hoyolab' : String(bridge.providerId || '');
+    const provider = OFFICIAL_HOSTS[host] || String(bridge.providerId || '');
     const reader = createReader({
       provider,
       lang: root.GHI18n && typeof root.GHI18n.getLang === 'function' ? root.GHI18n.getLang() : 'en',

@@ -96,6 +96,7 @@ const MAX_ROUTE_PINS = 5000;
 
 const PIN_SOURCE_URLS = {
   hoyolab: ['https://act.hoyolab.com/ys/app/interactive-map/*'],
+  miyoushe: ['https://act.mihoyo.com/ys/app/interactive-map/*'],
   appsample: ['https://genshin-impact-map.appsample.com/*'],
   kongying: ['https://v3.yuanshen.site/*', 'https://yuanshen.site/*']
 };
@@ -535,6 +536,30 @@ async function automatePaimonImportOnPage(wishUrl, targetServer, autoSave, expec
   }, 400);
 
   return { ok: true, stage: 'importing', paimon_server: targetServer, auto_save: Boolean(autoSave) };
+}
+
+function activeMapProvider() {
+  const raw = lastStatus && typeof lastStatus.active_map_provider === 'string' ? lastStatus.active_map_provider : '';
+  return raw.trim().toLowerCase() || null;
+}
+
+// Routes made on either official map carry HoYoLAB's provider id and its pin ids, which Miyoushe
+// shares: a player who uses Miyoushe gets such a route there instead of on a HoYoLAB tab.
+async function officialMapInUse(provider) {
+  if (provider !== 'hoyolab') return provider;
+  if (ports.size > 0) return activeMapProvider() === 'miyoushe' ? 'miyoushe' : provider;
+  const stored = await new Promise((res) => {
+    chrome.storage.local.get(['gh_preferred_provider'], (items) => {
+      void chrome.runtime.lastError;
+      res(items || {});
+    });
+  });
+  return stored.gh_preferred_provider === 'miyoushe' ? 'miyoushe' : provider;
+}
+
+// Official map a HOYOLAB_* message is about (HoYoLAB unless it names Miyoushe).
+function officialSiteId(msg) {
+  return msg && msg.provider === 'miyoushe' ? 'miyoushe' : 'hoyolab';
 }
 
 function getConnectedProvidersSummary() {
@@ -2053,29 +2078,26 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
         await sleep(220);
       }
     }
-    const requiredProvider = (opts && typeof opts.requiredProvider === 'string' && opts.requiredProvider.trim())
-      ? opts.requiredProvider.trim().toLowerCase()
+    const requiredProviders = opts && Array.isArray(opts.requiredProviders) && opts.requiredProviders.length > 0
+      ? opts.requiredProviders
       : null;
-    const preferredProvider = requiredProvider
-      || (opts && typeof opts.preferredProvider === 'string' && opts.preferredProvider.trim()
-          ? opts.preferredProvider.trim().toLowerCase()
-          : ((lastStatus && typeof lastStatus.active_map_provider === 'string' && lastStatus.active_map_provider.trim())
-              ? lastStatus.active_map_provider.trim().toLowerCase()
-              : null));
+    const preferredProvider = opts && typeof opts.preferredProvider === 'string' && opts.preferredProvider.trim()
+      ? opts.preferredProvider.trim().toLowerCase()
+      : activeMapProvider();
 
     const allPorts = Array.from(ports);
-    const activePorts = requiredProvider
+    const activePorts = requiredProviders
       ? allPorts.filter((p) => {
           const url = p && p.sender && p.sender.tab && p.sender.tab.url;
-          return GHMapProviders.detectProviderFromUrl(url) === requiredProvider;
+          return requiredProviders.includes(GHMapProviders.detectProviderFromUrl(url));
         })
       : allPorts;
     if (activePorts.length === 0) {
       resolve({
         ok: false,
         noTab: true,
-        error: requiredProvider === 'hoyolab'
-          ? 'No HoYoLAB Map tab connected'
+        error: requiredProviders
+          ? 'No HoYoLAB / Miyoushe Map tab connected'
           : 'No supported Map tab connected'
       });
       return;
@@ -2755,7 +2777,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'GH_CMD_EXPORT_PINS') {
     const targetFormat = typeof msg.targetFormat === 'string' ? msg.targetFormat : 'canonical';
-    forwardCommandToMapTab('GH_CMD_EXPORT_PINS', { targetFormat }, false, { requiredProvider: 'hoyolab' }).then(sendResponse);
+    forwardCommandToMapTab('GH_CMD_EXPORT_PINS', { targetFormat }, false, { requiredProviders: GHMapProviders.OFFICIAL_PROVIDERS }).then(sendResponse);
     return true;
   }
 
@@ -3537,8 +3559,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'HOYOLAB_GET_MARKED') {
     (async () => {
+      // `anyOfficialMap`: the ids answer for either site, so read whichever one the player uses.
+      const siteId = msg.anyOfficialMap && activeMapProvider() === 'miyoushe' ? 'miyoushe' : officialSiteId(msg);
+      const site = GHMapProviders.getProvider(siteId);
       const tabs = await new Promise((res) => {
-        chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (list) => {
+        chrome.tabs.query({ url: site.tabQueryUrl }, (list) => {
           void chrome.runtime.lastError;
           res(Array.isArray(list) ? list : []);
         });
@@ -3547,7 +3572,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         tabs.find((t) => t && t.active && typeof t.url === 'string' && t.url.includes('/interactive-map/')) ||
         tabs.find((t) => t && typeof t.url === 'string' && t.url.includes('/interactive-map/'));
       if (!mapTab || typeof mapTab.id !== 'number') {
-        return { ok: false, noTab: true, error: 'No open HoYoLAB Interactive Map tab found' };
+        return { ok: false, noTab: true, error: `No open ${site.shortName} Interactive Map tab found` };
       }
       const mapIds = Array.isArray(msg.mapIds) && msg.mapIds.length > 0
         ? msg.mapIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
@@ -3555,9 +3580,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const results = await EXT.scripting.executeScript({
         target: { tabId: mapTab.id },
         world: 'MAIN',
-        args: [mapIds],
-        func: async (ids) => {
-          const base = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
+        args: [mapIds, site.apiBase, siteId],
+        func: async (ids, base, provider) => {
           const markedByMap = {};
           for (const mid of ids) {
             const url = `${base}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=en-us`;
@@ -3597,10 +3621,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (rawUid) {
               const digest = await crypto.subtle.digest(
                 'SHA-256',
-                new TextEncoder().encode(`hoyolab:${rawUid}`)
+                new TextEncoder().encode(`${provider}:${rawUid}`)
               );
               const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-              accountId = `hoyolab:${hex.slice(0, 16)}`;
+              accountId = `${provider}:${hex.slice(0, 16)}`;
             }
           } catch (e) {}
           return { ok: true, loggedIn: true, accountId, markedByMap };
@@ -3618,7 +3642,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.kind === 'HOYOLAB_BATCH_MARK') {
     (async () => {
       const tabs = await new Promise((res) => {
-        chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (list) => {
+        chrome.tabs.query({ url: GHMapProviders.getProvider(officialSiteId(msg)).tabQueryUrl }, (list) => {
           void chrome.runtime.lastError;
           res(Array.isArray(list) ? list : []);
         });
@@ -3635,7 +3659,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         : (tabs.find((t) => t && t.active && typeof t.url === 'string' && t.url.includes('/interactive-map/')) ||
           tabs.find((t) => t && typeof t.url === 'string' && t.url.includes('/interactive-map/')));
       if (!mapTab || typeof mapTab.id !== 'number') {
-        return { ok: false, noTab: true, error: hasPinnedTabId ? 'tab_closed' : 'HoYoLAB Interactive Map tab was closed' };
+        return { ok: false, noTab: true, error: hasPinnedTabId ? 'tab_closed' : 'Interactive Map tab was closed' };
       }
       const mapId = Number(msg.mapId) || 2;
       const pointIds = Array.isArray(msg.pointIds)
@@ -3651,8 +3675,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const results = await EXT.scripting.executeScript({
         target: { tabId: mapTab.id },
         world: 'MAIN',
-        args: [mapId, pointIds, isDelete, expectedAccountId],
-        func: async (mid, ids, del, expectedAcct) => {
+        args: [mapId, pointIds, isDelete, expectedAccountId, GHMapProviders.getProvider(officialSiteId(msg)).apiBase, officialSiteId(msg)],
+        func: async (mid, ids, del, expectedAcct, apiBase, provider) => {
           if (expectedAcct) {
             let curAcct = null;
             try {
@@ -3668,10 +3692,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               if (rawUid) {
                 const digest = await crypto.subtle.digest(
                   'SHA-256',
-                  new TextEncoder().encode(`hoyolab:${rawUid}`)
+                  new TextEncoder().encode(`${provider}:${rawUid}`)
                 );
                 const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-                curAcct = `hoyolab:${hex.slice(0, 16)}`;
+                curAcct = `${provider}:${hex.slice(0, 16)}`;
               }
             } catch (e) {}
             if (!curAcct || curAcct !== expectedAcct) {
@@ -3680,7 +3704,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           const t0 = performance.now();
           const resp = await fetch(
-            'https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=en-us',
+            `${apiBase}/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=en-us`,
             {
               method: 'POST',
               credentials: 'include',
@@ -3719,7 +3743,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.kind === 'HOYOLAB_REFRESH_AFTER_IMPORT') {
     (async () => {
       const tabs = await new Promise((res) => {
-        chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (list) => {
+        chrome.tabs.query({ url: GHMapProviders.getProvider(officialSiteId(msg)).tabQueryUrl }, (list) => {
           void chrome.runtime.lastError;
           res(Array.isArray(list) ? list : []);
         });
@@ -3761,13 +3785,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.kind === 'GH_CMD_ROUTE_IMPORT') {
     const rawPayload = (msg.payload && typeof msg.payload === 'object') ? msg.payload : {};
     const focusMapTab = Boolean(rawPayload.focusMapTab);
-    const preferredProvider = (typeof rawPayload.provider === 'string' && rawPayload.provider.trim())
+    const requestedProvider = (typeof rawPayload.provider === 'string' && rawPayload.provider.trim())
       ? rawPayload.provider.trim().toLowerCase()
       : null;
     const forwardPayload = { ...rawPayload };
     delete forwardPayload.focusMapTab;
 
     (async () => {
+      const preferredProvider = await officialMapInUse(requestedProvider);
       const fwd = await forwardCommandToMapTab(
         'GH_CMD_ROUTE_IMPORT',
         forwardPayload,
@@ -3816,8 +3841,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'GH_CMD_OPEN_ROUTE_URL') {
     const rawUrl = typeof msg.url === 'string' ? msg.url.trim() : '';
-    if (!rawUrl.startsWith('https://act.hoyolab.com/ys/app/interactive-map/')) {
-      sendResponse({ ok: false, error: 'Invalid HoYoLAB route share URL' });
+    const routeProvider = GHMapProviders.routeUrlProvider(rawUrl);
+    if (!routeProvider) {
+      sendResponse({ ok: false, error: 'Invalid HoYoLAB / Miyoushe route share URL' });
       return false;
     }
     let cleanUrl = rawUrl;
@@ -3839,7 +3865,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       cleanUrl = u.href;
     } catch (_) {}
     try {
-      chrome.tabs.query({ url: 'https://act.hoyolab.com/*' }, (tabs) => {
+      chrome.tabs.query({ url: GHMapProviders.getProvider(routeProvider).tabQueryUrl }, (tabs) => {
         void chrome.runtime.lastError;
         const mapTab = Array.isArray(tabs)
           ? (

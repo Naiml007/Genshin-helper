@@ -1,12 +1,12 @@
 // Multi-Provider Map Runtime & Open Provider SDK for Genshin-Helper (MAIN world).
 // Runs on non-HoYoLAB supported maps (Kongying Tavern v3, AppSample, and any
 // adapter registered via window.__GH_REGISTER_MAP_PROVIDER__).
-// HoYoLAB Interactive Map continues to be handled by page_main.js untouched.
+// The official maps (HoYoLAB and Miyoushe) are handled by page_main.js.
 (function () {
   'use strict';
 
   const hostLower = String(window.location.hostname || '').toLowerCase();
-  if (hostLower.includes('hoyolab.com') && window.location.pathname.includes('/interactive-map/')) {
+  if ((hostLower.includes('hoyolab.com') || hostLower === 'act.mihoyo.com') && window.location.pathname.includes('/interactive-map/')) {
     return;
   }
 
@@ -5444,7 +5444,7 @@
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
     resetBtn.className = 'gh-route-btn';
-    resetBtn.title = tr('page.route.reset_title', null, 'Restart route from section 1');
+    resetBtn.title = tr('page.route.reset_title', { site: activeAdapter.name }, 'Restart route from section 1');
     const resetLabel = document.createElement('span');
     resetLabel.textContent = tr('page.route.reset_btn', null, 'Reset');
     resetBtn.appendChild(resetLabel);

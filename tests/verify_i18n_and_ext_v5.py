@@ -269,8 +269,11 @@ def verify_extension_i18n_and_manifest() -> None:
         "page_main.js handleNavMarkPin must guard stale popups and fall back to direct HoYoLAB API"
     )
     bg_txt = _read_text("extension/background.js")
-    assert "{ requiredProvider: 'hoyolab' }" in bg_txt, (
-        "background.js must route GH_CMD_EXPORT_PINS strictly to a HoYoLAB tab"
+    assert "{ requiredProviders: GHMapProviders.OFFICIAL_PROVIDERS }" in bg_txt, (
+        "background.js must route GH_CMD_EXPORT_PINS strictly to an official map tab (HoYoLAB / Miyoushe)"
+    )
+    assert "const OFFICIAL_PROVIDERS = ['hoyolab', 'miyoushe'];" in _read_text("extension/providers_registry.js"), (
+        "only the two maps that share HoYoLAB pin ids may count as official"
     )
     assert "if (!hasMatchingProvider) return;" in bg_txt, (
         "background.js focusBestMapTab must not steal window focus in a browser lacking target_provider"
@@ -297,6 +300,7 @@ def verify_extension_i18n_and_manifest() -> None:
     host_perms = set(manifest.get("host_permissions", []))
     for required_origin in (
         "https://act.hoyolab.com/*",
+        "https://act.mihoyo.com/*",
         "https://v3.yuanshen.site/*",
         "https://genshin-impact-map.appsample.com/*",
         "https://paimon.moe/*",
@@ -936,9 +940,11 @@ const routeHarness = new Function(
   // 5. Multi-provider registry + piecewise coordinate transform round-trips
   const Reg = require(path.join(root, 'extension', 'providers_registry.js'));
   assert.strictEqual(Reg.detectProviderFromUrl('https://act.hoyolab.com/ys/app/interactive-map/index.html'), 'hoyolab');
+  assert.strictEqual(Reg.detectProviderFromUrl('https://act.mihoyo.com/ys/app/interactive-map/index.html'), 'miyoushe');
   assert.strictEqual(Reg.detectProviderFromUrl('https://v3.yuanshen.site/#/'), 'kongying');
   assert.strictEqual(Reg.detectProviderFromUrl('https://genshin-impact-map.appsample.com/enkanomiya/'), 'appsample');
   assert.strictEqual(Reg.detectProviderFromUrl('https://example.com/'), null);
+  assert(Reg.getPrivacyMaskCss('miyoushe').includes('.mhy-user'), 'diagnostic screenshots must hide the Miyoushe account');
   assert(Reg.getPrivacyMaskCss('appsample').includes('opacity: 0'));
   assert(Reg.getPrivacyMaskCss('kongying').includes('opacity: 0'));
 
@@ -976,6 +982,7 @@ const routeHarness = new Function(
 
   // 6. Weak-PC HoYoLAB mark-override TTL preservation + coalesced force-refresh queue
   const markSyncSrc = [
+    "const MAP_API_BASE = 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';",
     'const cachedMarkedIdsByMap = new Map();',
     'const lastMarkedFetchOkByMap = new Map();',
     'let localSyncCtrl = null;',

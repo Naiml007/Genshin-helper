@@ -591,6 +591,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const provId = selectMapProvider ? String(selectMapProvider.value || 'hoyolab') : 'hoyolab';
     const providerNames = {
       hoyolab: 'HoYoLAB',
+      miyoushe: t('popup.provider.miyoushe'),
       kongying: 'Kongying',
       appsample: 'AppSample'
     };
@@ -1237,7 +1238,7 @@ document.addEventListener('DOMContentLoaded', () => {
       toggleCompactUi.checked = Boolean(storedPrefs.gh_compact_ui);
     }
     if (selectMapProvider && typeof storedPrefs.gh_preferred_provider === 'string') {
-      const allowed = ['hoyolab', 'kongying', 'appsample'];
+      const allowed = ['hoyolab', 'miyoushe', 'kongying', 'appsample'];
       if (allowed.includes(storedPrefs.gh_preferred_provider)) {
         selectMapProvider.value = storedPrefs.gh_preferred_provider;
       }
@@ -3410,7 +3411,7 @@ document.addEventListener('DOMContentLoaded', () => {
     btnRouteOpenUrl.addEventListener('click', async () => {
       if (btnRouteOpenUrl.disabled) return;
       const rawUrl = (inputRouteUrl.value || '').trim();
-      if (!rawUrl.startsWith('https://act.hoyolab.com/ys/app/interactive-map/')) {
+      if (!window.GHMapProviders.routeUrlProvider(rawUrl)) {
         showFeedback(t('popup.route.invalid_url'), 'warn', 2800);
         return;
       }
