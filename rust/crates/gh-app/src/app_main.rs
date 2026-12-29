@@ -1010,6 +1010,9 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             on_open_map: Some(Arc::new(move || {
                 let prov = st_map.server.active_provider();
                 let url = match prov.as_str() {
+                    "miyoushe" => {
+                        "https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2"
+                    }
                     "kongying" => "https://v3.yuanshen.site/",
                     "appsample" => "https://genshin-impact-map.appsample.com/",
                     _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",

@@ -675,6 +675,19 @@ impl SyncInner {
         Some((norm, had_lock))
     }
 
+    /// Provider that owns `pin_id`. HoYoLAB and Miyoushe share the same numeric ids, so a bare number
+    /// belongs to Miyoushe while that map is the active one.
+    fn provider_of_pin_id(&self, pin_id: &str) -> Option<String> {
+        let inferred = infer_provider_from_pin_id(pin_id)?;
+        if !pin_id.contains(':') {
+            let current = self.current_provider();
+            if current == "miyoushe" {
+                return Some(current);
+            }
+        }
+        Some(inferred)
+    }
+
     fn current_provider(&self) -> String {
         self.active_provider
             .lock()
@@ -1830,19 +1843,19 @@ fn broadcast_inner(
                 "NAV_MARK_PIN" => stamped
                     .get("pin_id")
                     .and_then(Value::as_str)
-                    .and_then(infer_provider_from_pin_id),
+                    .and_then(|id| inner.provider_of_pin_id(id)),
                 "TARGET_LOCK_UPDATED" => stamped
                     .get("locked_target")
                     .and_then(Value::as_object)
                     .and_then(|o| o.get("id"))
                     .and_then(Value::as_str)
-                    .and_then(infer_provider_from_pin_id),
+                    .and_then(|id| inner.provider_of_pin_id(id)),
                 "NAV_TARGET_UPDATED" => stamped
                     .get("target")
                     .and_then(Value::as_object)
                     .and_then(|o| o.get("id"))
                     .and_then(Value::as_str)
-                    .and_then(infer_provider_from_pin_id),
+                    .and_then(|id| inner.provider_of_pin_id(id)),
                 _ => None,
             };
             let target_prov = stamped
@@ -5300,7 +5313,7 @@ async fn handle_nav_command(
         .and_then(|o| o.get("id"))
         .or_else(|| req.get("pin_id"))
         .and_then(Value::as_str)
-        .and_then(infer_provider_from_pin_id);
+        .and_then(|id| inner.provider_of_pin_id(id));
     let req_prov = req
         .get("provider_id")
         .or_else(|| req.get("provider"))
@@ -9340,6 +9353,57 @@ mod tests {
         assert_eq!(ev_ky["target_provider"], "kongying");
         assert!(ev_ky.get("owner_tab_id").is_none());
 
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn numeric_pins_belong_to_miyoushe_while_it_is_the_active_map() {
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            poll_timeout: Duration::from_millis(500),
+            ..Default::default()
+        });
+        let port = srv.start().await.unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+        let focus = |tab: &'static str, provider: &'static str| {
+            let req = cli.post(format!("{base}/tab_visibility")).json(&json!({
+                "tab_id": tab, "provider_id": provider,
+                "visible": true, "focused": true, "interacted": true
+            }));
+            async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let next_event = |msg: Value| {
+            let seq = srv.latest_seq();
+            srv.broadcast(msg, false, false);
+            let req = cli.get(format!("{base}/poll?since={seq}"));
+            async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let mark = || json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "12345", "map_id": 2});
+
+        assert_eq!(focus("cn_tab", "miyoushe").await["active_provider"], "miyoushe");
+        let ev = next_event(mark()).await;
+        assert_eq!(ev["target_provider"], "miyoushe");
+        assert_eq!(ev["owner_tab_id"], "cn_tab");
+        let ev = next_event(json!({
+            "type": "TARGET_LOCK_UPDATED", "locked_target": {"id": "12345", "name": "Chest"}
+        }))
+        .await;
+        assert_eq!(ev["target_provider"], "miyoushe");
+
+        // A command about a bare numeric pin must not throw the player back to HoYoLAB.
+        cli.post(format!("{base}/nav_command"))
+            .json(&json!({"action": "unlock_target", "pin_id": "12345"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(srv.active_provider(), "miyoushe");
+
+        // Namespaced ids keep their own map, and HoYoLAB gets its pins back once it is in use.
+        let ev = next_event(json!({"type": "NAV_MARK_PIN", "action": "mark", "pin_id": "kongying:7"})).await;
+        assert_eq!(ev["target_provider"], "kongying");
+        assert_eq!(focus("os_tab", "hoyolab").await["active_provider"], "hoyolab");
+        assert_eq!(next_event(mark()).await["target_provider"], "hoyolab");
         srv.stop().await;
     }
 

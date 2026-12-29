@@ -84,6 +84,7 @@
             <span class="dir-label" data-i18n="importer.direction.from">Từ (Nguồn)</span>
             <div class="dir-pills" role="group" data-i18n-aria-label="importer.direction.from_aria">
               <button id="src-tab-hoyolab" type="button" class="dir-pill" data-src="hoyolab" data-i18n="importer.provider.hoyolab">HoYoLAB</button>
+              <button id="src-tab-miyoushe" type="button" class="dir-pill" data-src="miyoushe" data-i18n="importer.provider.miyoushe">Miyoushe</button>
               <button id="src-tab-appsample" type="button" class="dir-pill is-active" data-src="appsample" data-i18n="importer.provider.appsample">Appsample</button>
               <button id="src-tab-kongying" type="button" class="dir-pill" data-src="kongying" data-i18n="importer.provider.kongying_short">Kongying</button>
             </div>
@@ -97,6 +98,7 @@
             <span class="dir-label" data-i18n="importer.direction.to">Sang (Đích)</span>
             <div class="dir-pills" role="group" data-i18n-aria-label="importer.direction.to_aria">
               <button id="tgt-tab-hoyolab" type="button" class="dir-pill is-active" data-tgt="hoyolab" data-i18n="importer.provider.hoyolab">HoYoLAB</button>
+              <button id="tgt-tab-miyoushe" type="button" class="dir-pill" data-tgt="miyoushe" data-i18n="importer.provider.miyoushe">Miyoushe</button>
               <button id="tgt-tab-appsample" type="button" class="dir-pill" data-tgt="appsample" data-i18n="importer.provider.appsample">Appsample</button>
               <button id="tgt-tab-kongying" type="button" class="dir-pill" data-tgt="kongying" data-i18n="importer.provider.kongying_short">Kongying</button>
             </div>
@@ -109,12 +111,12 @@
 
         <!-- HoYoLAB Source Panel -->
         <div id="panel-hoyolab" class="source-panel" hidden>
-          <p class="panel-desc" data-i18n="importer.hoyolab.desc">
+          <p id="desc-hoyolab" class="panel-desc">
             Mở tab HoYoLAB Interactive Map đã đăng nhập, rồi bấm nút bên dưới để đọc toàn bộ ghim đã đánh dấu trên cả 7 bản đồ cố định.
           </p>
           <div class="action-row">
             <button id="btn-read-hoyolab" type="button" class="btn btn-primary btn-full">
-              <span class="btn-label" data-i18n="importer.hoyolab.read_tab_btn">Đọc tiến độ từ tab HoYoLAB đang mở</span>
+              <span class="btn-label">Đọc tiến độ từ tab HoYoLAB đang mở</span>
             </button>
           </div>
         </div>

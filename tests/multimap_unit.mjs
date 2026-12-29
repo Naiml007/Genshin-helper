@@ -324,6 +324,30 @@ async function runSuite() {
     );
   }
 
+  // 5b. Every page script runs on the Miyoushe map, and only there on act.mihoyo.com
+  {
+    const manifest = JSON.parse(readFileSync(join(ROOT, 'extension', 'manifest.json'), 'utf8'));
+    const mapPattern = providers.PROVIDERS.miyoushe.tabQueryUrl;
+    const missing = manifest.content_scripts
+      .filter((c) => c.matches.includes('https://act.hoyolab.com/*') && !c.matches.includes(mapPattern))
+      .flatMap((c) => c.js);
+    const wide = manifest.content_scripts.filter((c) => c.matches.some((m) => m.includes('mihoyo') && m !== mapPattern)).length;
+    record('miyoushe_content_scripts', missing.length === 0 && wide === 0 && manifest.host_permissions.includes('https://act.mihoyo.com/*'),
+      `scripts not on the Miyoushe map: ${missing.join(', ') || 'none'}; wider patterns: ${wide}`);
+    // Chromium refuses to load an extension whose web_accessible_resources match has a path.
+    const war = manifest.web_accessible_resources.flatMap((r) => r.matches);
+    record('miyoushe_web_accessible_locales', war.includes('https://act.mihoyo.com/*') && war.every((m) => new URL(m.replace('*', '')).pathname === '/'), war.join(', '));
+    const share = (u) => providers.routeUrlProvider(u);
+    const links = [
+      share(' https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2?share_id=1 '),
+      share('https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2?share_id=1'),
+      share('https://act.mihoyo.com/ys/event/x?u=https://act.mihoyo.com/ys/app/interactive-map/'),
+      share('https://v3.yuanshen.site/'),
+      share(null),
+    ];
+    record('official_route_links', JSON.stringify(links) === JSON.stringify(['miyoushe', 'hoyolab', null, null, null]), JSON.stringify(links));
+  }
+
   // 6. detectProviderFromUrl coverage
   {
     const urlCases = [
@@ -342,6 +366,27 @@ async function runSuite() {
         id: 'url_hoyolab_lang_query',
         url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=vi-vn#/map/2',
         expected: 'hoyolab',
+      },
+      // Valid Miyoushe URLs (miHoYo's Chinese map)
+      {
+        id: 'url_miyoushe_hash_map2',
+        url: 'https://act.mihoyo.com/ys/app/interactive-map/index.html?lang=zh-cn#/map/2?shown_types=',
+        expected: 'miyoushe',
+      },
+      {
+        id: 'url_miyoushe_other_event_page',
+        url: 'https://act.mihoyo.com/ys/event/signin/index.html',
+        expected: null,
+      },
+      {
+        id: 'url_miyoushe_wiki',
+        url: 'https://baike.mihoyo.com/ys/obc/',
+        expected: null,
+      },
+      {
+        id: 'url_spoof_miyoushe_suffix',
+        url: 'https://act.mihoyo.com.evil.com/ys/app/interactive-map/index.html',
+        expected: null,
       },
       // Valid Kongying URLs
       {

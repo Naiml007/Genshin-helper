@@ -1084,9 +1084,70 @@ async function runAppsampleCloudAuthTests() {
   assert.strictEqual(legacyReplaced, 1);
 }
 
+// HoYoLAB -> Miyoushe and its undo: every read, write and snapshot must name the right one of the two
+// official accounts.
+async function runMiyousheSyncTest() {
+  const accounts = {
+    hoyolab: { ok: true, loggedIn: true, tabId: 11, accountId: 'hoyolab:a', markedByMap: { 2: [5, 6] } },
+    miyoushe: { ok: true, loggedIn: true, tabId: 33, accountId: 'miyoushe:b', markedByMap: { 2: [6] } }
+  };
+  const snapshots = [];
+  const h = createImporterHarness({
+    target: 'miyoushe',
+    bgHandler: (msg) => {
+      if (msg.kind === 'HOYOLAB_GET_MARKED') return accounts[msg.provider];
+      if (msg.kind === 'HOYOLAB_BATCH_MARK' || msg.kind === 'HOYOLAB_REFRESH_AFTER_IMPORT') return { ok: true };
+      if (msg.path === '/cross_map_import_preview') {
+        return { ok: true, data: { ok: true, source: msg.body.source, target: msg.body.target, totals: {}, maps: [
+          { map_id: 2, map_name: 'Teyvat', source_count: 2, already_marked_count: 1, exact_ids: [5], high_ids: [], medium_ids: [], ambiguous_ids: [], unmatched_count: 0 }
+        ] } };
+      }
+      if (msg.path === '/cross_map_import_history') {
+        if (msg.body && msg.body.action === 'save') snapshots.unshift(msg.body.snapshot);
+        return { ok: true, data: { ok: true, snapshots: snapshots.slice() } };
+      }
+      return undefined;
+    }
+  });
+  const click = async (el) => {
+    for (const fn of el.listeners.get('click') || []) await fn();
+    await flushMicrotasks(20);
+  };
+  await h.init();
+  await click(h.getEl('src-tab-hoyolab'));
+  for (const id of ['chk-tier-exact', 'chk-tier-medium']) h.getEl(id).checked = true;
+  await click(h.getEl('btn-read-hoyolab'));
+  const preview = h.bgCalls.find((m) => m.path === '/cross_map_import_preview').body;
+  assert.equal(preview.source, 'hoyolab');
+  assert.equal(preview.target, 'miyoushe');
+  assert.deepEqual(plain(preview.source_marked_by_map), { 2: [5, 6] });
+  assert.deepEqual(plain(preview.already_marked_by_map), { 2: [6] });
+
+  await click(h.getEl('btn-start-sync'));
+  assert.ok(!h.bgCalls.some((m) => m.kind === 'HOYOLAB_BATCH_MARK'), 'the first click only asks to confirm');
+  await click(h.getEl('btn-start-sync'));
+  const write = h.bgCalls.find((m) => m.kind === 'HOYOLAB_BATCH_MARK');
+  assert.deepEqual(plain(write), { kind: 'HOYOLAB_BATCH_MARK', provider: 'miyoushe', tabId: 33, mapId: 2, pointIds: [5], isDelete: false, expectedAccountId: 'miyoushe:b' });
+  assert.equal(snapshots[0].target, 'miyoushe');
+  assert.equal(snapshots[0].target_account_id, 'miyoushe:b');
+
+  const undo = h.getEl('history-list').children.flatMap((row) => row.children).find((el) => /btn-danger/.test(el.className));
+  assert.ok(undo && !undo.disabled, 'the new snapshot must offer an undo');
+  h.bgCalls.length = 0;
+  await click(undo);
+  await click(undo);
+  const del = h.bgCalls.find((m) => m.kind === 'HOYOLAB_BATCH_MARK');
+  assert.ok(del, 'undo must write');
+  assert.equal(`${del.provider}/${del.tabId}/${del.isDelete}/${del.pointIds}`, 'miyoushe/33/true/5');
+}
+
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
 async function main() {
   await runImporterTests();
   console.log('  [OK] extension/importer.js Travel Guide backup parsing & UX states passed (14/14)');
+  await runMiyousheSyncTest();
+  console.log('  [OK] extension/importer.js HoYoLAB -> Miyoushe sync and undo passed');
   await runBackgroundFilterIdsTests();
   console.log('  [OK] extension/background.js READ_APPSAMPLE_TAB filterIds preservation & parity passed (4/4)');
   await runAppsampleCloudAuthTests();

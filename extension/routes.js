@@ -177,6 +177,12 @@
     return urlObj.href;
   }
 
+  // Share links of the two official maps (HoYoLAB and Miyoushe).
+  const ROUTE_SHARE_URL_PREFIXES = [
+    'https://act.hoyolab.com/ys/app/interactive-map/',
+    'https://act.mihoyo.com/ys/app/interactive-map/'
+  ];
+
   function safeExternalUrl(rawUrl) {
     const raw = String(rawUrl || '').trim();
     if (!raw) return '';
@@ -186,7 +192,7 @@
       if (u.href.startsWith('https://github.com/babalae/bettergi-scripts-list/')) {
         return u.href;
       }
-      if (u.hostname.toLowerCase() === 'act.hoyolab.com' && u.href.startsWith('https://act.hoyolab.com/')) {
+      if (['https://act.hoyolab.com', 'https://act.mihoyo.com'].includes(u.origin)) {
         return stripHoyolabLangParam(u);
       }
       return '';
@@ -207,6 +213,8 @@
         || host.endsWith('.hoyolab.com')
         || host === 'hoyoverse.com'
         || host.endsWith('.hoyoverse.com')
+        || host === 'mihoyo.com'
+        || host.endsWith('.mihoyo.com')
       ) {
         return u.href;
       }
@@ -885,7 +893,7 @@
   if (btnImportOpenUrl && importShareUrlInput) {
     btnImportOpenUrl.addEventListener('click', async () => {
       const rawUrl = importShareUrlInput.value.trim();
-      if (!rawUrl.startsWith('https://act.hoyolab.com/ys/app/interactive-map/')) {
+      if (!ROUTE_SHARE_URL_PREFIXES.some((prefix) => rawUrl.startsWith(prefix))) {
         showBanner(t('routes.err.invalid_url'), 'warn');
         return;
       }
@@ -982,7 +990,7 @@
     if (res && res.noTab) notify(t('routes.err.no_map_tab'), 'err');
     else if (res && res.unsupported) notify(t('routes.pins.unsupported'), 'warn');
     else if (res && res.authRequired) {
-      const site = (res.provider || provider) === 'appsample' ? 'AppSample' : 'HoYoLAB';
+      const site = { appsample: 'AppSample', miyoushe: t('popup.provider.miyoushe') }[res.provider || provider] || 'HoYoLAB';
       notify(t('routes.pins.auth_required', { site }), 'warn');
     } else notify((res && res.error) || t('routes.err.no_map_tab'), 'err');
   }
@@ -1343,7 +1351,7 @@
       let excludePinIds = [];
       let usedFullOculiFallback = false;
       if (pack.source === 'hoyolab_oculi' && commOculiSkipMarked && commOculiSkipMarked.checked) {
-        const mRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: [pack.map_id] });
+        const mRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: [pack.map_id], anyOfficialMap: true });
         const mapKey = String(pack.map_id);
         if (mRes && mRes.ok && mRes.loggedIn && mRes.markedByMap && Array.isArray(mRes.markedByMap[mapKey])) {
           excludePinIds = mRes.markedByMap[mapKey];

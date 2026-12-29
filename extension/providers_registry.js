@@ -11,6 +11,8 @@
       openSource: false,
       defaultUrl: 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2',
       tabQueryUrl: 'https://act.hoyolab.com/*',
+      routeUrlPrefix: 'https://act.hoyolab.com/ys/app/interactive-map/',
+      apiBase: 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc',
       matchesUrl: (url) => {
         try {
           const u = new URL(String(url || ''));
@@ -26,6 +28,33 @@
         '.mhy-header, .hoyolab-header, .mhy-hoyolab-app-header,',
         '[class*="mhy-header"], [class*="hoyolab-header"], [class*="bbs-header"],',
         '[class*="avatar"], [class*="account"], [class*="user-info"], [class*="login-btn"] {',
+        '  opacity: 0 !important;',
+        '  pointer-events: none !important;',
+        '}'
+      ].join('\n')
+    },
+    // miHoYo's Chinese site. Same front end, pin ids and coordinates as HoYoLAB (page_main.js drives
+    // both), with its own account and Chinese pin descriptions.
+    miyoushe: {
+      id: 'miyoushe',
+      name: 'Miyoushe Map (米游社)',
+      shortName: 'Miyoushe',
+      openSource: false,
+      defaultUrl: 'https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2',
+      // act.mihoyo.com also hosts unrelated event pages: only the map path is ours.
+      tabQueryUrl: 'https://act.mihoyo.com/ys/app/interactive-map/*',
+      routeUrlPrefix: 'https://act.mihoyo.com/ys/app/interactive-map/',
+      apiBase: 'https://api-takumi.mihoyo.com/common/map_user/ys_obc',
+      matchesUrl: (url) => {
+        try {
+          const u = new URL(String(url || ''));
+          return u.hostname === 'act.mihoyo.com' && u.pathname.startsWith('/ys/app/interactive-map/');
+        } catch (e) {
+          return false;
+        }
+      },
+      privacyMaskCss: [
+        '.mhy-user, [class*="avatar"], [class*="account"], [class*="user-info"], [class*="login-btn"] {',
         '  opacity: 0 !important;',
         '  pointer-events: none !important;',
         '}'
@@ -77,7 +106,9 @@
     }
   };
 
-  const PROVIDER_ORDER = ['hoyolab', 'kongying', 'appsample'];
+  const PROVIDER_ORDER = ['hoyolab', 'miyoushe', 'kongying', 'appsample'];
+  // The two official maps share pin ids, so marks and routes of one are readable on the other.
+  const OFFICIAL_PROVIDERS = ['hoyolab', 'miyoushe'];
   const ALL_TAB_QUERY_URLS = PROVIDER_ORDER.map((id) => PROVIDERS[id].tabQueryUrl);
 
   function detectProviderFromUrl(url) {
@@ -86,6 +117,12 @@
       if (PROVIDERS[id].matchesUrl(url)) return id;
     }
     return null;
+  }
+
+  // Official map a shared route link belongs to, or null when it is not such a link.
+  function routeUrlProvider(url) {
+    const raw = typeof url === 'string' ? url.trim() : '';
+    return OFFICIAL_PROVIDERS.find((id) => raw.startsWith(PROVIDERS[id].routeUrlPrefix)) || null;
   }
 
   function isSupportedMapUrl(url) {
@@ -104,8 +141,10 @@
   const api = {
     PROVIDERS,
     PROVIDER_ORDER,
+    OFFICIAL_PROVIDERS,
     ALL_TAB_QUERY_URLS,
     detectProviderFromUrl,
+    routeUrlProvider,
     isSupportedMapUrl,
     getProvider,
     getPrivacyMaskCss
