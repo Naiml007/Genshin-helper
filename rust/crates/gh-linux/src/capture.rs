@@ -126,6 +126,9 @@ impl WindowFinder {
     pub fn cursor_screen_pos() -> Option<(i32, i32)> {
         with_x11(|x| x.cursor())
     }
+    pub fn foreground_window() -> isize {
+        active_window().map_or(0, |id| id as isize)
+    }
     pub fn is_window_foreground(hwnd: isize) -> bool {
         window_id(hwnd).is_some_and(|id| {
             active_window() == Some(id)

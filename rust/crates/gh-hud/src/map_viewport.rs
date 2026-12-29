@@ -22,7 +22,9 @@ pub const MAX_MAP_ICON_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
 pub const ICON_MISS_RETRY_AFTER: Duration = Duration::from_secs(5);
 const MAX_DYNAMIC_TILE_CAP: usize = 512;
 const MAX_DYNAMIC_TILE_BYTES: usize = 144 * 1024 * 1024;
+#[cfg_attr(not(windows), allow(dead_code))]
 const MAX_OVERVIEW_TILES: usize = 64;
+#[cfg_attr(not(windows), allow(dead_code))]
 const MAX_ICON_MISS_ENTRIES: usize = 2_048;
 
 /// Camera mapping between HoYoLAB North-Up world space and viewport pixel space.
@@ -277,6 +279,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruMap<K, V> {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn total_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -393,6 +396,7 @@ impl DecodedAssetBank {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn contains_tile(&self, key: &(i32, i32, i32, i32)) -> bool {
         self.tiles.contains(key) || self.overview_tiles.contains_key(key)
     }
@@ -412,6 +416,7 @@ impl DecodedAssetBank {
         self.tiles.ensure_min_capacity(clamped_cap, clamped_bytes);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn insert_tile(&mut self, key: (i32, i32, i32, i32), pm: Arc<Pixmap>) {
         if self.overview_zoom == Some(key.1) && self.overview_tiles.len() < MAX_OVERVIEW_TILES {
             self.overview_tiles.insert(key, Arc::clone(&pm));
@@ -420,11 +425,13 @@ impl DecodedAssetBank {
         self.content_rev = self.content_rev.wrapping_add(1);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn insert_ug(&mut self, key: (i32, i32, i32), pm: Arc<Pixmap>) {
         self.ug.insert(key, pm);
         self.content_rev = self.content_rev.wrapping_add(1);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn record_icon_miss(&mut self, key: IconKey, icon_gen: u64) {
         if self.icon_miss_gen.len() >= MAX_ICON_MISS_ENTRIES {
             self.icon_miss_gen
@@ -436,11 +443,13 @@ impl DecodedAssetBank {
         self.icon_miss_gen.insert(key, (icon_gen, Instant::now()));
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn insert_icon(&mut self, key: IconKey, pm: Arc<Pixmap>) {
         self.icons.insert(key, pm);
         self.icon_rev = self.icon_rev.wrapping_add(1);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn approx_cache_bytes(&self) -> usize {
         let ui_bytes: usize = self.ui_sprites.values().map(pixmap_byte_size).sum();
         let guide_bytes = self.guide_image.as_ref().map_or(0, |(_, _, pm)| pixmap_byte_size(pm));

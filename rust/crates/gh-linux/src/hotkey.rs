@@ -48,6 +48,7 @@ pub fn action_exempt_from_chat_guard(action_id: &str) -> bool {
             | "switch"
             | "nav_toggle"
             | "radar_toggle"
+            | "world_map_toggle"
             | "edit_mode_cancel"
             | "dev_record_toggle"
     )

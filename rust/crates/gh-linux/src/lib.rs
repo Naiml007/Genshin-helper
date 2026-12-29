@@ -9,6 +9,7 @@
 
 pub mod audio;
 pub mod capture;
+pub mod file_dialog;
 pub mod game_settings;
 pub mod gamepad;
 pub mod hotkey;
@@ -21,6 +22,7 @@ pub mod runtime;
 pub mod switcher;
 pub mod sys_info;
 pub mod tray;
+pub mod virtual_desktop;
 pub mod wgc_hdr;
 pub mod win_ocr;
 pub mod wish_cache;

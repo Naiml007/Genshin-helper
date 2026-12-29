@@ -11195,7 +11195,11 @@ impl AppState {
                                 cnt += 1;
                             }
                         }
-                        (cnt > 0).then(|| (sx / cnt as f64, sy / cnt as f64))
+                        if cnt > 0 {
+                            Some((sx / cnt as f64, sy / cnt as f64))
+                        } else {
+                            None
+                        }
                     })
                 } else {
                     None
@@ -18103,6 +18107,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn world_map_toggle_hotkey_opens_focuses_and_closes_cleanly() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -18143,6 +18148,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn apply_map_m_anchor_and_manual_anchor_push_position_to_world_map_and_auto_switch_map() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -18317,6 +18323,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn alt_e_and_alt_f2_update_open_world_map_target_and_display_name() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -18381,6 +18388,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn on_lan_pins_received_feeds_open_world_map_even_when_radar_off() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -18416,6 +18424,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn world_map_focus_star_manual_location_and_alt_q_fallback() {
         let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -18940,15 +18949,18 @@ mod tests {
 
         // Verify Bug #8 teleport snap: open virtual World Map, pan away (follow_player=false),
         // then push a forced teleport to Map 7 -> must auto-switch viewed_map_id and re-enable follow_player!
-        state.world_map.set_headless(true);
-        state.open_world_map();
-        state.world_map.virtual_drag(640.0, 390.0, 760.0, 440.0);
-        assert_eq!(state.world_map.ui_state_json()["follow_player"], false);
-        state.push_world_map_player_ex(7, -100.0, 200.0, Some(45.0), Some(45.0), false, None, String::new(), true);
-        let after_tp = state.world_map.ui_state_json();
-        assert_eq!(after_tp["viewed_map_id"], 7, "teleport must auto-switch map even if user previously panned away");
-        assert_eq!(after_tp["follow_player"], true, "teleport must re-enable follow_player immediately");
-        state.close_world_map();
+        #[cfg(windows)]
+        {
+            state.world_map.set_headless(true);
+            state.open_world_map();
+            state.world_map.virtual_drag(640.0, 390.0, 760.0, 440.0);
+            assert_eq!(state.world_map.ui_state_json()["follow_player"], false);
+            state.push_world_map_player_ex(7, -100.0, 200.0, Some(45.0), Some(45.0), false, None, String::new(), true);
+            let after_tp = state.world_map.ui_state_json();
+            assert_eq!(after_tp["viewed_map_id"], 7, "teleport must auto-switch map even if user previously panned away");
+            assert_eq!(after_tp["follow_player"], true, "teleport must re-enable follow_player immediately");
+            state.close_world_map();
+        }
 
         state.nav_hud.close();
         state.hud_toast.close();
@@ -19697,6 +19709,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn teleport_ahead_updates_world_map_and_stale_snapshot_never_reverts_pose() {
         let root = std::env::temp_dir().join(format!(
@@ -19771,6 +19784,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn offline_teleport_to_submap_37_inherits_teyvat_filters_and_loads_catalog_immediately() {
         let root = std::env::temp_dir().join(format!(

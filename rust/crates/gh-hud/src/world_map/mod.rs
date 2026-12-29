@@ -76,6 +76,7 @@ type HwndChangedCallback = Arc<dyn Fn(Option<isize>) + Send + Sync>;
 /// Process-lifetime handle owning zero threads, zero pixmaps, and zero cache bytes when closed.
 pub struct WorldMapHandle {
     perf: Arc<Mutex<WorldMapPerf>>,
+    #[cfg(windows)]
     saved_ui: Arc<Mutex<Option<WorldMapSavedUi>>>,
     on_hwnd_changed: Mutex<Option<HwndChangedCallback>>,
     headless: AtomicBool,
@@ -93,6 +94,7 @@ impl WorldMapHandle {
     pub fn new() -> Self {
         Self {
             perf: Arc::new(Mutex::new(WorldMapPerf::default())),
+            #[cfg(windows)]
             saved_ui: Arc::new(Mutex::new(None)),
             on_hwnd_changed: Mutex::new(None),
             headless: AtomicBool::new(false),
