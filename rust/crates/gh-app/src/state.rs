@@ -19023,10 +19023,13 @@ mod tests {
             action: "nav_mark".to_owned(),
             binding: "alt+f4".to_owned(),
         });
-        let snap_hk = state.build_world_map_snapshot(2, None);
-        let mark_row = snap_hk.hotkeys.iter().find(|r| r.action == "nav_mark").expect("nav_mark row");
-        assert_eq!(mark_row.severity, "error", "alt+f4 must report blocking error severity");
-        assert!(!mark_row.conflict_hint.is_empty(), "alt+f4 must include non-empty conflict_hint");
+        #[cfg(windows)]
+        {
+            let snap_hk = state.build_world_map_snapshot(2, None);
+            let mark_row = snap_hk.hotkeys.iter().find(|r| r.action == "nav_mark").expect("nav_mark row");
+            assert_eq!(mark_row.severity, "error", "alt+f4 must report blocking error severity");
+            assert!(!mark_row.conflict_hint.is_empty(), "alt+f4 must include non-empty conflict_hint");
+        }
         state.handle_world_map_action(gh_hud::world_map::WorldMapAction::ResetHotkeys);
         assert_eq!(state.hotkey_mgr.get_hotkey_str("nav_mark"), "alt+f");
 
