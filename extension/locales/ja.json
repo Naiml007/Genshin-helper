@@ -947,5 +947,11 @@
   "importer.history.undo_cancelled": "{done}/{total} 件で元に戻す処理を中断しました。履歴は保持されます。",
   "page.local_sync.adopt_offline_prompt": "ブラウザ未接続時にローカルで記録したピンが {count} 件あります。この {provider} アカウントに同期しますか？",
   "page.local_sync.adopt_offline_btn": "{count} 件を同期",
-  "page.local_sync.adopt_offline_discard_btn": "破棄"
+  "page.local_sync.adopt_offline_discard_btn": "破棄",
+  "popup.autostart.title": "Windows起動時に自動起動",
+  "popup.autostart.tooltip": "Windowsログイン時にシステムトレイへ最小化起動します（既存タスクのログオントリガーのみ切替）。",
+  "popup.autostart.unsupported_hint": "標準インストーラー版のみ",
+  "popup.autostart.on_ok": "Windows自動起動を有効にしました",
+  "popup.autostart.off_ok": "Windows自動起動を無効にしました",
+  "popup.autostart.failed": "Windows自動起動を変更できませんでした: {error}"
 }

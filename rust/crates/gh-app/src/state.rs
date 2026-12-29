@@ -1144,6 +1144,7 @@ pub struct AppState {
     pub wm_refresh_pending: AtomicBool,
     pub wm_comm_skip_marked: AtomicBool,
     pub wm_action_tx: Mutex<Option<std::sync::mpsc::SyncSender<gh_hud::world_map::WorldMapAction>>>,
+    pub autostart_cache: Mutex<Option<(Instant, gh_win32::game_settings::AutostartStatus)>>,
     pub sync_journal_writer: Mutex<Option<SyncJournalAsyncWriter>>,
     pub restored_route_notice_pending: Mutex<Option<(String, usize, usize)>>,
     pub wm_routes: Mutex<WmRoutesRuntimeState>,
@@ -1595,11 +1596,6 @@ impl AppState {
         let Some(tray) = tray_opt else {
             return;
         };
-        let (hud_on, radar_on) = {
-            let g = self.config.read().unwrap_or_else(|e| e.into_inner());
-            (g.nav_hud_enabled, g.radar_enabled)
-        };
-        tray.set_overlay_toggles(hud_on, radar_on);
         let active = self.engine_active.load(Ordering::Acquire);
         if !active {
             tray.set_state(TrayState::Paused, "", Some(false));
@@ -1608,6 +1604,48 @@ impl AppState {
         } else {
             tray.set_state(TrayState::Idle, "", Some(true));
         }
+    }
+
+    pub fn autostart_status(&self) -> gh_win32::game_settings::AutostartStatus {
+        if gh_win32::virtual_desktop::active().is_some() {
+            return gh_win32::game_settings::query_autostart_status(true);
+        }
+        if self.paths.mode != gh_core::paths::RuntimeMode::Installed {
+            return gh_win32::game_settings::AutostartStatus::unsupported("not_installed");
+        }
+        const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        if let Some((at, ref st)) = *self.autostart_cache.lock().unwrap_or_else(|e| e.into_inner())
+            && at.elapsed() < TTL
+        {
+            return st.clone();
+        }
+        let fresh = gh_win32::game_settings::query_autostart_status(true);
+        *self.autostart_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+
+    pub fn set_autostart(
+        &self,
+        enabled: bool,
+    ) -> CoreResult<gh_win32::game_settings::AutostartStatus> {
+        let installed = self.paths.mode == gh_core::paths::RuntimeMode::Installed
+            || gh_win32::virtual_desktop::active().is_some();
+        let st = gh_win32::game_settings::set_autostart_enabled(installed, enabled)
+            .map_err(CoreError::Sync)?;
+        *self.autostart_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), st.clone()));
+        self.server.broadcast(
+            json!({
+                "type": "AUTOSTART_UPDATED",
+                "autostart_enabled": st.enabled,
+                "autostart_supported": st.supported,
+                "autostart_reason": st.reason,
+            }),
+            false,
+            false,
+        );
+        Ok(st)
     }
 
     pub fn build_lan_state_payload(&self) -> Value {
@@ -10838,6 +10876,7 @@ impl AppState {
             .uipi_status
             .as_ref()
             .is_some_and(|u| u.mismatch);
+        let autostart = self.autostart_status();
         let upd_snap = self.updater.status_summary_json(&cfg.app_update_mode);
         let app_update_available = upd_snap
             .get("has_update")
@@ -10923,6 +10962,8 @@ impl AppState {
             radar_zoom: cfg.radar_zoom,
             radar_opacity: (cfg.radar_opacity.clamp(0.2, 1.0) * 100.0).round() as i32,
             uipi_mismatch,
+            autostart_enabled: autostart.enabled,
+            autostart_supported: autostart.supported,
             app_update_label,
             app_update_available,
             lan_running: lan_info.is_running,
@@ -11098,6 +11139,7 @@ impl AppState {
                 | WorldMapAction::LaunchBorderless
                 | WorldMapAction::CheckAppUpdate
                 | WorldMapAction::SyncMapData
+                | WorldMapAction::ToggleAutostart
         ) {
             self.dispatch_heavy_wm_action(action);
             return;
@@ -11828,11 +11870,52 @@ impl AppState {
                 return;
             }
             WorldMapAction::CheckAppUpdate => {
-                self.world_map
-                    .push_toast(t_lang("ui.wm.toast.update_checking", Some(&ui_lang), &[]), [0x38, 0xBD, 0xF8, 0xFF]);
-                let phase_ready = self.updater.phase() == crate::updater::UpdatePhase::ReadyToInstall;
-                let act = if phase_ready { "install" } else { "check" };
-                let _ = self.handle_app_update_command(&json!({ "action": act, "show_toast": true }));
+                let phase = self.updater.phase();
+                if matches!(
+                    phase,
+                    crate::updater::UpdatePhase::Idle
+                        | crate::updater::UpdatePhase::UpToDate
+                        | crate::updater::UpdatePhase::Error
+                ) {
+                    self.world_map.push_toast(
+                        t_lang("ui.wm.toast.update_checking", Some(&ui_lang), &[]),
+                        [0x38, 0xBD, 0xF8, 0xFF],
+                    );
+                }
+                self.handle_update_action_click();
+            }
+            WorldMapAction::ToggleAutostart => {
+                let cur = self.autostart_status();
+                if !cur.supported {
+                    self.world_map.push_toast(
+                        t_lang("ui.wm.toast.autostart_unsupported", Some(&ui_lang), &[]),
+                        [0x38, 0xBD, 0xF8, 0xFF],
+                    );
+                } else {
+                    match self.set_autostart(!cur.enabled) {
+                        Ok(st) if st.supported => {
+                            let key = if st.enabled {
+                                "ui.wm.toast.autostart_on"
+                            } else {
+                                "ui.wm.toast.autostart_off"
+                            };
+                            self.world_map.push_toast(
+                                t_lang(key, Some(&ui_lang), &[]),
+                                [0x4D, 0xE2, 0x8F, 0xFF],
+                            );
+                        }
+                        Ok(_) => {
+                            self.world_map.push_toast(
+                                t_lang("ui.wm.toast.autostart_unsupported", Some(&ui_lang), &[]),
+                                [0x38, 0xBD, 0xF8, 0xFF],
+                            );
+                        }
+                        Err(e) => {
+                            self.world_map
+                                .push_toast(e.to_string(), [0xF5, 0x9E, 0x0B, 0xFF]);
+                        }
+                    }
+                }
             }
             WorldMapAction::SyncMapData => {
                 self.world_map
@@ -13393,6 +13476,7 @@ fn make_test_state_full(
         wm_refresh_pending: AtomicBool::new(false),
         wm_comm_skip_marked: AtomicBool::new(true),
         wm_action_tx: Mutex::new(None),
+        autostart_cache: Mutex::new(None),
         sync_journal_writer: Mutex::new(None),
         restored_route_notice_pending: Mutex::new(None),
         wm_routes: Mutex::new(WmRoutesRuntimeState::default()),

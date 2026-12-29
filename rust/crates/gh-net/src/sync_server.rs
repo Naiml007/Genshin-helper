@@ -2051,6 +2051,7 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
         .route("/set_engine_state", any(handle_set_engine_state))
         .route("/set_auto_sync", any(handle_set_auto_sync))
         .route("/set_single_monitor", any(handle_set_single_monitor))
+        .route("/set_autostart", any(handle_set_autostart))
         .route("/action_feedback", any(handle_action_feedback))
         .route("/tab_visibility", any(handle_tab_visibility))
         .route("/quick_switch", any(handle_quick_switch))
@@ -2380,6 +2381,7 @@ fn is_privileged_no_origin_route(path: &str, method: &Method) -> bool {
         path,
         "/wish_url"
             | "/launch_borderless"
+            | "/set_autostart"
             | "/app_update"
             | "/local_sync"
             | "/lan_companion"
@@ -2551,6 +2553,7 @@ fn is_mutating_route(path: &str) -> bool {
         "/set_engine_state"
             | "/set_auto_sync"
             | "/set_single_monitor"
+            | "/set_autostart"
             | "/action_feedback"
             | "/tab_visibility"
             | "/quick_switch"
@@ -3328,6 +3331,41 @@ async fn handle_set_single_monitor(
         StatusCode::OK,
         &json!({"ok": true, "single_monitor_mode": enabled}),
     )
+}
+
+async fn handle_set_autostart(
+    State(inner): State<Arc<SyncInner>>,
+    body: Bytes,
+) -> Response {
+    let req = parse_lenient_json_map(&body);
+    let enabled = json_truthy(req.get("enabled").or_else(|| req.get("autostart_enabled")), false);
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    let Some(cb) = cb_opt else {
+        return json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": false,
+                "autostart_supported": false,
+                "autostart_enabled": false,
+                "reason": "standalone"
+            }),
+        );
+    };
+    match tokio::task::spawn_blocking(move || cb.on_set_autostart(enabled)).await {
+        Ok(Ok(val)) => json_response(StatusCode::OK, &val),
+        Ok(Err(err)) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"ok": false, "error": err.to_string()}),
+        ),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"ok": false, "error": err.to_string()}),
+        ),
+    }
 }
 
 /// `POST /tab_visibility {tab_id, visible}` — Page Visibility heartbeat from each HoYoLAB tab.
@@ -11621,6 +11659,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2["ignored_secondary_client"], true);
+
+        // /set_autostart: GET rejected (403), privileged no-origin POST allowed, map-tab blocked.
+        assert!(is_mutating_route("/set_autostart"));
+        assert!(is_privileged_no_origin_route("/set_autostart", &Method::POST));
+        assert!(!is_map_tab_route_allowed("/set_autostart", &Method::POST, false, None));
+        assert_eq!(
+            cli.get(format!("{base}/set_autostart"))
+                .header("Origin", &ext_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let r_auto: Value = cli
+            .post(format!("{base}/set_autostart"))
+            .header("Origin", &ext_origin)
+            .json(&json!({"enabled": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_auto["ok"], false);
+        assert_eq!(r_auto["reason"], "unconfigured");
 
         // Map tab with authoritative provider_id cannot spoof another provider.
         assert_eq!(

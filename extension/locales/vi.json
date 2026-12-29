@@ -947,5 +947,11 @@
   "importer.history.undo_cancelled": "Đã dừng hoàn tác ở {done}/{total} ghim. Snapshot vẫn được giữ lại để hoàn tác sau.",
   "page.local_sync.adopt_offline_prompt": "Có {count} ghim đã đánh dấu cục bộ khi chưa mở trình duyệt. Bạn có muốn đồng bộ lên tài khoản {provider} này?",
   "page.local_sync.adopt_offline_btn": "Đồng bộ {count} ghim",
-  "page.local_sync.adopt_offline_discard_btn": "Bỏ qua"
+  "page.local_sync.adopt_offline_discard_btn": "Bỏ qua",
+  "popup.autostart.title": "Khởi động cùng Windows",
+  "popup.autostart.tooltip": "Tự mở Genshin Helper thu gọn trong khay hệ thống khi đăng nhập Windows (chỉ bật/tắt LogonTrigger của tác vụ cài đặt sẵn).",
+  "popup.autostart.unsupported_hint": "Chỉ bản cài đặt chuẩn (Setup)",
+  "popup.autostart.on_ok": "Đã bật khởi động cùng Windows",
+  "popup.autostart.off_ok": "Đã tắt khởi động cùng Windows",
+  "popup.autostart.failed": "Không thể đổi khởi động cùng Windows: {error}"
 }

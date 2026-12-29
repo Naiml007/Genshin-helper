@@ -1325,15 +1325,26 @@ async function main() {
           const hubBtn = document.getElementById('btn-open-route-hub');
           const selSaved = document.getElementById('select-saved-route');
           const resetBtn = document.getElementById('btn-route-reset');
+          const autoEl = document.getElementById('toggle-autostart');
+          const autoHint = document.getElementById('autostart-hint');
           const rHub = hubBtn ? hubBtn.getBoundingClientRect() : null;
           const rSel = selSaved ? selSaved.getBoundingClientRect() : null;
           const rReset = resetBtn ? resetBtn.getBoundingClientRect() : null;
+          const rAuto = autoEl ? autoEl.getBoundingClientRect() : null;
+          const scrollSupported = document.documentElement.scrollHeight;
+          if (autoHint) {
+            autoHint.textContent = (window.GHI18n && window.GHI18n.t) ? window.GHI18n.t('popup.autostart.unsupported_hint') : 'Standard installer only';
+            autoHint.hidden = false;
+          }
+          const scrollUnsupported = document.documentElement.scrollHeight;
+          if (autoHint) autoHint.hidden = true;
           perLang[lang] = {
             hasHubBtn: Boolean(hubBtn && rHub && rHub.width > 0 && rHub.height > 0),
             hasSavedSelect: Boolean(selSaved && rSel && rSel.width > 0 && rSel.height > 0),
             hasResetBtn: Boolean(resetBtn && rReset && rReset.width > 0 && rReset.height > 0),
+            hasAutostart: Boolean(autoEl && rAuto && rAuto.width > 0 && rAuto.height > 0),
             savedOptions: selSaved ? selSaved.options.length : 0,
-            scrollHeight: document.documentElement.scrollHeight,
+            scrollHeight: Math.max(scrollSupported, scrollUnsupported),
             clientHeight: document.documentElement.clientHeight
           };
         }
@@ -1345,8 +1356,8 @@ async function main() {
       if (res.errors.length > 0) throw new Error('Uncaught popup errors: ' + res.errors.join('; '));
       for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
         const cur = res.perLang[lang];
-        if (!cur || !cur.hasHubBtn || !cur.hasSavedSelect || !cur.hasResetBtn) {
-          throw new Error(`Missing/hidden route controls on popup Tools tab [${lang}]: ` + JSON.stringify(cur));
+        if (!cur || !cur.hasHubBtn || !cur.hasSavedSelect || !cur.hasResetBtn || !cur.hasAutostart) {
+          throw new Error(`Missing/hidden controls on popup Tools tab [${lang}]: ` + JSON.stringify(cur));
         }
         if (cur.scrollHeight > 580) {
           throw new Error(`Popup Tab 2 overflowed 580px in [${lang}]: scrollHeight=${cur.scrollHeight}`);

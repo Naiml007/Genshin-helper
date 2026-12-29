@@ -571,6 +571,18 @@ impl ServerCallbacks for AppServerCallbacks {
                 Value::Bool(self.state.is_guide_video_enabled()),
             );
             m.insert("local_sync".into(), self.state.local_sync_status_json());
+            let autostart = self.state.autostart_status();
+            m.insert(
+                "autostart_enabled".into(),
+                Value::Bool(autostart.enabled),
+            );
+            m.insert(
+                "autostart_supported".into(),
+                Value::Bool(autostart.supported),
+            );
+            if let Some(reason) = autostart.reason {
+                m.insert("autostart_reason".into(), Value::String(reason));
+            }
             if let Some(ref prefs) = self.state.game_display_prefs {
                 m.insert(
                     "game_display_prefs".into(),
@@ -613,6 +625,17 @@ impl ServerCallbacks for AppServerCallbacks {
             cfg.single_monitor_mode = enabled;
         });
         Ok(enabled)
+    }
+
+    fn on_set_autostart(&self, enabled: bool) -> CoreResult<Value> {
+        let st = self.state.set_autostart(enabled)?;
+        self.state.refresh_world_map_if_open();
+        Ok(json!({
+            "ok": st.supported,
+            "autostart_enabled": st.enabled,
+            "autostart_supported": st.supported,
+            "reason": st.reason,
+        }))
     }
 
     fn on_action_feedback(&self, payload: &Value) -> CoreResult<Value> {

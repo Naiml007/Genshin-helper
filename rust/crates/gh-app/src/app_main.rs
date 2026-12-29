@@ -748,6 +748,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         wm_refresh_pending: AtomicBool::new(false),
         wm_comm_skip_marked: AtomicBool::new(true),
         wm_action_tx: Mutex::new(None),
+        autostart_cache: Mutex::new(None),
         sync_journal_writer: Mutex::new(None),
         restored_route_notice_pending: Mutex::new(None),
         wm_routes: Mutex::new(crate::state::WmRoutesRuntimeState::default()),
@@ -1052,15 +1053,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     let tray_callbacks = {
         let st_toggle = Arc::clone(&state);
         let st_wm = Arc::clone(&state);
-        let st_map = Arc::clone(&state);
-        let st_hud = Arc::clone(&state);
-        let st_radar = Arc::clone(&state);
-        let st_lang = Arc::clone(&state);
-        let st_diag = Arc::clone(&state);
-        let st_cfg = Arc::clone(&state);
         let st_quit = Arc::clone(&state);
-        let st_borderless = Arc::clone(&state);
-        let st_update = Arc::clone(&state);
         let st_stop_rec = Arc::clone(&state);
         TrayCallbacks {
             on_toggle_engine: Some(Arc::new(move || {
@@ -1078,94 +1071,8 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             on_open_world_map: Some(Arc::new(move || {
                 st_wm.open_world_map();
             })),
-            on_open_map: Some(Arc::new(move || {
-                let prov = st_map.server.active_provider();
-                let url = match prov.as_str() {
-                    "miyoushe" => {
-                        "https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2"
-                    }
-                    "kongying" => "https://v3.yuanshen.site/",
-                    "appsample" => "https://genshin-impact-map.appsample.com/",
-                    _ => "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2",
-                };
-                open_shell_target(url);
-            })),
-            on_toggle_mini_hud: Some(Arc::new(move || {
-                let next = !st_hud
-                    .config
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .nav_hud_enabled;
-                if let Ok(res) = st_hud.set_nav_hud(&serde_json::json!({ "enabled": next })) {
-                    let mut bcast = match res {
-                        serde_json::Value::Object(m) => m,
-                        _ => serde_json::Map::new(),
-                    };
-                    bcast.insert(
-                        "type".to_owned(),
-                        serde_json::Value::String("NAV_HUD_UPDATED".to_owned()),
-                    );
-                    st_hud
-                        .server
-                        .broadcast(serde_json::Value::Object(bcast), false, false);
-                }
-                st_hud.refresh_tray_state();
-            })),
-            on_toggle_radar: Some(Arc::new(move || {
-                st_radar.handle_radar_toggle_hotkey();
-                st_radar.refresh_tray_state();
-            })),
-            on_set_language: Some(Arc::new(move |lang: &'static str| {
-                if let Ok(res) = st_lang.set_language(lang) {
-                    let mut bcast = match res {
-                        serde_json::Value::Object(m) => m,
-                        _ => serde_json::Map::new(),
-                    };
-                    bcast.insert(
-                        "type".to_owned(),
-                        serde_json::Value::String("LANGUAGE_UPDATED".to_owned()),
-                    );
-                    st_lang
-                        .server
-                        .broadcast(serde_json::Value::Object(bcast), false, false);
-                }
-            })),
-            on_open_diagnostics: Some(Arc::new(move || {
-                let _ = st_diag.diagnostics.open_diagnostics_folder(None);
-            })),
-            on_open_config_dir: Some(Arc::new(move || {
-                let dir = st_cfg.config_path.parent().unwrap_or(st_cfg.paths.config_dir());
-                if gh_core::atomic_io::create_dir_all_no_reparse(dir).is_ok() {
-                    #[cfg(windows)]
-                    {
-                        let _ = gh_win32::sys_info::reveal_path_in_explorer(dir);
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        let _ = gh_linux::sys_info::reveal_path_in_explorer(dir);
-                    }
-                }
-            })),
             on_quit: Some(Arc::new(move || {
                 let _ = st_quit.stop_tx.send(true);
-            })),
-            on_launch_borderless: Some(Arc::new(move || {
-                if let Ok(cb) = AppServerCallbacks::new(Arc::clone(&st_borderless))
-                    .on_launch_borderless(&serde_json::json!({}))
-                {
-                    tracing::info!("[Tray] Borderless launch: {cb}");
-                }
-            })),
-            on_open_support: Some(Arc::new(|| {
-                let url = if get_language() == "vi" {
-                    "https://github.com/tuanminh26596/Genshin-helper/blob/main/README.vi.md#%E1%BB%A7ng-h%E1%BB%99-t%C3%A1c-gi%E1%BA%A3-donate"
-                } else {
-                    "https://ko-fi.com/minmories"
-                };
-                open_shell_target(url);
-            })),
-            on_check_update: Some(Arc::new(move || {
-                st_update.handle_tray_update_click();
             })),
             on_stop_session_rec: Some(Arc::new(move || {
                 let srec_opt = st_stop_rec

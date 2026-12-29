@@ -1613,25 +1613,9 @@ impl Host {
         let cb = match action {
             "toggle_engine" => &t.on_toggle_engine,
             "open_world_map" => &t.on_open_world_map,
-            "open_map" => &t.on_open_map,
-            "toggle_mini_hud" => &t.on_toggle_mini_hud,
-            "toggle_radar" => &t.on_toggle_radar,
-            "open_diagnostics" => &t.on_open_diagnostics,
-            "open_config_dir" => &t.on_open_config_dir,
-            "launch_borderless" => &t.on_launch_borderless,
-            "open_support" => &t.on_open_support,
-            "check_update" => &t.on_check_update,
             "stop_session_rec" => &t.on_stop_session_rec,
             "quit" => &t.on_quit,
-            lang => {
-                let lang: &'static str = match lang {
-                    "lang:vi" => "vi",
-                    "lang:en" => "en",
-                    _ => return Err(format!("unknown tray action {action}")),
-                };
-                t.on_set_language.as_ref().ok_or("tray action not wired")?(lang);
-                return Ok(json!({}));
-            }
+            _ => return Err(format!("unknown tray action {action}")),
         };
         cb.as_ref().ok_or("tray action not wired")?();
         Ok(json!({}))

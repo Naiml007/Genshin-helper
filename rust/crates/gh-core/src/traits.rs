@@ -149,6 +149,14 @@ pub trait ServerCallbacks: Send + Sync {
     fn on_engine_state_change(&self, active: bool) -> CoreResult<bool>;
     fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool>;
     fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool>;
+    fn on_set_autostart(&self, _enabled: bool) -> CoreResult<Value> {
+        Ok(serde_json::json!({
+            "ok": false,
+            "autostart_supported": false,
+            "autostart_enabled": false,
+            "reason": "unconfigured"
+        }))
+    }
     fn on_action_feedback(&self, payload: &Value) -> CoreResult<Value>;
     fn on_quick_switch(&self) -> CoreResult<String>;
     fn on_shutdown(&self);

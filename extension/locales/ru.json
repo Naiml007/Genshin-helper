@@ -947,5 +947,11 @@
   "importer.history.undo_cancelled": "Откат остановлен на {done}/{total}. Снимок сохранён для повтора.",
   "page.local_sync.adopt_offline_prompt": "Найдено {count} локальных отметок, сделанных без браузера. Синхронизировать их с аккаунтом {provider}?",
   "page.local_sync.adopt_offline_btn": "Синхр. {count}",
-  "page.local_sync.adopt_offline_discard_btn": "Пропустить"
+  "page.local_sync.adopt_offline_discard_btn": "Пропустить",
+  "popup.autostart.title": "Запуск с Windows",
+  "popup.autostart.tooltip": "Запускать Genshin Helper свёрнутым в трее при входе в Windows (переключает только LogonTrigger задачи установщика).",
+  "popup.autostart.unsupported_hint": "Только установленная версия",
+  "popup.autostart.on_ok": "Автозапуск с Windows включён",
+  "popup.autostart.off_ok": "Автозапуск с Windows отключён",
+  "popup.autostart.failed": "Не удалось изменить автозапуск: {error}"
 }

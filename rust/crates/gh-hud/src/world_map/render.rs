@@ -590,6 +590,7 @@ fn is_drawer_hover(t: &WorldMapHitTarget) -> bool {
             | WorldMapHitTarget::LaunchBorderless
             | WorldMapHitTarget::CheckAppUpdate
             | WorldMapHitTarget::SyncMapData
+            | WorldMapHitTarget::ToggleAutostart
             | WorldMapHitTarget::ToggleLanCompanion
             | WorldMapHitTarget::ResetLayout
             | WorldMapHitTarget::ToggleAudioMaster
@@ -1051,6 +1052,8 @@ fn hash_right_drawer(
                     ((snap.radar_zoom * 100.0).round() as i32).hash(&mut h);
                     snap.radar_opacity.hash(&mut h);
                     snap.uipi_mismatch.hash(&mut h);
+                    snap.autostart_enabled.hash(&mut h);
+                    snap.autostart_supported.hash(&mut h);
                     snap.app_update_available.hash(&mut h);
                     snap.app_update_label.hash(&mut h);
                     snap.lan_running.hash(&mut h);
@@ -6223,7 +6226,7 @@ fn render_settings_drawer(
     let body_y = ty + tabs_h + 6.0;
     let body_h = (y + h - body_y - 8.0).max(80.0);
     let content_h = match tab {
-        SettingsTab::Control => (if snap.uipi_mismatch { 36.0 } else { 0.0 }) + 776.0,
+        SettingsTab::Control => (if snap.uipi_mismatch { 36.0 } else { 0.0 }) + 808.0,
         SettingsTab::Hotkeys => {
             let rows = snap.hotkeys.len().max(1).div_ceil(2);
             78.0 + rows as f32 * 56.0
@@ -6505,9 +6508,9 @@ fn render_control_tab(c: &mut UiCtx<'_>, snap: &WorldMapSnapshot, x: f32, w: f32
         );
     }
 
-    // Sheet 3: System & Companion (Borderless, App Update, Sync Map Data, LAN Companion)
+    // Sheet 3: System & Companion (Borderless, App Update, Sync Map Data, Autostart, LAN Companion)
     let s3_y = s2_y + s2_h + 10.0;
-    let s3_h = 132.0;
+    let s3_h = 164.0;
     {
         let mut pm_mut = c.pm.as_mut();
         draw_double_bevel_sheet(&mut pm_mut, x * d, s3_y * d, w * d, s3_h * d, d);
@@ -6548,7 +6551,33 @@ fn render_control_tab(c: &mut UiCtx<'_>, snap: &WorldMapSnapshot, x: f32, w: f32
         9.0,
     );
 
-    let lan_y = t_btn_y + 34.0;
+    let auto_y = t_btn_y + 32.0;
+    if snap.autostart_supported {
+        render_switch_row(
+            c,
+            rx,
+            auto_y,
+            row_w,
+            &tr(lang, "ui.wm.ctrl.autostart"),
+            snap.autostart_enabled,
+            WorldMapHitTarget::ToggleAutostart,
+        );
+    } else {
+        let rect = LogicalRect::new(rx, auto_y, row_w, 28.0);
+        let hov = c.is_hovered(&WorldMapHitTarget::ToggleAutostart);
+        if hov {
+            let mut pm_mut = c.pm.as_mut();
+            fill_rounded_rect(&mut pm_mut, rect.x * d, rect.y * d, rect.w * d, rect.h * d, 6.0 * d, [0xFF, 0xFF, 0xFF, 0x06]);
+        }
+        c.text_trunc(&tr(lang, "ui.wm.ctrl.autostart"), rx + 6.0, auto_y + 6.0, row_w - 52.0, 10.6, FontWeightRole::Regular, MUTED_INK, TextAlign::Left);
+        {
+            let mut pm_mut = c.pm.as_mut();
+            draw_concentric_switch(&mut pm_mut, [(rx + row_w - 42.0) * d, (auto_y + 4.0) * d, 36.0 * d, 19.0 * d], false, false, d);
+        }
+        c.hit(rect, WorldMapHitTarget::ToggleAutostart);
+    }
+
+    let lan_y = auto_y + 34.0;
     let lan_btn_lbl = if snap.lan_running {
         tr(lang, "ui.wm.ctrl.lan_stop")
     } else {

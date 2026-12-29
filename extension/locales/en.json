@@ -947,5 +947,11 @@
   "importer.history.undo_cancelled": "Undo stopped at {done}/{total} pins. The snapshot is kept so you can retry later.",
   "page.local_sync.adopt_offline_prompt": "Found {count} pin(s) marked locally before opening the browser. Sync them to this {provider} account?",
   "page.local_sync.adopt_offline_btn": "Sync {count} pin(s)",
-  "page.local_sync.adopt_offline_discard_btn": "Discard"
+  "page.local_sync.adopt_offline_discard_btn": "Discard",
+  "popup.autostart.title": "Start with Windows",
+  "popup.autostart.tooltip": "Launch Genshin Helper minimized in the system tray at Windows sign-in (toggles only the LogonTrigger of the installer task).",
+  "popup.autostart.unsupported_hint": "Standard installer only",
+  "popup.autostart.on_ok": "Start with Windows enabled",
+  "popup.autostart.off_ok": "Start with Windows disabled",
+  "popup.autostart.failed": "Could not update Start with Windows: {error}"
 }

@@ -982,6 +982,7 @@ fn build_offline_replay_state_with_ocr_cache(
         wm_refresh_pending: std::sync::atomic::AtomicBool::new(false),
         wm_comm_skip_marked: std::sync::atomic::AtomicBool::new(true),
         wm_action_tx: Mutex::new(None),
+        autostart_cache: Mutex::new(None),
         sync_journal_writer: Mutex::new(None),
         restored_route_notice_pending: Mutex::new(None),
         wm_routes: Mutex::new(gh_app::state::WmRoutesRuntimeState::default()),

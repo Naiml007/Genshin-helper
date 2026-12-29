@@ -271,6 +271,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnCopyLanUrl = document.getElementById('btn-copy-lan-url');
   const lanClientsText = document.getElementById('lan-clients-text');
   const btnLaunchBorderless = document.getElementById('btn-launch-borderless');
+  const autostartTray = document.getElementById('autostart-tray');
+  const toggleAutostart = document.getElementById('toggle-autostart');
+  const autostartHint = document.getElementById('autostart-hint');
+  let currentAutostartSupported = false;
 
   // Tab 3: Paimon.moe Wish Import
   const wishCachePill = document.getElementById('wish-cache-pill');
@@ -523,6 +527,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const popupShellEl = document.querySelector('.popup-shell');
 
+  function syncAutostartUI() {
+    if (!autostartTray || !toggleAutostart) return;
+    if (!currentConnected) {
+      toggleAutostart.disabled = true;
+      autostartTray.classList.add('is-disabled');
+      if (autostartHint) autostartHint.hidden = true;
+      return;
+    }
+    if (!currentAutostartSupported) {
+      toggleAutostart.disabled = true;
+      autostartTray.classList.add('is-disabled');
+      if (autostartHint) {
+        autostartHint.textContent = t('popup.autostart.unsupported_hint');
+        autostartHint.hidden = false;
+      }
+      return;
+    }
+    toggleAutostart.disabled = false;
+    autostartTray.classList.remove('is-disabled');
+    if (autostartHint) autostartHint.hidden = true;
+  }
+
   function syncDesktopAvailabilityUI() {
     const off = !currentConnected;
     if (popupShellEl) popupShellEl.classList.toggle('is-desktop-offline', off);
@@ -574,6 +600,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     syncRadarResetVisibility();
     syncSaveHotkeysBtnState();
+    syncAutostartUI();
   }
 
   function setBtnLabel(btn, text) {
@@ -643,6 +670,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     syncSaveHotkeysBtnState();
+    syncAutostartUI();
     if (!diagHasCustomStatus) {
       diagStatus.textContent = t('popup.diag.ready');
     }
@@ -1094,9 +1122,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (currentLastStatus && typeof currentLastStatus === 'object') {
-      if (typeof currentLastStatus.auto_sync_m === 'boolean' && !isControlBusy('auto_sync')) {
+      if (toggleAutoSync && typeof currentLastStatus.auto_sync_m === 'boolean' && !isControlBusy('auto_sync')) {
         toggleAutoSync.checked = currentLastStatus.auto_sync_m;
       }
+      if (typeof currentLastStatus.autostart_supported === 'boolean') {
+        currentAutostartSupported = currentLastStatus.autostart_supported;
+      }
+      if (toggleAutostart && typeof currentLastStatus.autostart_enabled === 'boolean' && !isControlBusy('autostart')) {
+        toggleAutostart.checked = currentLastStatus.autostart_enabled;
+      }
+      syncAutostartUI();
       if (toggleMinimapTracking && typeof currentLastStatus.minimap_tracking === 'boolean' && !isControlBusy('minimap_tracking')) {
         toggleMinimapTracking.checked = currentLastStatus.minimap_tracking;
       }
@@ -3539,6 +3574,31 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         showFeedback(t('popup.lan.copied'), 'success', 1800);
       } catch (e) {}
+    });
+  }
+
+  if (toggleAutostart) {
+    toggleAutostart.addEventListener('change', () => {
+      const want = Boolean(toggleAutostart.checked);
+      showFeedback('');
+      runControlSerialized('autostart', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_autostart', 'POST', { enabled: w });
+        if (hasMore()) return;
+        if (res && res.ok && res.data && typeof res.data.autostart_supported === 'boolean') {
+          currentAutostartSupported = res.data.autostart_supported;
+        }
+        if (res && res.ok && res.data && res.data.ok) {
+          const on = Boolean(res.data.autostart_enabled);
+          toggleAutostart.checked = on;
+          syncAutostartUI();
+          showFeedback(t(on ? 'popup.autostart.on_ok' : 'popup.autostart.off_ok'), 'success', 2200);
+        } else {
+          toggleAutostart.checked = !w;
+          syncAutostartUI();
+          const errMsg = (res && res.data && (res.data.reason || res.data.error)) || (res && res.error) || t('popup.modes.offline_error');
+          showFeedback(t('popup.autostart.failed', { error: errMsg }), 'error');
+        }
+      });
     });
   }
 

@@ -868,6 +868,12 @@ function syncStatusCacheFromEvent(data) {
   if (data.type === 'AUTO_SYNC_UPDATED' && typeof data.auto_sync_m === 'boolean') {
     apiMutationSeq += 1;
     lastStatus = { ...lastStatus, auto_sync_m: data.auto_sync_m };
+  } else if (data.type === 'AUTOSTART_UPDATED') {
+    apiMutationSeq += 1;
+    const next = { ...lastStatus };
+    if (typeof data.autostart_enabled === 'boolean') next.autostart_enabled = data.autostart_enabled;
+    if (typeof data.autostart_supported === 'boolean') next.autostart_supported = data.autostart_supported;
+    lastStatus = next;
   } else if (data.type === 'SINGLE_MONITOR_UPDATED' && typeof data.single_monitor_mode === 'boolean') {
     apiMutationSeq += 1;
     lastStatus = { ...lastStatus, single_monitor_mode: data.single_monitor_mode };
@@ -1200,6 +1206,12 @@ function syncStatusCacheFromApi(path, ok, data, statusStartMutSeq = apiMutationS
   } else if (path.startsWith('/set_auto_sync') && typeof data.auto_sync_m === 'boolean') {
     apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), auto_sync_m: data.auto_sync_m };
+  } else if (path.startsWith('/set_autostart')) {
+    apiMutationSeq += 1;
+    const next = { ...(lastStatus || {}) };
+    if (typeof data.autostart_enabled === 'boolean') next.autostart_enabled = data.autostart_enabled;
+    if (typeof data.autostart_supported === 'boolean') next.autostart_supported = data.autostart_supported;
+    lastStatus = next;
   } else if (path.startsWith('/set_single_monitor') && typeof data.single_monitor_mode === 'boolean') {
     apiMutationSeq += 1;
     lastStatus = { ...(lastStatus || {}), single_monitor_mode: data.single_monitor_mode };

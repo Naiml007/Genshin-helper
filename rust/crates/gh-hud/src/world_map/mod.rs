@@ -909,6 +909,8 @@ pub fn sample_snapshot(lang: &str, with_pin_drawer: bool) -> WorldMapSnapshot {
         radar_zoom: -0.45,
         radar_opacity: 92,
         uipi_mismatch: false,
+        autostart_enabled: false,
+        autostart_supported: false,
         app_update_label: None,
         app_update_available: false,
         lan_running: false,

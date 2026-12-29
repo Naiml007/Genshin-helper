@@ -3959,3 +3959,11 @@ a:focus-visible,
   color: #CBEFE3;
   line-height: 1.3;
 }
+
+.autostart-hint {
+  font-size: 10px;
+  color: var(--obs-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

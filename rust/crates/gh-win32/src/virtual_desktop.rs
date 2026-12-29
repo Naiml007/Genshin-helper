@@ -83,6 +83,8 @@ struct State {
     gamepads: BTreeMap<u8, VirtualGamepadState>,
     next_gamepad_packet: u32,
     gamepad_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    autostart_supported: bool,
+    autostart_enabled: bool,
 }
 
 pub struct VirtualDesktop {
@@ -124,6 +126,8 @@ pub fn install(screen: (i32, i32), events: Sender<DesktopEvent>) -> &'static Vir
             gamepads: BTreeMap::new(),
             next_gamepad_packet: 1,
             gamepad_waker: None,
+            autostart_supported: true,
+            autostart_enabled: true,
         }),
         events: Mutex::new(events),
     })
@@ -464,6 +468,19 @@ impl VirtualDesktop {
         if let Some(name) = hidden {
             self.emit(DesktopEvent::SurfaceHidden { name });
         }
+    }
+
+    pub fn autostart_state(&self) -> (bool, bool) {
+        let s = self.lock();
+        (s.autostart_supported, s.autostart_enabled)
+    }
+
+    pub fn set_autostart_enabled(&self, enabled: bool) -> (bool, bool) {
+        let mut s = self.lock();
+        if s.autostart_supported {
+            s.autostart_enabled = enabled;
+        }
+        (s.autostart_supported, s.autostart_enabled)
     }
 
     /// Removes a closed window's virtual surface completely so tests can confirm teardown.

@@ -947,5 +947,11 @@
   "importer.history.undo_cancelled": "撤销停在 {done}/{total} 个点位。快照已保留，稍后可重试。",
   "page.local_sync.adopt_offline_prompt": "检测到 {count} 个在未打开浏览器时本地标记的标点，是否同步到此 {provider} 账号？",
   "page.local_sync.adopt_offline_btn": "同步 {count} 个",
-  "page.local_sync.adopt_offline_discard_btn": "忽略"
+  "page.local_sync.adopt_offline_discard_btn": "忽略",
+  "popup.autostart.title": "随 Windows 启动",
+  "popup.autostart.tooltip": "登录 Windows 时最小化到系统托盘自动启动（仅切换安装版任务的登录触发器）。",
+  "popup.autostart.unsupported_hint": "仅标准安装版支持",
+  "popup.autostart.on_ok": "已开启随 Windows 自动启动",
+  "popup.autostart.off_ok": "已关闭随 Windows 自动启动",
+  "popup.autostart.failed": "无法更改随 Windows 启动设置：{error}"
 }

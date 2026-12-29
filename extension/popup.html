@@ -669,6 +669,27 @@
               </button>
             </div>
           </div>
+
+          <!-- Compact bottom tray: Start with Windows -->
+          <div id="autostart-tray" class="t3-hud-tray tools-tray tools-tray--last">
+            <label class="hud-cap-row" for="toggle-autostart" data-i18n-title="popup.autostart.tooltip" title="Tự mở Genshin Helper thu gọn trong khay hệ thống khi đăng nhập Windows (chỉ bật/tắt LogonTrigger của tác vụ cài đặt sẵn).">
+              <span class="hud-cap-left">
+                <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M11 2H13V12H11ZM15.5 4.3L16.6 2.6A9.5 9.5 0 1 1 7.4 2.6L8.5 4.3A7.5 7.5 0 1 0 15.5 4.3Z"/>
+                </svg>
+                <span class="hud-cap-title" data-i18n="popup.autostart.title">Khởi động cùng Windows</span>
+                <span id="autostart-hint" class="autostart-hint" hidden></span>
+              </span>
+              <span class="switch switch--sm">
+                <input id="toggle-autostart" type="checkbox">
+                <span class="switch-track">
+                  <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                  <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                  <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                </span>
+              </span>
+            </label>
+          </div>
         </section>
       </section>
 
