@@ -10,3 +10,11 @@ document.addEventListener('gh-guide-video-seek', (ev) => {
   const secs = Number(ev.detail);
   if (player && typeof player.seekTo === 'function' && Number.isFinite(secs)) player.seekTo(secs, true);
 });
+
+document.addEventListener('gh-guide-video-rate', (ev) => {
+  const player = document.getElementById('movie_player');
+  const rate = Number(ev.detail);
+  if (player && typeof player.setPlaybackRate === 'function' && Number.isFinite(rate)) {
+    try { player.setPlaybackRate(rate); } catch (e) {}
+  }
+});

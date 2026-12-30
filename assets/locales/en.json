@@ -190,6 +190,8 @@
   "ui.cc.ctrl.hud_pos": "HUD Position",
   "ui.cc.ctrl.guide_card": "Guide Video",
   "ui.cc.ctrl.capture_visible": "Show in Captures/OBS",
+  "ui.cc.ctrl.combat_auto_fade": "Dim HUD in Combat",
+  "ui.cc.ctrl.video_follow": "Video Follow-Play (Auto Pause/Play)",
   "ui.cc.ctrl.live_radar": "Live Radar Map",
   "ui.cc.ctrl.reset_layout": "Reset Layout",
   "ui.cc.ctrl.section_audio": "Liyue Audio Cues",
@@ -428,5 +430,9 @@
   "ui.wm.ctrl.autostart": "Start with Windows",
   "ui.wm.toast.autostart_on": "Start with Windows enabled",
   "ui.wm.toast.autostart_off": "Start with Windows disabled",
-  "ui.wm.toast.autostart_unsupported": "Available only with the standard installer"
+  "ui.wm.toast.autostart_unsupported": "Available only with the standard installer",
+  "video_overlay.minimized_hint": "Video window is minimized — hold Alt and click Restore below",
+  "video_overlay.connecting_hint": "Attaching 60 FPS video surface...",
+  "video_overlay.waiting_hint": "Click the 60 FPS Overlay button in Popup on a YouTube / Bilibili tab",
+  "video_overlay.restore_btn": "Restore"
 }

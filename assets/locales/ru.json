@@ -190,6 +190,8 @@
   "ui.cc.ctrl.hud_pos": "Позиция HUD",
   "ui.cc.ctrl.guide_card": "Видео-гайд",
   "ui.cc.ctrl.capture_visible": "Видно в OBS / записи",
+  "ui.cc.ctrl.combat_auto_fade": "Затемнять HUD в бою",
+  "ui.cc.ctrl.video_follow": "Видео Follow-Play (Автопауза)",
   "ui.cc.ctrl.live_radar": "Живой радар",
   "ui.cc.ctrl.reset_layout": "Сброс позиций",
   "ui.cc.ctrl.section_audio": "Звуковые сигналы",
@@ -428,5 +430,9 @@
   "ui.wm.ctrl.autostart": "Запуск с Windows",
   "ui.wm.toast.autostart_on": "Автозапуск с Windows включён",
   "ui.wm.toast.autostart_off": "Автозапуск с Windows отключён",
-  "ui.wm.toast.autostart_unsupported": "Доступно только в установленной версии"
+  "ui.wm.toast.autostart_unsupported": "Доступно только в установленной версии",
+  "video_overlay.minimized_hint": "Окно видео свёрнуто — удерживайте Alt и нажмите Восст. ниже",
+  "video_overlay.connecting_hint": "Подключение видеопотока 60 FPS...",
+  "video_overlay.waiting_hint": "Нажмите кнопку 60 FPS в Popup на вкладке YouTube / Bilibili",
+  "video_overlay.restore_btn": "Восст."
 }

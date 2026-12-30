@@ -160,6 +160,9 @@ def verify_extension_i18n_and_manifest() -> None:
     assert "offscreen" not in ff_manifest.get("permissions", []), (
         "Firefox manifest must strip Chromium-only offscreen permission"
     )
+    assert "tabCapture" not in ff_manifest.get("permissions", []), (
+        "Firefox manifest must strip Chromium-only tabCapture permission"
+    )
 
     # Verify i18n wiring: bridge in the isolated world, i18n.js before page_main.js in MAIN.
     cs = manifest.get("content_scripts", [])
@@ -515,6 +518,7 @@ def verify_js_with_node() -> None:
         "extension/guide_video_player.js",
         "extension/guide_video_host.js",
         "extension/guide_video_youtube.js",
+        "extension/video_follow.js",
     ]
     for rel in js_files:
         full = os.path.join(PROJECT_ROOT, rel)

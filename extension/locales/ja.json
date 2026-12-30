@@ -304,6 +304,15 @@
   "popup.nav_hud.capture_tooltip": "有効時、OBS録画やスクショにミニHUDを映しつつ、同モニター上でブラウザ等へAlt+Tab切替すると自動で隠れます。NVIDIA Alt+F9録画は Alt+Z → 設定 → プライバシー管理 → デスクトップキャプチャON が必要です。",
   "popup.nav_hud.guide_video_title": "動画ガイド",
   "popup.nav_hud.guide_video_tooltip": "既定はオフ。オン時はAlt+Hで検証済み動画を先に再生し、Alt長押しで操作、Alt+Nで公式画像へ切替。非表示のプレーヤーを1つだけ使用し、未使用時は自動で閉じます。",
+  "popup.nav_hud.combat_fade_title": "戦闘中HUDフェード",
+  "popup.nav_hud.combat_fade_tooltip": "戦闘中(Q/R・連続左クリック・重撃長押し、移動用Eは除外)にミニHUDとレーダーを自動で半透明にし、3秒後に元へ戻します。",
+  "popup.nav_hud.video_follow_title": "動画フォロー再生",
+  "popup.nav_hud.video_follow_tooltip": "既定はオフ。YouTube/Bilibiliのミニマップ(標準/拡大/ゲームパッド)を自動検出し、配信者をレーダーやマップに表示して自動一時停止・再開。HUDでAlt長押しから⏸/-5/+5操作可能。",
+  "popup.nav_hud.video_follow_perm_denied": "動画フォロー再生にはYouTube/Bilibiliの権限が必要です。",
+  "popup.nav_hud.video_follow_pin_btn_title": "対象動画タブを固定/切替",
+  "popup.nav_hud.video_follow_pin_auto": "自動選択中: {title} (クリックで固定)",
+  "popup.nav_hud.video_follow_pin_locked": "固定中の動画タブ: {title} (クリックで切替/解除)",
+  "popup.nav_hud.video_follow_frozen_hint": "ブラウザがバックグラウンド動画のデコードを停止中です — PiPにするか動画タブを別ウィンドウに出してください。",
   "popup.nav_hud.guide_video_perm_denied": "ゲーム内動画ガイドにはYouTube/Bilibiliの権限が必要です。",
   "popup.nav_hud.guide_zoom_label": "ガイドカード",
   "popup.nav_hud.guide_zoom_tooltip": "ガイドカード切替キー (既定 Alt+H) の動作: 循環は 小表示 → 拡大 → 閉じる",
@@ -953,5 +962,10 @@
   "popup.autostart.unsupported_hint": "標準インストーラー版のみ",
   "popup.autostart.on_ok": "Windows自動起動を有効にしました",
   "popup.autostart.off_ok": "Windows自動起動を無効にしました",
-  "popup.autostart.failed": "Windows自動起動を変更できませんでした: {error}"
+  "popup.autostart.failed": "Windows自動起動を変更できませんでした: {error}",
+  "popup.nav_hud.video_follow_overlay_btn_title": "ゲーム内 60 FPS クリック透過フローティング動画オーバーレイを開閉（双方向シーク同期）",
+  "popup.nav_hud.video_follow_overlay_on": "60 FPS フローティング動画オーバーレイをオンにしました（Alt でシーク・Alt+F3 で移動/リサイズ）。",
+  "popup.nav_hud.video_follow_overlay_off": "60 FPS フローティング動画オーバーレイをオフにし、タブを戻しました。",
+  "popup.nav_hud.video_follow_overlay_no_tab": "先に YouTube または Bilibili の動画タブを開いてください。",
+  "popup.nav_hud.video_follow_overlay_on_no_capture": "フローティング動画をオンにしました（1画面フルスクリーンの停止防止には、YouTube/Bilibiliタブでポップアップを開き直してください）。"
 }

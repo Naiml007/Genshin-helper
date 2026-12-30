@@ -884,6 +884,7 @@ pub fn sample_snapshot(lang: &str, with_pin_drawer: bool) -> WorldMapSnapshot {
         target_display_name: Some(title.to_owned()),
         route_anchor: None,
         route_legs: Arc::new(route_legs),
+        streamer: None,
         selected_pin_detail,
         manual_floor_locked: false,
         manual_floor_label: String::new(),
@@ -907,6 +908,8 @@ pub fn sample_snapshot(lang: &str, with_pin_drawer: bool) -> WorldMapSnapshot {
         guide_source: "auto".to_owned(),
         mmap_overlay_mode: "full".to_owned(),
         capture_visible: true,
+        combat_auto_fade: true,
+        video_follow_enabled: false,
         radar_enabled: false,
         radar_zoom: -0.45,
         radar_opacity: 92,
@@ -3429,5 +3432,81 @@ mod tests {
         .expect("f14 dense fast interactive");
         assert!(out_f14.vis_pins_skipped);
         assert!(out_f14.visible_pins_screen.is_empty());
+    }
+
+    #[test]
+    fn world_map_renders_video_follow_streamer_beacon_and_updates_pixels() {
+        let mut snap = sample_snapshot("vi", false);
+        let ui = WorldMapUiState {
+            camera: ViewportCamera {
+                center_wx: -5050.0,
+                center_wy: -7165.0,
+                zoom: -0.5,
+                width: DEFAULT_WM_W as u32,
+                height: DEFAULT_WM_H as u32,
+                dpi_scale: 1.0,
+            },
+            ..Default::default()
+        };
+        let bank = Mutex::new(DecodedAssetBank::with_limits(
+            4,
+            1024 * 1024,
+            16,
+            1024 * 1024,
+            1,
+            1024 * 1024,
+        ));
+        let mut wm_cache = WorldMapAssetsCache::new();
+        let mut theme = ThemeAssets::new();
+        let mut fonts = HudFonts::new();
+
+        let base = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("base wm")
+        .pixmap
+        .data()
+        .to_vec();
+
+        snap.streamer = Some(crate::radar_map::RadarStreamerMarker {
+            map_id: snap.viewed_map_id,
+            world_x: -5010.0,
+            world_y: -7140.0,
+            heading_deg: Some(120.0),
+            paused: true,
+            cooldown_s: 0,
+            distance_m: Some(47.0),
+            is_underground: true,
+            nearest_tp_label: None,
+            trail: Vec::new(),
+        });
+        let with_st = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("streamer wm")
+        .pixmap
+        .data()
+        .to_vec();
+        assert_ne!(base, with_st, "streamer beacon + tether + pill must draw visible pixels on World Map");
     }
 }

@@ -7,6 +7,7 @@
 #[cfg(target_os = "linux")]
 extern crate gh_linux as gh_win32;
 
+pub mod combat_fade;
 pub mod diag_annotate;
 pub mod fonts;
 #[cfg_attr(not(windows), path = "layered_linux.rs")]
@@ -20,13 +21,28 @@ pub mod radar_map;
 pub(crate) mod star_dart;
 pub mod toast;
 pub mod ui_theme;
+pub mod video_overlay;
 pub mod world_map;
+
+pub use combat_fade::{
+    COMBAT_COOLDOWN_S, COMBAT_FADE_MIN_ALPHA, COMBAT_LMB_HOLD_S, COMBAT_LMB_RAPID_TAPS,
+    COMBAT_LMB_WINDOW_S, CombatFadeDetector, CombatInputSample, poll_combat_input_sample,
+};
 
 pub use radar_map::{
     RADAR_LEASE_MS, RADAR_MAX_SIZE, RADAR_MIN_SIZE, RadarAssetSource, RadarEditPlaceholder,
-    RadarLayoutCallback, RadarMapController, RadarPin, RadarRouteLeg, RadarScene, RadarTargetHint,
-    compute_default_radar_rect, parse_radar_pins_payload, radar_overlaps_cv_zones,
+    RadarLayoutCallback, RadarMapController, RadarPin, RadarRouteLeg, RadarScene,
+    RadarStreamerMarker, RadarTargetHint, compute_default_radar_rect, parse_radar_pins_payload, radar_overlaps_cv_zones,
     radar_rect_to_relative, resolve_radar_rect, underground_overlay_screen_box, world_to_radar_px,
+};
+
+pub use video_overlay::{
+    VIDEO_OVERLAY_BAR_H, VIDEO_OVERLAY_DEFAULT_W, VIDEO_OVERLAY_LEASE_MS, VIDEO_OVERLAY_MAX_W,
+    VIDEO_OVERLAY_MIN_W, VideoBarHit, VideoBarLayout, VideoOverlayCommandCallback,
+    VideoOverlayController, VideoOverlayLayoutCallback, VideoOverlayRenderInput,
+    compute_default_video_overlay_rect, compute_dwm_source_crop, format_video_time,
+    next_playback_speed, render_video_overlay_frame, resolve_video_overlay_rect,
+    video_overlay_height_for_width,
 };
 
 pub use mmap_overlay::{
@@ -41,7 +57,8 @@ pub use nav_hud::{
     MAX_GUIDE_CACHE_ENTRIES, MAX_RADAR_CACHE_ENTRIES, MAX_THUMB_CACHE_ENTRIES, NavHudConfig,
     NavHudImageCache, NavHudRenderer, NavMiniHud, NavRenderOptions, POSITION_MODES,
     POSITION_NOISE_M, PaletteColors, PositionChangedCallback, PositionMode, RADAR_RANGE_M,
-    RENDER_TICK_MS, ScalarSmoother, SpringAngleSmoother, THUMB_SIZE, TIMER_RENDER, WM_APP_CLOSE,
+    RENDER_TICK_MS, ScalarSmoother, SpringAngleSmoother, THUMB_SIZE, TIMER_RENDER,
+    VideoFollowHudState, WM_APP_CLOSE,
     WM_APP_EDIT, WM_APP_HIDE, WM_APP_UPDATE, clean_floor_label, compute_hud_position,
     finish_drag_to_custom, format_floor_tag, noise_deadband_deg, norm_custom_pos,
     norm_guide_zoom_mode, norm_position_mode,

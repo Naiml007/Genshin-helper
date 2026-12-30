@@ -304,6 +304,15 @@
   "popup.nav_hud.capture_tooltip": "开启后，迷你 HUD 会出现在截图、OBS 和屏幕共享中；若 Alt+Tab 切到同一显示器上遮住游戏的浏览器或窗口，仍会自动隐藏。使用 NVIDIA Alt+F9 录制时：Alt+Z → 设置 → 隐私控制 → 开启桌面捕获。",
   "popup.nav_hud.guide_video_title": "视频攻略",
   "popup.nav_hud.guide_video_tooltip": "默认关闭。开启后，Alt+H 会优先播放经过核验的点位视频（如有），按住 Alt 可点击控件，按 Alt+N 查看官方图片攻略。仅使用一个隐藏播放器，空闲时自动关闭。",
+  "popup.nav_hud.combat_fade_title": "战斗时自动半透明",
+  "popup.nav_hud.combat_fade_tooltip": "战斗时（按 Q/R、连点左键或长按重击；忽略跑图 E 键）自动淡化迷你 HUD 和雷达，3 秒后平滑恢复清晰。",
+  "popup.nav_hud.video_follow_title": "视频跟随播放",
+  "popup.nav_hud.video_follow_tooltip": "默认关闭。自动识别 YouTube/Bilibili 标签页小地图（标准/放大/手柄），在雷达和地图标出 UP 主位置并自动暂停/继续；在 HUD 按住 Alt 可点 ⏸/-5/+5。",
+  "popup.nav_hud.video_follow_perm_denied": "开启视频跟随播放需要 YouTube/Bilibili 权限。",
+  "popup.nav_hud.video_follow_pin_btn_title": "固定/切换跟随的视频标签页",
+  "popup.nav_hud.video_follow_pin_auto": "自动选择视频页：{title}（点击固定）",
+  "popup.nav_hud.video_follow_pin_locked": "已固定视频页：{title}（点击切换/取消固定）",
+  "popup.nav_hud.video_follow_frozen_hint": "浏览器已暂停后台视频解码 — 请开启画中画 (PiP) 或将视频标签页拖出为独立窗口。",
   "popup.nav_hud.guide_video_perm_denied": "在游戏内播放视频攻略需要 YouTube/Bilibili 权限。",
   "popup.nav_hud.guide_zoom_label": "攻略卡片",
   "popup.nav_hud.guide_zoom_tooltip": "攻略卡片热键（默认 Alt+H）的行为：循环模式先打开小卡片 → 放大 → 关闭",
@@ -953,5 +962,10 @@
   "popup.autostart.unsupported_hint": "仅标准安装版支持",
   "popup.autostart.on_ok": "已开启随 Windows 自动启动",
   "popup.autostart.off_ok": "已关闭随 Windows 自动启动",
-  "popup.autostart.failed": "无法更改随 Windows 启动设置：{error}"
+  "popup.autostart.failed": "无法更改随 Windows 启动设置：{error}",
+  "popup.nav_hud.video_follow_overlay_btn_title": "开启 / 关闭游戏内 60 FPS 鼠标穿透悬浮视频窗口（双向进度条同步）",
+  "popup.nav_hud.video_follow_overlay_on": "已开启 60 FPS 悬浮视频窗口（按住 Alt 拖动进度条 · Alt+F3 移动/缩放）。",
+  "popup.nav_hud.video_follow_overlay_off": "已关闭 60 FPS 悬浮视频窗口并将标签页归还浏览器。",
+  "popup.nav_hud.video_follow_overlay_no_tab": "请先打开一个 YouTube 或 Bilibili 视频标签页。",
+  "popup.nav_hud.video_follow_overlay_on_no_capture": "已开启悬浮视频（单屏全屏防冻结请在 YouTube/Bilibili 标签页打开弹窗后再点一次）。"
 }

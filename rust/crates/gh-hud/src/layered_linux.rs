@@ -24,6 +24,7 @@ pub const TIMER_ID_HOVER_FADE: usize = 105;
 pub const TIMER_ID_COALESCE_FLUSH: usize = 106;
 pub const TIMER_ID_ALT_INTERACT: usize = 107;
 pub const ALT_INTERACT_POLL_MS: u32 = 12;
+pub const WM_APP_HOST_COMBAT_FADE: u32 = WM_APP + 0x7D;
 pub const WM_APP_HOST_HOVER_CFG: u32 = WM_APP + 0x7E;
 pub(crate) const WM_APP_HOST_CLOSE: u32 = WM_APP + 0x7F;
 pub const HOVER_FADE_IDLE_TICK_MS: u32 = 80;
@@ -308,6 +309,7 @@ struct HostShared {
     closed_atomic: AtomicBool,
     capture_visible: AtomicBool,
     hover_fade_enabled: AtomicBool,
+    combat_faded: AtomicBool,
     wda_refresh_count: AtomicUsize,
     sender: Mutex<Option<Sender<PostedMsg>>>,
     config: LayeredWindowConfig,
@@ -591,6 +593,7 @@ impl LayeredWindowHost {
                 closed_atomic: AtomicBool::new(false),
                 capture_visible: AtomicBool::new(initial_cap),
                 hover_fade_enabled: AtomicBool::new(initial_hover),
+                combat_faded: AtomicBool::new(false),
                 wda_refresh_count: AtomicUsize::new(0),
                 sender: Mutex::new(None),
                 config,
@@ -700,6 +703,15 @@ impl LayeredWindowHost {
 
     pub fn hover_fade_enabled(&self) -> bool {
         self.shared.hover_fade_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_combat_faded(&self, faded: bool) -> bool {
+        self.shared.combat_faded.store(faded, Ordering::Release);
+        true
+    }
+
+    pub fn combat_faded(&self) -> bool {
+        self.shared.combat_faded.load(Ordering::Acquire)
     }
 
     pub fn is_hover_timer_armed(&self) -> bool {

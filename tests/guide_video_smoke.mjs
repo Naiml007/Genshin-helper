@@ -103,6 +103,7 @@ async function startMockApp() {
           dur: Number(q.get('dur')),
           paused: q.get('paused') === 'true',
           muted: q.get('muted') === 'true',
+          rate: Number(q.get('rate') || '1'),
           end: Number(q.get('end')),
           block: Number(q.get('block')),
           state: q.get('state'),
@@ -242,6 +243,7 @@ function fakePlayerHtml(url) {
     v.src = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
     document.body.id = 'movie_player';
     document.body.seekTo = (t) => { v.currentTime = t; };
+    document.body.setPlaybackRate = (r) => { v.playbackRate = r; };
     document.body.appendChild(v);
     ${stall}
   </script>`;
@@ -440,6 +442,12 @@ async function runPlayer(name, b) {
   check('sound can be switched on without pausing the video',
     await waitFor(() => { const f = app.frames.at(-1); return Boolean(f && f.muted === false && !f.paused); }), app.frames.at(-1));
 
+  for (const wantRate of [1.5, 2.0, 0.75, 1.0]) {
+    app.send({ action: 'set_rate', session_id: 2, rate: wantRate });
+    check(`playback speed ${wantRate}x applies and reports back`,
+      await waitFor(() => { const f = app.frames.at(-1); return Boolean(f && Math.abs(f.rate - wantRate) < 0.02); }), app.frames.at(-1));
+  }
+
   app.send({ action: 'play_pause', session_id: 2 });
   await waitFor(() => Boolean(app.frames.at(-1)?.paused));
   await sleep(100);
@@ -505,6 +513,9 @@ async function runPlayer(name, b) {
   if (name === 'Firefox') check('YouTube gets the Referer it asks for', last.headers.referer === 'https://tuanminh26596.github.io/Genshin-helper/', last.headers);
   check('no picture of a skipped video is sent',
     !app.frames.some((f) => ((f.sid === 4 || f.sid === 5) && f.jpeg > 0) || (f.sid === 6 && f.jpeg > 0 && Math.abs(f.t - 4) > 3)), app.frames.filter((f) => f.sid === 6)[0]);
+  app.send({ action: 'set_rate', session_id: 6, rate: 1.5 });
+  check('YouTube playback speed applies via bridge',
+    await waitFor(() => { const f = app.frames.at(-1); return Boolean(f && f.sid === 6 && Math.abs(f.rate - 1.5) < 0.02); }), app.frames.at(-1));
   check('one player at a time', (await b.players()) === 1, await b.players());
 
   open(7, 'https://www.youtube.com/watch?v=BrokenVideo');

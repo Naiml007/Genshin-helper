@@ -774,6 +774,10 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             runtime: Some(tokio::runtime::Handle::current()),
             ..Default::default()
         }),
+        video_follow: Mutex::new(crate::state::VideoFollowRuntime::default()),
+        video_overlay: Mutex::new(None),
+        video_overlay_active: AtomicBool::new(false),
+        video_follow_cmd_seq: std::sync::atomic::AtomicU64::new(0),
         kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog,
         local_catalog,
@@ -1352,6 +1356,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
 
     state.updater.cancel_download();
     state.shutdown_radar();
+    state.shutdown_video_overlay();
     state.close_world_map();
     state.drain_wm_action_worker_bounded(Duration::from_secs(2));
     state.flush_sync_journal_sync();

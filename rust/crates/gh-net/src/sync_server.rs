@@ -8,9 +8,11 @@
 //! - CORS & Private Network Access + `Connection: close` on every HTTP response, except accepted
 //!   video pictures (`/guide_video_frame`, 30 per second), which share one connection.
 
-use crate::guide_video::GUIDE_VIDEO_FRAME_MAX_BYTES;
+use crate::guide_video::{GUIDE_VIDEO_FRAME_MAX_BYTES, VIDEO_FOLLOW_FRAME_MAX_BYTES};
 use crate::lan_companion::{LanCompanionConfig, LanCompanionServer};
 use axum::body::Bytes;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message as WsMessage, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -45,13 +47,13 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 pub const EVENT_LOG_MAXLEN: usize = 128;
 pub const EVENT_QUEUE_MAXLEN: usize = 64;
@@ -388,6 +390,8 @@ struct SyncInner {
     pin_owner: Mutex<Option<PinOwnerState>>,
     active_provider: Mutex<String>,
     nav_state: Mutex<StandaloneNavState>,
+    vf_ws_tx: broadcast::Sender<String>,
+    vf_ws_active: AtomicUsize,
     lifecycle: Mutex<ServerLifecycle>,
 }
 
@@ -800,6 +804,7 @@ impl SyncServer {
             }))
         });
 
+        let (vf_ws_tx, _) = broadcast::channel::<String>(64);
         Self {
             inner: Arc::new(SyncInner {
                 host: cfg.host,
@@ -834,6 +839,8 @@ impl SyncServer {
                     guide_open: false,
                     edit_mode: false,
                 }),
+                vf_ws_tx,
+                vf_ws_active: AtomicUsize::new(0),
                 lifecycle: Mutex::new(ServerLifecycle {
                     accept_stop_tx: None,
                     accept_closed_rx: None,
@@ -866,6 +873,23 @@ impl SyncServer {
         self.inner
             .current_owner_snapshot(Instant::now())
             .map(|(tid, _)| tid)
+    }
+
+    /// Pushes a real-time Video Follow-Play command directly to connected `/ws/video_follow`
+    /// extension sockets (`< 1 ms` latency). Returns the number of live WS receivers notified.
+    pub fn push_video_follow_ws_cmd(&self, payload: &Value) -> usize {
+        if self.inner.vf_ws_active.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let Ok(txt) = serde_json::to_string(payload) else {
+            return 0;
+        };
+        self.inner.vf_ws_tx.send(txt).unwrap_or(0)
+    }
+
+    /// Number of currently connected `/ws/video_follow` extension WebSocket clients.
+    pub fn video_follow_ws_client_count(&self) -> usize {
+        self.inner.vf_ws_active.load(Ordering::Acquire)
     }
 
     pub fn firefox_auth_token(&self) -> &str {
@@ -2158,6 +2182,12 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
             "/guide_video_frame",
             any(handle_guide_video_frame).layer(DefaultBodyLimit::max(GUIDE_VIDEO_FRAME_MAX_BYTES)),
         )
+        .route(
+            "/video_follow_frame",
+            any(handle_video_follow_frame)
+                .layer(DefaultBodyLimit::max(VIDEO_FOLLOW_FRAME_MAX_BYTES)),
+        )
+        .route("/ws/video_follow", any(handle_video_follow_ws))
         .route("/poll", any(handle_poll))
         .fallback(handle_not_found)
         .layer(DefaultBodyLimit::max(DEFAULT_HTTP_BODY_BYTES))
@@ -2615,6 +2645,7 @@ fn is_mutating_route(path: &str) -> bool {
             | "/cross_map_import_preview"
             | "/wish_url"
             | "/guide_video_frame"
+            | "/video_follow_frame"
     )
 }
 
@@ -2627,6 +2658,7 @@ fn is_read_only_route(path: &str) -> bool {
             | "/minimap_preview"
             | "/gamepad/record/status"
             | "/internal/firefox_token"
+            | "/ws/video_follow"
     )
 }
 
@@ -2807,9 +2839,12 @@ fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, (
 }
 
 fn attach_cors_pna_headers(resp: &mut Response, grant: &CorsGrant) {
+    let is_ws_upgrade = resp.status() == StatusCode::SWITCHING_PROTOCOLS;
     let headers = resp.headers_mut();
     headers.insert(VARY, HeaderValue::from_static("Origin"));
-    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    if !is_ws_upgrade {
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    }
 
     match grant {
         CorsGrant::Extension(origin) => {
@@ -2906,7 +2941,7 @@ async fn cors_pna_middleware(
     let Ok(acrm) = header_str_checked(headers, &HEADER_ACRM) else {
         return forbidden_no_cors_response();
     };
-    let Ok(firefox_token) = header_str_checked(headers, &HEADER_FIREFOX_TOKEN) else {
+    let Ok(firefox_token_hdr) = header_str_checked(headers, &HEADER_FIREFOX_TOKEN) else {
         return forbidden_no_cors_response();
     };
     let Ok(caller_tier) = header_str_checked(headers, &HEADER_CALLER_TIER) else {
@@ -2915,6 +2950,33 @@ async fn cors_pna_middleware(
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+    // Browser WebSocket API cannot set custom headers; allow `?firefox_token=...` ONLY on
+    // `/ws/video_follow` when `X-GH-Firefox-Token` header is absent (same constant-time check).
+    let query_ff_tok = if path == "/ws/video_follow" && firefox_token_hdr.is_none() {
+        req.uri().query().and_then(|q| {
+            let mut found: Option<String> = None;
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=')
+                    && k == "firefox_token"
+                    && !v.is_empty()
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(v.to_owned());
+                }
+            }
+            found
+        })
+    } else {
+        None
+    };
+    let firefox_token = firefox_token_hdr.or(query_ff_tok.as_deref());
+    let firefox_token_count = if firefox_token_count == 0 && query_ff_tok.is_some() {
+        1
+    } else {
+        firefox_token_count
+    };
     let expected_port = inner.port.load(Ordering::Acquire);
     let is_options = method == Method::OPTIONS;
     let is_sensitive_no_store = matches!(
@@ -2924,6 +2986,7 @@ async fn cors_pna_middleware(
             | "/lan_companion"
             | "/cross_map_import_history"
             | "/local_sync"
+            | "/ws/video_follow"
     );
 
     let has_peer_inspector = inner.peer_inspector.is_some();
@@ -5027,8 +5090,13 @@ async fn handle_set_nav_hud(
                 "edit_mode",
                 "capture_visible",
                 "nav_hud_capture_visible",
+                "combat_auto_fade",
                 "guide_video_enabled",
                 "nav_hud_guide_video_enabled",
+                "video_follow_enabled",
+                "video_overlay_enabled",
+                "video_overlay_opacity",
+                "video_overlay_rect",
                 "guide_zoom_mode",
                 "nav_hud_guide_zoom_mode",
                 "mmap_overlay_mode",
@@ -5102,12 +5170,32 @@ async fn handle_set_nav_hud(
         {
             cfg.nav_hud_capture_visible = json_truthy(Some(cap_req), false);
         }
+        if let Some(cf_req) = req.get("combat_auto_fade").filter(|v| !v.is_null()) {
+            cfg.combat_auto_fade = json_truthy(Some(cf_req), true);
+        }
         if let Some(gv_req) = req
             .get("guide_video_enabled")
             .or_else(|| req.get("nav_hud_guide_video_enabled"))
             .filter(|v| !v.is_null())
         {
             cfg.nav_hud_guide_video_enabled = json_truthy(Some(gv_req), false);
+        }
+        if let Some(vf_req) = req.get("video_follow_enabled").filter(|v| !v.is_null()) {
+            cfg.video_follow_enabled = json_truthy(Some(vf_req), false);
+        }
+        if let Some(vo_req) = req.get("video_overlay_enabled").filter(|v| !v.is_null()) {
+            cfg.video_overlay_enabled = json_truthy(Some(vo_req), false);
+        }
+        if let Some(op_req) = req.get("video_overlay_opacity").and_then(Value::as_f64)
+            && op_req.is_finite()
+        {
+            cfg.video_overlay_opacity = op_req.clamp(
+                gh_core::config::VIDEO_OVERLAY_OPACITY_MIN,
+                gh_core::config::VIDEO_OVERLAY_OPACITY_MAX,
+            );
+        }
+        if json_truthy(req.get("video_overlay_reset"), false) {
+            cfg.video_overlay_rect = None;
         }
         if let Some(zoom_req) = req
             .get("guide_zoom_mode")
@@ -5144,12 +5232,32 @@ async fn handle_set_nav_hud(
             Value::Bool(cfg.nav_hud_capture_visible),
         );
         extra.insert(
+            "combat_auto_fade".to_owned(),
+            Value::Bool(cfg.combat_auto_fade),
+        );
+        extra.insert(
             "guide_video_enabled".to_owned(),
             Value::Bool(cfg.nav_hud_guide_video_enabled),
         );
         extra.insert(
             "nav_hud_guide_video_enabled".to_owned(),
             Value::Bool(cfg.nav_hud_guide_video_enabled),
+        );
+        extra.insert(
+            "video_follow_enabled".to_owned(),
+            Value::Bool(cfg.video_follow_enabled),
+        );
+        extra.insert(
+            "video_overlay_enabled".to_owned(),
+            Value::Bool(cfg.video_overlay_enabled),
+        );
+        extra.insert(
+            "video_overlay_opacity".to_owned(),
+            json!(cfg.video_overlay_opacity),
+        );
+        extra.insert(
+            "video_overlay_rect".to_owned(),
+            cfg.video_overlay_rect.map_or(Value::Null, |r| json!(r)),
         );
         extra.insert(
             "guide_zoom_mode".to_owned(),
@@ -7180,6 +7288,8 @@ struct GuideVideoFrameQuery {
     block: Option<f64>,
     #[serde(default)]
     buf: Option<f64>,
+    #[serde(default)]
+    rate: Option<f64>,
 }
 
 async fn handle_guide_video_frame(
@@ -7211,6 +7321,7 @@ async fn handle_guide_video_frame(
         "end": q.end.unwrap_or(0.0),
         "block": q.block.unwrap_or(0.0),
         "buf": q.buf.unwrap_or(0.0),
+        "rate": q.rate.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(0.5, 2.5)).unwrap_or(1.0),
     });
 
     let cb_opt = inner
@@ -7246,6 +7357,263 @@ async fn handle_guide_video_frame(
     };
     attach_no_store_headers(&mut resp);
     resp
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VideoFollowFrameQuery {
+    #[serde(default)]
+    tab_id: Option<u64>,
+    #[serde(default)]
+    browser_id: Option<String>,
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    manual_resume: Option<bool>,
+    #[serde(default)]
+    cut: Option<bool>,
+    #[serde(default)]
+    t: Option<f64>,
+}
+
+async fn handle_video_follow_frame(
+    State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
+    Query(q): Query<VideoFollowFrameQuery>,
+    body: Bytes,
+) -> Response {
+    if is_map_tab_caller(&headers) {
+        let mut resp = forbidden_no_cors_response();
+        attach_no_store_headers(&mut resp);
+        return resp;
+    }
+    if body.len() > VIDEO_FOLLOW_FRAME_MAX_BYTES {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({"ok": false, "error": "frame_too_large"}),
+        );
+    }
+
+    mark_client_poll(&inner);
+    let browser_id = q
+        .browser_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let meta = json!({
+        "tab_id": q.tab_id.unwrap_or(0),
+        "browser_id": browser_id,
+        "paused": q.paused.unwrap_or(false),
+        "manual_resume": q.manual_resume.unwrap_or(false),
+        "cut": q.cut.unwrap_or(false),
+        "t": q.t.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0),
+    });
+
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+
+    let mut resp = if let Some(cb) = cb_opt {
+        let bytes_owned = body;
+        match tokio::task::spawn_blocking(move || cb.on_video_follow_frame(&meta, &bytes_owned))
+            .await
+        {
+            Ok(Ok(val)) => json_response(StatusCode::OK, &val),
+            Ok(Err(CoreError::InvalidArgument(msg))) => json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": msg}),
+            ),
+            Ok(Err(err)) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"ok": false, "error": err.to_string()}),
+            ),
+            Err(err) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"ok": false, "error": err.to_string()}),
+            ),
+        }
+    } else {
+        json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"ok": false, "error": "unconfigured"}),
+        )
+    };
+    attach_no_store_headers(&mut resp);
+    resp
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VideoFollowWsQuery {
+    browser_id: Option<String>,
+}
+
+const VF_WS_MAX_CLIENTS: usize = 8;
+const VF_WS_MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const VF_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const VF_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const VF_WS_MAX_MSGS_PER_SEC: u32 = 60;
+
+struct VfWsClientGuard {
+    inner: Arc<SyncInner>,
+    browser_id: String,
+    connected: bool,
+}
+
+impl Drop for VfWsClientGuard {
+    fn drop(&mut self) {
+        self.inner.vf_ws_active.fetch_sub(1, Ordering::AcqRel);
+        if self.connected
+            && let Some(cb) = self
+                .inner
+                .callbacks
+                .read()
+                .expect("callbacks lock poisoned")
+                .clone()
+        {
+            let bid = self.browser_id.clone();
+            tokio::task::spawn_blocking(move || cb.on_video_follow_ws_disconnect(&bid));
+        }
+    }
+}
+
+async fn handle_video_follow_ws(
+    State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
+    Query(q): Query<VideoFollowWsQuery>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    if is_map_tab_caller(&headers) {
+        let mut resp = forbidden_no_cors_response();
+        attach_no_store_headers(&mut resp);
+        return resp;
+    }
+    let Ok(upgrade) = ws else {
+        let mut resp = json_response(
+            StatusCode::UPGRADE_REQUIRED,
+            &json!({"ok": false, "error": "websocket_upgrade_required"}),
+        );
+        resp.headers_mut()
+            .insert(axum::http::header::UPGRADE, HeaderValue::from_static("websocket"));
+        attach_no_store_headers(&mut resp);
+        return resp;
+    };
+
+    // Cap concurrent WS slots cleanly without starvation.
+    let prev = inner.vf_ws_active.fetch_add(1, Ordering::AcqRel);
+    if prev >= VF_WS_MAX_CLIENTS {
+        inner.vf_ws_active.fetch_sub(1, Ordering::AcqRel);
+        let mut resp = json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &json!({"ok": false, "error": "too_many_ws_clients"}),
+        );
+        attach_no_store_headers(&mut resp);
+        return resp;
+    }
+
+    let browser_id = q
+        .browser_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| "ext".to_owned());
+
+    // Construct guard BEFORE `on_upgrade` so an aborted upgrade still releases the slot cleanly.
+    let guard = VfWsClientGuard {
+        inner: Arc::clone(&inner),
+        browser_id,
+        connected: false,
+    };
+    upgrade
+        .max_message_size(VF_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(VF_WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| serve_video_follow_ws(socket, guard))
+}
+
+async fn serve_video_follow_ws(mut socket: WebSocket, mut guard: VfWsClientGuard) {
+    guard.connected = true;
+    let inner = Arc::clone(&guard.inner);
+    let browser_id = guard.browser_id.clone();
+    let mut rx = inner.vf_ws_tx.subscribe();
+    let _ = socket
+        .send(WsMessage::Text(Utf8Bytes::from_static(
+            r#"{"type":"VIDEO_FOLLOW_WS_READY"}"#,
+        )))
+        .await;
+
+    let mut ping_iv = tokio::time::interval(VF_WS_PING_INTERVAL);
+    ping_iv.tick().await;
+    let mut last_activity = Instant::now();
+    let mut rate_win_start = Instant::now();
+    let mut rate_win_count: u32 = 0;
+
+    loop {
+        tokio::select! {
+            _ = ping_iv.tick() => {
+                if last_activity.elapsed() >= VF_WS_IDLE_TIMEOUT {
+                    break;
+                }
+                if socket.send(WsMessage::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            cmd = rx.recv() => {
+                match cmd {
+                    Ok(txt) => {
+                        if socket.send(WsMessage::Text(Utf8Bytes::from(txt))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(txt))) => {
+                        last_activity = Instant::now();
+                        if txt.len() > VF_WS_MAX_MESSAGE_BYTES {
+                            continue;
+                        }
+                        if rate_win_start.elapsed() >= Duration::from_secs(1) {
+                            rate_win_start = Instant::now();
+                            rate_win_count = 0;
+                        }
+                        rate_win_count = rate_win_count.saturating_add(1);
+                        if rate_win_count > VF_WS_MAX_MSGS_PER_SEC {
+                            continue;
+                        }
+                        if let Ok(val) = serde_json::from_str::<Value>(txt.as_str()) {
+                            mark_client_poll(&inner);
+                            let cb_opt = inner
+                                .callbacks
+                                .read()
+                                .expect("callbacks lock poisoned")
+                                .clone();
+                            if let Some(cb) = cb_opt {
+                                // Fast non-blocking state update (microsecond Mutex + PostMessageW);
+                                // avoids spawn_blocking pool exhaustion on bursty scrub traffic.
+                                cb.on_video_follow_ws_message(&browser_id, &val);
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        last_activity = Instant::now();
+                        if socket.send(WsMessage::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {
+                        last_activity = Instant::now();
+                    }
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(WsMessage::Binary(_))) => {}
+                }
+            }
+        }
+    }
 }
 
 struct WaiterGuard {
@@ -12946,6 +13314,304 @@ mod tests {
             200
         );
         assert!(!srv.has_active_map_client(10.0));
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn video_follow_frame_route_enforces_post_only_map_tab_block_and_size_cap() {
+        struct VfCb;
+        impl ServerCallbacks for VfCb {
+            fn get_status_overrides(&self) -> Value { json!({}) }
+            fn on_engine_state_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_action_feedback(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_quick_switch(&self) -> CoreResult<String> { Ok(String::new()) }
+            fn on_shutdown(&self) {}
+            fn on_set_hotkeys(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_language(&self, _l: &str) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_minimap_tracking(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_set_nav_hud(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_audio(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_nearby_pins(&self, _p: &Value) -> CoreResult<usize> { Ok(0) }
+            fn on_nav_command(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_plan_tsp_route(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_lan_companion(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_launch_borderless(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_cross_map_export(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_video_follow_frame(&self, meta: &Value, jpeg_bytes: &[u8]) -> CoreResult<Value> {
+                Ok(json!({
+                    "ok": true,
+                    "enabled": true,
+                    "action": "none",
+                    "state": "watching",
+                    "tab_id": meta["tab_id"],
+                    "browser_id": meta["browser_id"],
+                    "bytes": jpeg_bytes.len(),
+                }))
+            }
+        }
+
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            callbacks: Some(Arc::new(VfCb)),
+            ..Default::default()
+        });
+        let port = srv.start().await.unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // 1. Non-POST rejected with 403 Forbidden.
+        let r_get = cli.get(format!("{base}/video_follow_frame")).send().await.unwrap();
+        assert_eq!(r_get.status(), 403);
+
+        // 2. Map-tab caller tier rejected with 403 Forbidden.
+        let r_map = cli
+            .post(format!("{base}/video_follow_frame?tab_id=7"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .body(vec![0xFFu8, 0xD8, 0xFF, 0xD9])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_map.status(), 403);
+
+        // 3. Oversized body (> VIDEO_FOLLOW_FRAME_MAX_BYTES) rejected with 413 Payload Too Large.
+        let r_big = cli
+            .post(format!("{base}/video_follow_frame?tab_id=7"))
+            .body(vec![0u8; VIDEO_FOLLOW_FRAME_MAX_BYTES + 128])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_big.status(), 413);
+
+        // 4. Valid POST passes query metadata (including browser_id) and bytes to callback cleanly.
+        let r_ok = cli
+            .post(format!(
+                "{base}/video_follow_frame?tab_id=42&browser_id=br-chrome-1&paused=true&manual_resume=false&cut=true"
+            ))
+            .body(vec![1u8; 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), 200);
+        let body: Value = r_ok.json().await.unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["tab_id"], json!(42));
+        assert_eq!(body["browser_id"], json!("br-chrome-1"));
+        assert_eq!(body["bytes"], json!(64));
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn video_follow_ws_enforces_security_and_relays_bidirectional_commands() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let received = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let disconnected = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct WsCb {
+            received: Arc<Mutex<Vec<(String, Value)>>>,
+            disconnected: Arc<Mutex<Vec<String>>>,
+        }
+        impl ServerCallbacks for WsCb {
+            fn get_status_overrides(&self) -> Value { json!({}) }
+            fn on_engine_state_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_action_feedback(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_quick_switch(&self) -> CoreResult<String> { Ok(String::new()) }
+            fn on_shutdown(&self) {}
+            fn on_set_hotkeys(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_language(&self, _l: &str) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_minimap_tracking(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_set_nav_hud(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_audio(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_nearby_pins(&self, _p: &Value) -> CoreResult<usize> { Ok(0) }
+            fn on_nav_command(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_plan_tsp_route(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_lan_companion(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_launch_borderless(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_cross_map_export(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_video_follow_ws_message(&self, browser_id: &str, msg: &Value) {
+                self.received.lock().unwrap().push((browser_id.to_owned(), msg.clone()));
+            }
+            fn on_video_follow_ws_disconnect(&self, browser_id: &str) {
+                self.disconnected.lock().unwrap().push(browser_id.to_owned());
+            }
+        }
+
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            callbacks: Some(Arc::new(WsCb {
+                received: Arc::clone(&received),
+                disconnected: Arc::clone(&disconnected),
+            })),
+            ..Default::default()
+        });
+        let port = srv.start().await.unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // 1. POST rejected with 403; map-tab caller rejected with 403; untrusted origin rejected with 403.
+        assert_eq!(cli.post(format!("{base}/ws/video_follow")).send().await.unwrap().status(), 403);
+        assert_eq!(
+            cli.get(format!("{base}/ws/video_follow"))
+                .header("X-GH-Caller-Tier", "map-tab")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            cli.get(format!("{base}/ws/video_follow"))
+                .header("Origin", "https://evil.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            cli.get(format!("{base}/ws/video_follow"))
+                .header("Origin", "moz-extension://12345678-1234-1234-1234-123456789abc")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        // Plain HTTP GET without Upgrade returns 426 Upgrade Required with Cache-Control: no-store.
+        let r_426 = cli
+            .get(format!("{base}/ws/video_follow"))
+            .header("Origin", format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_426.status(), 426);
+        assert_eq!(
+            r_426
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, private")
+        );
+
+        // Firefox moz-extension:// Origin with valid ?firefox_token= succeeds (101).
+        let ff_tok = srv.inner.firefox_auth_token.clone();
+        let mut ff_tcp = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+        let ff_req = format!(
+            "GET /ws/video_follow?browser_id=br-ff-1&firefox_token={ff_tok} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: moz-extension://12345678-1234-1234-1234-123456789abc\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ff_tcp.write_all(ff_req.as_bytes()).await.unwrap();
+        let mut ff_hdr = Vec::new();
+        let mut ff_tmp = [0u8; 256];
+        loop {
+            let n = ff_tcp.read(&mut ff_tmp).await.unwrap();
+            assert!(n > 0);
+            ff_hdr.extend_from_slice(&ff_tmp[..n]);
+            if ff_hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&ff_hdr).starts_with("HTTP/1.1 101"),
+            "Firefox WS with valid ?firefox_token= must upgrade cleanly"
+        );
+        drop(ff_tcp);
+        for _ in 0..40 {
+            if srv.video_follow_ws_client_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        disconnected.lock().unwrap().clear();
+
+        // 2. Real RFC 6455 WebSocket handshake with pinned Chrome extension Origin succeeds (101)
+        //    and preserves Connection: upgrade (never overwritten by Connection: close).
+        let mut tcp = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+        let req_str = format!(
+            "GET /ws/video_follow?browser_id=br-ws-1 HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: chrome-extension://{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            gh_core::PINNED_EXTENSION_ID
+        );
+        tcp.write_all(req_str.as_bytes()).await.unwrap();
+        let mut hdr_buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let hdr_end = loop {
+            let n = tcp.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before 101");
+            hdr_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let hdr_text = String::from_utf8_lossy(&hdr_buf[..hdr_end]);
+        assert!(hdr_text.starts_with("HTTP/1.1 101"), "expected 101, got: {hdr_text}");
+        assert!(
+            !hdr_text.to_ascii_lowercase().contains("connection: close"),
+            "WS 101 response must not overwrite Connection: upgrade with close: {hdr_text}"
+        );
+
+        // Wait until active WS client counter reaches 1, then push a command from Rust -> client.
+        for _ in 0..40 {
+            if srv.video_follow_ws_client_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(srv.video_follow_ws_client_count(), 1);
+        let pushed = srv.push_video_follow_ws_cmd(&json!({"type": "VIDEO_FOLLOW_CMD", "action": "seek_to", "time_s": 55.0}));
+        assert_eq!(pushed, 1);
+
+        // Send a masked RFC 6455 text frame from client -> Rust callback.
+        let payload = br#"{"type":"telemetry","tab_id":42,"current_time_s":12.5,"duration_s":600.0}"#;
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = vec![0x81u8, 0x80 | (payload.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        tcp.write_all(&frame).await.unwrap();
+
+        let mut got_tel = false;
+        for _ in 0..50 {
+            if !received.lock().unwrap().is_empty() {
+                got_tel = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(got_tel, "expected server callback to receive WS telemetry");
+        {
+            let rec = received.lock().unwrap();
+            assert_eq!(rec[0].0, "br-ws-1");
+            assert_eq!(rec[0].1["tab_id"], json!(42));
+        }
+
+        // Drop client socket -> disconnect callback fires cleanly and client count drops to 0.
+        drop(tcp);
+        for _ in 0..50 {
+            if srv.video_follow_ws_client_count() == 0 && !disconnected.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(srv.video_follow_ws_client_count(), 0);
+        assert_eq!(disconnected.lock().unwrap().as_slice(), &["br-ws-1".to_owned()]);
 
         srv.stop().await;
     }

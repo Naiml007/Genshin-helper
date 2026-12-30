@@ -1786,6 +1786,10 @@ impl MapLocator {
         self.global_relocator = reloc;
     }
 
+    pub fn global_relocator(&self) -> Option<Arc<TeyvatGlobalRelocator>> {
+        self.global_relocator.clone()
+    }
+
     pub fn with_global_relocator(mut self, reloc: Arc<TeyvatGlobalRelocator>) -> Self {
         self.global_relocator = Some(reloc);
         self

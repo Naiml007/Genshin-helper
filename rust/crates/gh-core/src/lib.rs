@@ -8,6 +8,7 @@ pub mod atomic_io;
 pub mod browser_titles;
 pub mod config;
 pub mod cross_map_import;
+pub mod follow_play;
 pub mod frame;
 pub mod gamepad;
 pub mod i18n;

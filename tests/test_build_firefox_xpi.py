@@ -91,7 +91,7 @@ class TestBuildFirefoxXpiAmoFetch(unittest.TestCase):
             "name": "Test",
             "version": "1.2.3",
             "key": "dummy-key",
-            "permissions": ["storage", "offscreen"],
+            "permissions": ["storage", "offscreen", "tabCapture"],
             "background": {"service_worker": "background.js"},
             "browser_specific_settings": {
                 "gecko": {"id": "genshin-helper@tuanminh26596.github.io"}
@@ -100,6 +100,7 @@ class TestBuildFirefoxXpiAmoFetch(unittest.TestCase):
         ff = fx.build_firefox_manifest(raw)
         self.assertNotIn("key", ff)
         self.assertNotIn("offscreen", ff["permissions"])
+        self.assertNotIn("tabCapture", ff["permissions"])
         self.assertEqual(
             ff["background"],
             {"scripts": ["providers_registry.js", "background.js"]},
@@ -110,6 +111,7 @@ class TestBuildFirefoxXpiAmoFetch(unittest.TestCase):
         real_ff = fx.build_firefox_manifest(real_raw)
         self.assertNotIn("key", real_ff)
         self.assertNotIn("offscreen", real_ff["permissions"])
+        self.assertNotIn("tabCapture", real_ff["permissions"])
         self.assertEqual(
             real_ff["background"],
             {"scripts": ["providers_registry.js", "background.js"]},

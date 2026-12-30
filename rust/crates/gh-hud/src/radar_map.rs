@@ -163,6 +163,22 @@ pub struct RadarTargetHint {
     pub accent: Option<[u8; 4]>,
 }
 
+/// Live Video Follow-Play streamer beacon rendered on Live Radar & Native World Map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadarStreamerMarker {
+    pub map_id: i32,
+    pub world_x: f64,
+    pub world_y: f64,
+    pub heading_deg: Option<f64>,
+    pub paused: bool,
+    pub cooldown_s: u8,
+    pub distance_m: Option<f64>,
+    pub is_underground: bool,
+    pub nearest_tp_label: Option<String>,
+    /// Recent world-space breadcrumb trail showing which path/cliff the streamer just traversed.
+    pub trail: Vec<(f64, f64)>,
+}
+
 /// Immutable per-tick scene snapshot pushed from `tracking_loop` to `RadarMapController`.
 #[derive(Debug, Clone)]
 pub struct RadarScene {
@@ -188,6 +204,8 @@ pub struct RadarScene {
     /// Suggested teleport waypoint for the active route section (highlighted just like M-Map).
     pub route_anchor: Option<RadarTargetHint>,
     pub route_legs: Arc<Vec<RadarRouteLeg>>,
+    /// Optional Video Follow-Play streamer beacon (rose-magenta dart + top-right status pill).
+    pub streamer: Option<RadarStreamerMarker>,
     pub capture_visible: bool,
     pub edit_hint: String,
 }
@@ -271,6 +289,7 @@ fn placeholder_scene(p: &RadarEditPlaceholder) -> RadarScene {
         target: None,
         route_anchor: None,
         route_legs: Arc::new(Vec::new()),
+        streamer: None,
         capture_visible: false,
         edit_hint: p.edit_hint.clone(),
     }
@@ -606,6 +625,25 @@ fn frame_render_signature(
     };
     hash_hint(&mut hasher, scene.target.as_ref());
     hash_hint(&mut hasher, scene.route_anchor.as_ref());
+    if let Some(ref st) = scene.streamer {
+        true.hash(&mut hasher);
+        st.map_id.hash(&mut hasher);
+        st.world_x.round().to_bits().hash(&mut hasher);
+        st.world_y.round().to_bits().hash(&mut hasher);
+        st.heading_deg.map(|h| h.round() as i32).hash(&mut hasher);
+        st.paused.hash(&mut hasher);
+        st.cooldown_s.hash(&mut hasher);
+        st.distance_m.map(|d| d.round() as i32).hash(&mut hasher);
+        st.is_underground.hash(&mut hasher);
+        st.nearest_tp_label.hash(&mut hasher);
+        st.trail.len().hash(&mut hasher);
+        for &(tx, ty) in &st.trail {
+            tx.round().to_bits().hash(&mut hasher);
+            ty.round().to_bits().hash(&mut hasher);
+        }
+    } else {
+        false.hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -1825,6 +1863,135 @@ impl RadarUiState {
             }
         }
 
+        // 7b. Optional Video Follow-Play Streamer Beacon (breadcrumb trail + rose-magenta tether + dart).
+        if let Some(ref st) = scene.streamer
+            && st.map_id == scene.map_id
+        {
+            let (sx, sy) = world_to_radar_px_scaled(
+                st.world_x,
+                st.world_y,
+                rx,
+                ry,
+                scale_px_per_world,
+                cx,
+                cy,
+            );
+            // Draw recent streamer breadcrumb trail so players can see the exact ridge/cave entry.
+            if st.trail.len() >= 2 {
+                let n = st.trail.len();
+                for i in 0..n - 1 {
+                    let (ax, ay) = world_to_radar_px_scaled(
+                        st.trail[i].0,
+                        st.trail[i].1,
+                        rx,
+                        ry,
+                        scale_px_per_world,
+                        cx,
+                        cy,
+                    );
+                    let (bx, by) = world_to_radar_px_scaled(
+                        st.trail[i + 1].0,
+                        st.trail[i + 1].1,
+                        rx,
+                        ry,
+                        scale_px_per_world,
+                        cx,
+                        cy,
+                    );
+                    let t_frac = (i + 1) as f32 / (n - 1) as f32;
+                    let alpha = (38.0 + 130.0 * t_frac).round().clamp(30.0, 175.0) as u8;
+                    let mut seg = PathBuilder::new();
+                    seg.move_to(ax, ay);
+                    seg.line_to(bx, by);
+                    if let Some(path) = seg.finish() {
+                        let mut bp = Paint {
+                            anti_alias: true,
+                            ..Default::default()
+                        };
+                        bp.set_color_rgba8(244, 114, 182, alpha);
+                        let bs = Stroke {
+                            width: ((1.4 + 1.4 * t_frac) * dpi_scale).clamp(1.2, 3.2),
+                            line_cap: LineCap::Round,
+                            ..Stroke::default()
+                        };
+                        pm.stroke_path(
+                            &path,
+                            &bp,
+                            &bs,
+                            Transform::identity(),
+                            self.clip_mask.as_ref(),
+                        );
+                    }
+                }
+            }
+            let margin = 16.0;
+            let on_screen = sx >= margin && sx <= wf - margin && sy >= margin && sy <= hf - margin;
+            let mut tp = PathBuilder::new();
+            tp.move_to(cx, cy);
+            tp.line_to(sx.clamp(pad + 6.0, wf - pad - 6.0), sy.clamp(pad + 6.0, hf - pad - 6.0));
+            if let Some(tether) = tp.finish() {
+                let mut lp = Paint {
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                lp.set_color_rgba8(244, 114, 182, 135);
+                let ls = Stroke {
+                    width: (1.5 * dpi_scale).clamp(1.2, 2.5),
+                    dash: tiny_skia::StrokeDash::new(vec![5.0 * dpi_scale, 4.0 * dpi_scale], 0.0),
+                    ..Stroke::default()
+                };
+                pm.stroke_path(&tether, &lp, &ls, Transform::identity(), self.clip_mask.as_ref());
+            }
+            if on_screen {
+                if let Some(ring) = PathBuilder::from_circle(sx, sy, 11.5 * dpi_scale) {
+                    let mut gp = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    gp.set_color_rgba8(244, 114, 182, 72);
+                    pm.fill_path(&ring, &gp, FillRule::Winding, Transform::identity(), self.clip_mask.as_ref());
+                }
+                let ang = st
+                    .heading_deg
+                    .map(|deg| (deg as f32).to_radians())
+                    .unwrap_or_else(|| (sy - cy).atan2(sx - cx) + std::f32::consts::FRAC_PI_2);
+                crate::star_dart::draw_star_dart(
+                    &mut pm,
+                    sx,
+                    sy,
+                    9.5 * dpi_scale,
+                    ang,
+                    crate::star_dart::StarDartStyle::STREAMER,
+                    Transform::identity(),
+                    self.clip_mask.as_ref(),
+                );
+            } else {
+                let dx = sx - cx;
+                let dy = sy - cy;
+                let dist = dx.hypot(dy);
+                if dist >= 1.0 {
+                    let ux = dx / dist;
+                    let uy = dy / dist;
+                    let half_w = (wf * 0.5 - 15.0).max(12.0);
+                    let half_h = (hf * 0.5 - 15.0).max(12.0);
+                    let tx_t = if ux.abs() > 1e-4 { half_w / ux.abs() } else { f32::INFINITY };
+                    let ty_t = if uy.abs() > 1e-4 { half_h / uy.abs() } else { f32::INFINITY };
+                    let t = tx_t.min(ty_t);
+                    let ang = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+                    crate::star_dart::draw_star_dart(
+                        &mut pm,
+                        cx + ux * t,
+                        cy + uy * t,
+                        8.5 * dpi_scale,
+                        ang,
+                        crate::star_dart::StarDartStyle::STREAMER,
+                        Transform::identity(),
+                        self.clip_mask.as_ref(),
+                    );
+                }
+            }
+        }
+
         // 8. Center Player Arrow + Camera FOV Cone (60 Hz, matches Genshin minimap). The Edit Mode
         //    placeholder has no player, so it says why instead.
         if let Some(status) = placeholder_status {
@@ -2032,6 +2199,84 @@ impl RadarUiState {
                     None,
                 );
             }
+        }
+
+        // Video Follow-Play status micro-pill (top-right) when Follow-Play has an active streamer.
+        if !edit_mode
+            && let Some(ref st) = scene.streamer
+        {
+            let base_txt = if st.cooldown_s > 0 {
+                format!("⏳ {}s", st.cooldown_s)
+            } else if st.paused {
+                match st.distance_m {
+                    Some(d) => format!("⏸ {}m", d.round() as i32),
+                    None => "⏸".to_owned(),
+                }
+            } else {
+                match st.distance_m {
+                    Some(d) => format!("▶ {}m", d.round() as i32),
+                    None => "▶".to_owned(),
+                }
+            };
+            let badge_txt = if let Some(ref tp) = st.nearest_tp_label
+                && !tp.is_empty()
+            {
+                format!("{base_txt} ↗ {tp}")
+            } else if st.is_underground {
+                format!("{base_txt} · UG")
+            } else {
+                base_txt
+            };
+            let accent = if st.cooldown_s > 0 {
+                [245, 217, 155, 245]
+            } else if st.paused {
+                [251, 191, 36, 250]
+            } else {
+                [244, 114, 182, 250]
+            };
+            let vf_px = (10.5 * dpi_scale).max(10.5);
+            let vf_style = TextStyle::new(vf_px, FontWeightRole::Bold, accent)
+                .with_line_height((13.0 * dpi_scale).max(13.0));
+            let max_pill_w = ((wf - pad * 2.0 - 16.0 * dpi_scale) * 0.62)
+                .clamp(68.0 * dpi_scale, 184.0 * dpi_scale);
+            let vm = self
+                .fonts
+                .measure_text(&badge_txt, vf_style, None, Wrap::None, Ellipsize::None);
+            let pill_w = (vm.width + 12.0 * dpi_scale).clamp(32.0 * dpi_scale, max_pill_w);
+            let pill_h = (18.0 * dpi_scale).round();
+            let px = (wf - pad - 8.0 * dpi_scale - pill_w).max(pad + 8.0 * dpi_scale);
+            let py = pad + 6.0 * dpi_scale;
+            if let Some(bg) = build_rounded_rect_path(px, py, pill_w, pill_h, 6.0 * dpi_scale) {
+                let mut p = Paint {
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                p.set_color_rgba8(14, 18, 28, 210);
+                pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
+                let mut rim = Paint {
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                rim.set_color_rgba8(accent[0], accent[1], accent[2], 175);
+                let st_rim = Stroke {
+                    width: (1.0 * dpi_scale).max(1.0),
+                    ..Stroke::default()
+                };
+                pm.stroke_path(&bg, &rim, &st_rim, Transform::identity(), None);
+            }
+            let ty = py + (pill_h - vm.visual_height.max(vf_px * 0.72)) * 0.5 - vm.visual_top_offset;
+            let _ = self.fonts.draw_text(
+                &mut pm.as_mut(),
+                &badge_txt,
+                px,
+                ty,
+                Some(pill_w),
+                TextAlign::Center,
+                Wrap::None,
+                Ellipsize::None,
+                vf_style,
+                TextEffect::None,
+            );
         }
 
         // Edit Mode size/zoom badge + 1-line hint.
@@ -2682,6 +2927,14 @@ impl RadarMapController {
 
     pub fn set_hover_fade_enabled(&self, enabled: bool) -> bool {
         self.host.set_hover_fade_enabled(enabled)
+    }
+
+    pub fn set_combat_faded(&self, faded: bool) -> bool {
+        self.host.set_combat_faded(faded)
+    }
+
+    pub fn is_combat_faded(&self) -> bool {
+        self.host.combat_faded()
     }
 
     /// A renderer that draws this Radar without its window, for [`Self::render_offscreen`].
@@ -3848,6 +4101,7 @@ mod tests {
                 color: [253, 224, 71, 235],
                 emphasized: true,
             }]),
+            streamer: None,
             capture_visible: false,
             edit_hint: "Edit".to_owned(),
         });
@@ -3890,6 +4144,7 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -4026,6 +4281,7 @@ mod tests {
                     emphasized: false,
                 },
             ]),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -4132,6 +4388,7 @@ mod tests {
                     emphasized: true,
                 },
             ]),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -4275,6 +4532,7 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -4348,6 +4606,7 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -4536,6 +4795,7 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         }
@@ -4682,6 +4942,7 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -4920,6 +5181,7 @@ mod tests {
             }),
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -5217,6 +5479,7 @@ mod tests {
                 }),
                 route_anchor: None,
                 route_legs: Arc::new(Vec::new()),
+                streamer: None,
                 capture_visible: false,
                 edit_hint: String::new(),
             }
@@ -5452,6 +5715,7 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -5626,6 +5890,7 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: String::new(),
         };
@@ -5671,6 +5936,7 @@ mod tests {
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
+            streamer: None,
             capture_visible: false,
             edit_hint: "Hold Alt + drag to move".to_owned(),
         };
@@ -5712,6 +5978,83 @@ mod tests {
             pill_ja_w > pill_1080_w + 10,
             "expected measured floor pill to widen for Japanese label ({pill_ja_w} vs {pill_1080_w})"
         );
+    }
+
+    #[test]
+    fn radar_renders_streamer_beacon_and_follow_play_badge_without_panic() {
+        let mut r = HeadlessRadarRenderer::new(Arc::new(MockRadarAssets::new()));
+        let mut scene = RadarScene {
+            game_rect: RectI32 { x: 0, y: 0, width: 1920, height: 1080 },
+            map_id: 2,
+            view_generation: 0,
+            world_x: 100.0,
+            world_y: 200.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(0.0),
+            camera_heading: Some(0.0),
+            is_underground: false,
+            group_id: None,
+            floor_id: None,
+            floor_short: "G".to_owned(),
+            pins: Arc::new(Vec::new()),
+            excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            streamer: None,
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+        let base_bytes = r
+            .render_scene(&scene, 320, 240, DEFAULT_RADAR_ZOOM, false)
+            .expect("base render")
+            .data()
+            .to_vec();
+        let sig_none = frame_render_signature(320, 240, &scene, 100.0, 200.0, 0.0, 0.0, DEFAULT_RADAR_ZOOM, false, None, 0, 0);
+
+        // On-screen streamer (watching) must change rendered pixels and render signature.
+        scene.streamer = Some(RadarStreamerMarker {
+            map_id: 2,
+            world_x: 125.0,
+            world_y: 215.0,
+            heading_deg: Some(45.0),
+            paused: false,
+            cooldown_s: 0,
+            distance_m: Some(29.0),
+            is_underground: false,
+            nearest_tp_label: None,
+            trail: vec![(105.0, 202.0), (115.0, 208.0), (125.0, 215.0)],
+        });
+        let sig_on = frame_render_signature(320, 240, &scene, 100.0, 200.0, 0.0, 0.0, DEFAULT_RADAR_ZOOM, false, None, 0, 0);
+        assert_ne!(sig_none, sig_on);
+        let on_bytes = r
+            .render_scene(&scene, 320, 240, DEFAULT_RADAR_ZOOM, false)
+            .expect("streamer on-screen render")
+            .data()
+            .to_vec();
+        assert_ne!(base_bytes, on_bytes, "streamer beacon + top-right pill must draw pixels");
+
+        // Off-screen streamer (auto-paused) draws edge arrow + paused pill cleanly.
+        scene.streamer = Some(RadarStreamerMarker {
+            map_id: 2,
+            world_x: 900.0,
+            world_y: 900.0,
+            heading_deg: None,
+            paused: true,
+            cooldown_s: 0,
+            distance_m: Some(1060.0),
+            is_underground: true,
+            nearest_tp_label: Some("Natlan".to_owned()),
+            trail: Vec::new(),
+        });
+        let off_bytes = r
+            .render_scene(&scene, 320, 240, DEFAULT_RADAR_ZOOM, false)
+            .expect("streamer off-screen render")
+            .data()
+            .to_vec();
+        assert_ne!(base_bytes, off_bytes);
     }
 
     #[test]

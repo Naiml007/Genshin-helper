@@ -23,6 +23,7 @@
     "scripting",
     "activeTab",
     "offscreen",
+    "tabCapture",
     "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
@@ -38,6 +39,8 @@
   "optional_host_permissions": [
     "https://www.youtube.com/*",
     "https://m.youtube.com/*",
+    "https://www.bilibili.com/*",
+    "https://m.bilibili.com/*",
     "https://player.bilibili.com/*"
   ],
   "icons": {

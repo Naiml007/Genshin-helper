@@ -304,6 +304,15 @@
   "popup.nav_hud.capture_tooltip": "When enabled, Mini-HUD appears in screenshots, OBS & Share Screen while still auto-hiding if you Alt+Tab to a browser or window covering the game on the same monitor. For NVIDIA Alt+F9 recording: Alt+Z → Settings → Privacy Control → enable Desktop Capture.",
   "popup.nav_hud.guide_video_title": "Video guide",
   "popup.nav_hud.guide_video_tooltip": "Off by default. When enabled, Alt+H plays a verified pin video first (if available), hold Alt to click controls, press Alt+N for the official image guide. Uses one hidden player and closes it when idle.",
+  "popup.nav_hud.combat_fade_title": "Auto-fade HUD in combat",
+  "popup.nav_hud.combat_fade_tooltip": "Passively dims Mini-HUD and Live Radar during combat (Q/R, rapid LMB clicks, or charged-attack hold; ignores E mobility skills) and smoothly restores after 3 s.",
+  "popup.nav_hud.video_follow_title": "Video Follow-Play",
+  "popup.nav_hud.video_follow_tooltip": "Off by default. Auto-detects the minimap (standard, zoomed, or Gamepad) on a YouTube/Bilibili guide tab to show the streamer on Radar & Maps and auto-pause/play; hold Alt on the HUD for ⏸/-5/+5.",
+  "popup.nav_hud.video_follow_perm_denied": "YouTube/Bilibili permission is required for Video Follow-Play.",
+  "popup.nav_hud.video_follow_pin_btn_title": "Pin / switch followed video tab",
+  "popup.nav_hud.video_follow_pin_auto": "Auto video tab: {title} (click to pin)",
+  "popup.nav_hud.video_follow_pin_locked": "Pinned video tab: {title} (click to cycle/unpin)",
+  "popup.nav_hud.video_follow_frozen_hint": "Browser paused background video decoding — use Picture-in-Picture or move the video tab to its own window.",
   "popup.nav_hud.guide_video_perm_denied": "YouTube/Bilibili permission is required for in-game video guides.",
   "popup.nav_hud.guide_zoom_label": "Guide card",
   "popup.nav_hud.guide_zoom_tooltip": "How the Guide Card hotkey (default Alt+H) works: Cycle opens compact → expands large → closes",
@@ -953,5 +962,10 @@
   "popup.autostart.unsupported_hint": "Standard installer only",
   "popup.autostart.on_ok": "Start with Windows enabled",
   "popup.autostart.off_ok": "Start with Windows disabled",
-  "popup.autostart.failed": "Could not update Start with Windows: {error}"
+  "popup.autostart.failed": "Could not update Start with Windows: {error}",
+  "popup.nav_hud.video_follow_overlay_btn_title": "Open / close 60 FPS click-through floating video overlay in-game (2-way timeline scrub)",
+  "popup.nav_hud.video_follow_overlay_on": "60 FPS floating video overlay ON (hold Alt to scrub timeline · Alt+F3 to move/resize).",
+  "popup.nav_hud.video_follow_overlay_off": "60 FPS floating video overlay OFF; tab restored to browser.",
+  "popup.nav_hud.video_follow_overlay_no_tab": "Open a YouTube or Bilibili video tab first to launch the 60 FPS overlay.",
+  "popup.nav_hud.video_follow_overlay_on_no_capture": "Floating video ON (for 1-monitor fullscreen anti-freeze, open Popup on the YouTube/Bilibili tab and click again)."
 }

@@ -4265,6 +4265,211 @@ impl HybridMinimapTracker {
         had
     }
 
+    /// Returns the currently calibrated world span of the minimap crop (`~315 w` in open world,
+    /// `~150–195 w` inside cities).
+    pub fn confirmed_span_world(&self) -> f64 {
+        self.confirmed_span_world
+    }
+
+    /// Strictly verified local relocation around a live player hint `(hint_x, hint_y)` for Video
+    /// Follow-Play cold-starts inside cities (`z = 0` HD tiles) or underground caves (`ug_provider`)
+    /// where the global `z = -2` surface RootSIFT index cannot lock on its own.
+    ///
+    /// Never trusts the hint blindly: requires a circular minimap crop passing the gate AND strong
+    /// partial-2D RANSAC consensus (`>= 14` inliers, or `>= 10` corroborated by Sobel ZNCC `>= 0.35`
+    /// within `10 w`) within `320 w` of the player.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_video_vicinity_lock(
+        &mut self,
+        map_id: i32,
+        hint_x: f64,
+        hint_y: f64,
+        hint_ug: bool,
+        hint_floor_id: Option<i32>,
+        hint_floor_name: &str,
+        mm_bgr: ArrayView3<'_, u8>,
+        ts: f64,
+    ) -> Option<MinimapPose> {
+        if !hint_x.is_finite() || !hint_y.is_finite() {
+            return None;
+        }
+        let (h, w, c) = mm_bgr.dim();
+        if h.min(w) < 48 || c < 3 {
+            return None;
+        }
+        let mm_gray = crate::ops::color::bgr_to_gray(mm_bgr).ok()?;
+        let (gate_ok, _) = self.gate.check_border_stateless(mm_bgr);
+        if !gate_ok {
+            return None;
+        }
+
+        let (kp_m, des_m, mm_sz) = self.extract_mm_sift(mm_gray.view(), Some(mm_bgr), 128);
+        if kp_m.len() < 10 || des_m.is_empty() {
+            return None;
+        }
+
+        let mut probes: Vec<(bool, Option<i32>, i32)> = Vec::with_capacity(3);
+        if hint_ug && hint_floor_id.is_some() && self.ug_provider.is_some() {
+            probes.push((true, hint_floor_id, 0));
+        }
+        probes.push((false, None, 0));
+        probes.push((false, None, -1));
+
+        struct VicinityHit {
+            wx: f64,
+            wy: f64,
+            ninl: usize,
+            span_w: f64,
+            theta_map_deg: f64,
+            is_ug: bool,
+            fid: Option<i32>,
+        }
+        let mut winner: Option<VicinityHit> = None;
+        for (is_ug, fid, z_tile) in probes {
+            let Some(cell_idx) = self.get_or_build_ref_cell(
+                map_id,
+                hint_x,
+                hint_y,
+                is_ug,
+                fid,
+                z_tile,
+            ) else {
+                continue;
+            };
+            let Some((wx, wy, ninl, span_w, theta_map_deg)) =
+                self.match_sift_feats(&kp_m, &des_m, mm_sz, cell_idx, hint_x, hint_y, 320.0)
+            else {
+                continue;
+            };
+            let mut verified = ninl >= 14;
+            if !verified && ninl >= 10 {
+                let is_fv = theta_map_deg.abs() > 10.0;
+                if let Some((sx, sy, sc)) = self.match_sobel_fast_clean(
+                    mm_gray.view(),
+                    Some(mm_bgr),
+                    is_ug,
+                    cell_idx,
+                    wx,
+                    wy,
+                    span_w,
+                    16.0,
+                    if is_fv { -theta_map_deg } else { 0.0 },
+                    if is_fv { Some(0.0) } else { self.cone_mask_heading() },
+                ) && sc >= 0.35
+                    && (sx - wx).hypot(sy - wy) <= 10.0
+                {
+                    verified = true;
+                }
+            }
+            if verified && winner.as_ref().is_none_or(|b| ninl > b.ninl) {
+                winner = Some(VicinityHit {
+                    wx,
+                    wy,
+                    ninl,
+                    span_w,
+                    theta_map_deg,
+                    is_ug,
+                    fid,
+                });
+            }
+        }
+
+        let VicinityHit {
+            wx,
+            wy,
+            ninl,
+            span_w,
+            theta_map_deg,
+            is_ug,
+            fid,
+        } = winner?;
+        let fname = if is_ug {
+            if hint_floor_name.is_empty() {
+                "B1"
+            } else {
+                hint_floor_name
+            }
+        } else {
+            "G"
+        };
+        let conf = (0.65 + (ninl.saturating_sub(10) as f64) * 0.025).clamp(0.65, 1.0);
+        self.confirmed_span_world = span_w;
+        self.span_confirmed = true;
+        self.fsm.state = TrackerState::Tracking;
+        self.fsm.map_id = Some(map_id);
+        self.fsm.x = Some(wx);
+        self.fsm.y = Some(wy);
+        self.fsm.is_underground = is_ug;
+        self.fsm.floor_id = if is_ug { fid } else { None };
+        self.fsm.floor_name = fname.to_owned();
+        self.fsm.confidence = conf;
+        self.fsm.clear_candidate();
+        self.global_vote_bins.clear();
+        self.global_query_count = 0;
+        self.global_consec_fails = 0;
+        self.seed_phase_keyframe_lazy(mm_gray.view(), 0.0, Some((wx, wy)));
+
+        Some(MinimapPose {
+            state: TrackerState::Tracking,
+            map_id: Some(map_id),
+            world_x: Some(wx),
+            world_y: Some(wy),
+            lat: Some(wy),
+            lng: Some(wx),
+            camera_heading: None,
+            body_heading: None,
+            view_heading: None,
+            minimap_mode: if theta_map_deg.abs() > 10.0 {
+                MinimapMode::FollowView
+            } else {
+                MinimapMode::LockDirection
+            },
+            zoom_regime: if span_w < 210.0 {
+                ZoomRegime::City
+            } else {
+                ZoomRegime::OpenWorld
+            },
+            is_underground: is_ug,
+            floor_id: if is_ug { fid } else { None },
+            confidence: conf,
+            timestamp: ts,
+            hdr_clipped: false,
+            floor_name: fname.to_owned(),
+            stationary: false,
+            match_method: "video_vicinity_lock".to_owned(),
+            map_rotation_deg: theta_map_deg,
+            reason: Some("video_vicinity_lock".to_owned()),
+            should_broadcast_web: false,
+            span_world: span_w,
+            paimon_score: 0.0,
+            sift_inliers: ninl,
+            zoom_tier: 0,
+            cal_dx_px: 0,
+            cal_dy_px: 0,
+        })
+    }
+
+    /// Drops the current local lock and relocation backoff after a video cut, seek, or map switch
+    /// so the next minimap crop can immediately re-relocate without dragging a stale prior.
+    pub fn reset_for_video_cut(&mut self, map_id_hint: Option<i32>) {
+        self.fsm.state = TrackerState::Lost;
+        self.fsm.x = None;
+        self.fsm.y = None;
+        self.fsm.map_id = map_id_hint;
+        self.fsm.is_underground = false;
+        self.fsm.floor_id = None;
+        self.fsm.floor_name = "G".to_owned();
+        self.fsm.confidence = 0.0;
+        self.fsm.clear_candidate();
+        self.gate.reset_keyframe();
+        self.clear_phase_keyframe();
+        self.motion_fallback_frames = 0;
+        self.global_query_count = 0;
+        self.global_consec_fails = 0;
+        self.global_next_allowed_ts = 0.0;
+        self.global_vote_bins.clear();
+    }
+
     pub fn manual_floor_locked(&self) -> bool {
         self.manual_floor_lock.is_some()
     }
@@ -20563,5 +20768,62 @@ mod tests {
             0,
             "stationary scenery must never auto-heal/overwrite paimon_tpl.npz"
         );
+    }
+
+    #[test]
+    fn reset_for_video_cut_clears_prior_lock_and_rejects_non_minimap_crops() {
+        let cache = Arc::new(LruTerrainTileCache::new(8, 256).expect("tile cache"));
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.hold_on_phase_exhausted = false;
+        cfg.max_phase_fallback_frames = 2;
+        let mut tr = HybridMinimapTracker::new(cache, cfg).expect("tracker");
+        tr.set_map_m_anchor(2, 120.0, -80.0, false, None, "G", Some(1.0))
+            .expect("anchor");
+        assert_eq!(tr.fsm.state, TrackerState::Tracking);
+
+        tr.reset_for_video_cut(Some(7));
+        assert_eq!(tr.fsm.state, TrackerState::Lost);
+        assert!(tr.fsm.x.is_none());
+        assert_eq!(tr.fsm.map_id, Some(7));
+
+        // Non-minimap crops (blank/white/synthetic stripe/noise) at 192x192 must never lock.
+        for k in 0..8u8 {
+            let mut crop = Array3::<u8>::zeros((192, 192, 3));
+            for y in 0..192 {
+                for x in 0..192 {
+                    let v = match k % 4 {
+                        0 => 0u8,
+                        1 => 255u8,
+                        2 => ((x * 7 + y * 13 + k as usize * 31) % 256) as u8,
+                        _ => if y < 64 { 220 } else { 25 },
+                    };
+                    crop[[y, x, 0]] = v;
+                    crop[[y, x, 1]] = v;
+                    crop[[y, x, 2]] = v;
+                }
+            }
+            let pose = tr
+                .step_array3(Some(crop.view()), Some(2.0 + f64::from(k) * 0.4), None)
+                .expect("step_array3");
+            assert_ne!(
+                pose.state,
+                TrackerState::Tracking,
+                "non-minimap crop {k} must never report Tracking"
+            );
+            assert!(
+                tr.try_video_vicinity_lock(
+                    2,
+                    120.0,
+                    -80.0,
+                    false,
+                    None,
+                    "G",
+                    crop.view(),
+                    2.0 + f64::from(k) * 0.4,
+                )
+                .is_none(),
+                "non-minimap crop {k} must never lock via try_video_vicinity_lock"
+            );
+        }
     }
 }

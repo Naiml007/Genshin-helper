@@ -190,6 +190,8 @@
   "ui.cc.ctrl.hud_pos": "Vị trí HUD",
   "ui.cc.ctrl.guide_card": "Video hướng dẫn",
   "ui.cc.ctrl.capture_visible": "Hiện trên OBS/Quay màn hình",
+  "ui.cc.ctrl.combat_auto_fade": "Mờ HUD khi đánh quái",
+  "ui.cc.ctrl.video_follow": "Tự Pause/Play video (Follow-Play)",
   "ui.cc.ctrl.live_radar": "Bản đồ Radar Live",
   "ui.cc.ctrl.reset_layout": "Đặt lại vị trí",
   "ui.cc.ctrl.section_audio": "Âm Thanh Liyue",
@@ -428,5 +430,9 @@
   "ui.wm.ctrl.autostart": "Khởi động cùng Windows",
   "ui.wm.toast.autostart_on": "Đã bật tự khởi động cùng Windows",
   "ui.wm.toast.autostart_off": "Đã tắt tự khởi động cùng Windows",
-  "ui.wm.toast.autostart_unsupported": "Chỉ khả dụng với bản cài đặt chuẩn (Setup)"
+  "ui.wm.toast.autostart_unsupported": "Chỉ khả dụng với bản cài đặt chuẩn (Setup)",
+  "video_overlay.minimized_hint": "Cửa sổ video đang bị thu nhỏ — giữ Alt bấm Khôi phục bên dưới",
+  "video_overlay.connecting_hint": "Đang gắn luồng video 60 FPS...",
+  "video_overlay.waiting_hint": "Bấm nút 60 FPS trong Popup trên tab YouTube / Bilibili",
+  "video_overlay.restore_btn": "Khôi phục"
 }

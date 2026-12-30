@@ -65,6 +65,7 @@ pub const TIMER_ID_HOVER_FADE: usize = 105;
 pub const TIMER_ID_COALESCE_FLUSH: usize = 106;
 pub const TIMER_ID_ALT_INTERACT: usize = 107;
 pub const ALT_INTERACT_POLL_MS: u32 = 12;
+pub const WM_APP_HOST_COMBAT_FADE: u32 = WM_APP + 0x7D;
 pub const WM_APP_HOST_HOVER_CFG: u32 = WM_APP + 0x7E;
 pub(crate) const WM_APP_HOST_CLOSE: u32 = WM_APP + 0x7F; // 0x807F, reserved away from 0x8001..=0x8015
 pub const HOVER_FADE_IDLE_TICK_MS: u32 = 80;
@@ -1221,6 +1222,7 @@ struct HostShared {
     closed_atomic: AtomicBool,
     capture_visible: AtomicBool,
     hover_fade_enabled: AtomicBool,
+    combat_faded: AtomicBool,
     wda_refresh_count: AtomicUsize,
     config: LayeredWindowConfig,
     class_name: String,
@@ -1578,6 +1580,7 @@ struct WindowInner {
     last_applied_alpha: Cell<u8>,
     hover_fade_enabled: Cell<bool>,
     hover_fade_suppressed: Cell<bool>,
+    combat_faded: Cell<bool>,
     hover_timer_armed: Cell<bool>,
     hover_timer_ms: Cell<u32>,
     interactive_rect: Cell<Option<RectI32>>,
@@ -1698,8 +1701,8 @@ impl WindowInner {
     }
 
     fn should_arm_hover_timer(&self) -> bool {
-        self.hover_fade_enabled.get()
-            && !self.hover_fade_suppressed.get()
+        ((self.hover_fade_enabled.get() && !self.hover_fade_suppressed.get())
+            || self.combat_faded.get())
             && self.visible.get()
             && self.click_through.get()
             && !self.edit_mode.get()
@@ -1793,7 +1796,16 @@ impl WindowInner {
                 return;
             }
         }
-        let hovered = is_visible_cursor_over_hwnd(hwnd);
+        let hovered = self.hover_fade_enabled.get()
+            && !self.hover_fade_suppressed.get()
+            && is_visible_cursor_over_hwnd(hwnd);
+        let combat_faded = self.combat_faded.get();
+        let want_fade = hovered || combat_faded;
+        let min_alpha = if hovered {
+            self.shared.config.hover_fade_min_alpha
+        } else {
+            crate::combat_fade::COMBAT_FADE_MIN_ALPHA
+        };
         let dt_s = if was_settled {
             0.016
         } else {
@@ -1804,12 +1816,7 @@ impl WindowInner {
         };
         let cur_u8 = self.hover_alpha.get();
         let cur_f = self.hover_alpha_f.get();
-        let (next_f, next_u8, settled) = ease_hover_alpha(
-            cur_f,
-            hovered,
-            self.shared.config.hover_fade_min_alpha,
-            dt_s,
-        );
+        let (next_f, next_u8, settled) = ease_hover_alpha(cur_f, want_fade, min_alpha, dt_s);
         self.hover_alpha_f.set(next_f);
         self.hover_last_tick.set(Some(now));
         self.hover_settled.set(settled);
@@ -2021,6 +2028,25 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
         match msg {
             WM_APP_CAPTURE_AFFINITY => {
                 state.inner.apply_wda(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_HOST_COMBAT_FADE => {
+                let faded = state.inner.shared.combat_faded.load(Ordering::Acquire);
+                state.inner.combat_faded.set(faded);
+                state.inner.sync_hover_timer(hwnd);
+                if state.inner.should_arm_hover_timer() {
+                    state.inner.step_hover_fade_now(hwnd, true);
+                }
+                let mut guard = state
+                    .inner
+                    .shared
+                    .state
+                    .lock()
+                    .expect("layered host lock poisoned");
+                guard.hover_timer_armed = state.inner.hover_timer_armed.get();
+                guard.state_seq = guard.state_seq.wrapping_add(1);
+                drop(guard);
+                state.inner.shared.state_cv.notify_all();
                 LRESULT(0)
             }
             WM_APP_HOST_HOVER_CFG => {
@@ -2472,6 +2498,7 @@ impl LayeredWindowHost {
                 closed_atomic: AtomicBool::new(false),
                 capture_visible: AtomicBool::new(initial_cap),
                 hover_fade_enabled: AtomicBool::new(initial_hover),
+                combat_faded: AtomicBool::new(false),
                 wda_refresh_count: AtomicUsize::new(0),
                 config,
                 class_name,
@@ -2588,6 +2615,7 @@ impl LayeredWindowHost {
         }
 
         let initial_hover = shared.hover_fade_enabled.load(Ordering::Acquire);
+        let initial_combat = shared.combat_faded.load(Ordering::Acquire);
         let state_rc = Rc::new(WindowState {
             inner: WindowInner {
                 shared: Arc::clone(&shared),
@@ -2606,6 +2634,7 @@ impl LayeredWindowHost {
                 last_applied_alpha: Cell::new(255),
                 hover_fade_enabled: Cell::new(initial_hover),
                 hover_fade_suppressed: Cell::new(false),
+                combat_faded: Cell::new(initial_combat),
                 hover_timer_armed: Cell::new(false),
                 hover_timer_ms: Cell::new(0),
                 interactive_rect: Cell::new(None),
@@ -2807,6 +2836,21 @@ impl LayeredWindowHost {
         self.shared.hover_fade_enabled.load(Ordering::Acquire)
     }
 
+    /// Updates passive Combat Auto-Fade dimming state and posts `WM_APP_HOST_COMBAT_FADE`
+    /// only when the boolean actually flips (zero overhead on steady ticks).
+    pub fn set_combat_faded(&self, faded: bool) -> bool {
+        let prev = self.shared.combat_faded.swap(faded, Ordering::AcqRel);
+        if prev != faded && self.raw_hwnd().is_some() {
+            self.post_message(WM_APP_HOST_COMBAT_FADE, 0, 0)
+        } else {
+            true
+        }
+    }
+
+    pub fn combat_faded(&self) -> bool {
+        self.shared.combat_faded.load(Ordering::Acquire)
+    }
+
     pub fn is_hover_timer_armed(&self) -> bool {
         self.shared
             .state
@@ -2927,6 +2971,9 @@ const _: () = {
     assert!(TIMER_ID_HOVER_FADE != TIMER_ID_WDA_REFRESH);
     assert!(TIMER_ID_COALESCE_FLUSH != TIMER_ID_WDA_REFRESH);
     assert!(TIMER_ID_HOVER_FADE != TIMER_ID_COALESCE_FLUSH);
+    assert!(WM_APP_HOST_COMBAT_FADE != WM_APP_HOST_HOVER_CFG);
+    assert!(WM_APP_HOST_COMBAT_FADE != WM_APP_HOST_CLOSE);
+    assert!(WM_APP_HOST_COMBAT_FADE != CAPTURE_AFFINITY_MSG);
     assert!(WM_APP_HOST_HOVER_CFG != WM_APP_HOST_CLOSE);
     assert!(WM_APP_HOST_HOVER_CFG != CAPTURE_AFFINITY_MSG);
 };
@@ -3809,5 +3856,70 @@ mod tests {
         assert!(u120 < u80, "120ms step must catch up further than 80ms: {u120} vs {u80}");
         assert_eq!(u200, u120, "dt clamp at 120ms must prevent unbounded overshoot");
         assert!(u120 >= 64);
+    }
+
+    #[test]
+    fn layered_host_combat_fade_arms_timer_and_eases_even_when_hover_fade_disabled() {
+        struct CombatProbe {
+            ack_tx: mpsc::Sender<&'static str>,
+        }
+
+        impl LayeredHandler for CombatProbe {
+            fn on_app_message(
+                &mut self,
+                ctx: &mut LayeredWindowCtx<'_>,
+                msg: u32,
+                wparam: usize,
+                lparam: isize,
+            ) -> Option<isize> {
+                match msg {
+                    MSG_TEST_PRESENT => {
+                        let w = wparam as i32;
+                        let h = lparam as i32;
+                        let pm = vec![180u8; (w * h * 4) as usize];
+                        let _ = ctx.present_premultiplied_rgba(10, 20, w, h, &pm, 255, false);
+                        let _ = self.ack_tx.send("present");
+                        Some(0)
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let host = LayeredWindowHost::new(LayeredWindowConfig {
+            class_prefix: "GhHudCombatFadeTest",
+            window_title: "GhHudCombatFadeTest",
+            thread_name: "GH_CombatFadeTest",
+            screen_offset: OFFSCREEN_TEST_OFFSET,
+            enable_wda: false,
+            hover_fade_enabled: false,
+            hover_fade_min_alpha: 64,
+            ..LayeredWindowConfig::default()
+        });
+        let (tx, rx) = mpsc::channel();
+        let _hwnd = host
+            .ensure_started(move || CombatProbe { ack_tx: tx })
+            .expect("combat probe must start");
+
+        assert!(host.post_message(MSG_TEST_PRESENT, 64, 32));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "present");
+        assert!(!host.combat_faded());
+        assert!(!host.is_hover_timer_armed());
+
+        assert!(host.set_combat_faded(true));
+        assert!(host.combat_faded());
+        assert!(
+            host.wait_until_state(Duration::from_secs(2), || host.is_hover_timer_armed()),
+            "combat fade must arm the alpha easing timer even when hover fade is disabled"
+        );
+
+        assert!(host.set_combat_faded(false));
+        assert!(!host.combat_faded());
+        assert!(
+            host.wait_until_state(Duration::from_secs(2), || !host.is_hover_timer_armed()),
+            "clearing combat fade when hover fade is disabled must disarm timer after restore"
+        );
+
+        host.close();
     }
 }

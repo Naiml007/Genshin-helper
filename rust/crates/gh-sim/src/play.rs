@@ -1996,6 +1996,9 @@ impl Host {
 
 /// `GenshinHelperNavMiniHud_3` -> `nav_hud`.
 fn short_name(class_name: &str) -> &'static str {
+    if class_name == "GH_VideoFollowOverlay60" {
+        return "video_overlay";
+    }
     match class_name.rsplit_once('_').map_or(class_name, |(p, _)| p) {
         "GenshinHelperNavMiniHud" => "nav_hud",
         "GenshinHelperHudToast" => "toast",

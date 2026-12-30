@@ -304,6 +304,15 @@
   "popup.nav_hud.capture_tooltip": "Если включено, мини-HUD виден на скриншотах, в OBS и демонстрации экрана, но скрывается при Alt+Tab к окну поверх игры. Для записи NVIDIA Alt+F9: Alt+Z → Настройки → Контроль конфиденциальности → Захват рабочего стола.",
   "popup.nav_hud.guide_video_title": "Видео-гайд",
   "popup.nav_hud.guide_video_tooltip": "Выкл. по умолчанию. При вкл. Alt+H сначала покажет проверенное видео (если есть), удерж. Alt — кнопки, Alt+N — офиц. фото. Использует 1 скрытый плеер и сам его закрывает.",
+  "popup.nav_hud.combat_fade_title": "Затухание HUD в бою",
+  "popup.nav_hud.combat_fade_tooltip": "Автоматически приглушает мини-HUD и радар в бою (Q/R, серия ЛКМ или зажатая заряж. атака; клавиша E игнорируется) и плавно возвращает через 3 с.",
+  "popup.nav_hud.video_follow_title": "Автопауза видео",
+  "popup.nav_hud.video_follow_tooltip": "Выкл. по умолчанию. Автоопределяет мини-карту (1×/увеличенную/геймпад) во вкладке YouTube/Bilibili, показывает автора на радаре и карте, ставит паузу/пуск; Alt на HUD для ⏸/-5/+5.",
+  "popup.nav_hud.video_follow_perm_denied": "Для Video Follow-Play нужно разрешение для YouTube/Bilibili.",
+  "popup.nav_hud.video_follow_pin_btn_title": "Закрепить / сменить вкладку видео",
+  "popup.nav_hud.video_follow_pin_auto": "Авто-вкладка видео: {title} (нажмите для закрепления)",
+  "popup.nav_hud.video_follow_pin_locked": "Закреплена вкладка: {title} (нажмите для смены/сброса)",
+  "popup.nav_hud.video_follow_frozen_hint": "Браузер приостановил декодирование видео в фоне — включите PiP или вынесите вкладку в отдельное окно.",
   "popup.nav_hud.guide_video_perm_denied": "Для видео-гайдов в игре нужно разрешение для YouTube/Bilibili.",
   "popup.nav_hud.guide_zoom_label": "Карточка",
   "popup.nav_hud.guide_zoom_tooltip": "Режим клавиши карточки-гида (Alt+H): Цикл открывает компактную → большую → закрывает",
@@ -953,5 +962,10 @@
   "popup.autostart.unsupported_hint": "Только установленная версия",
   "popup.autostart.on_ok": "Автозапуск с Windows включён",
   "popup.autostart.off_ok": "Автозапуск с Windows отключён",
-  "popup.autostart.failed": "Не удалось изменить автозапуск: {error}"
+  "popup.autostart.failed": "Не удалось изменить автозапуск: {error}",
+  "popup.nav_hud.video_follow_overlay_btn_title": "Открыть / закрыть плавающее видео 60 FPS поверх игры (двусторонняя перемотка)",
+  "popup.nav_hud.video_follow_overlay_on": "Плавающее видео 60 FPS включено (Alt для перемотки · Alt+F3 для перемещения/размера).",
+  "popup.nav_hud.video_follow_overlay_off": "Плавающее видео 60 FPS выключено; вкладка возвращена в браузер.",
+  "popup.nav_hud.video_follow_overlay_no_tab": "Сначала откройте вкладку с видео YouTube или Bilibili.",
+  "popup.nav_hud.video_follow_overlay_on_no_capture": "Плавающее видео включено (для 1 монитора в полноэкранном режиме откройте Popup на вкладке YouTube/Bilibili и нажмите ещё раз)."
 }

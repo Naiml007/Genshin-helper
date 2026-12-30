@@ -28,6 +28,10 @@ use std::time::Duration;
 pub const APPSAMPLE_VIDEO_MIN_VOTES: i64 = 5;
 /// Hard byte cap on a single streamed video frame (`POST /guide_video_frame`).
 pub const GUIDE_VIDEO_FRAME_MAX_BYTES: usize = 256 * 1024;
+/// Hard byte cap on a single Follow-Play minimap crop (`POST /video_follow_frame`).
+pub const VIDEO_FOLLOW_FRAME_MAX_BYTES: usize = 96 * 1024;
+const VIDEO_FOLLOW_MAX_DIM: u32 = 256;
+const VIDEO_FOLLOW_MAX_ALLOC_BYTES: u64 = 1024 * 1024;
 /// Maximum decoded video frame dimensions (`640x360` -> ~921 KiB RGBA).
 pub const GUIDE_VIDEO_MAX_W: u32 = 640;
 pub const GUIDE_VIDEO_MAX_H: u32 = 360;
@@ -386,6 +390,8 @@ pub struct GuideVideoFrameMeta {
     pub block_ms: f64,
     /// Video loaded ahead of the current position.
     pub buffer_s: f64,
+    /// Playback speed scaled by 100 (e.g. 75 = 0.75x, 100 = 1x, 150 = 1.5x, 200 = 2x).
+    pub playback_rate_x100: u16,
 }
 
 impl GuideVideoFrameMeta {
@@ -417,6 +423,12 @@ impl GuideVideoFrameMeta {
             .chars()
             .take(24)
             .collect();
+        let playback_rate_x100 = v
+            .get("rate")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .map(|r| (r.clamp(0.5, 2.5) * 100.0).round() as u16)
+            .unwrap_or(100);
         Self {
             session_id,
             current_time_s,
@@ -427,8 +439,49 @@ impl GuideVideoFrameMeta {
             end_s: positive("end"),
             block_ms: positive("block"),
             buffer_s: positive("buf"),
+            playback_rate_x100,
         }
     }
+}
+
+/// Decodes a bounded JPEG minimap crop (`<= 96 KiB`, `32..=256 px`) into straight BGR8 bytes
+/// ready for `gh-cv::HybridMinimapTracker::step_array3`.
+pub fn decode_video_follow_jpeg_bgr(jpeg_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if jpeg_bytes.len() < 4 || jpeg_bytes.len() > VIDEO_FOLLOW_FRAME_MAX_BYTES {
+        return None;
+    }
+    if jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 || jpeg_bytes[2] != 0xFF {
+        return None;
+    }
+    let dim_reader = ImageReader::new(Cursor::new(jpeg_bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    if w < 32 || h < 32 || w > VIDEO_FOLLOW_MAX_DIM || h > VIDEO_FOLLOW_MAX_DIM {
+        return None;
+    }
+    let mut reader = ImageReader::new(Cursor::new(jpeg_bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(VIDEO_FOLLOW_MAX_DIM);
+    limits.max_image_height = Some(VIDEO_FOLLOW_MAX_DIM);
+    limits.max_alloc = Some(VIDEO_FOLLOW_MAX_ALLOC_BYTES);
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
+    let rgb = dyn_img.to_rgb8();
+    let (dw, dh) = rgb.dimensions();
+    if dw < 32 || dh < 32 || dw > VIDEO_FOLLOW_MAX_DIM || dh > VIDEO_FOLLOW_MAX_DIM {
+        return None;
+    }
+    let raw = rgb.into_raw();
+    let mut bgr = Vec::with_capacity(raw.len());
+    for px in raw.as_chunks::<3>().0 {
+        bgr.push(px[2]);
+        bgr.push(px[1]);
+        bgr.push(px[0]);
+    }
+    Some((dw, dh, bgr))
 }
 
 /// Decodes a bounded JPEG video frame (`<= 256 KiB`, `<= 640x360`) into straight RGBA8 bytes.

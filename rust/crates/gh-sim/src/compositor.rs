@@ -185,6 +185,7 @@ pub fn composite_radar_onto_frame(
         target: None,
         route_anchor: None,
         route_legs: Arc::new(Vec::new()),
+        streamer: None,
         capture_visible: false,
         edit_hint: String::new(),
     };

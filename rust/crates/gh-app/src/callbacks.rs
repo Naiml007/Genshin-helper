@@ -570,6 +570,45 @@ impl ServerCallbacks for AppServerCallbacks {
                 "nav_hud_guide_video_enabled".into(),
                 Value::Bool(self.state.is_guide_video_enabled()),
             );
+            m.insert(
+                "combat_auto_fade".into(),
+                Value::Bool(
+                    self.state
+                        .config
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .combat_auto_fade,
+                ),
+            );
+            m.insert(
+                "video_follow_enabled".into(),
+                Value::Bool(
+                    self.state
+                        .config
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .video_follow_enabled,
+                ),
+            );
+            {
+                let cfg = self.state.config.read().unwrap_or_else(|e| e.into_inner());
+                m.insert(
+                    "video_overlay_enabled".into(),
+                    Value::Bool(cfg.video_overlay_enabled),
+                );
+                m.insert(
+                    "video_overlay_active".into(),
+                    Value::Bool(self.state.is_video_overlay_active()),
+                );
+                m.insert(
+                    "video_overlay_dwm_attached".into(),
+                    Value::Bool(self.state.is_video_overlay_dwm_attached()),
+                );
+                m.insert(
+                    "video_overlay_opacity".into(),
+                    serde_json::json!(cfg.video_overlay_opacity),
+                );
+            }
             m.insert("local_sync".into(), self.state.local_sync_status_json());
             let autostart = self.state.autostart_status();
             m.insert(
@@ -909,6 +948,13 @@ impl ServerCallbacks for AppServerCallbacks {
     fn on_set_nav_hud(&self, payload: &Value) -> CoreResult<Value> {
         self.state.record_web_input("on_set_nav_hud", payload);
         let res = self.state.set_nav_hud(payload)?;
+        if ["video_overlay_enabled", "video_follow_enabled"]
+            .iter()
+            .any(|k| payload.get(k).is_some_and(|v| !v.is_null()))
+        {
+            let want_overlay = self.state.is_video_overlay_enabled();
+            self.state.apply_video_overlay_enabled(want_overlay);
+        }
         if self.state.is_guide_video_enabled() {
             if ["guide_video_enabled", "nav_hud_guide_video_enabled"]
                 .iter()
@@ -925,6 +971,18 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_guide_video_frame(&self, meta: &Value, jpeg_bytes: &[u8]) -> CoreResult<Value> {
         self.state.ingest_guide_video_frame(meta, jpeg_bytes)
+    }
+
+    fn on_video_follow_frame(&self, meta: &Value, jpeg_bytes: &[u8]) -> CoreResult<Value> {
+        self.state.ingest_video_follow_frame(meta, jpeg_bytes)
+    }
+
+    fn on_video_follow_ws_message(&self, browser_id: &str, msg: &Value) {
+        self.state.handle_video_follow_ws_message(browser_id, msg);
+    }
+
+    fn on_video_follow_ws_disconnect(&self, browser_id: &str) {
+        self.state.handle_video_follow_ws_disconnect(browser_id);
     }
 
     fn on_local_sync(&self, method: &str, payload: &Value) -> CoreResult<Value> {
@@ -1115,6 +1173,22 @@ impl ServerCallbacks for AppServerCallbacks {
             .filter(|v| !v.is_null())
             .map(|v| json_str_trimmed(Some(v)))
             .filter(|s| !s.is_empty());
+
+        if matches!(
+            act_str.as_str(),
+            "video_follow_play_pause" | "video_follow_seek_back" | "video_follow_seek_forward"
+        ) {
+            let act = match act_str.as_str() {
+                "video_follow_play_pause" => {
+                    gh_core::follow_play::FollowPlayControlAction::PlayPause
+                }
+                "video_follow_seek_back" => {
+                    gh_core::follow_play::FollowPlayControlAction::SeekBack5
+                }
+                _ => gh_core::follow_play::FollowPlayControlAction::SeekForward5,
+            };
+            return Ok(self.state.dispatch_video_follow_control(act));
+        }
 
         if matches!(act_str.as_str(), "lock_target" | "lock_target_pin") {
             let pin_val = req

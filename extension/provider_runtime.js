@@ -1745,6 +1745,37 @@
         transform: rotate(calc(var(--gh-dir, 0) * 1deg));
         filter: drop-shadow(0 2px 5px rgba(20, 24, 34, 0.88));
       }
+      .gh-streamer-leaflet-icon {
+        background: transparent !important; border: 0 !important;
+        pointer-events: none !important; overflow: visible !important;
+      }
+      .gh-streamer-marker-wrap {
+        position: relative; width: 40px; height: 40px;
+        pointer-events: none; --gh-sdir: 0;
+      }
+      .gh-streamer-marker-wrap::before {
+        content: ''; position: absolute; left: 50%; top: 50%; width: 24px; height: 24px;
+        transform: translate(-50%, -50%); border-radius: 50%;
+        background: rgba(20, 14, 28, 0.88); border: 2px solid #F472B6;
+        box-shadow: 0 0 0 3px rgba(244, 114, 182, 0.36), 0 2px 10px rgba(8, 10, 16, 0.65);
+      }
+      .gh-streamer-arrow-svg {
+        position: absolute; left: 7px; top: 7px; width: 26px; height: 26px;
+        transform: rotate(calc(var(--gh-sdir, 0) * 1deg));
+        filter: drop-shadow(0 2px 5px rgba(20, 14, 28, 0.9));
+      }
+      .gh-streamer-pill {
+        position: absolute; left: 50%; bottom: calc(100% + 2px);
+        transform: translateX(-50%); white-space: nowrap;
+        padding: 2px 7px; border-radius: 6px;
+        background: rgba(14, 18, 28, 0.9);
+        border: 1px solid rgba(244, 114, 182, 0.78);
+        color: #FBCFE8; font: 700 10.5px/13px system-ui, -apple-system, sans-serif;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+      }
+      .gh-streamer-marker-wrap.is-paused .gh-streamer-pill {
+        border-color: rgba(251, 191, 36, 0.85); color: #FDE68A;
+      }
       .gh-target-reticle-leaflet-icon {
         background: transparent !important; border: 0 !important;
         pointer-events: none !important; overflow: visible !important;
@@ -3055,6 +3086,167 @@
     if (smoothAnim.rafId === null) {
       smoothAnim.rafId = requestAnimationFrame(smoothAnimTick);
     }
+  }
+
+  let streamerMarker = null;
+  let streamerDomEl = null;
+  let streamerDomMap = null;
+  let streamerDomLl = null;
+  let streamerStaleTimer = null;
+
+  function formatStreamerPillText(data) {
+    const cd = Number(data && data.cooldown_s) || 0;
+    const dist = (data && typeof data.distance_m === 'number' && Number.isFinite(data.distance_m))
+      ? `${Math.round(data.distance_m)}m`
+      : '';
+    let base = cd > 0 ? `⏳ ${cd}s` : (data && data.paused ? `⏸ ${dist}`.trim() : `▶ ${dist}`.trim());
+    const tp = data && typeof data.tp_hint === 'string' ? data.tp_hint.trim() : '';
+    if (tp) base = `${base} ↗ ${tp}`;
+    else if (data && data.is_underground) base = `${base} · UG`;
+    return base;
+  }
+
+  function repositionStreamerDom() {
+    if (!streamerDomEl || !streamerDomMap || !streamerDomLl) return;
+    try {
+      if (typeof streamerDomMap.latLngToLayerPoint === 'function') {
+        const pt = streamerDomMap.latLngToLayerPoint(streamerDomLl);
+        if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+          streamerDomEl.style.transform = `translate3d(${(pt.x - 20).toFixed(1)}px, ${(pt.y - 20).toFixed(1)}px, 0)`;
+        }
+      }
+    } catch (e) {}
+  }
+
+  function clearStreamerMarker() {
+    if (streamerStaleTimer) {
+      clearTimeout(streamerStaleTimer);
+      streamerStaleTimer = null;
+    }
+    if (streamerMarker) {
+      try { streamerMarker.remove(); } catch (e) {}
+      streamerMarker = null;
+    }
+    if (streamerDomEl) {
+      if (streamerDomMap && typeof streamerDomMap.off === 'function') {
+        try { streamerDomMap.off('move zoom viewreset zoomend', repositionStreamerDom); } catch (e) {}
+      }
+      try { streamerDomEl.remove(); } catch (e) {}
+      streamerDomEl = null;
+      streamerDomMap = null;
+    }
+    streamerDomLl = null;
+  }
+
+  function handleVideoFollowStreamer(data) {
+    try {
+      if (!data || data.active === false || typeof data.lat !== 'number' || typeof data.lng !== 'number') {
+        clearStreamerMarker();
+        return;
+      }
+      const ctx = getLiveContext();
+      if (!ctx || !ctx.map) return;
+      const targetMapId = data.map_id ? parseInt(data.map_id, 10) : 2;
+      if (activeAdapter.getCurrentMapId(ctx) !== targetMapId) {
+        clearStreamerMarker();
+        return;
+      }
+      ensureCalibrated(ctx);
+      const tf = CT.getTransform(activeAdapter.id, targetMapId);
+      const ll = tf ? CT.canonicalToLeaflet(tf, data.lat, data.lng) : null;
+      if (!ll) return;
+
+      if (streamerStaleTimer) clearTimeout(streamerStaleTimer);
+      streamerStaleTimer = setTimeout(clearStreamerMarker, 7500);
+
+      const dir = Number.isFinite(Number(data.heading_deg)) ? Number(data.heading_deg) : 0;
+      const pillText = formatStreamerPillText(data);
+      const paused = Boolean(data.paused);
+      const map = ctx.map;
+
+      const applyProps = (rootEl) => {
+        const wrap = rootEl && rootEl.classList && rootEl.classList.contains('gh-streamer-marker-wrap')
+          ? rootEl
+          : (rootEl ? rootEl.querySelector('.gh-streamer-marker-wrap') : null);
+        if (!wrap) return;
+        wrap.style.setProperty('--gh-sdir', dir.toFixed(1));
+        wrap.classList.toggle('is-paused', paused);
+        const pill = wrap.querySelector('.gh-streamer-pill');
+        if (pill) pill.textContent = pillText;
+      };
+
+      let pane = typeof map.getPane === 'function' ? map.getPane('ghPlayerPane') : null;
+      if (!pane && typeof map.createPane === 'function') {
+        pane = map.createPane('ghPlayerPane');
+        if (pane) {
+          pane.style.zIndex = '690';
+          pane.style.pointerEvents = 'none';
+        }
+      }
+
+      if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
+        if (streamerDomEl) {
+          clearStreamerMarker();
+          streamerStaleTimer = setTimeout(clearStreamerMarker, 7500);
+        }
+        if (!streamerMarker) {
+          streamerMarker = window.L.marker(ll, {
+            icon: window.L.divIcon({
+              className: 'gh-streamer-leaflet-icon',
+              html: '<div class="gh-streamer-marker-wrap"><svg class="gh-streamer-arrow-svg" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 L26 26 L16 20.5 L6 26 Z" fill="#F472B6" stroke="#FDF2F8" stroke-width="1.8" stroke-linejoin="round"/></svg><span class="gh-streamer-pill"></span></div>',
+              iconSize: [40, 40],
+              iconAnchor: [20, 20]
+            }),
+            interactive: false,
+            zIndexOffset: 8900,
+            pane: pane ? 'ghPlayerPane' : undefined
+          }).addTo(map);
+        } else {
+          streamerMarker.setLatLng(ll);
+        }
+        applyProps(typeof streamerMarker.getElement === 'function' ? streamerMarker.getElement() : null);
+        return;
+      }
+
+      const hostPane = pane || (typeof map.getPane === 'function' ? map.getPane('overlayPane') : null) || map._container;
+      if (!hostPane) return;
+      if (!streamerDomEl || !streamerDomEl.isConnected || streamerDomMap !== map) {
+        if (streamerDomMap && typeof streamerDomMap.off === 'function') {
+          try { streamerDomMap.off('move zoom viewreset zoomend', repositionStreamerDom); } catch (e) {}
+        }
+        if (streamerDomEl) streamerDomEl.remove();
+        streamerDomEl = document.createElement('div');
+        streamerDomEl.id = 'gh-streamer-marker-dom';
+        streamerDomEl.style.cssText = 'position:absolute;left:0;top:0;width:40px;height:40px;z-index:8900;pointer-events:none;will-change:transform;';
+        const wrap = document.createElement('div');
+        wrap.className = 'gh-streamer-marker-wrap';
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('class', 'gh-streamer-arrow-svg');
+        svg.setAttribute('viewBox', '0 0 32 32');
+        svg.setAttribute('aria-hidden', 'true');
+        const path = document.createElementNS(svgNS, 'path');
+        path.setAttribute('d', 'M16 3 L26 26 L16 20.5 L6 26 Z');
+        path.setAttribute('fill', '#F472B6');
+        path.setAttribute('stroke', '#FDF2F8');
+        path.setAttribute('stroke-width', '1.8');
+        path.setAttribute('stroke-linejoin', 'round');
+        svg.appendChild(path);
+        wrap.appendChild(svg);
+        const pill = document.createElement('span');
+        pill.className = 'gh-streamer-pill';
+        wrap.appendChild(pill);
+        streamerDomEl.appendChild(wrap);
+        hostPane.appendChild(streamerDomEl);
+        streamerDomMap = map;
+        if (typeof map.on === 'function') {
+          map.on('move zoom viewreset zoomend', repositionStreamerDom);
+        }
+      }
+      streamerDomLl = ll;
+      applyProps(streamerDomEl);
+      repositionStreamerDom();
+    } catch (e) {}
   }
 
   function updatePlayerMarker(ctx, leafletLatLng, headingDeg, cameraHeadingDeg, opts = null) {
@@ -6780,6 +6972,9 @@
       case 'MINIMAP_POSITION':
       case 'LIVE_POSITION':
         handlePositionEvent(data, { isManualSync: false });
+        break;
+      case 'VIDEO_FOLLOW_STREAMER':
+        handleVideoFollowStreamer(data);
         break;
       case 'MANUAL_FLOOR_LOCK_UPDATED': {
         manualFloorLockState = {

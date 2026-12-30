@@ -14,6 +14,7 @@ export const id = 'guide-video';
 export const title = 'Bật Video hướng dẫn trong popup, Alt+H mở video cục bộ trong Mini-HUD (>=10 khung/giây trong 3 giây, chỉ phát đoạn của ghim), Alt+click điều khiển (tạm dừng, tua, âm thanh, chuyển ảnh/video), Alt+H đóng sạch';
 export const covers = [
   'popup:toggle-hud-guide-video',
+  'popup:toggle-video-follow',
   'route:POST /guide_video_frame',
   'callback:on_guide_video_frame',
   'event:GUIDE_VIDEO_CMD',
@@ -164,6 +165,7 @@ function frameParams(req) {
     dur: Number(q.get('dur')),
     paused: q.get('paused') === 'true',
     muted: q.get('muted') === 'true',
+    rate: Number(q.get('rate') || '1'),
     end: Number(q.get('end')),
     state: q.get('state') || '',
   };
@@ -223,7 +225,8 @@ function findControlBarRect(img) {
   const barY = imgBtn.top - seekH;
   const seekY = imgBtn.top - Math.round(seekH * 0.5);
 
-  // Scan button top borders along y = imgBtn.top to read the exact [Play/Pause, Restart, Mute, Images, Ext] spans.
+  // Scan button top borders along y = imgBtn.top to read the exact
+  // [Play/Pause, -5, +5, Restart, Mute] ... [Rate, Images, Ext] spans.
   const spans = [];
   let cur = null;
   for (let x = 6; x < img.width - 6; x++) {
@@ -237,18 +240,24 @@ function findControlBarRect(img) {
     }
   }
   if (cur && cur[1] - cur[0] >= 10) spans.push(cur);
-  const leftSpans = spans.filter(([x0]) => x0 < img.width * 0.45);
-  const rightSpans = spans.filter(([x0]) => x0 >= img.width * 0.55);
-  if (leftSpans.length < 3 || rightSpans.length < 1) return null;
+  // Find the span matching imgBtn ([Images]) to split left vs right groups reliably at any card width.
+  const imgIdx = spans.findIndex(([x0, x1]) => imgBtn.cx >= x0 - 2 && imgBtn.cx <= x1 + 2);
+  if (imgIdx < 6) return null;
+  const leftSpans = spans.slice(0, 5);
+  const rateSpan = spans[imgIdx - 1];
+  const rightEnd = spans[spans.length - 1];
 
   const mid = ([a, b]) => Math.round((a + b) / 2);
   const barX = leftSpans[0][0] - 6;
-  const barR = rightSpans[rightSpans.length - 1][1] + 6;
+  const barR = rightEnd[1] + 6;
   return {
     barX, barR, barY, barW: barR - barX, seekY, btnY,
     pauseX: mid(leftSpans[0]),
-    restartX: mid(leftSpans[1]),
-    muteX: mid(leftSpans[2]),
+    back5X: mid(leftSpans[1]),
+    fwd5X: mid(leftSpans[2]),
+    restartX: mid(leftSpans[3]),
+    muteX: mid(leftSpans[4]),
+    rateX: mid(rateSpan),
     imagesX: imgBtn.cx,
   };
 }
@@ -326,8 +335,19 @@ export async function run(w, t) {
     await w.mapReady();
     await startAtChests(w);
 
-    // 1. Switch opt-in Video Guide ON in popup.
+    // 1. Switch opt-in Video Guide ON in popup, and verify Video Follow-Play toggles cleanly.
     const popup = await openConnected(w);
+    const vfBefore = w.link.log.length;
+    await click(popup, 'label[for="toggle-video-follow"]');
+    await waitReq(w, '/set_nav_hud', vfBefore, 'POST', 5000);
+    const vfOn = await waitUntil(() => app.config().video_follow_enabled === true, 4000, 60);
+    t.check('switching Video Follow-Play ON in popup saves video_follow_enabled=true', Boolean(vfOn), app.config().video_follow_enabled);
+    const vfOffBefore = w.link.log.length;
+    await click(popup, 'label[for="toggle-video-follow"]');
+    await waitReq(w, '/set_nav_hud', vfOffBefore, 'POST', 5000);
+    const vfOff = await waitUntil(() => app.config().video_follow_enabled === false, 4000, 60);
+    t.check('switching Video Follow-Play OFF in popup restores video_follow_enabled=false', Boolean(vfOff), app.config().video_follow_enabled);
+
     const cfgBefore = w.link.log.length;
     await click(popup, 'label[for="toggle-hud-guide-video"]');
     await waitReq(w, '/set_nav_hud', cfgBefore, 'POST', 5000);
@@ -398,7 +418,7 @@ export async function run(w, t) {
     if (!barRect) return;
 
     // 4. Alt+click Pause -> frames report paused=true & overlay stops changing; Alt+click again -> resumes.
-    const { pauseX, restartX, muteX, imagesX } = barRect;
+    const { pauseX, back5X, fwd5X, restartX, muteX, rateX, imagesX } = barRect;
 
     const pauseReqIdx = w.link.log.length;
     await altClickHud(w, pauseX, barRect.btnY);
@@ -492,6 +512,39 @@ export async function run(w, t) {
       60,
     );
     t.check('Alt+click Restart jumps back to the pin start timestamp', Boolean(restarted), restarted);
+
+    // 6b. Alt+click +5s and -5s quick seek (clamped inside [0..8s]) and cycle playback speed 1x -> 1.5x -> 2x -> 0.75x -> 1x.
+    const fwdIdx = w.link.log.length;
+    await altClickHud(w, fwd5X, barRect.btnY);
+    const jumpedFwd = await waitUntil(
+      () => w.link.requests('/guide_video_frame', fwdIdx).map(frameParams).find((f) => f.t >= 4.2 && f.t <= 7.8),
+      3500,
+      50,
+    );
+    t.check('Alt+click +5s jumps forward inside the pin segment', Boolean(jumpedFwd), jumpedFwd);
+
+    const backIdx = w.link.log.length;
+    await altClickHud(w, back5X, barRect.btnY);
+    const jumpedBack = await waitUntil(
+      () => w.link.requests('/guide_video_frame', backIdx).map(frameParams).find((f) => f.t < 2.5),
+      3500,
+      50,
+    );
+    t.check('Alt+click -5s jumps backward clamped to pin segment start', Boolean(jumpedBack), jumpedBack);
+
+    const ratesSeen = [];
+    for (const wantRate of [1.5, 2.0, 0.75, 1.0]) {
+      const rIdx = w.link.log.length;
+      await altClickHud(w, rateX, barRect.btnY);
+      const hit = await waitUntil(
+        () => w.link.requests('/guide_video_frame', rIdx).map(frameParams).find((f) => Math.abs(f.rate - wantRate) < 0.02),
+        3500,
+        50,
+      );
+      if (hit) ratesSeen.push(hit.rate);
+    }
+    t.check('Alt+click speed button cycles 1.5x -> 2x -> 0.75x -> 1x',
+      ratesSeen.length === 4, { ratesSeen });
 
     // 7. Alt+click Images (SwitchToImage) -> switches to official image guide, then Alt+click [▶ Video] switches back.
     await altClickHud(w, imagesX, barRect.btnY);

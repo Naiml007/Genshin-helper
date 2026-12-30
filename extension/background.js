@@ -848,6 +848,21 @@ function pickNavHudExtras(data) {
   } else if (typeof data.guide_video_enabled === 'boolean') {
     out.nav_hud_guide_video_enabled = data.guide_video_enabled;
   }
+  if (typeof data.combat_auto_fade === 'boolean') {
+    out.combat_auto_fade = data.combat_auto_fade;
+  }
+  if (typeof data.video_follow_enabled === 'boolean') {
+    out.video_follow_enabled = data.video_follow_enabled;
+  }
+  if (typeof data.video_overlay_enabled === 'boolean') {
+    out.video_overlay_enabled = data.video_overlay_enabled;
+  }
+  if (typeof data.video_overlay_active === 'boolean') {
+    out.video_overlay_active = data.video_overlay_active;
+  }
+  if (typeof data.video_overlay_opacity === 'number') {
+    out.video_overlay_opacity = data.video_overlay_opacity;
+  }
   const zoomMode = typeof data.nav_hud_guide_zoom_mode === 'string' ? data.nav_hud_guide_zoom_mode
     : (typeof data.guide_zoom_mode === 'string' ? data.guide_zoom_mode : null);
   if (zoomMode) out.nav_hud_guide_zoom_mode = zoomMode;
@@ -905,6 +920,12 @@ function syncStatusCacheFromEvent(data) {
     lastStatus = { ...lastStatus, ...extras };
     if (val === false || extras.nav_hud_guide_video_enabled === false) {
       closeGuideVideoPlayerNow();
+    }
+    if (typeof extras.video_follow_enabled === 'boolean') {
+      setVideoFollowEnabled(extras.video_follow_enabled);
+    }
+    if (extras.video_overlay_enabled === false && videoOverlayEnabled) {
+      disableVideoOverlay(false);
     }
   } else if (data.type === 'RADAR_UPDATED') {
     apiMutationSeq += 1;
@@ -1669,6 +1690,10 @@ function dispatchPollEvent(data) {
     setConnectionState(true);
     if (data.type === 'GUIDE_VIDEO_CMD') {
       handleGuideVideoCommand(data);
+      return false;
+    }
+    if (data.type === 'VIDEO_FOLLOW_CMD') {
+      handleVideoFollowCommand(data);
       return false;
     }
     if (data.type === 'FOCUS_MAP_TAB') {
@@ -2459,6 +2484,128 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     setPendingGuideVideoEnable(0);
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (msg.kind === 'GH_VF_SYNC') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    if (typeof msg.enabled === 'boolean') {
+      setVideoFollowEnabled(msg.enabled);
+    }
+    sendResponse({ ok: true, enabled: videoFollowEnabled });
+    return false;
+  }
+
+  if (msg.kind === 'GH_VF_GET_TABS') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    listVideoFollowTabs()
+      .then((info) => sendResponse({ ok: true, enabled: videoFollowEnabled, ...info }))
+      .catch(() => sendResponse({ ok: false, enabled: videoFollowEnabled, tabs: [] }));
+    return true;
+  }
+
+  if (msg.kind === 'GH_VF_PIN_TAB') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    const nextPin = typeof msg.tabId === 'number' && msg.tabId > 0 ? msg.tabId : null;
+    pinnedVideoFollowTabId = nextPin;
+    if (nextPin !== null) {
+      deprioritizedVideoTabs.delete(nextPin);
+      if (autoPausedVideoFollowTabId !== nextPin) autoPausedVideoFollowTabId = null;
+      if (verifiedVideoFollowTabId !== nextPin) verifiedVideoFollowTabId = null;
+    }
+    persistVideoFollowSession();
+    syncVideoFollowTabs()
+      .then(() => listVideoFollowTabs())
+      .then((info) => sendResponse({ ok: true, enabled: videoFollowEnabled, ...info }))
+      .catch(() => sendResponse({ ok: false, enabled: videoFollowEnabled, tabs: [] }));
+    return true;
+  }
+
+  if (msg.kind === 'GH_VF_PROBE_MISS') {
+    if (!isVideoFollowSender(sender)) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    const tid = sender.tab.id;
+    if (
+      videoFollowEnabled &&
+      tid === activeVideoFollowTabId &&
+      tid !== pinnedVideoFollowTabId &&
+      tid !== verifiedVideoFollowTabId &&
+      tid !== autoPausedVideoFollowTabId
+    ) {
+      deprioritizedVideoTabs.set(tid, Date.now() + VF_DEPRIORITIZE_MS);
+      syncVideoFollowTabs();
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.kind === 'GH_VF_FROZEN') {
+    if (!isVideoFollowSender(sender)) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    const tid = sender.tab.id;
+    if (tid === activeVideoFollowTabId) {
+      frozenVideoFollowTabId = msg.frozen ? tid : (frozenVideoFollowTabId === tid ? null : frozenVideoFollowTabId);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.kind === 'GH_VF_TELEMETRY') {
+    if (!isVideoFollowSender(sender)) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    if (videoOverlayEnabled && sender.tab.id === videoOverlayTabId && msg.telemetry && typeof msg.telemetry === 'object') {
+      const safeTel = sanitizeVfTelemetry(msg.telemetry, sender.tab.id);
+      if (safeTel) sendVfWsTelemetry(safeTel);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.kind === 'GH_VF_TOGGLE_OVERLAY') {
+    if (!trustedExt) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    const want = typeof msg.enabled === 'boolean' ? msg.enabled : !videoOverlayEnabled;
+    const preStreamId = typeof msg.streamId === 'string' && msg.streamId.length > 0 ? msg.streamId : null;
+    (want ? enableVideoOverlay(msg.tabId || null, preStreamId) : disableVideoOverlay(true))
+      .then((res) => sendResponse(res))
+      .catch((e) => sendResponse({ ok: false, enabled: videoOverlayEnabled, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+
+  if (msg.kind === 'GH_VF_FRAME') {
+    if (!isVideoFollowSender(sender)) {
+      sendResponse({ ok: false, error: 'Forbidden' });
+      return false;
+    }
+    if (!videoFollowEnabled) {
+      sendResponse({ ok: true, enabled: false, action: 'none', state: 'idle' });
+      return false;
+    }
+    if (activeVideoFollowTabId !== null && sender.tab.id !== activeVideoFollowTabId) {
+      stopVideoFollowTab(sender.tab.id);
+      sendResponse({ ok: true, enabled: false, action: 'none', state: 'idle' });
+      return false;
+    }
+    forwardVideoFollowFrame(sender.tab.id, msg)
+      .then((data) => sendResponse(data || { ok: false, enabled: videoFollowEnabled, action: 'none' }))
+      .catch(() => sendResponse({ ok: false, enabled: videoFollowEnabled, action: 'none' }));
+    return true;
   }
 
   if (msg.kind === 'GET_BROWSER_INSTANCE_ID') {
@@ -4149,7 +4296,15 @@ async function closeGuideVideoHost() {
   guideVideoPort = null;
   guideVideoUrl = '';
   if (GUIDE_VIDEO_OFFSCREEN) {
-    await OFFSCREEN_API.closeDocument().catch(() => {});
+    if (vfKeepAliveActive) {
+      try {
+        chrome.runtime.sendMessage({ target: 'gh-offscreen', kind: 'GH_GV_CLEAR_IFRAME' }, () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        });
+      } catch (e) {}
+    } else {
+      await OFFSCREEN_API.closeDocument().catch(() => {});
+    }
   } else if (guideVideoHostFrame) {
     guideVideoHostFrame.remove();
     guideVideoHostFrame = null;
@@ -4201,10 +4356,26 @@ async function openGuideVideoHost(video, startSecs) {
     document.body.appendChild(guideVideoHostFrame);
     return;
   }
+  if (vfKeepAliveActive) {
+    const hasDoc = typeof OFFSCREEN_API.hasDocument === 'function'
+      ? await OFFSCREEN_API.hasDocument().catch(() => false)
+      : false;
+    if (hasDoc) {
+      await new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage({ target: 'gh-offscreen', kind: 'GH_GV_LOAD_IFRAME', url }, () => {
+            void (chrome.runtime && chrome.runtime.lastError);
+            resolve();
+          });
+        } catch (e) { resolve(); }
+      });
+      return;
+    }
+  }
   await OFFSCREEN_API.createDocument({
     url: hostPage,
-    reasons: ['IFRAME_SCRIPTING'],
-    justification: 'Plays the pin video guide the user enabled and sends its frames to the local Genshin Helper app.'
+    reasons: ['IFRAME_SCRIPTING', 'USER_MEDIA'],
+    justification: 'Plays the pin video guide and keeps the mirrored Video Follow-Play tab decoding at 60 FPS.'
   });
 }
 
@@ -4296,8 +4467,14 @@ async function handleGuideVideoCommand(cmd) {
     if (tab && typeof tab.windowId === 'number') {
       await EXT.windows.update(tab.windowId, { focused: true }).catch(() => {});
     }
-  } else if (action === 'play_pause' || action === 'toggle_mute' || action === 'seek_abs') {
-    postToGuideVideoPlayer({ action, sessionId: sid, timeSecs: cmd.time_secs, final: cmd.final !== false });
+  } else if (action === 'play_pause' || action === 'toggle_mute' || action === 'seek_abs' || action === 'set_rate') {
+    postToGuideVideoPlayer({
+      action,
+      sessionId: sid,
+      timeSecs: cmd.time_secs,
+      final: cmd.final !== false,
+      rate: cmd.rate
+    });
   }
 }
 
@@ -4321,8 +4498,19 @@ chrome.runtime.onConnect.addListener((port) => {
   if (guideVideoStart && guideVideoStart.key === guideVideoKey) postToGuideVideoPlayer(guideVideoStart);
 });
 
-// A restarted service worker has lost its session: drop the player the old one left behind.
-if (GUIDE_VIDEO_OFFSCREEN) queueGuideVideoHostOp(closeGuideVideoHost);
+// A restarted service worker checks session state first: only drop an orphan Alt+H offscreen
+// document if the 60 FPS Video Follow-Play tabCapture keep-alive is not actively using it.
+if (GUIDE_VIDEO_OFFSCREEN) {
+  queueGuideVideoHostOp(async () => {
+    await restoreVideoFollowSession();
+    if (videoOverlayEnabled) {
+      ensureVfWs();
+    }
+    if (!vfKeepAliveActive) {
+      await closeGuideVideoHost();
+    }
+  });
+}
 
 // Status reports of this script and, on Firefox, the pictures too: guide_video_host.js calls this
 // there, because only this script has the app's Firefox token.
@@ -4424,9 +4612,762 @@ if (typeof chrome !== 'undefined' && chrome.permissions) {
     chrome.permissions.onRemoved.addListener((perms) => {
       if (perms && Array.isArray(perms.origins) && hasAnyGuideVideoOrigin(perms.origins)) {
         closeGuideVideoPlayerNow();
+        setVideoFollowEnabled(false);
       }
     });
   }
+}
+
+// =========================================================================
+// Video Follow-Play (opt-in passive YouTube/Bilibili CV-aware single-tab bridge)
+// =========================================================================
+let videoFollowEnabled = false;
+let activeVideoFollowTabId = null;
+let pinnedVideoFollowTabId = null;
+let verifiedVideoFollowTabId = null;
+let autoPausedVideoFollowTabId = null;
+let frozenVideoFollowTabId = null;
+let videoFollowSessionLoaded = false;
+let videoOverlayEnabled = false;
+let videoOverlayTabId = null;
+let videoOverlayPopupWinId = null;
+let videoOverlayOrigWinId = null;
+let videoOverlayOrigIndex = null;
+let videoOverlayTitleToken = null;
+let vfKeepAliveActive = false;
+let vfWs = null;
+let vfWsReconnectTimer = null;
+let vfLastCmdSeq = 0;
+let lastVfTelemetry = null;
+const videoFollowTabIds = new Set();
+const deprioritizedVideoTabs = new Map(); // tabId -> expiresAtMs (music/MV tabs with no Genshin minimap)
+const VF_DEPRIORITIZE_MS = 45000;
+const VF_SESSION_KEY = 'gh_video_follow_session_v1';
+
+function generateVfTitleToken() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(6);
+      crypto.getRandomValues(bytes);
+      let hex = '';
+      for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+      return `GH-VF-${hex}`;
+    }
+  } catch (e) {}
+  const a = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0');
+  const b = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0');
+  return `GH-VF-${a}${b}`;
+}
+
+function sanitizeVfTelemetry(raw, tabId) {
+  if (!raw || typeof raw !== 'object') return null;
+  const num = (v, def, min, max) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
+  };
+  const arrNums = (v, len) => {
+    if (!Array.isArray(v) || v.length !== len) return null;
+    const out = [];
+    for (let i = 0; i < len; i++) {
+      const n = Number(v[i]);
+      if (!Number.isFinite(n)) return null;
+      out.push(n);
+    }
+    return out;
+  };
+  const tok = typeof raw.title_token === 'string' && /^GH-VF-[A-Za-z0-9-]{4,18}$/.test(raw.title_token)
+    ? raw.title_token
+    : videoOverlayTitleToken;
+  return {
+    type: 'telemetry',
+    tab_id: tabId,
+    title_token: tok || null,
+    current_time_s: num(raw.current_time_s, 0, 0, 86400),
+    duration_s: num(raw.duration_s, 0, 0, 86400),
+    paused: Boolean(raw.paused),
+    muted: Boolean(raw.muted),
+    playback_rate: num(raw.playback_rate, 1.0, 0.25, 4.0),
+    video_rect_css: arrNums(raw.video_rect_css, 4),
+    viewport_css: arrNums(raw.viewport_css, 2),
+    dpr: num(raw.dpr, 1.0, 0.5, 4.0),
+    video_res: arrNums(raw.video_res, 2),
+    tab_capture_active: Boolean(vfKeepAliveActive || raw.tab_capture_active),
+    mirror_active: Boolean(videoOverlayEnabled && raw.mirror_active)
+  };
+}
+
+function closeVfWs() {
+  if (vfWsReconnectTimer !== null) {
+    clearTimeout(vfWsReconnectTimer);
+    vfWsReconnectTimer = null;
+  }
+  if (vfWs) {
+    try { vfWs.close(); } catch (e) {}
+    vfWs = null;
+  }
+}
+
+async function ensureVfWs() {
+  if (!videoOverlayEnabled && !videoFollowEnabled) return;
+  if (typeof WebSocket !== 'function') return;
+  if (vfWs && (vfWs.readyState === WebSocket.OPEN || vfWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  try {
+    let wsUrl = API_BASE.replace(/^http/, 'ws') + `/ws/video_follow?browser_id=${encodeURIComponent(BROWSER_INSTANCE_ID)}`;
+    if (IS_FIREFOX_EXT) {
+      await ensureFirefoxAuthToken(false);
+      if (firefoxAuthToken) wsUrl += `&firefox_token=${encodeURIComponent(firefoxAuthToken)}`;
+    }
+    const sock = new WebSocket(wsUrl);
+    vfWs = sock;
+    sock.onopen = () => {
+      if (vfWs === sock && videoOverlayEnabled && lastVfTelemetry) {
+        try { sock.send(JSON.stringify(lastVfTelemetry)); } catch (e) {}
+      }
+    };
+    sock.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data || ''));
+        if (msg && msg.type === 'VIDEO_FOLLOW_CMD') {
+          handleVideoFollowCommand(msg);
+        }
+      } catch (e) {}
+    };
+    sock.onerror = () => {};
+    sock.onclose = () => {
+      if (vfWs === sock) vfWs = null;
+      if ((videoOverlayEnabled || videoFollowEnabled) && vfWsReconnectTimer === null) {
+        vfWsReconnectTimer = setTimeout(() => {
+          vfWsReconnectTimer = null;
+          ensureVfWs();
+        }, 1500);
+      }
+    };
+  } catch (e) {}
+}
+
+function sendVfWsTelemetry(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  lastVfTelemetry = payload;
+  if (!vfWs || vfWs.readyState !== WebSocket.OPEN) {
+    ensureVfWs();
+    return;
+  }
+  try {
+    vfWs.send(JSON.stringify(payload));
+  } catch (e) {}
+}
+
+async function startVfTabCaptureKeepAlive(tabId, preCapturedStreamId = null) {
+  if (!GUIDE_VIDEO_OFFSCREEN || typeof chrome === 'undefined') {
+    vfKeepAliveActive = false;
+    return false;
+  }
+  try {
+    let streamId = typeof preCapturedStreamId === 'string' && preCapturedStreamId ? preCapturedStreamId : null;
+    if (!streamId) {
+      if (!chrome.tabCapture || typeof chrome.tabCapture.getMediaStreamId !== 'function') {
+        vfKeepAliveActive = false;
+        return false;
+      }
+      streamId = await new Promise((resolve, reject) => {
+        chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            resolve(id);
+          }
+        });
+      });
+    }
+    if (!streamId) return false;
+    const hasDoc = typeof OFFSCREEN_API.hasDocument === 'function'
+      ? await OFFSCREEN_API.hasDocument().catch(() => false)
+      : false;
+    if (!hasDoc) {
+      await OFFSCREEN_API.createDocument({
+        url: 'guide_video_host.html#vf_keepalive',
+        reasons: ['IFRAME_SCRIPTING', 'USER_MEDIA'],
+        justification: 'Keeps the mirrored YouTube/Bilibili video tab decoding at 60 FPS behind fullscreen games via 64x36 1 FPS capture.'
+      });
+    }
+    const resp = await new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          { target: 'gh-offscreen', kind: 'GH_VF_KEEPALIVE_START', streamId },
+          (r) => {
+            void (chrome.runtime && chrome.runtime.lastError);
+            resolve(r);
+          }
+        );
+      } catch (e) { resolve({ ok: false }); }
+    });
+    vfKeepAliveActive = Boolean(resp && resp.ok);
+    return vfKeepAliveActive;
+  } catch (e) {
+    vfKeepAliveActive = false;
+    return false;
+  }
+}
+
+async function stopVfTabCaptureKeepAlive() {
+  if (!vfKeepAliveActive) return;
+  vfKeepAliveActive = false;
+  if (!GUIDE_VIDEO_OFFSCREEN) return;
+  await new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage({ target: 'gh-offscreen', kind: 'GH_VF_KEEPALIVE_STOP' }, () => {
+        void (chrome.runtime && chrome.runtime.lastError);
+        resolve();
+      });
+    } catch (e) { resolve(); }
+  });
+  if (!guideVideoKey) {
+    await OFFSCREEN_API.closeDocument().catch(() => {});
+  }
+}
+
+async function enableVideoOverlay(preferredTabId = null, preCapturedStreamId = null) {
+  await restoreVideoFollowSession();
+  const allTabs = await EXT.tabs.query({}).catch(() => []);
+  const matching = (allTabs || []).filter((t) => t && typeof t.id === 'number' && isVideoFollowTabUrl(t.url || ''));
+  let target =
+    (typeof preferredTabId === 'number' ? matching.find((t) => t.id === preferredTabId) : null) ||
+    chooseSingleVideoFollowTab(matching);
+  if (!target) {
+    return { ok: false, enabled: false, reason: 'no_video_tab' };
+  }
+  const tabId = target.id;
+  if (videoOverlayEnabled && typeof videoOverlayTabId === 'number' && videoOverlayTabId !== tabId) {
+    await disableVideoOverlay(false);
+  }
+  // Prefer streamId captured directly in popup.js click gesture; otherwise acquire before moving tab.
+  const tabCaptureOk = await startVfTabCaptureKeepAlive(
+    tabId,
+    typeof preferredTabId === 'number' && preferredTabId === tabId ? preCapturedStreamId : null
+  );
+
+  // Pop out into a clean standalone popup window (1280x790 encourages YouTube 720p60/1080p60)
+  // so switching tabs in the user's main Chrome window never hijacks the DWM mirror.
+  let popupWinId = target.windowId;
+  let origWinId = target.windowId;
+  let origIndex = typeof target.index === 'number' ? target.index : undefined;
+  try {
+    const winTabs = (allTabs || []).filter((t) => t && t.windowId === target.windowId);
+    const curWin = EXT.windows && typeof EXT.windows.get === 'function'
+      ? await EXT.windows.get(target.windowId).catch(() => null)
+      : null;
+    if (curWin && curWin.type === 'popup' && winTabs.length === 1) {
+      popupWinId = curWin.id;
+      origWinId = null;
+    } else if (EXT.windows && typeof EXT.windows.create === 'function') {
+      const created = await EXT.windows.create({
+        tabId,
+        type: 'popup',
+        width: 1280,
+        height: 790,
+        focused: false
+      }).catch(() => null);
+      if (created && typeof created.id === 'number') {
+        popupWinId = created.id;
+      }
+    }
+  } catch (e) {}
+
+  videoOverlayEnabled = true;
+  videoOverlayTabId = tabId;
+  videoOverlayPopupWinId = popupWinId;
+  videoOverlayOrigWinId = origWinId;
+  videoOverlayOrigIndex = origIndex;
+  videoOverlayTitleToken = generateVfTitleToken();
+  pinnedVideoFollowTabId = tabId;
+  videoFollowEnabled = true;
+  persistVideoFollowSession();
+
+  // Start WS handshake & backend overlay before asking content script for initial telemetry.
+  ensureVfWs();
+  await fetchApi('/set_nav_hud', 'POST', {
+    video_follow_enabled: true,
+    video_overlay_enabled: true
+  }).catch(() => {});
+
+  await injectVideoFollowTab(tabId, target.url || '');
+  try {
+    chrome.tabs.sendMessage(
+      tabId,
+      {
+        kind: 'GH_VF_SET_MIRROR',
+        active: true,
+        titleToken: videoOverlayTitleToken,
+        tabCaptureActive: tabCaptureOk
+      },
+      () => { void (chrome.runtime && chrome.runtime.lastError); }
+    );
+  } catch (e) {}
+
+  return {
+    ok: true,
+    enabled: true,
+    tabId,
+    tabCaptureActive: tabCaptureOk,
+    titleToken: videoOverlayTitleToken
+  };
+}
+
+async function disableVideoOverlay(notifyBackend = true) {
+  const prevTabId = videoOverlayTabId;
+  const prevOrigWinId = videoOverlayOrigWinId;
+  const prevOrigIdx = videoOverlayOrigIndex;
+  const prevPopupWinId = videoOverlayPopupWinId;
+  videoOverlayEnabled = false;
+  videoOverlayTabId = null;
+  videoOverlayPopupWinId = null;
+  videoOverlayOrigWinId = null;
+  videoOverlayOrigIndex = null;
+  videoOverlayTitleToken = null;
+  lastVfTelemetry = null;
+  persistVideoFollowSession();
+
+  await stopVfTabCaptureKeepAlive();
+  if (typeof prevTabId === 'number') {
+    try {
+      chrome.tabs.sendMessage(
+        prevTabId,
+        { kind: 'GH_VF_SET_MIRROR', active: false, titleToken: null, tabCaptureActive: false },
+        () => { void (chrome.runtime && chrome.runtime.lastError); }
+      );
+    } catch (e) {}
+    if (
+      typeof prevOrigWinId === 'number' &&
+      prevOrigWinId !== prevPopupWinId &&
+      EXT.tabs && typeof EXT.tabs.move === 'function'
+    ) {
+      await EXT.tabs.move(prevTabId, {
+        windowId: prevOrigWinId,
+        index: typeof prevOrigIdx === 'number' ? prevOrigIdx : -1
+      }).catch(() => {});
+    }
+  }
+  if (!videoFollowEnabled) closeVfWs();
+  if (notifyBackend) {
+    await fetchApi('/set_nav_hud', 'POST', { video_overlay_enabled: false }).catch(() => {});
+  }
+  return { ok: true, enabled: false };
+}
+
+function persistVideoFollowSession() {
+  try {
+    if (chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
+      chrome.storage.session.set({
+        [VF_SESSION_KEY]: {
+          pinnedTabId: pinnedVideoFollowTabId,
+          verifiedTabId: verifiedVideoFollowTabId,
+          autoPausedTabId: autoPausedVideoFollowTabId,
+          overlayEnabled: videoOverlayEnabled,
+          overlayTabId: videoOverlayTabId,
+          overlayPopupWinId: videoOverlayPopupWinId,
+          overlayOrigWinId: videoOverlayOrigWinId,
+          overlayOrigIndex: videoOverlayOrigIndex,
+          overlayTitleToken: videoOverlayTitleToken,
+          keepAliveActive: vfKeepAliveActive
+        }
+      }, () => { void (chrome.runtime && chrome.runtime.lastError); });
+    }
+  } catch (e) {}
+}
+
+async function restoreVideoFollowSession() {
+  if (videoFollowSessionLoaded) return;
+  videoFollowSessionLoaded = true;
+  try {
+    if (!chrome.storage || !chrome.storage.session || typeof chrome.storage.session.get !== 'function') return;
+    await new Promise((resolve) => {
+      chrome.storage.session.get({ [VF_SESSION_KEY]: null }, (stored) => {
+        void (chrome.runtime && chrome.runtime.lastError);
+        const s = stored && stored[VF_SESSION_KEY];
+        if (s && typeof s === 'object') {
+          if (pinnedVideoFollowTabId === null && typeof s.pinnedTabId === 'number' && s.pinnedTabId > 0) {
+            pinnedVideoFollowTabId = s.pinnedTabId;
+          }
+          if (verifiedVideoFollowTabId === null && typeof s.verifiedTabId === 'number' && s.verifiedTabId > 0) {
+            verifiedVideoFollowTabId = s.verifiedTabId;
+          }
+          if (autoPausedVideoFollowTabId === null && typeof s.autoPausedTabId === 'number' && s.autoPausedTabId > 0) {
+            autoPausedVideoFollowTabId = s.autoPausedTabId;
+          }
+          if (!videoOverlayEnabled && s.overlayEnabled === true && typeof s.overlayTabId === 'number' && s.overlayTabId > 0) {
+            videoOverlayEnabled = true;
+            videoOverlayTabId = s.overlayTabId;
+            videoOverlayPopupWinId = typeof s.overlayPopupWinId === 'number' ? s.overlayPopupWinId : null;
+            videoOverlayOrigWinId = typeof s.overlayOrigWinId === 'number' ? s.overlayOrigWinId : null;
+            videoOverlayOrigIndex = typeof s.overlayOrigIndex === 'number' ? s.overlayOrigIndex : null;
+            videoOverlayTitleToken = typeof s.overlayTitleToken === 'string' && /^GH-VF-[A-Za-z0-9-]{4,18}$/.test(s.overlayTitleToken)
+              ? s.overlayTitleToken
+              : null;
+            vfKeepAliveActive = Boolean(s.keepAliveActive);
+          }
+        }
+        resolve();
+      });
+    });
+  } catch (e) {}
+}
+
+function isVideoFollowTabUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length > 512) return false;
+  return (
+    /^https:\/\/(?:www|m)\.youtube\.com\/(?:watch\b|live\/[^/?#]+)/.test(rawUrl) ||
+    /^https:\/\/(?:www|m)\.bilibili\.com\/video\/(?:BV[A-Za-z0-9]{10}|av\d{1,12})\b/.test(rawUrl) ||
+    /^https:\/\/www\.bilibili\.com\/list\/[^/?#]+/.test(rawUrl)
+  );
+}
+
+function isVideoFollowSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  const tab = sender.tab;
+  if (!tab || typeof tab.id !== 'number' || tab.id < 0) return false;
+  return isVideoFollowTabUrl(sender.url || tab.url || '');
+}
+
+function videoFollowOriginForUrl(rawUrl) {
+  if (/^https:\/\/m\.youtube\.com\//.test(rawUrl)) return 'https://m.youtube.com/*';
+  if (/^https:\/\/www\.youtube\.com\//.test(rawUrl)) return 'https://www.youtube.com/*';
+  if (/^https:\/\/m\.bilibili\.com\//.test(rawUrl)) return 'https://m.bilibili.com/*';
+  if (/^https:\/\/www\.bilibili\.com\//.test(rawUrl)) return 'https://www.bilibili.com/*';
+  return '';
+}
+
+function stopVideoFollowTab(tabId) {
+  if (typeof tabId !== 'number') return;
+  try {
+    chrome.tabs.sendMessage(tabId, { kind: 'GH_VF_STOP' }, () => {
+      void (chrome.runtime && chrome.runtime.lastError);
+    });
+  } catch (e) {}
+  videoFollowTabIds.delete(tabId);
+  if (frozenVideoFollowTabId === tabId) frozenVideoFollowTabId = null;
+}
+
+async function listVideoFollowTabs() {
+  await restoreVideoFollowSession();
+  const all = await EXT.tabs.query({}).catch(() => []);
+  const matching = (all || []).filter((t) => t && typeof t.id === 'number' && isVideoFollowTabUrl(t.url || ''));
+  let sessionDirty = false;
+  if (pinnedVideoFollowTabId !== null && !matching.some((t) => t.id === pinnedVideoFollowTabId)) {
+    pinnedVideoFollowTabId = null;
+    sessionDirty = true;
+  }
+  if (verifiedVideoFollowTabId !== null && !matching.some((t) => t.id === verifiedVideoFollowTabId)) {
+    verifiedVideoFollowTabId = null;
+    sessionDirty = true;
+  }
+  if (autoPausedVideoFollowTabId !== null && !matching.some((t) => t.id === autoPausedVideoFollowTabId)) {
+    autoPausedVideoFollowTabId = null;
+    sessionDirty = true;
+  }
+  if (sessionDirty) persistVideoFollowSession();
+  return {
+    activeTabId: activeVideoFollowTabId,
+    pinnedTabId: pinnedVideoFollowTabId,
+    verifiedTabId: verifiedVideoFollowTabId,
+    overlayEnabled: videoOverlayEnabled,
+    overlayTabId: videoOverlayTabId,
+    tabCaptureActive: vfKeepAliveActive,
+    frozen: frozenVideoFollowTabId !== null && frozenVideoFollowTabId === activeVideoFollowTabId,
+    tabs: matching.map((t) => ({
+      id: t.id,
+      title: String(t.title || t.url || '').slice(0, 90),
+      audible: Boolean(t.audible),
+      active: Boolean(t.active),
+      verified: t.id === verifiedVideoFollowTabId
+    }))
+  };
+}
+
+function chooseSingleVideoFollowTab(matching, nowMs = Date.now()) {
+  if (!Array.isArray(matching) || matching.length === 0) return null;
+  for (const [tid, exp] of deprioritizedVideoTabs.entries()) {
+    if (exp <= nowMs) deprioritizedVideoTabs.delete(tid);
+  }
+  // 1. User-pinned tab always wins.
+  if (pinnedVideoFollowTabId !== null) {
+    const pinned = matching.find((t) => t.id === pinnedVideoFollowTabId);
+    if (pinned) return pinned;
+    pinnedVideoFollowTabId = null;
+  }
+  // 2. Auto-paused guide tab NEVER loses its slot to an audible music tab while waiting for catch-up.
+  if (autoPausedVideoFollowTabId !== null) {
+    const pausedTab = matching.find((t) => t.id === autoPausedVideoFollowTabId);
+    if (pausedTab) return pausedTab;
+    autoPausedVideoFollowTabId = null;
+  }
+  // 3. CV-verified Genshin guide tab keeps sticky ownership even when muted alongside a music tab.
+  if (verifiedVideoFollowTabId !== null) {
+    const verifiedTab = matching.find((t) => t.id === verifiedVideoFollowTabId);
+    if (verifiedTab) return verifiedTab;
+    verifiedVideoFollowTabId = null;
+  }
+  // 4. Filter out recently deprioritized non-Genshin tabs (music/MV/podcast) when another candidate exists.
+  const eligible = matching.filter((t) => !(deprioritizedVideoTabs.get(t.id) > nowMs));
+  const pool = eligible.length > 0 ? eligible : matching;
+
+  if (activeVideoFollowTabId !== null) {
+    const cur = pool.find((t) => t.id === activeVideoFollowTabId);
+    if (cur && (cur.audible || !pool.some((t) => t.audible))) return cur;
+  }
+  const audibleActive = pool.find((t) => t.audible && t.active);
+  if (audibleActive) return audibleActive;
+  const audible = pool.find((t) => t.audible);
+  if (audible) return audible;
+  const activeTab = pool.find((t) => t.active);
+  return activeTab || pool[0];
+}
+
+async function injectVideoFollowTab(tabId, url) {
+  if (!videoFollowEnabled || typeof tabId !== 'number' || !isVideoFollowTabUrl(url)) return;
+  const origin = videoFollowOriginForUrl(url);
+  if (!origin) return;
+  const allowed = await hasGuideVideoOriginPermission(origin);
+  if (!allowed || !videoFollowEnabled) return;
+  // Stop every other video tab so two open YouTube/Bilibili tabs can never collide.
+  for (const prevId of Array.from(videoFollowTabIds)) {
+    if (prevId !== tabId) stopVideoFollowTab(prevId);
+  }
+  activeVideoFollowTabId = tabId;
+  try {
+    await EXT.scripting.executeScript({
+      target: { tabId },
+      files: ['video_follow.js']
+    });
+    videoFollowTabIds.add(tabId);
+  } catch (e) {}
+}
+
+async function syncVideoFollowTabs() {
+  if (!videoFollowEnabled) return;
+  await restoreVideoFollowSession();
+  try {
+    const tabs = await EXT.tabs.query({});
+    const matching = (tabs || []).filter(
+      (tab) => tab && typeof tab.id === 'number' && isVideoFollowTabUrl(tab.url || '')
+    );
+    const chosen = chooseSingleVideoFollowTab(matching);
+    if (!chosen) {
+      stopVideoFollowAll();
+      return;
+    }
+    await injectVideoFollowTab(chosen.id, chosen.url || '');
+  } catch (e) {}
+}
+
+function handleVideoFollowCommand(cmd) {
+  if ((!videoFollowEnabled && !videoOverlayEnabled) || !cmd || typeof cmd !== 'object') return;
+  if (cmd.browser_id && String(cmd.browser_id) !== BROWSER_INSTANCE_ID) return;
+  const seq = Number(cmd.cmd_seq) || 0;
+  if (seq > 0) {
+    if (seq <= vfLastCmdSeq) return;
+    vfLastCmdSeq = seq;
+  }
+  const action = String(cmd.action || '');
+  if (action === 'close_overlay') {
+    disableVideoOverlay(false);
+    return;
+  }
+  if (action === 'restore_source') {
+    if (typeof videoOverlayPopupWinId === 'number' && EXT.windows && typeof EXT.windows.update === 'function') {
+      EXT.windows.update(videoOverlayPopupWinId, { state: 'normal', focused: false }).catch(() => {});
+    }
+    return;
+  }
+  const targetId =
+    (typeof cmd.tab_id === 'number' && cmd.tab_id > 0 && videoFollowTabIds.has(cmd.tab_id))
+      ? cmd.tab_id
+      : (videoOverlayTabId || activeVideoFollowTabId);
+  if (typeof targetId !== 'number' || targetId <= 0) return;
+  if ((action === 'play_pause' || action === 'seek_to') && targetId === autoPausedVideoFollowTabId) {
+    autoPausedVideoFollowTabId = null;
+    persistVideoFollowSession();
+  }
+  try {
+    chrome.tabs.sendMessage(
+      targetId,
+      {
+        kind: 'GH_VF_CMD',
+        action,
+        deltaS: Number(cmd.delta_s) || 0,
+        timeS: Number(cmd.time_s) || 0,
+        rate: Number(cmd.rate) || 1.0
+      },
+      () => { void (chrome.runtime && chrome.runtime.lastError); }
+    );
+  } catch (e) {}
+}
+
+function stopVideoFollowAll() {
+  for (const tabId of Array.from(videoFollowTabIds)) {
+    stopVideoFollowTab(tabId);
+  }
+  videoFollowTabIds.clear();
+  activeVideoFollowTabId = null;
+  frozenVideoFollowTabId = null;
+}
+
+function setVideoFollowEnabled(next) {
+  const want = Boolean(next);
+  if (want === videoFollowEnabled) {
+    if (want) syncVideoFollowTabs();
+    return;
+  }
+  videoFollowEnabled = want;
+  if (want) {
+    syncVideoFollowTabs();
+    ensureVfWs();
+  } else {
+    if (videoOverlayEnabled) {
+      disableVideoOverlay(false);
+    }
+    closeVfWs();
+    pinnedVideoFollowTabId = null;
+    verifiedVideoFollowTabId = null;
+    autoPausedVideoFollowTabId = null;
+    deprioritizedVideoTabs.clear();
+    persistVideoFollowSession();
+    stopVideoFollowAll();
+  }
+}
+
+async function forwardVideoFollowFrame(tabId, msg) {
+  const b64 = typeof msg.jpegBase64 === 'string' ? msg.jpegBase64 : '';
+  let bytes = new Uint8Array(0);
+  if (b64.length > 0) {
+    if (b64.length > 132000) return { ok: false, enabled: videoFollowEnabled, action: 'none' };
+    try {
+      const bin = atob(b64);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch (e) {
+      return { ok: false, enabled: videoFollowEnabled, action: 'none' };
+    }
+  }
+  const q = new URLSearchParams({
+    tab_id: String(tabId),
+    browser_id: BROWSER_INSTANCE_ID,
+    paused: String(Boolean(msg.paused)),
+    manual_resume: String(Boolean(msg.manualResume)),
+    cut: String(Boolean(msg.cut)),
+    t: (Number.isFinite(Number(msg.t)) ? Number(msg.t) : 0).toFixed(2)
+  });
+  const headers = { 'Content-Type': 'image/jpeg' };
+  if (IS_FIREFOX_EXT) {
+    await ensureFirefoxAuthToken(false);
+    if (firefoxAuthToken) headers['X-GH-Firefox-Token'] = firefoxAuthToken;
+  }
+  const res = await fetch(`${API_BASE}/video_follow_frame?${q}`, {
+    method: 'POST',
+    headers,
+    body: bytes
+  });
+  if (!res.ok) return { ok: false, enabled: videoFollowEnabled, action: 'none' };
+  const data = await res.json().catch(() => null);
+  if (data && data.enabled === false) {
+    setVideoFollowEnabled(false);
+  } else if (data && data.ignored_non_owner !== true) {
+    let dirty = false;
+    if (data.locked === true) {
+      deprioritizedVideoTabs.delete(tabId);
+      if (verifiedVideoFollowTabId !== tabId) {
+        verifiedVideoFollowTabId = tabId;
+        dirty = true;
+      }
+    }
+    if (data.action === 'pause') {
+      if (autoPausedVideoFollowTabId !== tabId || verifiedVideoFollowTabId !== tabId) {
+        autoPausedVideoFollowTabId = tabId;
+        verifiedVideoFollowTabId = tabId;
+        dirty = true;
+      }
+    } else if (data.action === 'resume' || msg.manualResume) {
+      if (autoPausedVideoFollowTabId === tabId) {
+        autoPausedVideoFollowTabId = null;
+        dirty = true;
+      }
+    }
+    if (dirty) persistVideoFollowSession();
+  }
+  return data;
+}
+
+if (EXT.tabs && EXT.tabs.onUpdated && typeof EXT.tabs.onUpdated.addListener === 'function') {
+  EXT.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!videoFollowEnabled && !videoOverlayEnabled) return;
+    const url = (changeInfo && changeInfo.url) || (tab && tab.url) || '';
+    if (videoOverlayEnabled && tabId === videoOverlayTabId) {
+      if (changeInfo && changeInfo.url && !isVideoFollowTabUrl(changeInfo.url)) {
+        // User navigated away from YouTube/Bilibili inside the mirrored popup: stop mirroring safely.
+        disableVideoOverlay(true);
+        return;
+      }
+      if (changeInfo && changeInfo.status === 'complete' && isVideoFollowTabUrl(url)) {
+        // Hard reload (F5) or Bilibili next-episode navigation: re-inject and re-attach mirror token.
+        injectVideoFollowTab(tabId, url).then(() => {
+          if (!videoOverlayEnabled || tabId !== videoOverlayTabId) return;
+          try {
+            chrome.tabs.sendMessage(
+              tabId,
+              {
+                kind: 'GH_VF_SET_MIRROR',
+                active: true,
+                titleToken: videoOverlayTitleToken,
+                tabCaptureActive: vfKeepAliveActive
+              },
+              () => { void (chrome.runtime && chrome.runtime.lastError); }
+            );
+          } catch (e) {}
+        }).catch(() => {});
+      }
+    }
+    if (!videoFollowEnabled) return;
+    if (changeInfo && changeInfo.url) {
+      deprioritizedVideoTabs.delete(tabId);
+      if (frozenVideoFollowTabId === tabId) frozenVideoFollowTabId = null;
+      let dirty = false;
+      if (autoPausedVideoFollowTabId === tabId) {
+        autoPausedVideoFollowTabId = null;
+        dirty = true;
+      }
+      if (verifiedVideoFollowTabId === tabId) {
+        verifiedVideoFollowTabId = null;
+        dirty = true;
+      }
+      if (dirty) persistVideoFollowSession();
+    }
+    const relevant =
+      Boolean(changeInfo && (changeInfo.status === 'complete' || changeInfo.url || typeof changeInfo.audible === 'boolean'));
+    if (relevant && (isVideoFollowTabUrl(url) || tabId === activeVideoFollowTabId || tabId === pinnedVideoFollowTabId)) {
+      syncVideoFollowTabs();
+    }
+  });
+}
+
+if (EXT.tabs && EXT.tabs.onRemoved && typeof EXT.tabs.onRemoved.addListener === 'function') {
+  EXT.tabs.onRemoved.addListener((tabId) => {
+    videoFollowTabIds.delete(tabId);
+    deprioritizedVideoTabs.delete(tabId);
+    if (frozenVideoFollowTabId === tabId) frozenVideoFollowTabId = null;
+    let dirty = false;
+    if (pinnedVideoFollowTabId === tabId) { pinnedVideoFollowTabId = null; dirty = true; }
+    if (verifiedVideoFollowTabId === tabId) { verifiedVideoFollowTabId = null; dirty = true; }
+    if (autoPausedVideoFollowTabId === tabId) { autoPausedVideoFollowTabId = null; dirty = true; }
+    if (dirty) persistVideoFollowSession();
+    if (activeVideoFollowTabId === tabId) {
+      activeVideoFollowTabId = null;
+      if (videoFollowEnabled) syncVideoFollowTabs();
+    }
+    if (videoOverlayEnabled && videoOverlayTabId === tabId) {
+      disableVideoOverlay(true);
+    }
+  });
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
