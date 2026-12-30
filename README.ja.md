@@ -6,21 +6,21 @@
     <a href="README.md">English</a> | <a href="README.vi.md">Tiếng Việt</a> | <strong>日本語</strong> | <a href="README.ru.md">Русский</a> | <a href="README.zh-Hans.md">简体中文</a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.16.0-38bdf8?style=flat-square" alt="リリース v5.16.0"></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.16.1-38bdf8?style=flat-square" alt="リリース v5.16.1"></a>
     <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License"></a>
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%20(%E2%89%888%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="セットアップ v5.16.0 (~8.1 MB)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%20(%E2%89%888%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="セットアップ v5.16.1 (~8.1 MB)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=ja"><img src="https://img.shields.io/badge/%E5%9B%B3%E8%A7%A3%E3%82%AC%E3%82%A4%E3%83%89%E3%83%96%E3%83%83%E3%82%AF-%E5%8B%95%E7%94%BB14%E6%9C%AC-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="図解ガイドブック — 動画14本" /></a>
     &nbsp;
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-%E3%82%B3%E3%83%9F%E3%83%A5%E3%83%8B%E3%83%86%E3%82%A3-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord コミュニティ" /></a>
   </p>
   <p>
-    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.16.0 デモ: 60Hz Webマップ同期、Mマップルート重ね合わせ、ライブレーダー＆ガイドカード、スマホLANコンパニオン、100%受動CVの実証" width="800" />
+    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.16.1 デモ: 60Hz Webマップ同期、Mマップルート重ね合わせ、ライブレーダー＆ガイドカード、スマホLANコンパニオン、100%受動CVの実証" width="800" />
     <br/>
     <sub><em>60 Hz Webマップ同期 · Mマップ ルート重畳表示 · ライブレーダー＆ガイドカード · スマホ LANコンパニオン · CPU約2% 100%受動CV</em></sub>
   </p>
@@ -71,7 +71,7 @@
 
 ---
 
-## 主な特徴 (`v5.16.0`)
+## 主な特徴 (`v5.16.1`)
 
 **Genshin-Helper** は、**原神 (Windows 10/11 64-bit)** 向けのローカル完結・**100%受動型コンピュータビジョン (CV)** コンパニオンです。Pure Rust 製（外部DLL `0` 個、CPU負荷約 `2%`、待機時 `0%`）で画面ピクセルのみを参照し、ゲームメモリの読み書き、DLLインジェクション、偽装キー送信 (`SendInput`) を一切行いません。
 
@@ -112,10 +112,10 @@
 
 > ▶ **動画で見るほうが早い方へ:** **[A–Z導入解説動画ガイド](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-install)**（`chrome://extensions` 1クリックコピー付き）をご覧ください。
 
-1. **アプリを導入:** [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) から **`GenshinHelper-Setup-v5.16.0.exe`** (`~8.1 MB`) を落とし **管理者として実行** *(メイン画面はなくタスクトレイ `^` で常駐し、初回起動時のみ公開マップデータ ~15 MB を保存)*。
+1. **アプリを導入:** [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) から **`GenshinHelper-Setup-v5.16.1.exe`** (`~8.1 MB`) を落とし **管理者として実行** *(メイン画面はなくタスクトレイ `^` で常駐し、初回起動時のみ公開マップデータ ~15 MB を保存)*。
 2. **拡張機能を追加 (初回のみ):** 完了後にセットアップガイドが自動で開きます:
    - **Chrome / Edge / Brave:** `chrome://extensions` → **デベロッパーモード** ON → **パッケージ化されていない拡張機能を読み込む** → インストール先内の **`extension` フォルダ自体** (`C:\Program Files\Genshin Helper\extension`、中の `manifest.json` は選ばない) → ツールバーへピン留め。
-   - **Firefox 140+:** Releases の Mozilla 署名済み **`GenshinHelper-Firefox-v5.16.0.xpi`** を Firefox / `about:addons` へドロップ。
+   - **Firefox 140+:** Releases の Mozilla 署名済み **`GenshinHelper-Firefox-v5.16.1.xpi`** を Firefox / `about:addons` へドロップ。
 3. **対応マップを開いて `ON` を確認:** **HoYoLAB**・**Miyoushe (中国版)**・**AppSample**・**Kongying v3** を開き (`F5` 更新)、Popup の緑の **`ON`** を確認。
 4. **ボーダレス + `M` キー:** 原神を **ボーダレス** *(または Popup Tab 2 の **ボーダレス起動**)* にしてゲーム内で **`M`** を約1秒押せば同期完了です！ *(更新時は Setup 上書き後に `chrome://extensions` で **再読み込み ↻**)*
 
@@ -137,7 +137,7 @@ cargo run --manifest-path rust/Cargo.toml --release -p gh-app -- --sync-data
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.ps1
 ```
 
-`GenshinHelper.exe` を直接起動（UAC確認、スキップ時は `--no-elevate` または `GH_NO_ELEVATE=1`；Inno Setup 6 環境で `installer/build_release.ps1` を実行すると `dist/installer/GenshinHelper-Setup-v5.16.0.exe` を生成します）。
+`GenshinHelper.exe` を直接起動（UAC確認、スキップ時は `--no-elevate` または `GH_NO_ELEVATE=1`；Inno Setup 6 環境で `installer/build_release.ps1` を実行すると `dist/installer/GenshinHelper-Setup-v5.16.1.exe` を生成します）。
 
 - **CLI フラグ:** `--sync-data`, `--no-tray`, `--standby`, `--minimized`, `--record-minimap <SECONDS>`, `--port <PORT>`, `--lan-port <LAN_PORT>`, `--config <PATH>`, `--no-mutex`, `--no-elevate`.
 - **`hoyolab_sync` (`config.json`):** 起動時に HoYoLAB `map_version` を自動確認 (`"auto_check_on_startup": true`, `"auto_update_mode": "notify_only"` | `"auto_download"` | `"off"`).
@@ -150,7 +150,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 
 <a id="hotkeys"></a>
 
-## 既定のホットキー (`v5.16.0`)
+## 既定のホットキー (`v5.16.1`)
 
 Shift/Ctrl 不要・左手中心の `Alt` コンボ（**拡張機能ポップアップ → Tab 4 (ホットキー)** でキーボード＆コントローラーともに自由に変更可能）：
 

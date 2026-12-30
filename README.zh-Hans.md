@@ -6,21 +6,21 @@
     <a href="README.md">English</a> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a> | <strong>简体中文</strong>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.16.0-38bdf8?style=flat-square" alt="版本 v5.16.0"></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases"><img src="https://img.shields.io/badge/release-v5.16.1-38bdf8?style=flat-square" alt="版本 v5.16.1"></a>
     <a href="https://github.com/tuanminh26596/Genshin-helper/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tuanminh26596/Genshin-helper/ci.yml?branch=main&label=CI&style=flat-square" alt="CI"></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows 10/11 x64">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT 许可证"></a>
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%888%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="下载安装包 v5.16.0（约 8.1 MB）" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%888%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="下载安装包 v5.16.1（约 8.1 MB）" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans"><img src="https://img.shields.io/badge/Illustrated%20Encyclopedia-14%20Video%20Guides-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="图鉴 — 14 个互动视频指南" /></a>
     &nbsp;
     <a href="https://discord.gg/DdA4qyvqH3"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord 社区" /></a>
   </p>
   <p>
-    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.16.0 演示：60 Hz 网页地图同步、大地图路线叠加、实时雷达与攻略卡片、手机副屏，以及 100% 被动视觉识别" width="800" />
+    <img src="docs/media/demo-v57-en.gif" alt="Genshin-Helper v5.16.1 演示：60 Hz 网页地图同步、大地图路线叠加、实时雷达与攻略卡片、手机副屏，以及 100% 被动视觉识别" width="800" />
     <br/>
     <sub><em>60 Hz 网页地图同步 · 大地图路线叠加 · 实时雷达与攻略卡片 · 手机副屏 · 约 2% CPU，100% 被动识别</em></sub>
   </p>
@@ -71,7 +71,7 @@
 
 ---
 
-## 主要功能（`v5.16.0`）
+## 主要功能（`v5.16.1`）
 
 **Genshin-Helper** 是仅在本地运行、**100% 被动计算机视觉**的**原神（Windows 10/11 x64）**辅助工具。它采用纯 Rust 编写（`0` 个外部 DLL，约 `2%` CPU，待机时 `0%`），实时追踪你的位置和 360° 镜头朝向，不读取游戏内存、不注入 DLL，也不发送模拟输入。
 
@@ -112,10 +112,10 @@
 
 > ▶ **更喜欢看视频？** 请跟随**[完整安装视频指南](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-install)**（含 `chrome://extensions` / `about:addons` 一键复制按钮）。
 
-1. **安装桌面应用：** 从 [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) 下载 **`GenshinHelper-Setup-v5.16.0.exe`**（约 `8.1 MB`），以**管理员身份**运行 *（没有主窗口，在系统托盘 `^` 中安静运行；首次运行会下载约 15 MB 公开地图数据）*。
+1. **安装桌面应用：** 从 [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) 下载 **`GenshinHelper-Setup-v5.16.1.exe`**（约 `8.1 MB`），以**管理员身份**运行 *（没有主窗口，在系统托盘 `^` 中安静运行；首次运行会下载约 15 MB 公开地图数据）*。
 2. **加载扩展（只需一次）：** 安装程序会自动打开安装指南：
    - **Chrome / Edge / Brave：** 打开 `chrome://extensions` → **开发者模式** → **加载已解压的扩展程序** → 选择安装目录中的 **`extension` 文件夹**（`C:\Program Files\Genshin Helper\extension`，不是 `manifest.json`）→ 固定图标。
-   - **Firefox 140+：** 将 Releases 中经 Mozilla 签名的 **`GenshinHelper-Firefox-v5.16.0.xpi`** 拖到 Firefox / `about:addons`。
+   - **Firefox 140+：** 将 Releases 中经 Mozilla 签名的 **`GenshinHelper-Firefox-v5.16.1.xpi`** 拖到 Firefox / `about:addons`。
 3. **打开地图并确认 `ON`：** 打开 **HoYoLAB**、**米游社**、**AppSample** 或**空荧酒馆 v3**（已打开则按 `F5`），确认弹窗中显示绿色 **`ON`**。
 4. **无边框 + 按 `M`：** 将原神设为**无边框窗口** *（或点击第 2 个标签中的**无边框启动**）* → 按一次 **`M`**（约 1 秒）→ 开始探索！ *（更新时：重新运行安装包，然后在 `chrome://extensions` 点击**重新加载 ↻**。）*
 
@@ -139,7 +139,7 @@ cargo run --manifest-path rust/Cargo.toml --release -p gh-app -- --sync-data
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.ps1
 ```
 
-直接启动 `GenshinHelper.exe`（会自动请求 UAC；用 `--no-elevate` 或 `GH_NO_ELEVATE=1` 跳过；用 Inno Setup 6 运行 `installer/build_release.ps1` 可构建 `dist/installer/GenshinHelper-Setup-v5.16.0.exe`）。
+直接启动 `GenshinHelper.exe`（会自动请求 UAC；用 `--no-elevate` 或 `GH_NO_ELEVATE=1` 跳过；用 Inno Setup 6 运行 `installer/build_release.ps1` 可构建 `dist/installer/GenshinHelper-Setup-v5.16.1.exe`）。
 
 - **命令行参数：** `--sync-data`、`--no-tray`、`--standby`、`--minimized`、`--record-minimap <SECONDS>`、`--port <PORT>`、`--lan-port <LAN_PORT>`、`--config <PATH>`、`--no-mutex`、`--no-elevate`。
 - **`hoyolab_sync`（`config.json`）：** 启动时自动检查 HoYoLAB `map_version`（`"auto_check_on_startup": true`，`"auto_update_mode": "notify_only"` | `"auto_download"` | `"off"`）。
@@ -152,7 +152,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 
 <a id="hotkeys"></a>
 
-## 默认热键（`v5.16.0`）
+## 默认热键（`v5.16.1`）
 
 左手 `Alt` 组合键，不含 Shift/Ctrl，可在**扩展弹窗 → 第 4 个标签（热键）**中完全自定义（包括**手柄**组合键）：
 
