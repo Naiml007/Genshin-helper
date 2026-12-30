@@ -534,51 +534,53 @@ impl MapScreenStateMachine {
             && match_score >= SLIDER_STRICT_MATCH
             && slider_ccoeff >= SLIDER_CCOEFF_THRESHOLD;
 
-        let scale_ui = ui_scale_1440(w, h);
-        let (tpl_gear, _) = self.get_scaled_anchors(scale_ui);
-
         let mut gear_score = 0.0;
-        if let Some(tg) = tpl_gear {
-            let (gx0, gy0, gx1, gy1) = ReferenceRect {
-                x: 0.0,
-                y: 1267.0,
-                width: 230.0,
-                height: 173.0,
-                anchor: Anchor9::BottomLeft,
-            }
-            .resolve_in_frame(w, h, 2560.0, 1440.0);
-            if gy1 > gy0 && gx1 > gx0 {
-                let gear_roi = frame.slice(s![gy0..gy1, gx0..gx1, ..]);
-                let (gh, gw, gc) = gear_roi.dim();
-                if gh >= 4 && gw >= 4 && gc >= 3 {
-                    let (th, tw, _) = tg.tpl.dim();
-                    if let Ok(resized) = resize_u8_hwc_area_to_bgr3(
-                        gear_roi,
-                        (gw / 2).max(tw),
-                        (gh / 2).max(th),
-                    ) && let Some(score) = match_anchor_argmax(resized.view(), &tg)
-                    {
-                        gear_score = score;
+        let mut close_score = 0.0;
+        if !slider_strict_ok {
+            let scale_ui = ui_scale_1440(w, h);
+            let (tpl_gear, _) = self.get_scaled_anchors(scale_ui);
+
+            if let Some(tg) = tpl_gear {
+                let (gx0, gy0, gx1, gy1) = ReferenceRect {
+                    x: 0.0,
+                    y: 1267.0,
+                    width: 230.0,
+                    height: 173.0,
+                    anchor: Anchor9::BottomLeft,
+                }
+                .resolve_in_frame(w, h, 2560.0, 1440.0);
+                if gy1 > gy0 && gx1 > gx0 {
+                    let gear_roi = frame.slice(s![gy0..gy1, gx0..gx1, ..]);
+                    let (gh, gw, gc) = gear_roi.dim();
+                    if gh >= 4 && gw >= 4 && gc >= 3 {
+                        let (th, tw, _) = tg.tpl.dim();
+                        if let Ok(resized) = resize_u8_hwc_area_to_bgr3(
+                            gear_roi,
+                            (gw / 2).max(tw),
+                            (gh / 2).max(th),
+                        ) && let Some(score) = match_anchor_argmax(resized.view(), &tg)
+                        {
+                            gear_score = score;
+                        }
                     }
                 }
             }
-        }
 
-        let (cx0, cy0, cx1, cy1) = ReferenceRect {
-            x: 2304.0,
-            y: 0.0,
-            width: 256.0,
-            height: 158.0,
-            anchor: Anchor9::TopRight,
+            let (cx0, cy0, cx1, cy1) = ReferenceRect {
+                x: 2304.0,
+                y: 0.0,
+                width: 256.0,
+                height: 158.0,
+                anchor: Anchor9::TopRight,
+            }
+            .resolve_in_frame(w, h, 2560.0, 1440.0);
+            if cy1 > cy0 && cx1 > cx0 {
+                let close_roi = frame.slice(s![cy0..cy1, cx0..cx1, ..]);
+                close_score = self
+                    .is_close_x_probe_scaled(Some(close_roi), scale_ui, ANCHOR_THRESHOLD)
+                    .1;
+            }
         }
-        .resolve_in_frame(w, h, 2560.0, 1440.0);
-        let close_score = if cy1 > cy0 && cx1 > cx0 {
-            let close_roi = frame.slice(s![cy0..cy1, cx0..cx1, ..]);
-            self.is_close_x_probe_scaled(Some(close_roi), scale_ui, ANCHOR_THRESHOLD)
-                .1
-        } else {
-            0.0
-        };
 
         let gear_ok = gear_score >= ANCHOR_THRESHOLD;
         let close_ok = close_score >= ANCHOR_THRESHOLD;
@@ -700,13 +702,12 @@ impl MapScreenStateMachine {
 
         self.closed_frames = 0;
         let thumb = Self::compute_center_thumb(frame);
-        let hud_thumb = Self::compute_hud_thumb(frame);
         self.prev_hist64 = Some(Self::compute_rgb_hist64(frame));
 
         if self.state == MapState::Closed {
             self.state = MapState::Settling;
             self.prev_thumb = thumb;
-            self.prev_hud = hud_thumb;
+            self.prev_hud = Self::compute_hud_thumb(frame);
             self.synced_thumb = None;
             self.stable_frames = 0;
             self.settling_frames = 0;
@@ -725,14 +726,15 @@ impl MapScreenStateMachine {
             (Some(t), Some(pt)) => mean_absdiff_2d(t, pt),
             _ => 0.0,
         };
-        let hud_diff = match (&hud_thumb, &self.prev_hud) {
-            (Some(ht), Some(pht)) => mean_absdiff_slice(ht, pht),
-            _ => 0.0,
-        };
         self.prev_thumb = thumb;
-        self.prev_hud = hud_thumb;
 
         if self.state == MapState::Settling {
+            let hud_thumb = Self::compute_hud_thumb(frame);
+            let hud_diff = match (&hud_thumb, &self.prev_hud) {
+                (Some(ht), Some(pht)) => mean_absdiff_slice(ht, pht),
+                _ => 0.0,
+            };
+            self.prev_hud = hud_thumb;
             self.settling_frames += 1;
             if self.settling_frames >= 4 && diff > 8.0 && hud_diff < 2.5 {
                 self.settling_drag_frames += 1;

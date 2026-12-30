@@ -4651,9 +4651,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } else {
         diagStatus.classList.add('is-error');
-        diagStatus.textContent = (res && res.status === 0)
-          ? t('popup.diag.offline_error')
-          : t('popup.diag.error_status');
+        if (res && (res.status === 0 || res.status === 403)) {
+          diagStatus.textContent = res.status === 403
+            ? `${t('popup.diag.offline_error')} (HTTP 403)`
+            : t('popup.diag.offline_error');
+        } else {
+          diagStatus.textContent = t('popup.diag.error_status');
+        }
       }
     });
   }

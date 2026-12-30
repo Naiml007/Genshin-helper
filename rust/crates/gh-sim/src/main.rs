@@ -466,9 +466,22 @@ fn main() {
         }
         return;
     }
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(env_filter).try_init();
+    let targets = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
+        .and_then(|raw| raw.parse::<tracing_subscriber::filter::Targets>().ok())
+        .unwrap_or_else(|| {
+            tracing_subscriber::filter::Targets::new()
+                .with_default(tracing_subscriber::filter::LevelFilter::WARN)
+        });
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let _ = tracing_subscriber::registry()
+            .with(targets)
+            .with(tracing_subscriber::fmt::layer())
+            .try_init();
+    }
     #[cfg(windows)]
     opt_out_of_efficiency_mode();
 
@@ -951,6 +964,7 @@ fn main() {
             no_cache,
             crop_cache_dir: None,
             relocator_cache_dir: None,
+            result_cache_dir: None,
             json_out,
         }) {
             Ok(report) => {

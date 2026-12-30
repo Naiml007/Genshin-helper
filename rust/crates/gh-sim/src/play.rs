@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
-    SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    NORMAL_PRIORITY_CLASS, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
@@ -65,7 +65,6 @@ const VK_LBUTTON: i32 = 0x01;
 const LATE_FRAME_THRESHOLD_MS: u64 = 150;
 const LATE_EVENT_STEP_MS: u64 = 50;
 const CHAT_BUILD_MAX_VIDEO_BYTES: u64 = 1024 * 1024 * 1024;
-const FFMPEG_LARGE_VIDEO_BYTES: u64 = 500 * 1024 * 1024;
 const FFMPEG_PREFILL_FULL_MAX: usize = 48;
 const FFMPEG_PREFILL_FAST_MAX: usize = 48;
 const FFMPEG_PREFILL_NORMAL_MAX: usize = 32;
@@ -948,14 +947,11 @@ impl Recording {
     fn decode(&self, from: usize, count: usize) -> Result<Child, String> {
         // Half a frame early, so rounding can never skip the frame asked for.
         let start_s = ((from as f64 - 1.5) / self.fps).max(0.0);
-        let large_video = std::fs::metadata(&self.video)
-            .ok()
-            .is_some_and(|m| m.len() > FFMPEG_LARGE_VIDEO_BYTES);
-        let threads = if large_video { "6" } else { "3" };
         Command::new(&self.ffmpeg)
             // Not the app's temp home: a child left for a moment would keep that folder locked.
             .current_dir(self.ffmpeg.parent().unwrap_or(Path::new(".")))
-            .args(["-v", "error", "-threads", threads, "-ss", &format!("{start_s:.4}"), "-i"])
+            .creation_flags(NORMAL_PRIORITY_CLASS.0)
+            .args(["-v", "error", "-threads", "3", "-ss", &format!("{start_s:.4}"), "-i"])
             .arg(&self.video)
             .args(["-frames:v", &count.to_string()])
             .args(["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])

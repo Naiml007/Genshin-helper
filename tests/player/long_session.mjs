@@ -261,8 +261,10 @@ async function runAnchorProbe(w, routeFile) {
   await w.app.switchSession('sess_20261127_011306');
   await walk(w.app, 97, 110, 2);
   await untilSurface(w.app, 'nav_hud', (s) => Boolean(s), 6000, 'HUD visible before anchor probe');
+  const webSince = w.app.mark();
+  await w.app.play(111, 138, 2);
   const tWeb0 = Date.now();
-  await walk(w.app, 111, 138, 2);
+  await w.app.waitEvent((e) => e.ev === 'play_done', 60000, 'the walk to frame 138', webSince);
   const webOk = await w.untilWeb((s) => s.player && s.player.map_id === 2 && s.player.lat < -7185, 6000, 'anchor player arrow').catch(() => null);
   const webDelayMs = Date.now() - tWeb0;
 
@@ -281,9 +283,9 @@ async function runAnchorProbe(w, routeFile) {
   // Play up to M-map open (534..548), then start the post-close cave clip directly at 551 so
   // play-host decodes a real full frame at clip start and never trips a .ghfc MultiRoi miss.
   await walk(w.app, 525, 548, 2.0);
-  const tReturn0 = Date.now();
   const since = w.app.mark();
   await w.app.play(551, 570, 2.0);
+  const tReturn0 = Date.now();
   const hudBack = await untilSurface(w.app, 'nav_hud', (s) => Boolean(s), 6000, 'HUD return after M close');
   const hudReturnMs = Date.now() - tReturn0;
   await w.app.waitEvent((e) => e.ev === 'play_done', 15000, 'anchor clip done', since).catch((err) => { void err; });

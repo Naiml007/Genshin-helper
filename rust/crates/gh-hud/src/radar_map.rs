@@ -39,14 +39,15 @@ use gh_core::frame::RectI32;
 use gh_core::multimap::{FloorOverlayRecord, MultimapDb};
 use gh_core::ui_layout::compute_ui_layout;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tiny_skia::{
-    Color, FillRule, LineCap, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+    BlendMode, Color, FillRule, LineCap, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke,
+    Transform,
 };
 use gh_core::WM_APP;
 
@@ -114,7 +115,7 @@ const _: () = assert!(TIMER_ID_RADAR_LEASE != TIMER_ID_COALESCE_FLUSH);
 const _: () = assert!(TIMER_ID_RADAR_PERSIST != TIMER_ID_COALESCE_FLUSH);
 
 /// Compact pin entry parsed once from `/lan_pins` (zero JSON parsing on the 60 Hz render thread).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RadarPin {
     pub id: String,
     pub lat: f64,
@@ -664,7 +665,7 @@ impl RadarUiState {
         if self.sync_decode {
             let already = {
                 let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                b.tiles.contains(&key)
+                b.contains_tile(&key)
             };
             if !already
                 && let Some(pm) = self
@@ -673,7 +674,7 @@ impl RadarUiState {
                     .and_then(|bytes| decode_image_bytes_to_pixmap(&bytes))
             {
                 let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                b.tiles.insert(key, pm);
+                b.insert_tile(key, pm);
                 self.sync_decoded_any.store(true, Ordering::Relaxed);
             }
             return;
@@ -681,7 +682,7 @@ impl RadarUiState {
         let view_gen = self.active_generation.load(Ordering::Acquire);
         let should_send = {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-            if b.tiles.contains(&key) || b.pending_tiles.contains(&key) {
+            if b.contains_tile(&key) || b.pending_tiles.contains(&key) {
                 false
             } else {
                 b.pending_tiles.insert(key);
@@ -729,10 +730,10 @@ impl RadarUiState {
                 let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pm) = decoded {
                     b.icon_miss_gen.remove(&key);
-                    b.icons.insert(key, pm);
+                    b.insert_icon(key, pm);
                     self.sync_decoded_any.store(true, Ordering::Relaxed);
                 } else {
-                    b.icon_miss_gen.insert(key, (icon_gen, Instant::now()));
+                    b.record_icon_miss(key, icon_gen);
                 }
             }
             return;
@@ -761,48 +762,6 @@ impl RadarUiState {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             b.pending_icons.remove(&key);
         }
-    }
-
-    fn resolve_pin_icon(
-        &self,
-        map_id: i32,
-        label_id: i32,
-        icon_url: Option<&str>,
-        cur_icon_gen: u64,
-    ) -> Option<Arc<Pixmap>> {
-        let mut queue_keys: [Option<IconKey>; 2] = [None, None];
-        let cached = {
-            let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-            let is_recent_miss = |b: &DecodedAssetBank, k: &IconKey| {
-                b.icon_miss_gen
-                    .get(k)
-                    .is_some_and(|&(g, at)| g == cur_icon_gen && at.elapsed() < ICON_MISS_RETRY_AFTER)
-            };
-            let label_key = (label_id > 0).then_some(IconKey::Label(map_id, label_id));
-            if let Some(ref lk) = label_key {
-                if let Some(pm) = b.icons.get(lk) {
-                    return Some(pm);
-                }
-                if !is_recent_miss(&b, lk) {
-                    queue_keys[0] = Some(lk.clone());
-                }
-            }
-            if let Some(url) = icon_url.map(str::trim).filter(|u| !u.is_empty()) {
-                let uk = IconKey::Url(url.to_owned());
-                if let Some(pm) = b.icons.get(&uk) {
-                    return Some(pm);
-                }
-                let label_missed = label_key.as_ref().is_none_or(|lk| is_recent_miss(&b, lk));
-                if label_missed && !is_recent_miss(&b, &uk) {
-                    queue_keys[1] = Some(uk);
-                }
-            }
-            None
-        };
-        for key in queue_keys.into_iter().flatten() {
-            self.queue_icon_decode(key, cur_icon_gen);
-        }
-        cached
     }
 
     fn ensure_ui_sprites_queued(&self, icon_gen: u64) {
@@ -868,7 +827,7 @@ impl RadarUiState {
                     .and_then(|bytes| decode_image_bytes_to_pixmap(&bytes))
             {
                 let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                b.ug.insert(key, pm);
+                b.insert_ug(key, pm);
                 self.sync_decoded_any.store(true, Ordering::Relaxed);
             }
             return;
@@ -1253,7 +1212,6 @@ impl RadarUiState {
         let Some(mut pm) = self.pixmap.take() else {
             return;
         };
-        pm.fill(Color::TRANSPARENT);
 
         let wf = w as f32;
         let hf = h as f32;
@@ -1279,26 +1237,33 @@ impl RadarUiState {
             self.clip_mask_size = (w, h);
         }
 
-        // 1. Soft outer drop shadow feather (separates cleanly from bright snow/sand).
-        if let Some(shadow_path) = build_rounded_rect_path(0.5, 1.0, wf - 1.0, hf - 1.5, radius + 1.0)
-        {
-            let mut p = Paint {
-                anti_alias: true,
-                ..Default::default()
-            };
-            p.set_color_rgba8(6, 9, 16, 115);
-            pm.fill_path(&shadow_path, &p, FillRule::Winding, Transform::identity(), None);
-        }
-
-        // 2. Deep Teyvat slate ocean backdrop inside the rounded card.
-        if let Some(bg_path) = build_rounded_rect_path(pad, pad, wf - pad * 2.0, hf - pad * 2.0, radius)
-        {
-            let mut p = Paint {
-                anti_alias: true,
-                ..Default::default()
-            };
-            p.set_color_rgba8(20, 26, 38, 246);
-            pm.fill_path(&bg_path, &p, FillRule::Winding, Transform::identity(), None);
+        // 1-2. Deep Teyvat slate ocean backdrop. When `clip_mask` is ready, fill uniformly so map
+        // tiles blit with `clip_mask = None` (15-20x faster `blit_opaque_subrect_bilinear`), then
+        // apply the rounded-rect clip mask and paint the outer drop shadow via `DestinationOver`.
+        if self.clip_mask.is_some() {
+            pm.fill(Color::from_rgba8(20, 26, 38, 246));
+        } else {
+            pm.fill(Color::TRANSPARENT);
+            if let Some(shadow_path) =
+                build_rounded_rect_path(0.5, 1.0, wf - 1.0, hf - 1.5, radius + 1.0)
+            {
+                let mut p = Paint {
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                p.set_color_rgba8(6, 9, 16, 115);
+                pm.fill_path(&shadow_path, &p, FillRule::Winding, Transform::identity(), None);
+            }
+            if let Some(bg_path) =
+                build_rounded_rect_path(pad, pad, wf - pad * 2.0, hf - pad * 2.0, radius)
+            {
+                let mut p = Paint {
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                p.set_color_rgba8(20, 26, 38, 246);
+                pm.fill_path(&bg_path, &p, FillRule::Winding, Transform::identity(), None);
+            }
         }
 
         let cx = wf * 0.5;
@@ -1324,7 +1289,7 @@ impl RadarUiState {
                 &self.bank,
                 &mut fallback_mask,
                 &mut fallback_mask_size,
-                self.clip_mask.as_ref(),
+                None,
                 |tz, tx, ty| self.queue_tile_decode(scene.map_id, tz, tx, ty),
             );
 
@@ -1358,6 +1323,21 @@ impl RadarUiState {
         }
         self.fallback_mask = fallback_mask;
         self.fallback_mask_size = fallback_mask_size;
+        if let Some(ref mask) = self.clip_mask {
+            apply_clip_mask_premul(&mut pm, mask);
+            // Soft outer drop shadow feather painted underneath the clipped rounded card.
+            if let Some(shadow_path) =
+                build_rounded_rect_path(0.5, 1.0, wf - 1.0, hf - 1.5, radius + 1.0)
+            {
+                let mut p = Paint {
+                    anti_alias: true,
+                    blend_mode: BlendMode::DestinationOver,
+                    ..Default::default()
+                };
+                p.set_color_rgba8(6, 9, 16, 115);
+                pm.fill_path(&shadow_path, &p, FillRule::Winding, Transform::identity(), None);
+            }
+        }
         if !tiles_to_prefetch.is_empty() {
             self.assets
                 .prefetch_color_tiles_async(scene.map_id, &tiles_to_prefetch);
@@ -1394,27 +1374,30 @@ impl RadarUiState {
         // 5. Active Route legs drawn beneath waypoints & pins (matches M-Map section colors).
         draw_route_legs(&mut pm, &cam, &scene.route_legs, self.clip_mask.as_ref());
 
-        // 6. Primary Teleports / Statues / Domains rendered with official HoYoLAB assets (subpixel, floor-aware).
-        //    Highlights any waypoint targeted by the active Route (stop or suggested anchor teleport).
+        // 6-7. Collect visible Primary Teleports/Statues/Domains and visible pins first, then
+        // batch-lookup all needed icons + UI sprites under ONE `self.bank.lock()` per frame.
         let cur_icon_gen = self.assets.icon_generation();
         self.ensure_ui_sprites_queued(cur_icon_gen);
-        let ui_sprites = {
-            let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-            b.ui_sprites.clone()
-        };
         let floor_meta = &map_meta.floor_meta;
         let mut target_rendered = false;
         let mut anchor_rendered = false;
+
+        struct NormalWaypoint<'a> {
+            wp: &'a gh_core::multimap::WaypointEntry,
+            sx: f32,
+            sy: f32,
+        }
+        struct DeferredWaypoint<'a> {
+            wp: &'a gh_core::multimap::WaypointEntry,
+            sx: f32,
+            sy: f32,
+            is_locked: bool,
+            draw_beacon: bool,
+            accent: [u8; 4],
+        }
+        let mut normal_wps: Vec<NormalWaypoint<'_>> = Vec::new();
+        let mut deferred_wps: Vec<DeferredWaypoint<'_>> = Vec::new();
         if let Some(mdata) = maps_db.map(scene.map_id) {
-            struct DeferredWaypoint<'a> {
-                wp: &'a gh_core::multimap::WaypointEntry,
-                sx: f32,
-                sy: f32,
-                is_locked: bool,
-                draw_beacon: bool,
-                accent: [u8; 4],
-            }
-            let mut deferred_wps: Vec<DeferredWaypoint<'_>> = Vec::new();
             for wp in &mdata.waypoints {
                 if !wp.is_primary || wp.label_id <= 0 {
                     continue;
@@ -1469,107 +1452,13 @@ impl RadarUiState {
                         draw_beacon,
                         accent,
                     });
-                    continue;
+                } else {
+                    normal_wps.push(NormalWaypoint { wp, sx, sy });
                 }
-
-                let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
-                let wp_is_ug = wp.z_level != 0 || matches!(wp.icon_sign, 1 | 3) || wp_fid.is_some();
-                // A layerless underground waypoint (cave badge, no floor) has no separate layer to
-                // be on, so a surface player sees it at full strength, like `is_pin_same_floor`.
-                let wp_same_floor = if !scene.is_underground && (!wp_is_ug || wp_fid.is_none()) {
-                    true
-                } else if scene.is_underground != wp_is_ug {
-                    false
-                } else {
-                    match (scene.floor_id, wp_fid) {
-                        (Some(pf), Some(wfid)) => pf == wfid,
-                        _ => true,
-                    }
-                };
-                let wp_icon = self.resolve_pin_icon(scene.map_id, wp.label_id, None, cur_icon_gen);
-                let eff_sign = if wp.icon_sign != 0 {
-                    wp.icon_sign
-                } else if wp_is_ug && wp.z_level == 0 {
-                    1
-                } else {
-                    0
-                };
-                let wp_fid_str = wp_fid.map(|f| f.to_string());
-                let floor_rel = resolve_floor_vertical_rel(
-                    scene.is_underground,
-                    scene.floor_id,
-                    wp_is_ug,
-                    wp_fid_str.as_deref(),
-                    floor_meta,
-                );
-                let opacity = if wp_same_floor { 0.95 } else { 0.40 };
-                draw_hoyolab_marker(
-                    &mut pm,
-                    sx,
-                    sy,
-                    RADAR_WAYPOINT_SCALE * dpi_scale,
-                    wp_icon.as_deref(),
-                    &ui_sprites,
-                    false,
-                    false,
-                    eff_sign,
-                    wp.z_level,
-                    floor_rel,
-                    opacity,
-                    self.clip_mask.as_ref(),
-                );
-            }
-            for dw in deferred_wps {
-                let wp = dw.wp;
-                let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
-                let wp_is_ug = wp.z_level != 0 || matches!(wp.icon_sign, 1 | 3) || wp_fid.is_some();
-                let wp_fid_str = wp_fid.map(|f| f.to_string());
-                let floor_rel = resolve_floor_vertical_rel(
-                    scene.is_underground,
-                    scene.floor_id,
-                    wp_is_ug,
-                    wp_fid_str.as_deref(),
-                    floor_meta,
-                );
-                let wp_icon = self.resolve_pin_icon(scene.map_id, wp.label_id, None, cur_icon_gen);
-                let eff_sign = if wp.icon_sign != 0 {
-                    wp.icon_sign
-                } else if wp_is_ug && wp.z_level == 0 {
-                    1
-                } else {
-                    0
-                };
-                let hi_scale = RADAR_WAYPOINT_SCALE * 1.24 * dpi_scale;
-                if dw.draw_beacon {
-                    draw_target_beacon_ring(
-                        &mut pm,
-                        dw.sx,
-                        dw.sy,
-                        16.5 * dpi_scale,
-                        dw.accent,
-                        dpi_scale,
-                        self.clip_mask.as_ref(),
-                    );
-                }
-                draw_hoyolab_marker(
-                    &mut pm,
-                    dw.sx,
-                    dw.sy,
-                    hi_scale,
-                    wp_icon.as_deref(),
-                    &ui_sprites,
-                    true,
-                    dw.is_locked,
-                    eff_sign,
-                    wp.z_level,
-                    floor_rel,
-                    1.0,
-                    self.clip_mask.as_ref(),
-                );
             }
         }
 
-        // 7. Pins from `/lan_pins` + active Route stops (Phương án A), filtered live by `excluded_ids`.
+        // Collect visible pins from `/lan_pins` + active Route stops, filtered live by `excluded_ids`.
         let player_fid_str = scene.floor_id.map(|f| f.to_string());
         let target_id = scene.target.as_ref().map(|t| t.id.as_str());
         let target_accent = scene
@@ -1615,17 +1504,187 @@ impl RadarUiState {
             (*is_target as u8) * 4 + (*focused as u8) * 2 + (*same_floor as u8)
         });
 
+        // Batch-lookup ui_sprites + all visible waypoint and pin icons under ONE `self.bank.lock()`.
+        let mut label_icons: HashMap<i32, Option<Arc<Pixmap>>> = HashMap::new();
+        let mut url_icons: HashMap<String, Option<Arc<Pixmap>>> = HashMap::new();
+        let mut missed_icons: Vec<IconKey> = Vec::new();
+        let ui_sprites = {
+            let mut queued_misses: HashSet<IconKey> = HashSet::new();
+            let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+            let is_recent_miss = |b: &DecodedAssetBank, k: &IconKey| {
+                b.icon_miss_gen
+                    .get(k)
+                    .is_some_and(|&(g, at)| g == cur_icon_gen && at.elapsed() < ICON_MISS_RETRY_AFTER)
+            };
+            for lid in normal_wps
+                .iter()
+                .map(|w| w.wp.label_id)
+                .chain(deferred_wps.iter().map(|w| w.wp.label_id))
+            {
+                if lid > 0 {
+                    let lk = IconKey::Label(scene.map_id, lid);
+                    let cached = label_icons
+                        .entry(lid)
+                        .or_insert_with(|| b.icons.get(&lk))
+                        .is_some();
+                    if !cached && !is_recent_miss(&b, &lk) && queued_misses.insert(lk.clone()) {
+                        missed_icons.push(lk);
+                    }
+                }
+            }
+            for (pin, _, _, _, _, _) in &visible_pins {
+                let label_key = (pin.label_id > 0).then_some(IconKey::Label(scene.map_id, pin.label_id));
+                let mut found_label = false;
+                if let Some(ref lk) = label_key {
+                    let cached = label_icons
+                        .entry(pin.label_id)
+                        .or_insert_with(|| b.icons.get(lk))
+                        .is_some();
+                    if cached {
+                        found_label = true;
+                    } else if !is_recent_miss(&b, lk) && queued_misses.insert(lk.clone()) {
+                        missed_icons.push(lk.clone());
+                    }
+                }
+                if !found_label
+                    && let Some(url) = pin.icon_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+                {
+                    let uk = IconKey::Url(url.to_owned());
+                    let cached = url_icons
+                        .entry(url.to_owned())
+                        .or_insert_with(|| b.icons.get(&uk))
+                        .is_some();
+                    if !cached {
+                        let label_missed = label_key.as_ref().is_none_or(|lk| is_recent_miss(&b, lk));
+                        if label_missed && !is_recent_miss(&b, &uk) && queued_misses.insert(uk.clone()) {
+                            missed_icons.push(uk);
+                        }
+                    }
+                }
+            }
+            b.ui_sprites.clone()
+        };
+        for key in missed_icons {
+            self.queue_icon_decode(key, cur_icon_gen);
+        }
+
+        // Draw Section 6: normal waypoints, then deferred highlighted target/anchor waypoints.
+        for nw in normal_wps {
+            let wp = nw.wp;
+            let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
+            let wp_is_ug = wp.z_level != 0 || matches!(wp.icon_sign, 1 | 3) || wp_fid.is_some();
+            // A layerless underground waypoint (cave badge, no floor) has no separate layer to
+            // be on, so a surface player sees it at full strength, like `is_pin_same_floor`.
+            let wp_same_floor = if !scene.is_underground && (!wp_is_ug || wp_fid.is_none()) {
+                true
+            } else if scene.is_underground != wp_is_ug {
+                false
+            } else {
+                match (scene.floor_id, wp_fid) {
+                    (Some(pf), Some(wfid)) => pf == wfid,
+                    _ => true,
+                }
+            };
+            let wp_icon = label_icons.get(&wp.label_id).and_then(|o| o.as_deref());
+            let eff_sign = if wp.icon_sign != 0 {
+                wp.icon_sign
+            } else if wp_is_ug && wp.z_level == 0 {
+                1
+            } else {
+                0
+            };
+            let wp_fid_str = wp_fid.map(|f| f.to_string());
+            let floor_rel = resolve_floor_vertical_rel(
+                scene.is_underground,
+                scene.floor_id,
+                wp_is_ug,
+                wp_fid_str.as_deref(),
+                floor_meta,
+            );
+            let opacity = if wp_same_floor { 0.95 } else { 0.40 };
+            draw_hoyolab_marker(
+                &mut pm,
+                nw.sx,
+                nw.sy,
+                RADAR_WAYPOINT_SCALE * dpi_scale,
+                wp_icon,
+                &ui_sprites,
+                false,
+                false,
+                eff_sign,
+                wp.z_level,
+                floor_rel,
+                opacity,
+                self.clip_mask.as_ref(),
+            );
+        }
+        for dw in deferred_wps {
+            let wp = dw.wp;
+            let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
+            let wp_is_ug = wp.z_level != 0 || matches!(wp.icon_sign, 1 | 3) || wp_fid.is_some();
+            let wp_fid_str = wp_fid.map(|f| f.to_string());
+            let floor_rel = resolve_floor_vertical_rel(
+                scene.is_underground,
+                scene.floor_id,
+                wp_is_ug,
+                wp_fid_str.as_deref(),
+                floor_meta,
+            );
+            let wp_icon = label_icons.get(&wp.label_id).and_then(|o| o.as_deref());
+            let eff_sign = if wp.icon_sign != 0 {
+                wp.icon_sign
+            } else if wp_is_ug && wp.z_level == 0 {
+                1
+            } else {
+                0
+            };
+            let hi_scale = RADAR_WAYPOINT_SCALE * 1.24 * dpi_scale;
+            if dw.draw_beacon {
+                draw_target_beacon_ring(
+                    &mut pm,
+                    dw.sx,
+                    dw.sy,
+                    16.5 * dpi_scale,
+                    dw.accent,
+                    dpi_scale,
+                    self.clip_mask.as_ref(),
+                );
+            }
+            draw_hoyolab_marker(
+                &mut pm,
+                dw.sx,
+                dw.sy,
+                hi_scale,
+                wp_icon,
+                &ui_sprites,
+                true,
+                dw.is_locked,
+                eff_sign,
+                wp.z_level,
+                floor_rel,
+                1.0,
+                self.clip_mask.as_ref(),
+            );
+        }
+
+        // Draw Section 7: visible pins back-to-front.
         for (pin, sx, sy, same_floor, focused, is_target) in visible_pins {
             let is_user_locked = is_target
                 && scene.target.as_ref().is_some_and(|t| t.is_locked);
             let is_route_stop = is_target
                 && scene.target.as_ref().is_some_and(|t| t.is_route_stop);
-            let icon_pm = self.resolve_pin_icon(
-                scene.map_id,
-                pin.label_id,
-                pin.icon_url.as_deref(),
-                cur_icon_gen,
-            );
+            let icon_pm = if pin.label_id > 0 {
+                label_icons.get(&pin.label_id).and_then(|o| o.as_deref())
+            } else {
+                None
+            }
+            .or_else(|| {
+                pin.icon_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .and_then(|u| url_icons.get(u).and_then(|o| o.as_deref()))
+            });
             let eff_sign = if pin.icon_sign != 0 {
                 pin.icon_sign
             } else if pin.is_underground && pin.z_level == 0 {
@@ -1680,7 +1739,7 @@ impl RadarUiState {
                 sx,
                 sy,
                 scale,
-                icon_pm.as_deref(),
+                icon_pm,
                 &ui_sprites,
                 is_target,
                 is_user_locked,
@@ -2417,7 +2476,7 @@ impl RadarMapController {
                             if !is_stale(view_gen, Some(mid))
                                 && let Some(pm) = decoded
                             {
-                                b.tiles.insert((mid, z, tx, ty), pm);
+                                b.insert_tile((mid, z, tx, ty), pm);
                                 drop(b);
                                 notify_asset_ready(view_gen);
                             }
@@ -2448,11 +2507,11 @@ impl RadarMapController {
                             if !is_stale(view_gen, req_map) {
                                 if let Some(pm) = decoded {
                                     b.icon_miss_gen.remove(&key);
-                                    b.icons.insert(key, pm);
+                                    b.insert_icon(key, pm);
                                     drop(b);
                                     notify_asset_ready(view_gen);
                                 } else {
-                                    b.icon_miss_gen.insert(key, (req_gen, Instant::now()));
+                                    b.record_icon_miss(key, req_gen);
                                 }
                             }
                         }
@@ -2490,7 +2549,7 @@ impl RadarMapController {
                             if !is_stale(view_gen, Some(mid))
                                 && let Some(pm) = decoded
                             {
-                                b.ug.insert((mid, gid, fid), pm);
+                                b.insert_ug((mid, gid, fid), pm);
                                 drop(b);
                                 notify_asset_ready(view_gen);
                             }
@@ -3153,6 +3212,27 @@ fn draw_offscreen_target_edge_arrow(
     crate::star_dart::draw_star_dart(pm, ex, ey, 8.5, ang, style, Transform::identity(), mask);
 }
 
+/// Applies a rounded-rect alpha `Mask` in-place to premultiplied RGBA8 pixels, preserving the
+/// `rgb <= a` premultiplied invariant while skipping opaque interior pixels (`m == 255`).
+fn apply_clip_mask_premul(pm: &mut Pixmap, mask: &Mask) {
+    let mdata = mask.data();
+    let pdata = pm.data_mut();
+    for (px, &m) in pdata.as_chunks_mut::<4>().0.iter_mut().zip(mdata.iter()) {
+        if m == 255 {
+            continue;
+        }
+        if m == 0 {
+            *px = [0, 0, 0, 0];
+        } else {
+            let mv = u16::from(m);
+            px[0] = ((u16::from(px[0]) * mv + 127) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * mv + 127) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * mv + 127) / 255) as u8;
+            px[3] = ((u16::from(px[3]) * mv + 127) / 255) as u8;
+        }
+    }
+}
+
 fn draw_inner_vignette(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32, mask: Option<&Mask>) {
     if let Some(vig_path) =
         build_rounded_rect_path(pad + 1.0, pad + 1.0, wf - (pad + 1.0) * 2.0, hf - (pad + 1.0) * 2.0, radius)
@@ -3435,7 +3515,6 @@ pub fn parse_radar_pins_payload(val: &serde_json::Value) -> (i32, Vec<RadarPin>)
 mod tests {
     use super::*;
     use crate::map_viewport::clip_segment_to_rect;
-    use std::collections::HashMap;
     use gh_core::multimap::{DetailV2Meta, FloorEntry, FloorOverlayMeta, MapMeta, PointGroupEntry};
     use image::{ImageFormat, Rgba, RgbaImage};
     use std::collections::BTreeMap;

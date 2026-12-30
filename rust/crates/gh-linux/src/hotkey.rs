@@ -283,6 +283,8 @@ impl UnifiedHotkeyManager {
 
     pub fn set_should_suppress(&self, _callback: Option<ShouldSuppressFn>) {}
 
+    pub fn set_recording_bypass(&self, _active: bool) {}
+
     pub fn set_chat_ui_open(&self, open: bool) {
         let prev = self.stats.chat_guard.visual_open.swap(open, Ordering::AcqRel);
         if prev != open {
@@ -656,6 +658,7 @@ fn is_game_focused(conn: &RustConnection, root: Window, atoms: &Atoms) -> bool {
         .map(|r| String::from_utf8_lossy(&r.value).trim().to_owned())
         .unwrap_or_default();
     crate::x11::title_matches(&title, &GAME_WINDOW_TITLES)
+        && crate::hyprland::xwayland_window_focused(&title).unwrap_or(true)
 }
 
 /// Sleeps until the X socket has data or `timeout_ms` passes (also the stop/re-grab latency).

@@ -1462,6 +1462,10 @@ impl<'a> LayeredWindowCtx<'a> {
         if LayeredDibSurface::present_snapshot(snap, self.hwnd, dst_pos, eff_alpha, show_topmost) {
             self.inner.last_applied_alpha.set(eff_alpha);
             self.inner.visible.set(true);
+            if show_topmost {
+                self.inner.apply_wda(self.hwnd);
+                self.inner.arm_wda_timer(self.hwnd);
+            }
             self.inner.sync_hover_timer(self.hwnd);
             self.inner.sync_alt_interact_timer(self.hwnd);
             self.sync_shared_flags();
@@ -1510,6 +1514,7 @@ impl<'a> LayeredWindowCtx<'a> {
     pub fn hide(&mut self) {
         hide_window(self.hwnd);
         self.inner.visible.set(false);
+        self.inner.kill_wda_timer(self.hwnd);
         self.inner.sync_hover_timer(self.hwnd);
         self.inner.sync_alt_interact_timer(self.hwnd);
         self.sync_shared_flags();
@@ -1522,6 +1527,7 @@ impl<'a> LayeredWindowCtx<'a> {
             surf.release();
         }
         self.inner.visible.set(false);
+        self.inner.kill_wda_timer(self.hwnd);
         self.inner.sync_hover_timer(self.hwnd);
         self.inner.sync_alt_interact_timer(self.hwnd);
         self.sync_shared_flags();
@@ -1847,6 +1853,38 @@ impl WindowInner {
                 }
             }
         }
+    }
+
+    fn arm_wda_timer(&self, hwnd: HWND) {
+        if !self.shared.config.enable_wda
+            || self.shared.config.wda_refresh_ms == 0
+            || self.wda_timer_active.get()
+            || self.destroyed.get()
+            || self.shared.closed_atomic.load(Ordering::Acquire)
+            || hwnd.0.is_null()
+        {
+            return;
+        }
+        // SAFETY: `hwnd` is a valid window owned by this UI thread.
+        unsafe {
+            let _ = SetTimer(
+                Some(hwnd),
+                TIMER_ID_WDA_REFRESH,
+                self.shared.config.wda_refresh_ms,
+                None,
+            );
+        }
+        self.wda_timer_active.set(true);
+    }
+
+    fn kill_wda_timer(&self, hwnd: HWND) {
+        if self.wda_timer_active.get() && !hwnd.0.is_null() {
+            // SAFETY: Valid HWND on owning UI thread.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_ID_WDA_REFRESH);
+            }
+        }
+        self.wda_timer_active.set(false);
     }
 
     fn apply_wda(&self, hwnd: HWND) {

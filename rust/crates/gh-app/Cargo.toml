@@ -21,7 +21,6 @@ ndarray.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zip.workspace = true
@@ -29,13 +28,12 @@ zip.workspace = true
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [
-    "Win32_Foundation",
     "Win32_System_SystemInformation",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
 
 [target.'cfg(windows)'.dependencies]

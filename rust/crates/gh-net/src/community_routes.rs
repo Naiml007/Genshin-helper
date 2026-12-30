@@ -1036,17 +1036,10 @@ fn safe_cache_path(cache_dir: &Path, filename: &str) -> CoreResult<PathBuf> {
 fn read_disk_cache(cache_dir: &Path, filename: &str, ttl_secs: u64) -> Option<Value> {
     let path = cache_dir.join(CACHE_SUBDIR).join(filename);
     let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
         return None;
     }
-    let file = open_file_no_follow_read(&path).ok()?;
-    let mut buf = Vec::new();
-    file.take((MAX_DISK_CACHE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > MAX_DISK_CACHE_BYTES {
-        return None;
-    }
+    let buf = read_bytes_no_follow_bounded(&path, MAX_DISK_CACHE_BYTES).ok()?;
     let env: DiskCacheEnvelope = serde_json::from_slice(&buf).ok()?;
     if now_secs().saturating_sub(env.cached_at_secs) >= ttl_secs {
         return None;
@@ -1124,7 +1117,7 @@ fn is_download_cached(cache_dir: &Path, source: &str, pack_id: &str, map_id: i32
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
         return false;
     }
     if let Ok(mut file) = open_file_no_follow_read(&path) {

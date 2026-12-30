@@ -418,6 +418,7 @@ pub struct LoopRuntimeState {
     hdr_clip_streak: usize,
     hdr_warned: bool,
     last_wgc_win_status: String,
+    last_wgc_win_status_gen: u64,
     map_m_synced_chimed: bool,
     /// Map the web page was last sent to, by an M sync or by following the player.
     web_map_id: Option<i32>,
@@ -704,6 +705,9 @@ struct TickCaptureScratch {
     chat_strip: FrameBuf,
     chat_debouncer: gh_cv::chat_ui::ChatUiDebouncer,
     last_chat_probe: Option<Instant>,
+    ring_prev_was_tracking: bool,
+    ring_non_tracking_pushes: u8,
+    ring_last_non_tracking_ts: Option<f64>,
     /// Time this tick spent waiting for screen captures, which is not CPU load.
     capture_ms: f64,
 }
@@ -717,6 +721,9 @@ impl Default for TickCaptureScratch {
             chat_strip: FrameBuf::new_zeroed(0, 0, PixelFormat::Bgr8),
             chat_debouncer: gh_cv::chat_ui::ChatUiDebouncer::default(),
             last_chat_probe: None,
+            ring_prev_was_tracking: false,
+            ring_non_tracking_pushes: 0,
+            ring_last_non_tracking_ts: None,
             capture_ms: 0.0,
         }
     }
@@ -734,6 +741,9 @@ impl TickCaptureScratch {
         self.chat_strip.data.shrink_to_fit();
         self.chat_debouncer.reset();
         self.last_chat_probe = None;
+        self.ring_prev_was_tracking = false;
+        self.ring_non_tracking_pushes = 0;
+        self.ring_last_non_tracking_ts = None;
     }
 }
 
@@ -1307,28 +1317,54 @@ fn run_tick_worker_with_scratch(
             }
 
             if let Some((pose, ts, eff_gp)) = pose_opt {
-                // Keep a 4 Hz (or immediate non-tracking) RAM ring of minimap crops for Alt+F12.
-                if let Some(hud_frame) = hud_bgra_ref
-                    && (pose.state != TrackerState::Tracking
-                        || (ts * 4.0).floor() != (prev_ts_for_ring * 4.0).floor())
-                {
-                    state.minimap_ring.push(
-                        ts,
-                        hud_frame.clone(),
-                        json!({
-                            "state": pose.state.as_str(),
-                            "match_method": pose.match_method,
-                            "map_id": pose.map_id,
-                            "world_x": pose.world_x,
-                            "world_y": pose.world_y,
-                            "confidence": (pose.confidence * 1000.0).round() / 1000.0,
-                            "paimon_score": (pose.paimon_score * 1000.0).round() / 1000.0,
-                            "hud_layout": if eff_gp { "gamepad" } else { "desktop" },
-                            "is_underground": pose.is_underground,
-                            "floor_name": pose.floor_name,
-                            "stationary": pose.stationary,
-                        }),
-                    );
+                // Keep a 4 Hz RAM ring of minimap crops while Tracking, plus up to 4 immediate
+                // post-loss frames then at most 1 per 5s so pre-lost frames are not overwritten
+                // within ~0.9s before the user triggers Alt+F12.
+                if let Some(hud_frame) = hud_bgra_ref {
+                    let should_push_ring = if pose.state == TrackerState::Tracking {
+                        scratch.ring_prev_was_tracking = true;
+                        scratch.ring_non_tracking_pushes = 0;
+                        scratch.ring_last_non_tracking_ts = None;
+                        (ts * 4.0).floor() != (prev_ts_for_ring * 4.0).floor()
+                    } else {
+                        if scratch.ring_prev_was_tracking {
+                            scratch.ring_prev_was_tracking = false;
+                            scratch.ring_non_tracking_pushes = 0;
+                            scratch.ring_last_non_tracking_ts = None;
+                        }
+                        if scratch.ring_non_tracking_pushes < 4 {
+                            scratch.ring_non_tracking_pushes += 1;
+                            scratch.ring_last_non_tracking_ts = Some(ts);
+                            true
+                        } else if scratch
+                            .ring_last_non_tracking_ts
+                            .is_none_or(|prev| ts - prev >= 5.0 || ts < prev)
+                        {
+                            scratch.ring_last_non_tracking_ts = Some(ts);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_push_ring {
+                        state.minimap_ring.push(
+                            ts,
+                            hud_frame.clone(),
+                            json!({
+                                "state": pose.state.as_str(),
+                                "match_method": pose.match_method,
+                                "map_id": pose.map_id,
+                                "world_x": pose.world_x,
+                                "world_y": pose.world_y,
+                                "confidence": (pose.confidence * 1000.0).round() / 1000.0,
+                                "paimon_score": (pose.paimon_score * 1000.0).round() / 1000.0,
+                                "hud_layout": if eff_gp { "gamepad" } else { "desktop" },
+                                "is_underground": pose.is_underground,
+                                "floor_name": pose.floor_name,
+                                "stationary": pose.stationary,
+                            }),
+                        );
+                    }
                 }
                 return TickOutput {
                     mode: TickMode::Minimap,
@@ -1745,23 +1781,29 @@ fn apply_tick_output_inner(
                         && cfg_snap.nav_hud_capture_visible
                         && tick_out.overlay_capture_safe;
                     if cfg_snap.nav_hud_capture_visible {
-                        let wgc_st = state.capturer.window_capture_status();
-                        if wgc_st != rt.last_wgc_win_status {
-                            if wgc_st.contains("failed") {
-                                tracing::warn!(
-                                    "[MMap-OBS] Per-window WGC capture unavailable ({wgc_st}); keeping M-Map overlay excluded from capture"
-                                );
-                                state.record_diag_event("wgc_status", &wgc_st);
-                            } else if wgc_st.starts_with("active(") {
-                                tracing::info!(
-                                    "[MMap-OBS] Per-window WGC capture ready ({wgc_st}); M-Map overlay visible to OBS/recorders"
-                                );
-                                state.record_diag_event("wgc_status", &wgc_st);
+                        let wgc_gen = state.capturer.wgc_window_status_gen();
+                        if wgc_gen == 0 || wgc_gen != rt.last_wgc_win_status_gen {
+                            rt.last_wgc_win_status_gen = wgc_gen;
+                            let wgc_st = state.capturer.window_capture_status();
+                            if wgc_st != rt.last_wgc_win_status {
+                                if wgc_st.contains("failed") {
+                                    tracing::warn!(
+                                        "[MMap-OBS] Per-window WGC capture unavailable ({wgc_st}); keeping M-Map overlay excluded from capture"
+                                    );
+                                    state.record_diag_event("wgc_status", &wgc_st);
+                                } else if wgc_st.starts_with("active(") {
+                                    tracing::info!(
+                                        "[MMap-OBS] Per-window WGC capture ready ({wgc_st}); M-Map overlay visible to OBS/recorders"
+                                    );
+                                    state.record_diag_event("wgc_status", &wgc_st);
+                                }
+                                rt.last_wgc_win_status = wgc_st;
                             }
-                            rt.last_wgc_win_status = wgc_st;
                         }
-                    } else if !rt.last_wgc_win_status.is_empty() {
+                    } else if !rt.last_wgc_win_status.is_empty() || rt.last_wgc_win_status_gen != 0
+                    {
                         rt.last_wgc_win_status.clear();
+                        rt.last_wgc_win_status_gen = 0;
                     }
                     state.mmap_overlay.set_capture_visible(want_mmap_cap_vis);
                     let engine_epoch = state.mmap_view.as_ref().map(|e| e.epoch()).unwrap_or(0);
@@ -2492,9 +2534,8 @@ fn apply_tick_output_inner(
     drop(tick_out.session_frame);
     if let Some(slot) = recycle_mmap_dst
         && let Some(frame_arc) = tick_out.full_frame.take()
-        && let Ok(mut buf) = Arc::try_unwrap(frame_arc)
+        && let Ok(buf) = Arc::try_unwrap(frame_arc)
     {
-        buf.data.clear();
         *slot = Some(buf);
     }
     summary
@@ -2806,6 +2847,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let mut captures_released_idle = false;
     let mut mmap_closed_since: Option<Instant> = None;
     let mut mmap_idle_released = false;
+    let mut last_client_live_for_wm = state.server.has_active_client(10.0);
+    let mut last_client_live_check = Instant::now();
     let mut recycled_mmap: Option<FrameBuf> = None;
     let mmap_overlay_dirty = std::sync::atomic::AtomicBool::new(false);
     let mut cached_cfg: (u64, AppConfig) = (
@@ -2850,6 +2893,20 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     };
 
     while state.server.is_running() && !*shutdown_rx.borrow() {
+        if last_client_live_check.elapsed() >= Duration::from_secs(1) {
+            last_client_live_check = Instant::now();
+            let now_live = state.server.has_active_map_client(10.0);
+            if now_live != last_client_live_for_wm {
+                last_client_live_for_wm = now_live;
+                state.refresh_tray_state();
+                if !now_live {
+                    let prov = state.server.active_provider();
+                    state.on_active_owner_changed(None, &prov);
+                } else {
+                    state.refresh_world_map_if_open();
+                }
+            }
+        }
         if !state.engine_active.load(Ordering::Acquire) {
             if !in_standby {
                 if window_attached {
@@ -3048,6 +3105,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 if let Some(ref w) = worker {
                     w.release_scratch();
                 }
+                recycled_mmap = None;
+                state.capturer.release_large_buffers(1024 * 768);
                 mmap_idle_released = true;
             }
             hires_timer.set(false);
@@ -3207,6 +3266,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 if let Some(ref w) = worker {
                     w.release_scratch();
                 }
+                recycled_mmap = None;
+                state.capturer.release_large_buffers(1024 * 768);
                 mmap_idle_released = true;
             }
             reset_rate_window(
@@ -3674,6 +3735,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 if let Some(ref w) = worker {
                     w.release_scratch();
                 }
+                recycled_mmap = None;
+                state.capturer.release_large_buffers(1024 * 768);
                 mmap_idle_released = true;
             }
         } else {

@@ -57,13 +57,13 @@ jobs:
           node-version: "20"
 
       - name: Run cargo clippy
-        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+        run: cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace unit & integration tests (cargo-nextest)
-        run: cargo nextest run --manifest-path rust/Cargo.toml --workspace
+        run: cargo nextest run --manifest-path rust/Cargo.toml --locked --workspace
 
       - name: Build release binaries for black-box contract suite
-        run: cargo build --manifest-path rust/Cargo.toml --release -p gh-app -p gh-host
+        run: cargo build --manifest-path rust/Cargo.toml --locked --release -p gh-app -p gh-host
 
       - name: Compile-check retained Python scripts & contract tests
         run: |
@@ -77,25 +77,26 @@ jobs:
 
       - name: Syntax-check Extension JS and CRLF invariants
         run: |
-          node --check extension/page_main.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check extension/background.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check extension/popup.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check extension/content_bridge.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check extension/i18n.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check extension/i18n_bridge.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check extension/route_hook.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check extension/importer.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check extension/travel_guide_reader.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $jsFiles = @(Get-ChildItem -Recurse -Filter *.js -Path extension)
+          if ($jsFiles.Count -eq 0) { throw "No .js files found under extension/" }
+          foreach ($file in $jsFiles) {
+            node --check $file.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host "Syntax-checked $($jsFiles.Count) extension JS files successfully."
           python -c "b=open('extension/page_main.js','rb').read(); assert b.count(b'\r\n') == b.count(b'\n'); assert b'setIcon(' not in b"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run version, locale key, feature coverage & multimap unit guards
+        run: |
+          $env:PYTHONUTF8 = "1"
+          python scripts/bump_version.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_locale_keys.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_feature_coverage.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/multimap_unit.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Travel Guide import unit tests
@@ -153,11 +154,11 @@ jobs:
         uses: taiki-e/install-action@3823b5ea9591600c17b76a66e90cd604c935272c # cargo-nextest
 
       - name: Run cargo clippy
-        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+        run: cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
       # No display server here: tests that need X11, Wayland or Hyprland are #[ignore]d.
       - name: Run Rust workspace tests (cargo-nextest)
-        run: cargo nextest run --manifest-path rust/Cargo.toml --workspace
+        run: cargo nextest run --manifest-path rust/Cargo.toml --locked --workspace
 
       - name: Run release privacy & strict IP audit
         run: |

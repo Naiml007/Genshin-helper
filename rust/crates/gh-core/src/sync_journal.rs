@@ -183,6 +183,8 @@ pub enum OpStatus {
     InFlight {
         lease_id: String,
         leased_until_ms: u64,
+        #[serde(default)]
+        prev_attempts: u32,
     },
     FailedRetryable {
         attempts: u32,
@@ -349,6 +351,26 @@ impl SyncJournalStore {
         self.ops.iter().filter(|op| &op.account == account).count()
     }
 
+    pub fn has_baseline_for(&self, account: &AccountKey, map_id: i32) -> bool {
+        self.baselines
+            .get(&account.storage_key())
+            .is_some_and(|b| b.marked_by_map.contains_key(&map_id))
+    }
+
+    pub fn pending_pin_overrides(
+        &self,
+        account: &AccountKey,
+        map_id: i32,
+    ) -> std::collections::HashMap<String, bool> {
+        let mut out = std::collections::HashMap::new();
+        for op in &self.ops {
+            if &op.account == account && op.map_id == map_id {
+                out.insert(op.pin_id.clone(), op.action == PinOpAction::Mark);
+            }
+        }
+        out
+    }
+
     /// Discards all pending (queued/in-flight/retryable) ops and clears any active flush lease.
     pub fn clear_pending_ops(&mut self) -> usize {
         let removed = self.ops.len();
@@ -401,7 +423,7 @@ impl SyncJournalStore {
         (Arc::new(set), Arc::new(num_set))
     }
 
-    fn validate_pin_id_for_provider(provider: SyncProvider, pin_id: &str) -> CoreResult<String> {
+    pub fn validate_pin_id_for_provider(provider: SyncProvider, pin_id: &str) -> CoreResult<String> {
         let clean_pid = validate_pin_id(pin_id)?;
         // Guard cross-provider namespace integrity: never mix raw numeric HoYoLAB IDs with
         // Kongying or AppSample prefixed IDs across accounts.
@@ -447,10 +469,68 @@ impl SyncJournalStore {
         (*arc).clone()
     }
 
-    pub fn is_effectively_marked(&mut self, map_id: i32, pin_id: &str) -> bool {
-        let key = (self.active_account.storage_key(), map_id);
+    pub fn account_for_pin_id(&self, pin_id: &str) -> AccountKey {
+        let active = &self.active_account;
+        if pin_id.starts_with("appsample:") {
+            if active.provider == SyncProvider::Appsample {
+                active.clone()
+            } else {
+                AccountKey::offline_local()
+            }
+        } else if pin_id.starts_with("kongying:") {
+            if active.provider == SyncProvider::Kongying {
+                active.clone()
+            } else {
+                AccountKey::new(SyncProvider::Kongying, "local")
+                    .unwrap_or_else(|_| AccountKey::offline_local())
+            }
+        } else if !pin_id.contains(':') {
+            if matches!(
+                active.provider,
+                SyncProvider::Hoyolab | SyncProvider::Miyoushe | SyncProvider::Offline
+            ) {
+                active.clone()
+            } else {
+                AccountKey::offline_local()
+            }
+        } else {
+            active.clone()
+        }
+    }
+
+    pub fn account_for_provider(&self, provider: &str) -> AccountKey {
+        let active = &self.active_account;
+        if active.provider.as_str() == provider {
+            return active.clone();
+        }
+        if provider == "kongying" {
+            return AccountKey::new(SyncProvider::Kongying, "local")
+                .unwrap_or_else(|_| AccountKey::offline_local());
+        }
+        AccountKey::offline_local()
+    }
+
+    pub fn official_account(&self) -> AccountKey {
+        let active = &self.active_account;
+        if matches!(
+            active.provider,
+            SyncProvider::Hoyolab | SyncProvider::Miyoushe | SyncProvider::Offline
+        ) {
+            active.clone()
+        } else {
+            AccountKey::offline_local()
+        }
+    }
+
+    pub fn is_effectively_marked_for(
+        &mut self,
+        account: &AccountKey,
+        map_id: i32,
+        pin_id: &str,
+    ) -> bool {
+        let key = (account.storage_key(), map_id);
         if !self.effective_cache.contains_key(&key) {
-            let built = self.build_effective_pair(&self.active_account, map_id);
+            let built = self.build_effective_pair(account, map_id);
             self.effective_cache.insert(key.clone(), built);
         }
         self.effective_cache
@@ -458,32 +538,59 @@ impl SyncJournalStore {
             .is_some_and(|(s, _)| s.contains(pin_id))
     }
 
+    pub fn is_effectively_marked(&mut self, map_id: i32, pin_id: &str) -> bool {
+        let acct = self.active_account.clone();
+        self.is_effectively_marked_for(&acct, map_id, pin_id)
+    }
+
     pub fn knows_pin(&self, map_id: i32, pin_id: &str) -> bool {
+        let target_acct = self.account_for_pin_id(pin_id);
         if self.ops.iter().any(|op| {
-            op.account == self.active_account && op.map_id == map_id && op.pin_id == pin_id
+            (op.account == self.active_account || op.account == target_acct)
+                && op.map_id == map_id
+                && op.pin_id == pin_id
         }) {
             return true;
         }
-        self.baselines
-            .get(&self.active_account.storage_key())
-            .and_then(|b| b.marked_by_map.get(&map_id))
-            .is_some_and(|s| s.contains(pin_id))
+        let in_acct = |acct: &AccountKey| {
+            self.baselines
+                .get(&acct.storage_key())
+                .and_then(|b| b.marked_by_map.get(&map_id))
+                .is_some_and(|s| s.contains(pin_id))
+        };
+        in_acct(&self.active_account) || (target_acct != self.active_account && in_acct(&target_acct))
     }
 
     /// Mirrors a live browser mark/unmark into the active account's in-memory baseline without
-    /// queueing a duplicate offline pending op.
+    /// queueing a duplicate offline pending op or synthesizing a partial baseline for unsynced maps.
     pub fn apply_live_baseline_override(&mut self, map_id: i32, pin_id: &str, marked: bool) {
         let acct = self.active_account.clone();
         if map_id <= 0 || Self::validate_pin_id_for_provider(acct.provider, pin_id).is_err() {
             return;
         }
-        if let Some(baseline) = self.baselines.get_mut(&acct.storage_key()) {
-            let set = baseline.marked_by_map.entry(map_id).or_default();
+        let mut changed = false;
+        if let Some(baseline) = self.baselines.get_mut(&acct.storage_key())
+            && let Some(set) = baseline.marked_by_map.get_mut(&map_id)
+        {
             if marked {
-                set.insert(pin_id.to_owned());
+                changed |= set.insert(pin_id.to_owned());
             } else {
-                set.remove(pin_id);
+                changed |= set.remove(pin_id);
             }
+        }
+        // Remove queued/retryable ops for this exact pin now superseded or contradicted by the
+        // live browser action; preserve InFlight ops so an active lease ack stays consistent.
+        let before_ops = self.ops.len();
+        self.ops.retain(|op| {
+            !(op.account == acct
+                && op.map_id == map_id
+                && op.pin_id == pin_id
+                && !matches!(op.status, OpStatus::InFlight { .. }))
+        });
+        if self.ops.len() != before_ops {
+            changed = true;
+        }
+        if changed {
             self.invalidate_cache(&acct, map_id);
         }
     }
@@ -500,10 +607,21 @@ impl SyncJournalStore {
             return;
         };
         for op in &mut self.ops {
-            if let OpStatus::InFlight { ref lease_id, .. } = op.status
+            if let OpStatus::InFlight {
+                ref lease_id,
+                prev_attempts,
+                ..
+            } = op.status
                 && lease_id == &lease.lease_id
             {
-                op.status = OpStatus::Queued;
+                op.status = if prev_attempts > 0 {
+                    OpStatus::FailedRetryable {
+                        attempts: prev_attempts,
+                        last_error_code: "lease_expired".to_owned(),
+                    }
+                } else {
+                    OpStatus::Queued
+                };
             }
         }
     }
@@ -880,26 +998,70 @@ impl SyncJournalStore {
 
     /// Removes all stored `offline:local` marks and any stray offline ops after user declines adoption.
     pub fn discard_offline_ops(&mut self) -> usize {
+        self.discard_offline_ops_for_provider(None)
+    }
+
+    /// Removes stored `offline:local` marks and stray offline ops matching `provider`'s pin-ID
+    /// namespace (or all `offline:local` entries when `provider` is `None` / `Offline`), so
+    /// declining adoption on one Web Map provider never erases offline marks belonging to another.
+    pub fn discard_offline_ops_for_provider(&mut self, provider: Option<SyncProvider>) -> usize {
+        let scoped_provider = provider.filter(|p| *p != SyncProvider::Offline);
         let offline_acct = AccountKey::offline_local();
         let offline_key = offline_acct.storage_key();
         let mut removed = 0usize;
         let mut touched_maps: BTreeSet<i32> = BTreeSet::new();
-        if let Some(entry) = self.baselines.remove(&offline_key) {
-            for (mid, pids) in entry.marked_by_map {
-                removed = removed.saturating_add(pids.len());
-                touched_maps.insert(mid);
+        if let Some(p) = scoped_provider {
+            if let Some(entry) = self.baselines.get_mut(&offline_key) {
+                let mut empty_maps = Vec::new();
+                for (&mid, pids) in &mut entry.marked_by_map {
+                    let before = pids.len();
+                    pids.retain(|pid| Self::validate_pin_id_for_provider(p, pid).is_err());
+                    let delta = before.saturating_sub(pids.len());
+                    if delta > 0 {
+                        removed = removed.saturating_add(delta);
+                        touched_maps.insert(mid);
+                    }
+                    if pids.is_empty() {
+                        empty_maps.push(mid);
+                    }
+                }
+                for mid in empty_maps {
+                    entry.marked_by_map.remove(&mid);
+                }
+                if entry.marked_by_map.is_empty() {
+                    self.baselines.remove(&offline_key);
+                }
             }
+            let before = self.ops.len();
+            self.ops.retain(|op| {
+                if op.account == offline_acct
+                    && Self::validate_pin_id_for_provider(p, &op.pin_id).is_ok()
+                {
+                    touched_maps.insert(op.map_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            removed = removed.saturating_add(before.saturating_sub(self.ops.len()));
+        } else {
+            if let Some(entry) = self.baselines.remove(&offline_key) {
+                for (mid, pids) in entry.marked_by_map {
+                    removed = removed.saturating_add(pids.len());
+                    touched_maps.insert(mid);
+                }
+            }
+            let before = self.ops.len();
+            self.ops.retain(|op| {
+                if op.account == offline_acct {
+                    touched_maps.insert(op.map_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            removed = removed.saturating_add(before.saturating_sub(self.ops.len()));
         }
-        let before = self.ops.len();
-        self.ops.retain(|op| {
-            if op.account == offline_acct {
-                touched_maps.insert(op.map_id);
-                false
-            } else {
-                true
-            }
-        });
-        removed = removed.saturating_add(before.saturating_sub(self.ops.len()));
         for mid in touched_maps {
             self.invalidate_cache(&offline_acct, mid);
         }
@@ -990,24 +1152,38 @@ impl SyncJournalStore {
         let mut op_ids = Vec::new();
         let mut pin_ids = Vec::new();
         let mut seen_pins = BTreeSet::new();
+        let mut blocked_pins: HashSet<String> = HashSet::new();
         for op in &mut self.ops {
+            if &op.account != account || op.map_id != target_map_id {
+                continue;
+            }
+            let eligible = op.action == target_action
+                && matches!(op.status, OpStatus::Queued | OpStatus::FailedRetryable { .. });
+            if !eligible {
+                // Preserve strict per-pin causal ordering: never lease a later op for a pin
+                // while an earlier op for that same pin (opposite action or already InFlight)
+                // has not been acknowledged yet.
+                blocked_pins.insert(op.pin_id.clone());
+                continue;
+            }
+            if blocked_pins.contains(&op.pin_id) {
+                continue;
+            }
             if op_ids.len() >= batch_cap {
                 break;
-            }
-            if &op.account != account
-                || op.map_id != target_map_id
-                || op.action != target_action
-                || !matches!(op.status, OpStatus::Queued | OpStatus::FailedRetryable { .. })
-            {
-                continue;
             }
             // Do not send the same pin twice in one batch.
             if !seen_pins.insert(op.pin_id.clone()) {
                 continue;
             }
+            let prev_attempts = match op.status {
+                OpStatus::FailedRetryable { attempts, .. } => attempts,
+                _ => 0,
+            };
             op.status = OpStatus::InFlight {
                 lease_id: lease_id.clone(),
                 leased_until_ms: expires_at_ms,
+                prev_attempts,
             };
             op_ids.push(op.op_id);
             pin_ids.push(op.pin_id.clone());
@@ -1070,27 +1246,22 @@ impl SyncJournalStore {
         let mut failed_count = 0usize;
         let mut last_err_seen: Option<String> = None;
 
-        let baseline = self
-            .baselines
-            .entry(lease_account.storage_key())
-            .or_insert_with(|| ProviderBaseline {
-                account: lease_account.clone(),
-                marked_by_map: BTreeMap::new(),
-                snapshot_at_ms: now_ms,
-                last_flush_at_ms: None,
-                last_sync_error_code: None,
-            });
-
+        let lease_key = lease_account.storage_key();
         let mut remaining_ops = Vec::with_capacity(self.ops.len());
         for mut op in self.ops.drain(..) {
             if acked_set.contains(&op.op_id) {
-                let map_set = baseline.marked_by_map.entry(op.map_id).or_default();
-                match op.action {
-                    PinOpAction::Mark => {
-                        map_set.insert(op.pin_id);
-                    }
-                    PinOpAction::Unmark => {
-                        map_set.remove(&op.pin_id);
+                // Only update an already-ingested map baseline; never synthesize a partial
+                // 1-pin baseline for a sub-map that has not received a full web snapshot yet.
+                if let Some(baseline) = self.baselines.get_mut(&lease_key)
+                    && let Some(map_set) = baseline.marked_by_map.get_mut(&op.map_id)
+                {
+                    match op.action {
+                        PinOpAction::Mark => {
+                            map_set.insert(op.pin_id);
+                        }
+                        PinOpAction::Unmark => {
+                            map_set.remove(&op.pin_id);
+                        }
                     }
                 }
                 invalidated_maps.insert(op.map_id);
@@ -1100,6 +1271,7 @@ impl SyncJournalStore {
             if let Some(code) = fail_map.get(&op.op_id) {
                 let prev_attempts = match op.status {
                     OpStatus::FailedRetryable { attempts, .. } => attempts,
+                    OpStatus::InFlight { prev_attempts, .. } => prev_attempts,
                     _ => 0,
                 };
                 op.status = OpStatus::FailedRetryable {
@@ -1109,25 +1281,40 @@ impl SyncJournalStore {
                 last_err_seen = Some(code.clone());
                 failed_count += 1;
             } else if let OpStatus::InFlight {
-                lease_id: ref lid, ..
+                lease_id: ref lid,
+                prev_attempts,
+                ..
             } = op.status
                 && lid == lease_id
             {
-                // Unmentioned leased ops safely return to Queued so nothing is lost on partial ack.
-                op.status = OpStatus::Queued;
+                // Unmentioned leased ops safely return to Queued (or FailedRetryable preserving
+                // prior attempt count) so nothing is lost on partial ack.
+                op.status = if prev_attempts > 0 {
+                    OpStatus::FailedRetryable {
+                        attempts: prev_attempts,
+                        last_error_code: "requeued".to_owned(),
+                    }
+                } else {
+                    OpStatus::Queued
+                };
             }
             remaining_ops.push(op);
         }
         self.ops = remaining_ops;
 
-        if acked_count > 0 {
-            baseline.last_flush_at_ms = Some(now_ms);
+        if let Some(baseline) = self.baselines.get_mut(&lease_key) {
+            if acked_count > 0 {
+                baseline.last_flush_at_ms = Some(now_ms);
+            }
+            if let Some(ref code) = last_err_seen {
+                baseline.last_sync_error_code = Some(code.clone());
+            } else if acked_count > 0 && failed_count == 0 {
+                baseline.last_sync_error_code = None;
+            }
         }
         if let Some(code) = last_err_seen {
-            baseline.last_sync_error_code = Some(code.clone());
             self.last_error_code = Some(code);
         } else if acked_count > 0 && failed_count == 0 {
-            baseline.last_sync_error_code = None;
             self.last_error_code = None;
         }
         self.active_lease = None;
@@ -1154,8 +1341,15 @@ impl SyncJournalStore {
             .iter()
             .cloned()
             .map(|mut op| {
-                if matches!(op.status, OpStatus::InFlight { .. }) {
-                    op.status = OpStatus::Queued;
+                if let OpStatus::InFlight { prev_attempts, .. } = op.status {
+                    op.status = if prev_attempts > 0 {
+                        OpStatus::FailedRetryable {
+                            attempts: prev_attempts,
+                            last_error_code: "requeued".to_owned(),
+                        }
+                    } else {
+                        OpStatus::Queued
+                    };
                 }
                 op
             })
@@ -1227,8 +1421,15 @@ impl SyncJournalStore {
                 return Err(CoreError::InvalidData("invalid journal op map_id".into()));
             }
             op.pin_id = Self::validate_pin_id_for_provider(op.account.provider, &op.pin_id)?;
-            if matches!(op.status, OpStatus::InFlight { .. }) {
-                op.status = OpStatus::Queued;
+            if let OpStatus::InFlight { prev_attempts, .. } = op.status {
+                op.status = if prev_attempts > 0 {
+                    OpStatus::FailedRetryable {
+                        attempts: prev_attempts,
+                        last_error_code: "requeued".to_owned(),
+                    }
+                } else {
+                    OpStatus::Queued
+                };
             }
             max_op_id = max_op_id.max(op.op_id);
             ops.push(op);
@@ -1663,5 +1864,238 @@ mod tests {
         assert_eq!(j.pending_ops_for_account(&hoyo), 0);
         assert!(j.effective_marked_set(&mhy, 2).contains("501"));
         assert!(!j.effective_marked_set(&hoyo, 2).contains("501"));
+    }
+
+    #[test]
+    fn acquire_flush_batch_enforces_strict_per_pin_causal_order() {
+        let mut j = SyncJournalStore::new();
+        let a = hoyo_acct("0123456789abcdef");
+        j.ingest_web_snapshot(a.clone(), 2, ["10".into()].into_iter().collect(), true, 1000)
+            .unwrap();
+        // Queue op1: Mark pin 20 (sets target_action = Mark), op2: Unmark pin 10,
+        // and a later op3: Mark pin 10 (e.g. queued while op2 was previously in-flight).
+        j.record_local_op(2, "20", PinOpAction::Mark, 1001).unwrap();
+        j.ops.push(JournalOp {
+            op_id: 2,
+            account: a.clone(),
+            map_id: 2,
+            pin_id: "10".to_owned(),
+            action: PinOpAction::Unmark,
+            created_at_ms: 1002,
+            status: OpStatus::Queued,
+        });
+        j.ops.push(JournalOp {
+            op_id: 3,
+            account: a.clone(),
+            map_id: 2,
+            pin_id: "10".to_owned(),
+            action: PinOpAction::Mark,
+            created_at_ms: 1003,
+            status: OpStatus::Queued,
+        });
+        j.next_op_id = 4;
+
+        // First Mark batch must lease ONLY pin 20 and skip pin 10's later Mark because pin 10
+        // has an earlier Unmark op pending.
+        let b1 = j
+            .acquire_flush_batch("tab-1", &a, None, 50, false, 2000)
+            .unwrap()
+            .expect("batch 1");
+        assert_eq!(b1.action, PinOpAction::Mark);
+        assert_eq!(b1.pin_ids, vec!["20".to_owned()]);
+        j.ack_flush_batch(&b1.lease_id, "tab-1", &b1.op_ids, &[], 2100)
+            .unwrap();
+
+        // Next batch must lease pin 10's Unmark before its later Mark.
+        let b2 = j
+            .acquire_flush_batch("tab-1", &a, None, 50, false, 2200)
+            .unwrap()
+            .expect("batch 2");
+        assert_eq!(b2.action, PinOpAction::Unmark);
+        assert_eq!(b2.pin_ids, vec!["10".to_owned()]);
+        assert_eq!(b2.op_ids, vec![2]);
+        j.ack_flush_batch(&b2.lease_id, "tab-1", &b2.op_ids, &[], 2300)
+            .unwrap();
+
+        // Finally, pin 10's Mark is eligible and flushed.
+        let b3 = j
+            .acquire_flush_batch("tab-1", &a, None, 50, false, 2400)
+            .unwrap()
+            .expect("batch 3");
+        assert_eq!(b3.action, PinOpAction::Mark);
+        assert_eq!(b3.pin_ids, vec!["10".to_owned()]);
+        assert_eq!(b3.op_ids, vec![3]);
+    }
+
+    #[test]
+    fn retry_attempts_preserved_across_inflight_ack_and_lease_expiry() {
+        let mut j = SyncJournalStore::new();
+        let a = hoyo_acct("0123456789abcdef");
+        j.ingest_web_snapshot(a.clone(), 2, BTreeSet::new(), true, 1000)
+            .unwrap();
+        j.record_local_op(2, "99", PinOpAction::Mark, 1001).unwrap();
+
+        // Attempt 1 fails -> attempts == 1.
+        let b1 = j
+            .acquire_flush_batch("tab-1", &a, None, 50, false, 2000)
+            .unwrap()
+            .expect("b1");
+        j.ack_flush_batch(
+            &b1.lease_id,
+            "tab-1",
+            &[],
+            &[(b1.op_ids[0], "http_502".into())],
+            2100,
+        )
+        .unwrap();
+        assert!(matches!(
+            j.ops[0].status,
+            OpStatus::FailedRetryable { attempts: 1, .. }
+        ));
+
+        // Attempt 2 is leased -> prev_attempts == 1, then lease expires -> attempts stays 1.
+        let _b2 = j
+            .acquire_flush_batch("tab-1", &a, None, 50, false, 3000)
+            .unwrap()
+            .expect("b2");
+        assert!(matches!(
+            j.ops[0].status,
+            OpStatus::InFlight {
+                prev_attempts: 1,
+                ..
+            }
+        ));
+        let b3 = j
+            .acquire_flush_batch(
+                "tab-2",
+                &a,
+                None,
+                50,
+                false,
+                3000 + FLUSH_LEASE_TTL_MS + 10,
+            )
+            .unwrap()
+            .expect("b3 after expiry");
+        assert!(matches!(
+            j.ops[0].status,
+            OpStatus::InFlight {
+                prev_attempts: 1,
+                ..
+            }
+        ));
+
+        // Failing again increments attempts to 2 (not reset to 1).
+        j.ack_flush_batch(
+            &b3.lease_id,
+            "tab-2",
+            &[],
+            &[(b3.op_ids[0], "http_503".into())],
+            4000 + FLUSH_LEASE_TTL_MS,
+        )
+        .unwrap();
+        assert!(matches!(
+            j.ops[0].status,
+            OpStatus::FailedRetryable { attempts: 2, .. }
+        ));
+
+        // Partial ack omitting op preserves attempts == 2.
+        let b4 = j
+            .acquire_flush_batch("tab-2", &a, None, 50, false, 5000 + FLUSH_LEASE_TTL_MS)
+            .unwrap()
+            .expect("b4");
+        j.ack_flush_batch(&b4.lease_id, "tab-2", &[], &[], 5100 + FLUSH_LEASE_TTL_MS)
+            .unwrap();
+        assert!(matches!(
+            j.ops[0].status,
+            OpStatus::FailedRetryable { attempts: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn live_override_and_ack_never_synthesize_partial_submap_baseline() {
+        let mut j = SyncJournalStore::new();
+        let a = hoyo_acct("0123456789abcdef");
+        // Only map 2 has a full baseline; map 7 (Enkanomiya) has never been snapshotted.
+        j.ingest_web_snapshot(a.clone(), 2, ["100".into()].into_iter().collect(), true, 1000)
+            .unwrap();
+        assert!(j.has_baseline_for(&a, 2));
+        assert!(!j.has_baseline_for(&a, 7));
+
+        // Live override on unsynced map 7 must NOT create a 1-pin baseline for map 7.
+        j.apply_live_baseline_override(7, "7001", true);
+        assert!(
+            !j.has_baseline_for(&a, 7),
+            "apply_live_baseline_override must not synthesize partial baseline on unsynced submap"
+        );
+
+        // Flushing an offline op on unsynced map 7 must NOT synthesize a baseline either.
+        j.record_local_op(7, "7002", PinOpAction::Mark, 1100).unwrap();
+        let batch = j
+            .acquire_flush_batch("tab-1", &a, Some(7), 50, false, 1200)
+            .unwrap()
+            .expect("batch");
+        let ack = j
+            .ack_flush_batch(&batch.lease_id, "tab-1", &batch.op_ids, &[], 1300)
+            .unwrap();
+        assert_eq!(ack.acked_count, 1);
+        assert!(
+            !j.has_baseline_for(&a, 7),
+            "ack_flush_batch must not synthesize partial baseline on unsynced submap"
+        );
+
+        // Existing baseline on map 2 IS updated normally.
+        j.apply_live_baseline_override(2, "101", true);
+        assert!(j.is_effectively_marked(2, "101"));
+    }
+
+    #[test]
+    fn live_override_prunes_contradicting_queued_ops_but_keeps_inflight() {
+        let mut j = SyncJournalStore::new();
+        let a = hoyo_acct("0123456789abcdef");
+        j.ingest_web_snapshot(a.clone(), 2, ["100".into()].into_iter().collect(), true, 1000)
+            .unwrap();
+        j.record_local_op(2, "200", PinOpAction::Mark, 1100).unwrap();
+        j.record_local_op(2, "300", PinOpAction::Mark, 1101).unwrap();
+        // Lease pin 200 (keep 300 queued via batch cap = 1).
+        let _b = j
+            .acquire_flush_batch("tab-1", &a, Some(2), 1, false, 1200)
+            .unwrap()
+            .expect("batch");
+
+        // Live unmark of queued pin 300 drops its queued Mark op; live unmark of in-flight 200 keeps op.
+        j.apply_live_baseline_override(2, "300", false);
+        j.apply_live_baseline_override(2, "200", false);
+        assert!(
+            !j.ops.iter().any(|op| op.pin_id == "300"),
+            "queued contradicting op must be pruned"
+        );
+        assert!(
+            j.ops.iter().any(|op| op.pin_id == "200"),
+            "in-flight leased op must remain until acked"
+        );
+        assert!(!j.is_effectively_marked(2, "300"));
+    }
+
+    #[test]
+    fn discard_offline_ops_for_provider_preserves_other_providers() {
+        let mut j = SyncJournalStore::new();
+        let offline = AccountKey::offline_local();
+        j.record_local_op_for_account(&offline, 2, "101", PinOpAction::Mark, 100)
+            .unwrap();
+        j.record_local_op_for_account(&offline, 2, "appsample:55", PinOpAction::Mark, 101)
+            .unwrap();
+        j.record_local_op_for_account(&offline, 2, "kongying:77", PinOpAction::Mark, 102)
+            .unwrap();
+
+        let removed_hoyo = j.discard_offline_ops_for_provider(Some(SyncProvider::Hoyolab));
+        assert_eq!(removed_hoyo, 1);
+        assert!(!j.is_effectively_marked_for(&offline, 2, "101"));
+        assert!(j.is_effectively_marked_for(&offline, 2, "appsample:55"));
+        assert!(j.is_effectively_marked_for(&offline, 2, "kongying:77"));
+
+        let removed_as = j.discard_offline_ops_for_provider(Some(SyncProvider::Appsample));
+        assert_eq!(removed_as, 1);
+        assert!(!j.is_effectively_marked_for(&offline, 2, "appsample:55"));
+        assert!(j.is_effectively_marked_for(&offline, 2, "kongying:77"));
     }
 }

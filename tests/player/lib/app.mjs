@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, link, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { availableParallelism, constants as osConstants, homedir, setPriority, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -104,7 +104,18 @@ export class App {
         }
         if (existsSync(PLAYER_CACHE_DIR)) {
           for (const name of await readdir(PLAYER_CACHE_DIR)) {
-            if (GLOBAL_INDEX_RE.test(name)) await cp(join(PLAYER_CACHE_DIR, name), join(app.local, 'cache', name));
+            if (!GLOBAL_INDEX_RE.test(name)) continue;
+            const src = join(PLAYER_CACHE_DIR, name);
+            const dst = join(app.local, 'cache', name);
+            try {
+              await link(src, dst);
+            } catch (err) {
+              if (err && (err.code === 'EXDEV' || err.code === 'EPERM' || err.code === 'EACCES')) {
+                await cp(src, dst);
+              } else {
+                throw err;
+              }
+            }
           }
         }
         await writeFile(app.configPath, JSON.stringify({

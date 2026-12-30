@@ -15,14 +15,26 @@ use gh_core::paths::AppPaths;
 use gh_core::traits::{TileProvider, UndergroundOverlaySource};
 use ndarray::{Array2, ArrayView2, s};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 thread_local! {
     static MOSAIC_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
+
+pub(crate) fn release_thread_scratch() {
+    let _ = MOSAIC_SCRATCH.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            *buf = Vec::new();
+        }
+    });
+}
+
+const MISS_CACHE_MAX_ENTRIES: usize = 256;
+const MISS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 pub const LRU_TILE_CAPACITY: usize = 72;
 pub const DEFAULT_MAX_TILES: usize = 16;
@@ -1012,6 +1024,55 @@ fn parse_meta_from_npy(arr: &gh_core::npz::NpyArray) -> CvResult<TileMapMeta> {
     })
 }
 
+struct MissCacheState {
+    entries: HashSet<TileKey>,
+    created_at: Instant,
+    last_provider_seq: u64,
+}
+
+impl MissCacheState {
+    fn new(provider_seq: u64) -> Self {
+        Self {
+            entries: HashSet::new(),
+            created_at: Instant::now(),
+            last_provider_seq: provider_seq,
+        }
+    }
+
+    fn maybe_reset(&mut self, provider_seq: u64) {
+        if provider_seq != self.last_provider_seq
+            || (!self.entries.is_empty() && self.created_at.elapsed() >= MISS_CACHE_TTL)
+        {
+            self.entries.clear();
+            self.created_at = Instant::now();
+            self.last_provider_seq = provider_seq;
+        }
+    }
+
+    fn contains(&mut self, key: &TileKey, provider_seq: u64) -> bool {
+        self.maybe_reset(provider_seq);
+        self.entries.contains(key)
+    }
+
+    fn insert(&mut self, key: TileKey, provider_seq: u64) {
+        self.maybe_reset(provider_seq);
+        if self.entries.len() >= MISS_CACHE_MAX_ENTRIES {
+            self.entries.clear();
+            self.created_at = Instant::now();
+        }
+        if self.entries.is_empty() {
+            self.created_at = Instant::now();
+        }
+        self.entries.insert(key);
+    }
+
+    fn clear(&mut self, provider_seq: u64) {
+        self.entries.clear();
+        self.created_at = Instant::now();
+        self.last_provider_seq = provider_seq;
+    }
+}
+
 pub struct LruTerrainTileCache {
     max_tiles: usize,
     tile_size: usize,
@@ -1023,6 +1084,7 @@ pub struct LruTerrainTileCache {
     lazy_npz_slot: Mutex<Option<(i32, Arc<TerrainRaster>)>>,
     map_meta: Mutex<HashMap<i32, TileMapMeta>>,
     lru: Mutex<LruState>,
+    miss_cache: Mutex<MissCacheState>,
     disk_loads: AtomicU64,
     provider_loads: AtomicU64,
 }
@@ -1062,6 +1124,11 @@ impl LruTerrainTileCache {
             initial_meta.insert(mid, parse_meta_array(&raster.meta));
         }
 
+        let init_provider_seq = cfg
+            .tile_provider
+            .as_ref()
+            .map_or(0, |p| p.downloads());
+
         Ok(Self {
             max_tiles: cfg.max_tiles,
             tile_size: cfg.tile_size,
@@ -1073,6 +1140,7 @@ impl LruTerrainTileCache {
             lazy_npz_slot: Mutex::new(None),
             map_meta: Mutex::new(initial_meta),
             lru: Mutex::new(LruState::new(cfg.max_tiles)),
+            miss_cache: Mutex::new(MissCacheState::new(init_provider_seq)),
             disk_loads: AtomicU64::new(0),
             provider_loads: AtomicU64::new(0),
         })
@@ -1159,6 +1227,10 @@ impl LruTerrainTileCache {
 
     pub fn clear(&self) {
         self.lru.lock().expect("lru lock").clear();
+        self.miss_cache
+            .lock()
+            .expect("miss_cache lock")
+            .clear(self.provider_load_seq());
     }
 
     pub fn register_map_meta(
@@ -1181,6 +1253,11 @@ impl LruTerrainTileCache {
                 orig_y,
             },
         );
+        drop(guard);
+        self.miss_cache
+            .lock()
+            .expect("miss_cache lock")
+            .clear(self.provider_load_seq());
     }
 
     fn disk_tile_path(&self, map_id: i32, zoom: i32, tx: i32, ty: i32) -> PathBuf {
@@ -1348,7 +1425,26 @@ impl LruTerrainTileCache {
         if let Some(hit) = self.lru.lock().expect("lru lock").get_hit(&key) {
             return Some(hit);
         }
-        let tile = Arc::new(self.load_tile_uncached(map_id, zoom, tx, ty)?);
+        let seq = self.provider_load_seq();
+        if self
+            .miss_cache
+            .lock()
+            .expect("miss_cache lock")
+            .contains(&key, seq)
+        {
+            return None;
+        }
+        let Some(raw) = self.load_tile_uncached(map_id, zoom, tx, ty) else {
+            let seq_after = self.provider_load_seq();
+            if seq_after == seq {
+                self.miss_cache
+                    .lock()
+                    .expect("miss_cache lock")
+                    .insert(key, seq_after);
+            }
+            return None;
+        };
+        let tile = Arc::new(raw);
         self.lru.lock().expect("lru lock").put(key, Arc::clone(&tile));
         Some(tile)
     }
@@ -1376,10 +1472,11 @@ impl LruTerrainTileCache {
             if self.lru.lock().expect("lru lock").contains(&key) {
                 return z_cand;
             }
-            if self.disk_tile_path(map_id, z_cand, tx_c, ty_c).is_file() {
-                return z_cand;
-            }
-            if self.tile_provider.is_some() && self.get_tile(map_id, z_cand, tx_c, ty_c).is_some() {
+            if self.tile_provider.is_some() {
+                if self.get_tile(map_id, z_cand, tx_c, ty_c).is_some() {
+                    return z_cand;
+                }
+            } else if self.disk_tile_path(map_id, z_cand, tx_c, ty_c).is_file() {
                 return z_cand;
             }
             z_cand += step;
@@ -2219,6 +2316,68 @@ mod tests {
         let got = cache.get_tile(2, -1, 4, 5).unwrap();
         assert_eq!(got[[12, 12]], 222);
         assert!(cache.provider_load_seq() >= 1);
+    }
+
+    #[test]
+    fn miss_cache_suppresses_repeat_provider_calls_and_clears_on_seq_or_clear() {
+        struct CountingMissProvider {
+            requests: AtomicU64,
+            downloads: AtomicU64,
+        }
+
+        impl TileProvider for CountingMissProvider {
+            fn request_tile(
+                &self,
+                _map_id: i32,
+                _z: i32,
+                _x: i32,
+                _y: i32,
+                _async_fetch: bool,
+            ) -> Option<Vec<u8>> {
+                self.requests.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+
+            fn downloads(&self) -> u64 {
+                self.downloads.load(Ordering::Acquire)
+            }
+        }
+
+        let tmp = TempDirGuard::new("gh_tc_miss_cache");
+        let prov = Arc::new(CountingMissProvider {
+            requests: AtomicU64::new(0),
+            downloads: AtomicU64::new(0),
+        });
+        let cache = LruTerrainTileCache::from_config(TileCacheConfig {
+            max_tiles: 16,
+            tile_size: 256,
+            npz_path: None,
+            use_default_npz: false,
+            disk_cache_dir: Some(tmp.0.clone()),
+            terrain_data: BTreeMap::new(),
+            tile_provider: Some(prov.clone()),
+            async_fetch: true,
+        })
+        .unwrap();
+
+        // First miss still calls provider so async fetch gets enqueued.
+        assert!(cache.get_tile(2, -1, 7, 8).is_none());
+        assert_eq!(prov.requests.load(Ordering::Acquire), 1);
+
+        // Repeat misses while provider_load_seq() is unchanged hit miss_cache.
+        assert!(cache.get_tile(2, -1, 7, 8).is_none());
+        assert!(cache.get_tile(2, -1, 7, 8).is_none());
+        assert_eq!(prov.requests.load(Ordering::Acquire), 1);
+
+        // Advancing provider downloads invalidates miss_cache immediately.
+        prov.downloads.store(1, Ordering::Release);
+        assert!(cache.get_tile(2, -1, 7, 8).is_none());
+        assert_eq!(prov.requests.load(Ordering::Acquire), 2);
+
+        // Explicit clear() also resets miss_cache.
+        cache.clear();
+        assert!(cache.get_tile(2, -1, 7, 8).is_none());
+        assert_eq!(prov.requests.load(Ordering::Acquire), 3);
     }
 
     #[test]

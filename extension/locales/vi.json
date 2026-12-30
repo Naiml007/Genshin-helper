@@ -156,7 +156,7 @@
   "popup.diag.discord_footer": "Đính kèm file {zip} (đã ẩn UID & thông tin cá nhân)",
   "popup.diag.footer_title": "Chụp chẩn đoán & gửi báo lỗi Discord",
   "popup.diag.footer_btn": "Báo lỗi",
-  "popup.diag.offline_error": "Desktop App đang tắt — hãy bấm BẬT hoặc mở GenshinHelper trước khi chụp.",
+  "popup.diag.offline_error": "Chưa kết nối được App — bấm BẬT, hoặc nếu App đang chạy dưới khay hệ thống thì bấm Alt + F12 / mở App Map (Alt + M) → Cài đặt để tạo .zip trực tiếp.",
   "popup.diag.error_status": "Không thể đóng gói — kiểm tra Desktop App đang chạy.",
   "popup.quit.hint": "Đóng tiến trình nền & khay hệ thống",
   "popup.quit.btn": "Thoát Desktop App",

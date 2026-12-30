@@ -13,7 +13,7 @@
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%20(%E2%89%8810%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="セットアップ v5.16.0 (~10.5 MB)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%20(%E2%89%888%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="セットアップ v5.16.0 (~8.1 MB)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=ja"><img src="https://img.shields.io/badge/%E5%9B%B3%E8%A7%A3%E3%82%AC%E3%82%A4%E3%83%89%E3%83%96%E3%83%83%E3%82%AF-%E5%8B%95%E7%94%BB14%E6%9C%AC-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="図解ガイドブック — 動画14本" /></a>
     &nbsp;
@@ -112,7 +112,7 @@
 
 > ▶ **動画で見るほうが早い方へ:** **[A–Z導入解説動画ガイド](https://tuanminh26596.github.io/Genshin-helper/?lang=ja#sec-install)**（`chrome://extensions` 1クリックコピー付き）をご覧ください。
 
-1. **アプリを導入:** [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) から **`GenshinHelper-Setup-v5.16.0.exe`** (`~10.5 MB`) を落とし **管理者として実行** *(メイン画面はなくタスクトレイ `^` で常駐し、初回起動時のみ公開マップデータ ~15 MB を保存)*。
+1. **アプリを導入:** [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) から **`GenshinHelper-Setup-v5.16.0.exe`** (`~8.1 MB`) を落とし **管理者として実行** *(メイン画面はなくタスクトレイ `^` で常駐し、初回起動時のみ公開マップデータ ~15 MB を保存)*。
 2. **拡張機能を追加 (初回のみ):** 完了後にセットアップガイドが自動で開きます:
    - **Chrome / Edge / Brave:** `chrome://extensions` → **デベロッパーモード** ON → **パッケージ化されていない拡張機能を読み込む** → インストール先内の **`extension` フォルダ自体** (`C:\Program Files\Genshin Helper\extension`、中の `manifest.json` は選ばない) → ツールバーへピン留め。
    - **Firefox 140+:** Releases の Mozilla 署名済み **`GenshinHelper-Firefox-v5.16.0.xpi`** を Firefox / `about:addons` へドロップ。
@@ -192,7 +192,7 @@ Shift/Ctrl 不要・左手中心の `Alt` コンボ（**拡張機能ポップア
 1. **「Chrome でどの拡張機能を読み込めばいいですか？」**
    Chrome ウェブストアから別途ダウンロードする必要はありません。インストーラーがすでに `C:\Program Files\Genshin Helper\extension` へ配置しています。`chrome://extensions` で **デベロッパーモード** ON → **パッケージ化されていない拡張機能を読み込む** → **`extension` フォルダ自体**（中のファイルではありません）を選択してください。パスは **スタートメニュー → Genshin Helper → ブラウザ拡張機能セットアップガイド** からいつでも確認できます。
 2. **「GenshinHelper.exe を開いても画面が出ません！」**
-   仕様により起動時のメインウィンドウはありません。画面右下の **Windows タスクトレイ**（時計横の `^` 内にあるコンパスアイコン）を確認し、**`Alt + M`** またはトレイアイコンのダブルクリックで内蔵ワールドマップ（ブラウザ不要）を開けます。Webマップ同期はブラウザの **拡張機能ポップアップ** から操作します。
+   仕様により起動時のメインウィンドウはありません。画面右下の **Windows タスクトレイ**（時計横の `^` 内にある Genshin Helper の猫アイコン）を確認し、**`Alt + M`** またはトレイアイコンのダブルクリックで内蔵ワールドマップ（ブラウザ不要）を開けます。Webマップ同期はブラウザの **拡張機能ポップアップ** から操作します。
 3. **「原神の上にミニHUDやライブレーダーが表示されない」**
    - 原神の画面モードを **ボーダレス** に設定してください（排他フルスクリーンは Windows の透過オーバーレイを遮断します。ポップアップの **ボーダレス起動** も利用可能）。
    - **ライブレーダー** は既定で **OFF** です。``Alt + ` ``（またはポップアップのスイッチ）でONにし、`Alt + X` でミニHUDが非表示になっていないか確認してください。

@@ -3106,4 +3106,328 @@ mod tests {
             "center-screen area outside player arrow must not have clipped empty_map text"
         );
     }
+
+    #[test]
+    fn world_map_f4_f5_f7_f8_f12_f13_f14_render_invariants() {
+        let bank = Mutex::new(DecodedAssetBank::with_limits(
+            4,
+            1024 * 1024,
+            16,
+            1024 * 1024,
+            1,
+            1024 * 1024,
+        ));
+        let mut wm_cache = WorldMapAssetsCache::new();
+        let mut theme = ThemeAssets::new();
+        let mut fonts = HudFonts::new();
+
+        // F4 + F5 + F12: foreign synthetic category (`label_id == 0`) with `catalog_available == false`
+        // must render in sidebar without DownloadCatalog, never spawn dead Focus Star on outer rail,
+        // and size SyncFiltersFromWeb dynamically within [58, 92].
+        let mut snap = sample_snapshot("en", false);
+        snap.catalog_available = false;
+        snap.pin_source_mode = "browser_live".to_owned();
+        snap.active_web_provider = "appsample".to_owned();
+        snap.web_filter_overridden = true;
+        snap.groups = vec![PinCategoryGroup {
+            group_id: 901,
+            name: "Foreign".to_owned(),
+            items: vec![PinCategoryItem {
+                label_id: 0,
+                name: "Foreign Chest".to_owned(),
+                alt_name: String::new(),
+                total_count: 10,
+                collected_count: 2,
+                selected: true,
+            }],
+        }];
+        let mut ui = WorldMapUiState {
+            empty_guide_dismissed: true,
+            follow_player: false,
+            ..Default::default()
+        };
+        ui.camera.center_wx = -5075.0;
+        ui.camera.center_wy = -7185.0;
+        let out_foreign = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("foreign categories render");
+        assert!(
+            wm_cache.active_rail_layer.is_none(),
+            "F4: label_id==0 category must not activate outer active categories rail"
+        );
+        assert!(
+            !out_foreign
+                .hits
+                .iter()
+                .any(|h| matches!(h.target, WorldMapHitTarget::ToggleFocusLabel(0))),
+            "F4: label_id==0 must not emit dead ToggleFocusLabel(0) hit"
+        );
+        assert!(
+            !out_foreign
+                .hits
+                .iter()
+                .any(|h| matches!(h.target, WorldMapHitTarget::DownloadCatalog)),
+            "F5: non-empty foreign groups must render instead of DownloadCatalog empty state"
+        );
+        assert!(
+            out_foreign
+                .hits
+                .iter()
+                .any(|h| matches!(h.target, WorldMapHitTarget::JumpToGroup(901))),
+            "F5: foreign group jump rail item must render"
+        );
+        let sync_hit = out_foreign
+            .hits
+            .iter()
+            .find(|h| matches!(h.target, WorldMapHitTarget::SyncFiltersFromWeb))
+            .expect("F12: SyncFiltersFromWeb button must render when overridden");
+        assert!(
+            (58.0..=92.0).contains(&sync_hit.rect.w),
+            "F12: dynamic SyncFiltersFromWeb width out of bounds: {}",
+            sync_hit.rect.w
+        );
+        wm_cache.main_pixmap = Some(out_foreign.pixmap);
+
+        // F7: mutating middle pin `marked` state must invalidate `static_scene_layer1_key`.
+        snap.show_marked = true;
+        snap.snapshot_rev = 10;
+        ui.live_pose_override = Some(layout::LivePlayerPose {
+            map_id: 2,
+            pos: Some((-5075.0, -7185.0)),
+            body_deg: Some(0.0),
+            cam_deg: Some(0.0),
+            is_underground: false,
+            floor_id: None,
+            floor_short: String::new(),
+        });
+        let out_f7_a = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("f7 baseline");
+        let k1 = wm_cache
+            .static_scene_layer1_key
+            .expect("layer1 key must be populated");
+        wm_cache.main_pixmap = Some(out_f7_a.pixmap);
+
+        let mut mod_pins = (*snap.pins).clone();
+        assert!(mod_pins.len() >= 3);
+        mod_pins[1].marked = !mod_pins[1].marked;
+        snap.pins = Arc::new(mod_pins);
+        snap.snapshot_rev = 11;
+        let out_f7_b = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("f7 middle pin change");
+        assert_ne!(
+            wm_cache.static_scene_layer1_key,
+            Some(k1),
+            "F7: changing middle pin marked state must change static_scene_layer1_key"
+        );
+        wm_cache.main_pixmap = Some(out_f7_b.pixmap);
+
+        // F8 + F13: same-floor move takes dirty-rect fast path, floor transition without PNG
+        // and tooltip-drawing hovered controls must bypass dirty-rect fast path.
+        ui.live_pose_override = Some(layout::LivePlayerPose {
+            map_id: 2,
+            pos: Some((-5070.0, -7185.0)),
+            body_deg: Some(15.0),
+            cam_deg: Some(15.0),
+            is_underground: false,
+            floor_id: None,
+            floor_short: String::new(),
+        });
+        let out_fast = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("same-floor dirty-rect fast path");
+        assert!(out_fast.dirty_rect_px.is_some());
+        wm_cache.main_pixmap = Some(out_fast.pixmap);
+
+        ui.live_pose_override = Some(layout::LivePlayerPose {
+            map_id: 2,
+            pos: Some((-5070.0, -7185.0)),
+            body_deg: Some(15.0),
+            cam_deg: Some(15.0),
+            is_underground: true,
+            floor_id: Some(42),
+            floor_short: "B1".to_owned(),
+        });
+        let out_f8_a = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("f8 surface -> ug");
+        assert!(
+            out_f8_a.dirty_rect_px.is_none(),
+            "F8: surface->underground transition must full-repaint pin floor state"
+        );
+        wm_cache.main_pixmap = Some(out_f8_a.pixmap);
+
+        ui.live_pose_override = Some(layout::LivePlayerPose {
+            map_id: 2,
+            pos: Some((-5070.0, -7185.0)),
+            body_deg: Some(15.0),
+            cam_deg: Some(15.0),
+            is_underground: true,
+            floor_id: Some(43),
+            floor_short: "B2".to_owned(),
+        });
+        let out_f8_b = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("f8 floor 42 -> 43 without overlay PNG");
+        assert!(
+            out_f8_b.dirty_rect_px.is_none(),
+            "F8: floor-to-floor transition without overlay PNG must full-repaint"
+        );
+        wm_cache.main_pixmap = Some(out_f8_b.pixmap);
+
+        // F13: keeping a tooltip-drawing control hovered while the player moves must NOT
+        // save/reuse the static dirty-rect shortcut (which would skip redrawing the tooltip).
+        ui.hovered_target = Some(WorldMapHitTarget::ZoomIn);
+        let out_f13_a = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("f13 hover frame 1");
+        assert!(
+            wm_cache.static_scene_key.is_none(),
+            "F13: tooltip-drawing hovered control must not arm static_scene_key"
+        );
+        wm_cache.main_pixmap = Some(out_f13_a.pixmap);
+
+        ui.live_pose_override = Some(layout::LivePlayerPose {
+            map_id: 2,
+            pos: Some((-5065.0, -7185.0)),
+            body_deg: Some(20.0),
+            cam_deg: Some(20.0),
+            is_underground: true,
+            floor_id: Some(43),
+            floor_short: "B2".to_owned(),
+        });
+        let out_f13_b = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("f13 hover frame 2");
+        assert!(
+            out_f13_b.dirty_rect_px.is_none(),
+            "F13: moving player while hovering tooltip control must bypass dirty-rect shortcut"
+        );
+        wm_cache.main_pixmap = Some(out_f13_b.pixmap);
+
+        // F14: fast_interactive with >800 visible pins flags `vis_pins_skipped`.
+        let dense_pins: Vec<RadarPin> = (0..900)
+            .map(|i| RadarPin {
+                id: format!("dense_{i}"),
+                lat: -7185.0 + (i % 30) as f64 * 4.0,
+                lng: -5075.0 + (i / 30) as f64 * 4.0,
+                label_id: 5,
+                icon_url: None,
+                floor_id: None,
+                marked: false,
+                is_underground: false,
+                icon_sign: 0,
+                z_level: 0,
+                category: "Anemoculus".to_owned(),
+            })
+            .collect();
+        snap.pins = Arc::new(dense_pins);
+        ui.hovered_target = None;
+        ui.fast_interactive = true;
+        let out_f14 = render_world_map(
+            &snap,
+            &ui,
+            DEFAULT_WM_W,
+            DEFAULT_WM_H,
+            1.0,
+            None,
+            &bank,
+            &mut wm_cache,
+            &mut theme,
+            &mut fonts,
+            None,
+        )
+        .expect("f14 dense fast interactive");
+        assert!(out_f14.vis_pins_skipped);
+        assert!(out_f14.visible_pins_screen.is_empty());
+    }
 }

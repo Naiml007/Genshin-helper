@@ -975,6 +975,7 @@ struct RawHidDeviceEntry {
     generic_desc: Option<GenericHidDescriptor>,
     reader_open_attempted: bool,
     reader: Option<OverlappedHidReader>,
+    last_dedup_state: Option<(u32, u32, u32, bool)>,
 }
 
 struct OverlappedHidReader {
@@ -1508,13 +1509,11 @@ impl GamepadManager {
         report: &[u8],
         now_ms: u64,
         fg_active: bool,
+        threshold: f32,
+        is_recording: bool,
+        last_dedup_state: &mut Option<(u32, u32, u32, bool)>,
         scratch_report: &mut Vec<u8>,
     ) {
-        let threshold = self
-            .core
-            .lock()
-            .map(|c| c.config().trigger_threshold)
-            .unwrap_or(0.45);
         let decoded =
             decode_known_hid_report_with_transport(vid, pid, report, is_bluetooth, threshold)
                 .or_else(|| {
@@ -1523,6 +1522,11 @@ impl GamepadManager {
                     })
                 });
         if let Some(st) = decoded {
+            let dedup_key = (st.button_mask, st.lt.to_bits(), st.rt.to_bits(), fg_active);
+            if !is_recording && *last_dedup_state == Some(dedup_key) {
+                return;
+            }
+            *last_dedup_state = Some(dedup_key);
             let mut prev_count = 0usize;
             let mut new_count = 0usize;
             let actions = self
@@ -1599,6 +1603,7 @@ impl GamepadManager {
         let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(16);
         let mut disconnected_raw: Vec<usize> = Vec::new();
         let mut cached_fg_active = false;
+        let mut prev_raw_hid_stream_active = false;
         let mut next_fg_refresh = Instant::now();
         let mut next_xinput_poll = Instant::now();
         let mut next_disconnected_xinput_scan = Instant::now();
@@ -1671,11 +1676,18 @@ impl GamepadManager {
             let now_inst = Instant::now();
             let now_ms = self.now_ms();
             let mut wake_requested = false;
-            let (mut should_stream, mut is_recording) = self
+            let (mut enabled, mut is_recording, mut trigger_threshold) = self
                 .core
                 .lock()
-                .map(|c| (c.config().enabled || c.is_recording(), c.is_recording()))
-                .unwrap_or((false, false));
+                .map(|c| {
+                    (
+                        c.config().enabled,
+                        c.is_recording(),
+                        c.config().trigger_threshold,
+                    )
+                })
+                .unwrap_or((false, false, 0.45));
+            let mut should_stream = enabled || is_recording;
 
             let has_any_controller =
                 !raw_devices.is_empty() || xinput_connected.iter().any(|&c| c);
@@ -1753,7 +1765,7 @@ impl GamepadManager {
                                             now_ms,
                                         );
                                     }
-                                    if should_stream
+                                    if (is_recording || (enabled && fg_active))
                                         && raw_devices
                                             .get(&handle_key)
                                             .is_some_and(|dev| dev.reader.is_none())
@@ -1784,8 +1796,18 @@ impl GamepadManager {
                                             };
                                             if copied != u32::MAX
                                                 && (copied as usize) >= size_of::<RAWINPUTHEADER>()
-                                                && let Some(dev) = raw_devices.get(&handle_key)
+                                                && let Some(dev) = raw_devices.get_mut(&handle_key)
                                             {
+                                                let RawHidDeviceEntry {
+                                                    vid,
+                                                    pid,
+                                                    vid_pid,
+                                                    glyph,
+                                                    is_bluetooth,
+                                                    generic_desc,
+                                                    last_dedup_state,
+                                                    ..
+                                                } = dev;
                                                 let raw_ptr = raw_buf_u64.as_ptr() as *const RAWINPUT;
                                                 let base_offset =
                                                     std::mem::offset_of!(RAWINPUT, data.hid.bRawData);
@@ -1804,6 +1826,7 @@ impl GamepadManager {
                                                     };
                                                     if report_len > 0 && total_needed <= raw_bytes.len()
                                                     {
+                                                        prev_raw_hid_stream_active = true;
                                                         for idx in 0..report_count {
                                                             let start =
                                                                 base_offset + idx * report_len;
@@ -1811,16 +1834,19 @@ impl GamepadManager {
                                                                 &raw_bytes[start..start + report_len];
                                                             self.process_raw_hid_report(
                                                                 handle_key,
-                                                                dev.vid,
-                                                                dev.pid,
-                                                                &dev.vid_pid,
-                                                                dev.glyph,
-                                                                dev.is_bluetooth,
-                                                                dev.generic_desc.as_ref(),
+                                                                *vid,
+                                                                *pid,
+                                                                vid_pid.as_str(),
+                                                                *glyph,
+                                                                *is_bluetooth,
+                                                                generic_desc.as_ref(),
                                                                 &db,
                                                                 report,
                                                                 now_ms,
                                                                 fg_active,
+                                                                trigger_threshold,
+                                                                is_recording,
+                                                                last_dedup_state,
                                                                 &mut scratch_report,
                                                             );
                                                         }
@@ -1844,11 +1870,18 @@ impl GamepadManager {
             }
 
             if wake_requested {
-                (should_stream, is_recording) = self
+                (enabled, is_recording, trigger_threshold) = self
                     .core
                     .lock()
-                    .map(|c| (c.config().enabled || c.is_recording(), c.is_recording()))
-                    .unwrap_or((false, false));
+                    .map(|c| {
+                        (
+                            c.config().enabled,
+                            c.is_recording(),
+                            c.config().trigger_threshold,
+                        )
+                    })
+                    .unwrap_or((false, false, 0.45));
+                should_stream = enabled || is_recording;
                 let has_any_now =
                     !raw_devices.is_empty() || xinput_connected.iter().any(|&c| c);
                 if should_stream && has_any_now {
@@ -1908,6 +1941,7 @@ impl GamepadManager {
                             generic_desc: None,
                             reader_open_attempted: false,
                             reader: None,
+                            last_dedup_state: None,
                         };
                         self.register_raw_hid_entry(handle_key, &entry, now_ms);
                         raw_devices.insert(handle_key, entry);
@@ -1922,31 +1956,51 @@ impl GamepadManager {
                         && (virtual_raw_packets.get(&handle_key) != Some(&st.packet)
                             || virtual_raw_fg.get(&handle_key) != Some(&fg_active)
                             || is_recording)
-                        && let Some(dev) = raw_devices.get(&handle_key)
+                        && let Some(dev) = raw_devices.get_mut(&handle_key)
                     {
                         virtual_raw_packets.insert(handle_key, st.packet);
                         virtual_raw_fg.insert(handle_key, fg_active);
+                        let RawHidDeviceEntry {
+                            vid,
+                            pid,
+                            vid_pid,
+                            glyph,
+                            last_dedup_state,
+                            ..
+                        } = dev;
                         self.process_raw_hid_report(
                             handle_key,
-                            dev.vid,
-                            dev.pid,
-                            &dev.vid_pid,
-                            dev.glyph,
+                            *vid,
+                            *pid,
+                            vid_pid.as_str(),
+                            *glyph,
                             false,
                             None,
                             &db,
                             &report,
                             now_ms,
                             fg_active,
+                            trigger_threshold,
+                            is_recording,
+                            last_dedup_state,
                             &mut scratch_report,
                         );
                     }
                 }
             } else {
-                sync_raw_hid_readers(&mut raw_devices, should_stream);
+                let raw_hid_stream_active = is_recording || (enabled && fg_active);
+                let dropped_active_readers =
+                    sync_raw_hid_readers(&mut raw_devices, raw_hid_stream_active);
+                if !raw_hid_stream_active
+                    && (prev_raw_hid_stream_active || dropped_active_readers)
+                    && let Ok(mut core) = self.core.lock()
+                {
+                    neutralize_raw_hid_devices(&mut core, &raw_devices, now_ms);
+                }
+                prev_raw_hid_stream_active = raw_hid_stream_active;
 
                 // 1b. Drain non-blocking shared overlapped HID streams (works reliably even when Win11 withholds background WM_INPUT).
-                if should_stream {
+                if raw_hid_stream_active {
                     disconnected_raw.clear();
                     for (&handle_key, dev) in &mut raw_devices {
                         let RawHidDeviceEntry {
@@ -1957,6 +2011,7 @@ impl GamepadManager {
                             is_bluetooth,
                             generic_desc,
                             reader,
+                            last_dedup_state,
                             ..
                         } = dev;
                         let Some(reader) = reader.as_mut() else {
@@ -1981,6 +2036,9 @@ impl GamepadManager {
                                 report,
                                 now_ms,
                                 fg_active,
+                                trigger_threshold,
+                                is_recording,
+                                last_dedup_state,
                                 &mut scratch_report,
                             );
                         });
@@ -2198,17 +2256,55 @@ fn collect_keyboard_vid_pids() -> HashSet<(u16, u16)> {
     out
 }
 
-fn sync_raw_hid_readers(raw_devices: &mut HashMap<usize, RawHidDeviceEntry>, should_stream: bool) {
+fn sync_raw_hid_readers(
+    raw_devices: &mut HashMap<usize, RawHidDeviceEntry>,
+    should_stream: bool,
+) -> bool {
+    let mut dropped_any = false;
     for dev in raw_devices.values_mut() {
         if !should_stream {
-            dev.reader = None;
+            if dev.reader.take().is_some() {
+                dropped_any = true;
+            }
             dev.reader_open_attempted = false;
+            dev.last_dedup_state = None;
         } else if dev.reader.is_none() && !dev.reader_open_attempted {
             dev.reader_open_attempted = true;
             if let Some(ref path) = dev.device_path {
                 dev.reader = OverlappedHidReader::open(path, dev.report_len);
             }
         }
+    }
+    dropped_any
+}
+
+/// Feeds a neutral zeroed report (`fg_active = false`) into `GamepadEngineCore` for all tracked
+/// RawHID devices when streaming pauses (Alt+Tab, gamepad disabled, or recording stop), ensuring
+/// held buttons and binding latches never remain stuck once RawHID reads stop.
+fn neutralize_raw_hid_devices(
+    core: &mut GamepadEngineCore,
+    raw_devices: &HashMap<usize, RawHidDeviceEntry>,
+    now_ms: u64,
+) {
+    for (&handle_key, dev) in raw_devices {
+        let dev_key = DeviceKey::RawHid(handle_key);
+        let protocol = core
+            .devices
+            .get(&dev_key)
+            .map_or("rawinput_idle", |d| d.protocol);
+        let _ = core.update_device(
+            dev_key,
+            GamepadBackend::RawInputHid,
+            &dev.vid_pid,
+            None,
+            protocol,
+            dev.glyph,
+            0,
+            0.0,
+            0.0,
+            now_ms,
+            false,
+        );
     }
 }
 
@@ -2321,6 +2417,7 @@ fn inspect_raw_hid_device(
         generic_desc,
         reader_open_attempted: false,
         reader: None,
+        last_dedup_state: None,
     })
 }
 
@@ -2715,6 +2812,7 @@ mod tests {
             generic_desc: None,
             reader_open_attempted: false,
             reader: None,
+            last_dedup_state: None,
         };
         let next = || rx.recv_timeout(Duration::from_secs(5)).ok();
 
@@ -2759,6 +2857,7 @@ mod tests {
                 generic_desc: None,
                 reader_open_attempted: false,
                 reader: None,
+                last_dedup_state: None,
             },
         );
         sync_raw_hid_readers(&mut map, false);
@@ -2770,6 +2869,91 @@ mod tests {
 
         sync_raw_hid_readers(&mut map, false);
         assert!(!map[&1].reader_open_attempted);
+    }
+
+    #[test]
+    fn raw_hid_neutralize_on_stream_stop_clears_latched_buttons_and_allows_retrigger() {
+        let cfg = config_with_bindings(&[("nav_mark", "r3+dpad_up")]);
+        let mut core = GamepadEngineCore::new(cfg);
+        let mut raw_devices = HashMap::new();
+        let handle_key = 77usize;
+        raw_devices.insert(
+            handle_key,
+            RawHidDeviceEntry {
+                vid: 0x054C,
+                pid: 0x0CE6,
+                vid_pid: "054C:0CE6".to_owned(),
+                glyph: GamepadGlyphStyle::PlayStation,
+                is_bluetooth: false,
+                device_path: None,
+                report_len: 64,
+                generic_desc: None,
+                reader_open_attempted: false,
+                reader: None,
+                last_dedup_state: Some((
+                    GamepadButton::R3.bit() | GamepadButton::DpadUp.bit(),
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    true,
+                )),
+            },
+        );
+
+        let fired = core.update_device(
+            DeviceKey::RawHid(handle_key),
+            GamepadBackend::RawInputHid,
+            "054C:0CE6",
+            None,
+            "dualsense_usb_01",
+            GamepadGlyphStyle::PlayStation,
+            GamepadButton::R3.bit() | GamepadButton::DpadUp.bit(),
+            0.0,
+            0.0,
+            1000,
+            true,
+        );
+        assert_eq!(fired, vec!["nav_mark".to_owned()]);
+        assert_ne!(core.combined_mask, 0);
+
+        // Simulate Alt+Tab (`fg_active` false -> `raw_hid_stream_active` false).
+        sync_raw_hid_readers(&mut raw_devices, false);
+        neutralize_raw_hid_devices(&mut core, &raw_devices, 1050);
+        assert_eq!(core.combined_mask, 0);
+        assert!(raw_devices[&handle_key].last_dedup_state.is_none());
+
+        // Returning to foreground and pressing only DpadUp must NOT fire `r3+dpad_up`.
+        let partial = core.update_device(
+            DeviceKey::RawHid(handle_key),
+            GamepadBackend::RawInputHid,
+            "054C:0CE6",
+            None,
+            "dualsense_usb_01",
+            GamepadGlyphStyle::PlayStation,
+            GamepadButton::DpadUp.bit(),
+            0.0,
+            0.0,
+            1300,
+            true,
+        );
+        assert!(partial.is_empty());
+
+        // Pressing full chord after retrigger guard fires cleanly (latch was cleared).
+        let refired = core.update_device(
+            DeviceKey::RawHid(handle_key),
+            GamepadBackend::RawInputHid,
+            "054C:0CE6",
+            None,
+            "dualsense_usb_01",
+            GamepadGlyphStyle::PlayStation,
+            GamepadButton::R3.bit() | GamepadButton::DpadUp.bit(),
+            0.0,
+            0.0,
+            1400,
+            true,
+        );
+        assert_eq!(refired, vec!["nav_mark".to_owned()]);
+        let snap = core.telemetry_snapshot(1450);
+        assert_eq!(snap.connected_controllers[0].protocol, "dualsense_usb_01");
     }
 
     #[test]

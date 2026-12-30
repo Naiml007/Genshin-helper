@@ -3,8 +3,7 @@
 //! dynamic pin/waypoint icon masking, and radial teal cave-border interior masking.
 
 use crate::heading360::shortest_angle_delta;
-use crate::ops::Interpolation;
-use crate::ops::resize::resize_u8_hwc;
+use crate::ops::resize::resize_u8_hwc_area_to_bgr3;
 use ndarray::{Array2, ArrayView2, ArrayView3, s};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -37,6 +36,19 @@ struct CavePolarLut {
 
 thread_local! {
     static CAVE_POLAR_LUTS: RefCell<VecDeque<CavePolarLut>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub(crate) fn release_thread_scratch() {
+    let _ = CLEAN_ICON_SCRATCH.try_with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            *sc = CleanIconScratch::default();
+        }
+    });
+    let _ = CAVE_POLAR_LUTS.try_with(|cell| {
+        if let Ok(mut luts) = cell.try_borrow_mut() {
+            *luts = VecDeque::new();
+        }
+    });
 }
 
 fn cave_ray_sin_cos() -> &'static [(f64, f64); 72] {
@@ -564,16 +576,15 @@ pub fn compute_minimap_icon_mask_with_halo(
     if target_sz == 0 || bgr.dim().2 < 3 || bgr.is_empty() {
         return Array2::from_elem((target_sz, target_sz), 255u8);
     }
-    let bgr3 = if bgr.dim().2 > 3 {
-        bgr.slice(s![.., .., 0..3])
-    } else {
-        bgr
-    };
-    let (h, w, _) = bgr3.dim();
+    let (h, w, c) = bgr.dim();
     let owned_resized;
     let src = if h == target_sz && w == target_sz {
-        bgr3
-    } else if let Ok(r) = resize_u8_hwc(bgr3, target_sz, target_sz, Interpolation::Area) {
+        if c > 3 {
+            bgr.slice(s![.., .., 0..3])
+        } else {
+            bgr
+        }
+    } else if let Ok(r) = resize_u8_hwc_area_to_bgr3(bgr, target_sz, target_sz) {
         owned_resized = r;
         owned_resized.view()
     } else {
@@ -704,17 +715,16 @@ pub fn compute_radial_cave_interior_mask(
     if target_sz < 16 || bgr.dim().2 < 3 || bgr.is_empty() {
         return None;
     }
-    let bgr3 = if bgr.dim().2 > 3 {
-        bgr.slice(s![.., .., 0..3])
-    } else {
-        bgr
-    };
-    let (h, w, _) = bgr3.dim();
+    let (h, w, c) = bgr.dim();
     let owned_resized;
     let src = if h == target_sz && w == target_sz {
-        bgr3
+        if c > 3 {
+            bgr.slice(s![.., .., 0..3])
+        } else {
+            bgr
+        }
     } else {
-        owned_resized = resize_u8_hwc(bgr3, target_sz, target_sz, Interpolation::Area).ok()?;
+        owned_resized = resize_u8_hwc_area_to_bgr3(bgr, target_sz, target_sz).ok()?;
         owned_resized.view()
     };
     compute_radial_cave_interior_mask_from_resized(src, target_sz)
@@ -731,16 +741,15 @@ pub fn compute_minimap_icon_and_cave_masks(
     if target_sz == 0 || bgr.dim().2 < 3 || bgr.is_empty() {
         return (Array2::from_elem((target_sz, target_sz), 255u8), None);
     }
-    let bgr3 = if bgr.dim().2 > 3 {
-        bgr.slice(s![.., .., 0..3])
-    } else {
-        bgr
-    };
-    let (h, w, _) = bgr3.dim();
+    let (h, w, c) = bgr.dim();
     let owned_resized;
     let src = if h == target_sz && w == target_sz {
-        bgr3
-    } else if let Ok(r) = resize_u8_hwc(bgr3, target_sz, target_sz, Interpolation::Area) {
+        if c > 3 {
+            bgr.slice(s![.., .., 0..3])
+        } else {
+            bgr
+        }
+    } else if let Ok(r) = resize_u8_hwc_area_to_bgr3(bgr, target_sz, target_sz) {
         owned_resized = r;
         owned_resized.view()
     } else {

@@ -968,9 +968,11 @@
           sub: 'One-time setup • Works with HoYoLAB, Miyoushe, AppSample & Kongying Tavern',
           disclaimer: 'Genshin-Helper is an unofficial, fan-made tool. It is not affiliated with or endorsed by HoYoverse. Genshin Impact and HoYoLAB are trademarks of their respective owners.',
           chipTitle: 'Click to re-check Desktop Server',
+          chipTitleLocal: 'Opened from local file — verify via System Tray icon or Extension ON badge',
           checking: 'Checking Desktop App...',
           running: 'Desktop App: Running',
           offline: 'Desktop App: Not running (or first-run downloading map data)',
+          localFileStatus: 'Verify via System Tray icon or Extension ON badge',
           topSupport: 'Support',
           tabSetup: '1. Extension Setup',
           tabGuide: '2. Quick Guide & Encyclopedia',
@@ -1076,9 +1078,11 @@
           sub: 'Cài 1 lần duy nhất • Hỗ trợ HoYoLAB, Miyoushe, AppSample & Kongying Tavern',
           disclaimer: 'Genshin-Helper là công cụ không chính thức do người chơi làm, không liên kết với HoYoverse và không được HoYoverse bảo trợ. Genshin Impact và HoYoLAB là nhãn hiệu của chủ sở hữu tương ứng.',
           chipTitle: 'Nhấn để kiểm tra lại Desktop Server',
+          chipTitleLocal: 'Mở từ file cục bộ — kiểm tra biểu tượng Khay hệ thống hoặc huy hiệu ON trên Extension',
           checking: 'Đang kiểm tra Desktop App...',
           running: 'Desktop App: Đang chạy',
           offline: 'Desktop App: Chưa khởi động (hoặc đang tải dữ liệu map lần đầu)',
+          localFileStatus: 'Kiểm tra Khay hệ thống hoặc huy hiệu ON trên Extension',
           topSupport: 'Ủng hộ',
           tabSetup: '1. Cài đặt Extension',
           tabGuide: '2. Hướng dẫn & Bách khoa',
@@ -1184,9 +1188,11 @@
           sub: '初回1回のみ設定 • HoYoLAB・Miyoushe・AppSample・Kongying Tavern 対応',
           disclaimer: 'Genshin-Helper はファンによる非公式ツールであり、HoYoverse との提携や同社による承認はありません。Genshin Impact および HoYoLAB は各権利者の商標です。',
           chipTitle: 'クリックしてデスクトップサーバーを再確認',
+          chipTitleLocal: 'ローカルファイルから表示中 — タスクトレイアイコンまたは拡張機能の ON バッジを確認してください',
           checking: 'デスクトップアプリを確認中...',
           running: 'デスクトップアプリ: 稼働中',
           offline: 'デスクトップアプリ: 未起動 (または初回マップデータ取得中)',
+          localFileStatus: 'タスクトレイまたは拡張機能の ON バッジで確認',
           topSupport: '開発支援',
           tabSetup: '1. 拡張機能の導入',
           tabGuide: '2. クイックガイド＆百科',
@@ -1292,9 +1298,11 @@
           sub: 'Разовая настройка • HoYoLAB, Miyoushe, AppSample и Kongying Tavern',
           disclaimer: 'Genshin-Helper — неофициальный фанатский инструмент. Он не связан с HoYoverse и не одобрен ею. Genshin Impact и HoYoLAB являются товарными знаками соответствующих правообладателей.',
           chipTitle: 'Нажмите для повторной проверки приложения',
+          chipTitleLocal: 'Открыто из локального файла — проверьте значок в системном трее или статус ON в расширении',
           checking: 'Проверка приложения...',
           running: 'Приложение: Работает',
           offline: 'Приложение: Не запущено (или идёт загрузка карт)',
+          localFileStatus: 'Проверьте значок в трее или статус ON в расширении',
           topSupport: 'Поддержка',
           tabSetup: '1. Установка расширения',
           tabGuide: '2. Краткий гид и Энциклопедия',
@@ -1400,9 +1408,11 @@
           sub: '只需设置一次 • 支持 HoYoLAB、米游社、AppSample 与空荧酒馆',
           disclaimer: 'Genshin-Helper 是玩家制作的非官方工具，与 HoYoverse 无关联，也未获其认可。Genshin Impact 和 HoYoLAB 是其各自所有者的商标。',
           chipTitle: '点击重新检查桌面服务',
+          chipTitleLocal: '从本地文件打开 — 请查看系统托盘图标或扩展程序的 ON 徽标',
           checking: '正在检查桌面应用...',
           running: '桌面应用：运行中',
           offline: '桌面应用：未运行（或首次运行正在下载地图数据）',
+          localFileStatus: '请查看系统托盘图标或扩展程序 ON 徽标',
           topSupport: '支持',
           tabSetup: '1. 安装扩展',
           tabGuide: '2. 快速指南与图鉴',
@@ -1806,10 +1816,20 @@
         });
       });
 
+      var isLocalFileOrigin = (window.location.protocol === 'file:' || window.location.origin === 'null');
+
       function checkServer() {
         var L = STR[lang];
+        var chip = document.getElementById('server-chip');
         var dot = document.getElementById('server-dot');
         var label = document.getElementById('server-label');
+        if (isLocalFileOrigin) {
+          dot.className = 'dot';
+          label.textContent = L.localFileStatus;
+          if (chip) chip.title = L.chipTitleLocal;
+          return;
+        }
+        if (chip) chip.title = L.chipTitle;
         dot.className = 'dot';
         label.textContent = L.checking;
         fetch('http://127.0.0.1:8765/status', { cache: 'no-store' })
@@ -1827,7 +1847,9 @@
       document.getElementById('server-chip').addEventListener('click', checkServer);
       applyLang();
       checkServer();
-      setInterval(checkServer, 4000);
+      if (!isLocalFileOrigin) {
+        setInterval(checkServer, 4000);
+      }
     })();
   </script>
 </body>

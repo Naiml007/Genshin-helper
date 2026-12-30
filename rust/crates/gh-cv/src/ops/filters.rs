@@ -57,6 +57,14 @@ thread_local! {
     static BLUR_ROWS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn release_thread_scratch() {
+    let _ = BLUR_ROWS.try_with(|cell| {
+        if let Ok(mut rows) = cell.try_borrow_mut() {
+            *rows = Vec::new();
+        }
+    });
+}
+
 /// Half-open column range of each row outside which every value is exactly `+0.0`.
 pub(crate) type RowSpans = Vec<(usize, usize)>;
 

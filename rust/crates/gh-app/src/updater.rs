@@ -708,6 +708,9 @@ fn unix_now_secs() -> u64 {
 
 /// Keeps any cached setup `.exe` strictly newer than `current_version` while deleting stale setups & `.part.` files.
 fn cleanup_non_newer_installers(updates_dir: &Path, current_version: &str) {
+    if ensure_no_reparse_in_path(updates_dir).is_err() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(updates_dir) else {
         return;
     };
@@ -721,7 +724,7 @@ fn cleanup_non_newer_installers(updates_dir: &Path, current_version: &str) {
             continue;
         };
         if name.starts_with('.') && name.contains(".part.") {
-            let _ = std::fs::remove_file(&path);
+            let _ = gh_core::atomic_io::remove_file_no_follow(&path);
             continue;
         }
         if is_safe_installer_filename(name) {
@@ -730,7 +733,7 @@ fn cleanup_non_newer_installers(updates_dir: &Path, current_version: &str) {
                 .and_then(|rest| rest.strip_suffix(".exe"))
                 .unwrap_or("");
             if !is_newer_version(current_version, extracted_ver) {
-                let _ = std::fs::remove_file(&path);
+                let _ = gh_core::atomic_io::remove_file_no_follow(&path);
             }
         }
     }

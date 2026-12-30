@@ -53,6 +53,8 @@ unsafe extern "system" {
     fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
     fn GetCurrentProcess() -> isize;
     fn GetCurrentProcessId() -> u32;
+    fn GetLastError() -> u32;
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
     fn QueryFullProcessImageNameW(
         h_process: isize,
@@ -70,6 +72,28 @@ unsafe extern "system" {
         lp_pipe_attributes: *const std::ffi::c_void,
         n_size: u32,
     ) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WtsProcessInfoW {
+    session_id: u32,
+    process_id: u32,
+    p_process_name: *mut u16,
+    _p_user_sid: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSEnumerateProcessesW(
+        h_server: isize,
+        reserved: u32,
+        version: u32,
+        pp_process_info: *mut *mut WtsProcessInfoW,
+        p_count: *mut u32,
+    ) -> i32;
+    fn WTSFreeMemory(p_memory: *mut std::ffi::c_void);
 }
 
 #[cfg(windows)]
@@ -249,6 +273,7 @@ mod win32_peer {
     const AF_INET: u32 = 2;
     const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
     const MIB_TCP_STATE_LISTEN: u32 = 2;
+    const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
     #[repr(C)]
@@ -381,6 +406,133 @@ mod win32_peer {
         None
     }
 
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        // SAFETY: Caller guarantees `ptr` points to a null-terminated UTF-16 string from WTS.
+        while len < 512 && unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `ptr` was verified non-null with `len` readable UTF-16 code units before NUL.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf16_lossy(slice))
+    }
+
+    pub(super) fn process_session_ids_and_name(
+        listener_pid: u32,
+    ) -> (Option<u32>, Option<u32>, Option<String>) {
+        // SAFETY: `GetCurrentProcessId` takes no parameters and always succeeds.
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let mut peer_sid = None;
+        let mut own_sid = None;
+        let mut peer_name = None;
+
+        if listener_pid != 0 {
+            let mut s = 0u32;
+            // SAFETY: `s` is a valid writable `u32` out-parameter.
+            if unsafe { ProcessIdToSessionId(listener_pid, &mut s) } != 0 {
+                peer_sid = Some(s);
+            }
+        }
+        {
+            let mut s = 0u32;
+            // SAFETY: `s` is a valid writable `u32` out-parameter.
+            if unsafe { ProcessIdToSessionId(self_pid, &mut s) } != 0 {
+                own_sid = Some(s);
+            }
+        }
+        if (listener_pid == 0 || peer_sid.is_some()) && own_sid.is_some() {
+            return (peer_sid, own_sid, None);
+        }
+
+        // Cross-account fallback: `ProcessIdToSessionId` can fail with ACCESS_DENIED when a
+        // standard user probes an elevated separate-admin process. Retry briefly on transient
+        // TermService RPC failures.
+        const MAX_WTS_ATTEMPTS: u32 = 5;
+        for attempt in 0..MAX_WTS_ATTEMPTS {
+            let mut info: *mut WtsProcessInfoW = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            // SAFETY: On success `info` points to `count` entries owned until `WTSFreeMemory`.
+            let ok = unsafe {
+                WTSEnumerateProcessesW(0, 0, 1, &mut info, &mut count) != 0 && !info.is_null()
+            };
+            if ok && count > 0 {
+                // SAFETY: `info` is non-null with `count` valid entries; freed right after scan.
+                unsafe {
+                    for entry in std::slice::from_raw_parts(info, count as usize) {
+                        if peer_sid.is_none()
+                            && listener_pid != 0
+                            && entry.process_id == listener_pid
+                        {
+                            peer_sid = Some(entry.session_id);
+                            peer_name = wide_ptr_to_string(entry.p_process_name);
+                        }
+                        if own_sid.is_none() && entry.process_id == self_pid {
+                            own_sid = Some(entry.session_id);
+                        }
+                    }
+                    WTSFreeMemory(info.cast());
+                }
+                break;
+            }
+            if !info.is_null() {
+                // SAFETY: `WTSEnumerateProcessesW` allocated `info` even when `count == 0`.
+                unsafe {
+                    WTSFreeMemory(info.cast());
+                }
+            }
+            if attempt + 1 < MAX_WTS_ATTEMPTS {
+                std::thread::sleep(Duration::from_millis(1u64 << attempt));
+            }
+        }
+        (peer_sid, own_sid, peer_name)
+    }
+
+    pub(super) fn verify_cross_account_same_session_listener(
+        env: &HostEnv,
+        listener_pid: u32,
+    ) -> bool {
+        if listener_pid == 0 {
+            return false;
+        }
+        let (peer_sid, own_sid, peer_name) = process_session_ids_and_name(listener_pid);
+        if peer_sid.is_none() || peer_sid != own_sid {
+            return false;
+        }
+        if !cfg!(test)
+            && let Some(ref name) = peer_name
+            && !name.trim().eq_ignore_ascii_case(SERVER_EXE_NAME)
+        {
+            return false;
+        }
+        let Some(st) = http_json(env.port, "GET", "/status", None, Duration::from_millis(600))
+        else {
+            return false;
+        };
+        is_valid_status_response(&st)
+    }
+
+    fn query_proc_exe_path(proc_h: isize) -> Option<PathBuf> {
+        let mut path_buf = vec![0u16; 1024];
+        let mut path_len = path_buf.len() as u32;
+        // SAFETY: `proc_h` is a valid process handle and `path_buf` holds `path_len` UTF-16 units.
+        if unsafe { QueryFullProcessImageNameW(proc_h, 0, path_buf.as_mut_ptr(), &mut path_len) }
+            == 0
+            || path_len == 0
+            || path_len as usize > path_buf.len()
+        {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &path_buf[..path_len as usize],
+        )))
+    }
+
     pub(super) fn verify_listener_identity(env: &HostEnv) -> bool {
         let Some(listener_pid) = find_listening_pid_on_loopback(env.port) else {
             return false;
@@ -399,12 +551,25 @@ mod win32_peer {
         // SAFETY: Opening listener process read-only query handle.
         let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, listener_pid) };
         if proc_h == 0 || proc_h == -1 {
+            // Standard user probing an admin-UAC `GenshinHelper.exe` receives ACCESS_DENIED.
+            // Fall back to same-session check + verified GenshinHelper `/status` JSON schema.
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                return verify_cross_account_same_session_listener(env, listener_pid);
+            }
             return false;
         }
         let _proc_guard = RawHandleGuard(proc_h);
 
         let mut peer_tok: isize = 0;
         if unsafe { OpenProcessToken(proc_h, TOKEN_QUERY, &mut peer_tok) } == 0 {
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                if let Some(peer_exe) = query_proc_exe_path(proc_h)
+                    && !super::peer_exe_is_expected_server(env, &peer_exe)
+                {
+                    return false;
+                }
+                return verify_cross_account_same_session_listener(env, listener_pid);
+            }
             return false;
         }
         let _peer_tok_guard = RawHandleGuard(peer_tok);
@@ -413,24 +578,21 @@ mod win32_peer {
         };
         // SAFETY: Both SID buffers are verified valid.
         if unsafe { EqualSid(self_sid.as_ptr().cast(), peer_sid.as_ptr().cast()) } == 0 {
-            return false;
+            if let Some(peer_exe) = query_proc_exe_path(proc_h)
+                && !super::peer_exe_is_expected_server(env, &peer_exe)
+            {
+                return false;
+            }
+            return verify_cross_account_same_session_listener(env, listener_pid);
         }
 
         if cfg!(test) && listener_pid == unsafe { GetCurrentProcessId() } {
             return true;
         }
 
-        let mut path_buf = vec![0u16; 1024];
-        let mut path_len = path_buf.len() as u32;
-        if unsafe {
-            QueryFullProcessImageNameW(proc_h, 0, path_buf.as_mut_ptr(), &mut path_len)
-        } == 0
-            || path_len == 0
-            || path_len as usize > path_buf.len()
-        {
+        let Some(peer_exe) = query_proc_exe_path(proc_h) else {
             return false;
-        }
-        let peer_exe = PathBuf::from(String::from_utf16_lossy(&path_buf[..path_len as usize]));
+        };
         super::peer_exe_is_expected_server(env, &peer_exe)
     }
 }
@@ -1476,6 +1638,79 @@ mod tests {
 
             done_flag.store(true, Ordering::SeqCst);
             let _ = srv.join();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cross_account_same_session_fallback_validates_session_and_status_schema() {
+        let self_pid = std::process::id();
+        let (peer_sid, own_sid, _) = win32_peer::process_session_ids_and_name(self_pid);
+        assert!(peer_sid.is_some() && peer_sid == own_sid);
+
+        // PID 4 (System) belongs to another account in session 0; WTS fallback resolves it.
+        let (sys_sid, own_sid2, _) = win32_peer::process_session_ids_and_name(4);
+        assert_eq!(sys_sid, Some(0));
+        assert!(own_sid2.is_some());
+
+        // Missing or zero PIDs fail closed before hitting HTTP.
+        let unused_env = HostEnv {
+            port: reserve_unused_port(),
+            launch_timeout: Duration::from_millis(500),
+            skip_schtasks: true,
+            server_exe_override: None,
+            current_exe: None,
+        };
+        assert!(!win32_peer::verify_cross_account_same_session_listener(
+            &unused_env,
+            0
+        ));
+        assert!(!win32_peer::verify_cross_account_same_session_listener(
+            &unused_env,
+            u32::MAX
+        ));
+
+        // Valid /status JSON passes fallback; spoofed /status JSON is rejected.
+        for (body, expected) in [
+            (
+                format!(
+                    r#"{{"status":"connected","version":"{}","script_version":"{}","engine_active":true}}"#,
+                    gh_core::APP_VERSION,
+                    gh_core::SCRIPT_VERSION
+                ),
+                true,
+            ),
+            (
+                r#"{"status":"spoofed","version":"1.0","script_version":"1.0"}"#.to_owned(),
+                false,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept fallback probe");
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            });
+            let env = HostEnv {
+                port,
+                launch_timeout: Duration::from_millis(500),
+                skip_schtasks: true,
+                server_exe_override: None,
+                current_exe: None,
+            };
+            assert_eq!(
+                win32_peer::verify_cross_account_same_session_listener(&env, self_pid),
+                expected
+            );
+            srv.join().expect("fallback mock server joined");
         }
     }
 }

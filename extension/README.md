@@ -17,7 +17,7 @@ Manifest V3 extension (`VI | EN | JA | RU | 简`) for **Google Chrome**, **Micro
 - **Off-Store Installation on Chrome / Edge / Brave (`extension/`):**
   1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
   2. Enable **Developer mode**, click **Load unpacked**, and select the **`extension/` folder itself** (default `C:\Program Files\Genshin Helper\extension`; pinned Extension ID: `nfkijdoblmphmdljfogooajhbldkeojh`). Do **not** pick an individual file inside it.
-  3. Pin the **Genshin Helper compass icon** to your toolbar and refresh any open interactive map tabs (`F5`).
+  3. Pin the **Genshin Helper cat icon** to your toolbar and refresh any open interactive map tabs (`F5`).
 
 ### Firefox (`140+`)
 
@@ -44,7 +44,7 @@ Tiện ích mở rộng Manifest V3 (`VI | EN | JA | RU | 简`) cho **Google Chr
 - **Cài đặt trên Chrome / Edge / Brave (`extension/`):**
   1. Mở `chrome://extensions` (hoặc `edge://extensions` / `brave://extensions`).
   2. Bật **Developer mode** → nhấn **Load unpacked** → chọn đúng **thư mục `extension/`** (mặc định `C:\Program Files\Genshin Helper\extension`; giữ nguyên ID cố định `nfkijdoblmphmdljfogooajhbldkeojh`). Không chọn file lẻ bên trong.
-  3. Ghim **biểu tượng la bàn Genshin Helper** lên thanh công cụ và bấm **F5** tải lại các tab bản đồ đang mở.
+  3. Ghim **biểu tượng chú mèo Genshin Helper** lên thanh công cụ và bấm **F5** tải lại các tab bản đồ đang mở.
 
 ### Firefox (`140+`)
 

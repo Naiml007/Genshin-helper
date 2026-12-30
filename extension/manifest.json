@@ -76,6 +76,7 @@
         "https://act.hoyolab.com/*",
         "https://act.mihoyo.com/ys/app/interactive-map/*",
         "https://v3.yuanshen.site/*",
+        "https://yuanshen.site/*",
         "https://genshin-impact-map.appsample.com/*"
       ],
       "js": [
@@ -89,6 +90,7 @@
         "https://act.hoyolab.com/*",
         "https://act.mihoyo.com/ys/app/interactive-map/*",
         "https://v3.yuanshen.site/*",
+        "https://yuanshen.site/*",
         "https://genshin-impact-map.appsample.com/*"
       ],
       "js": [
@@ -124,6 +126,7 @@
         "https://act.hoyolab.com/*",
         "https://act.mihoyo.com/*",
         "https://v3.yuanshen.site/*",
+        "https://yuanshen.site/*",
         "https://genshin-impact-map.appsample.com/*"
       ]
     }

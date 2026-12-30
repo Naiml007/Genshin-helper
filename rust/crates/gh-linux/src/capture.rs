@@ -251,6 +251,10 @@ impl ScreenCapturer {
     pub fn window_capture_status(&self) -> String {
         "x11".to_owned()
     }
+    pub fn wgc_window_status_gen(&self) -> u64 {
+        0
+    }
+    pub fn release_large_buffers(&self, _min_pixels: usize) {}
     pub fn release_window_capture(&self) {}
     pub fn release_idle_captures(&self) {}
     pub fn session_count(&self) -> usize {

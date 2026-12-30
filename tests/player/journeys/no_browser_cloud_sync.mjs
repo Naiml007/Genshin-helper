@@ -49,7 +49,6 @@ export const title = 'No Browser Cloud Sync: chụp baseline HoYoLAB, tắt trì
 export const covers = ['route:GET /local_sync', 'route:POST /local_sync', 'callback:on_local_sync'];
 export const world = {
   session: 'sess_20261127_011306',
-  frames: 'full',
   mapId: 2,
   config: { radar_enabled: true, no_browser_fallback_enabled: true, chest_search_radius: 120 },
 };
@@ -152,10 +151,16 @@ async function restartAppOnSameHome(w, savedHome, savedCfg) {
     session: world.session,
     home: savedHome,
     config: savedCfg,
-    frames: 'full',
   });
   if (w.link) w.link.pointTo(w.app);
   return w.app;
+}
+
+async function reloadMapTab(w) {
+  await w.page.eval('window.__gh_reload_marker = 1; true').catch(() => {});
+  await w.page.send('Page.reload', { ignoreCache: false });
+  await waitUntil(() => w.page.eval('window.__gh_reload_marker !== 1').catch(() => false), 15000, 50);
+  await w.mapReady();
 }
 
 export async function run(w, t) {
@@ -170,7 +175,11 @@ export async function run(w, t) {
     return r && r.status === 200 && r.body.active_provider === 'hoyolab' && r.body.account_hash_present === true ? r.body : null;
   }, 15000, 150);
   t.check('Scenario 1: initial HoYoLAB snapshot ingested with hashed account', Boolean(initialSynced), initialSynced);
-  const rawJournal1 = existsSync(journalPath) ? readFileSync(journalPath, 'utf8') : '';
+  const rawJournal1 = await waitUntil(() => {
+    if (!existsSync(journalPath)) return null;
+    const text = readFileSync(journalPath, 'utf8');
+    return text.includes(acctHashA) ? text : null;
+  }, 4000, 50).catch(() => (existsSync(journalPath) ? readFileSync(journalPath, 'utf8') : ''));
   t.check('Scenario 1: sync_journal.json stores SHA-256 hash and never raw UID',
     rawJournal1.includes(acctHashA) && !rawJournal1.includes(acctA.uid),
     { hasHash: rawJournal1.includes(acctHashA), leakedUid: rawJournal1.includes(acctA.uid) });
@@ -290,16 +299,16 @@ export async function run(w, t) {
   });
 
   // 5. > 50 ops require 1-click confirmation banner and flush in 50 + 1 chunks.
+  // Reuse the open Chromium instance and reload the map tab after restarting the app on the same home.
   const savedHome = w.app.home;
   const savedCfg = w.app.config();
-  await w.closeBrowser();
   await w.app.close({ keepHome: true });
 
   const largePins = Array.from({ length: 51 }, (_, i) => 910001 + i);
   writeQueuedJournal(journalPath, acctHashA, largePins, []);
   await restartAppOnSameHome(w, savedHome, savedCfg);
   const callsBeforeLarge = acctA.calls.filter((c) => c.endpoint === 'batch_mark_map_point').length;
-  await w.openBrowser({ mapId: 2, account: { shared: acctA.shared } });
+  await reloadMapTab(w);
 
   const confirmBanner = await waitUntil(
     () => w.page.eval(`(() => {
@@ -337,14 +346,15 @@ export async function run(w, t) {
     });
 
   // 6. account_mismatch guard blocks writes to Account B and preserves Account A's pending ops.
-  await w.closeBrowser();
+  // Reuse the open Chromium instance by switching the fake account cookie/identity and reloading.
   await w.app.close({ keepHome: true });
 
   const mismatchPins = [920001, 920002];
   writeQueuedJournal(journalPath, acctHashA, mismatchPins, []);
   await restartAppOnSameHome(w, savedHome, savedCfg);
-  await w.openBrowser({ mapId: 2, account: { uid: 'gh-fake-account-b' } });
-  const acctB = w.account;
+  const callsBeforeB = acctA.calls.filter((c) => c.endpoint === 'batch_mark_map_point').length;
+  await w.account.setAccount('gh-fake-account-b', { marked: {} });
+  await reloadMapTab(w);
 
   const mismatchBanner = await waitUntil(
     () => w.page.eval(`(() => {
@@ -355,7 +365,7 @@ export async function run(w, t) {
     120,
   );
   await new Promise((r) => setTimeout(r, 800));
-  const callsToB = acctB.calls.filter((c) => c.endpoint === 'batch_mark_map_point').length;
+  const callsToB = acctA.calls.filter((c) => c.endpoint === 'batch_mark_map_point').length - callsBeforeB;
   const mismatchStatus = await localHttp(w.app.port, 'GET', '/local_sync');
   t.check('Scenario 6: account_mismatch blocks cloud writes to Account B and preserves Account A ops',
     Boolean(mismatchBanner)

@@ -9446,7 +9446,12 @@ pub fn release_thread_scratch() {
     });
     crate::ops::resize::release_thread_scratch();
     crate::ops::ncc::release_thread_scratch();
+    crate::ops::warp::release_thread_scratch();
+    crate::ops::filters::release_thread_scratch();
     crate::heading360::release_thread_scratch();
+    crate::minimap_clean::release_thread_scratch();
+    crate::minimap_tracker::release_thread_scratch();
+    crate::tile_cache::release_thread_scratch();
 }
 
 fn compute_coarse_valid_mask(

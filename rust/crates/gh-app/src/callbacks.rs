@@ -726,21 +726,57 @@ impl ServerCallbacks for AppServerCallbacks {
                 return Ok(json!(true));
             }
             if matches!(status.as_str(), "error" | "no_nearby" | "not_found") {
-                if action != "unmark" && !pin_id.is_empty() {
+                if !pin_id.is_empty() {
+                    let pin_map_id = json_i64(req.get("map_id"))
+                        .map(|v| v as i32)
+                        .filter(|&m| m > 0)
+                        .or_else(|| {
+                            self.state
+                                .nav_controller
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_pin(&pin_id)
+                                .map(|p| p.map_id)
+                        })
+                        .or_else(|| {
+                            self.state
+                                .game_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .last_pos
+                                .as_ref()
+                                .and_then(|lp| json_i64(lp.get("map_id")))
+                                .map(|v| v as i32)
+                                .filter(|&m| m > 0)
+                        })
+                        .unwrap_or_else(|| {
+                            self.state
+                                .wm_selected_map_id
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                .max(2)
+                        });
                     let restored = {
                         let mut nav = self
                             .state
                             .nav_controller
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        nav.rollback_collected(&pin_id).is_some()
+                        if action == "unmark" {
+                            nav.collected_ids.insert(pin_id.clone())
+                        } else {
+                            nav.rollback_collected(&pin_id).is_some()
+                        }
                     };
+                    // Roll back the optimistic live mark/unmark across journal, cache, radar & WM.
+                    self.state
+                        .mirror_live_pin_mark(pin_map_id, &pin_id, action == "unmark");
                     if restored {
                         self.state.persist_active_route_state();
                         if !self.state.sync_active_route_progress_update() {
                             self.state.push_lan_snapshot(true);
                         }
                     }
+                    self.state.refresh_world_map_if_open();
                 }
                 let msg = if !detail_raw.is_empty() {
                     detail_raw
@@ -862,6 +898,7 @@ impl ServerCallbacks for AppServerCallbacks {
             cfg.minimap_tracking = enabled;
         });
         if !enabled {
+            self.state.stop_guide_video(true, true);
             self.state.pause_minimap_tracker("disabled");
             self.state.nav_hud.hide();
             self.state.hide_radar();

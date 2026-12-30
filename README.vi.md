@@ -13,7 +13,7 @@
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/T%E1%BA%A3i%20App-B%E1%BB%99%20c%C3%A0i%20(%E2%89%8810%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Tải Bộ cài v5.16.0 (~10.5 MB)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/T%E1%BA%A3i%20App-B%E1%BB%99%20c%C3%A0i%20(%E2%89%888%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Tải Bộ cài v5.16.0 (~8.1 MB)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=vi"><img src="https://img.shields.io/badge/B%C3%A1ch%20Khoa%20To%C3%A0n%20Th%C6%B0-14%20Video%20H%C6%B0%E1%BB%9Bng%20D%E1%BA%ABn-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Bách khoa Toàn thư — 14 Video Hướng dẫn" /></a>
     &nbsp;
@@ -112,7 +112,7 @@
 
 > ▶ **Muốn xem thao tác trực quan?** Mở ngay **[Video hướng dẫn cài đặt từ A–Z](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-install)** (có sẵn nút copy 1-click `chrome://extensions` / `about:addons`).
 
-1. **Cài Desktop App:** Tải **`GenshinHelper-Setup-v5.16.0.exe`** (`~10.5 MB`) từ [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) và chạy quyền **Administrator** *(app chạy ngầm ở Khay hệ thống `^`, không có cửa sổ chính, lần đầu tự tải ~15 MB dữ liệu bản đồ công khai)*.
+1. **Cài Desktop App:** Tải **`GenshinHelper-Setup-v5.16.0.exe`** (`~8.1 MB`) từ [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) và chạy quyền **Administrator** *(app chạy ngầm ở Khay hệ thống `^`, không có cửa sổ chính, lần đầu tự tải ~15 MB dữ liệu bản đồ công khai)*.
 2. **Nạp Extension (Chỉ làm 1 lần):** Bộ cài tự mở trang hướng dẫn sau khi xong:
    - **Chrome / Edge / Brave:** Mở `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn đúng **thư mục `extension`** trong thư mục cài (`C:\Program Files\Genshin Helper\extension`, KHÔNG chọn `manifest.json`) → ghim icon lên thanh trình duyệt.
    - **Firefox 140+:** Kéo thả file **`GenshinHelper-Firefox-v5.16.0.xpi`** đã được Mozilla ký từ Releases vào Firefox / `about:addons`.
@@ -189,7 +189,7 @@ Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực ti�
 1. **"Cài xong rồi thì nạp extension nào vào Chrome?"**
    Bạn **không** cần tìm trên Chrome Web Store. Bộ cài đã chép sẵn extension vào `C:\Program Files\Genshin Helper\extension`. Ở trang `chrome://extensions`, bật **Developer mode** → **Load unpacked** → chọn đúng **thư mục `extension`** (không chọn file lẻ bên trong). Nếu lỡ tắt trang hướng dẫn, mở lại qua **Start Menu → Genshin Helper → Hướng dẫn cài đặt Extension trình duyệt**.
 2. **"Mở GenshinHelper.exe mà không thấy cửa sổ app đâu!"**
-   App **không có cửa sổ chính** lúc mới mở — hãy bấm mũi tên `^` ở góc phải thanh Taskbar (**Khay hệ thống**) để thấy biểu tượng la bàn. Nhấn **`Alt + M`** hoặc nhấp đúp biểu tượng khay để mở Bản đồ lớn tích hợp sẵn (không cần trình duyệt), hoặc điều khiển đồng bộ web map qua **Extension Popup**.
+   App **không có cửa sổ chính** lúc mới mở — hãy bấm mũi tên `^` ở góc phải thanh Taskbar (**Khay hệ thống**) để thấy biểu tượng chú mèo Genshin Helper. Nhấn **`Alt + M`** hoặc nhấp đúp biểu tượng khay để mở Bản đồ lớn tích hợp sẵn (không cần trình duyệt), hoặc điều khiển đồng bộ web map qua **Extension Popup**.
 3. **"Không thấy Mini-HUD hoặc Live Radar hiện trong game"**
    - Đảm bảo Genshin Impact đang để **Không viền (Borderless Windowed)** (Toàn màn hình độc quyền bị Windows chặn overlay — có nút **Mở Borderless** ngay trong Popup).
    - Lưu ý **Live Radar** mặc định **TẮT** — bấm ``Alt + ` `` (hoặc bật trong Popup), và kiểm tra Mini-HUD có đang bị ẩn bởi `Alt + X` không.

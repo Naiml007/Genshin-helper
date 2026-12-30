@@ -300,7 +300,9 @@ struct SharedHookState {
     kb_mod_mask: [AtomicU8; 256],
     mouse_mask: AtomicU8,
     chat_guard: ChatUiHotkeyGuard,
+    recording_bypass: Arc<AtomicBool>,
     is_active_kb_owner: AtomicBool,
+    is_active_mouse_owner: AtomicBool,
 }
 
 impl SharedHookState {
@@ -342,6 +344,9 @@ static VIRTUAL_KB_THREAD: AtomicU32 = AtomicU32::new(0);
 static VIRTUAL_KEY_REPLY: Mutex<Option<Sender<bool>>> = Mutex::new(None);
 /// Lock-free chat guard mirrored from the active OS-hooked `UnifiedHotkeyManager`.
 static ACTIVE_CHAT_GUARD: ChatUiHotkeyGuard = ChatUiHotkeyGuard::new();
+/// Lock-free hotkey-recording bypass flags mirrored from the active OS-hooked manager.
+static ACTIVE_KB_RECORDING_BYPASS: AtomicBool = AtomicBool::new(false);
+static ACTIVE_MOUSE_RECORDING_BYPASS: AtomicBool = AtomicBool::new(false);
 static LAST_KB_EVENT_MS: AtomicU64 = AtomicU64::new(0);
 static KB_EVENTS_SEEN: AtomicU64 = AtomicU64::new(0);
 static KB_REARM_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -693,7 +698,19 @@ fn set_suppressed_count(count: usize) {
 }
 
 /// Decides one keyboard event on the hook thread. `true` = swallow it before the game sees it.
-fn handle_kb_event(vk: u32, is_down: bool, is_up: bool, alt_flag: bool, injected: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn handle_kb_event_with_hooks(
+    vk: u32,
+    is_down: bool,
+    is_up: bool,
+    injected: bool,
+    recording_bypass: &AtomicBool,
+    chat_guard: &ChatUiHotkeyGuard,
+    vk_in_mask: impl FnOnce(u32) -> bool,
+    mod_in_mask: impl FnOnce(u32, u8) -> bool,
+    read_mods: impl FnOnce() -> (bool, bool, bool),
+    load_state: impl FnOnce() -> Option<Arc<SharedHookState>>,
+) -> bool {
     let now_ms = monotonic_ms();
     LAST_KB_EVENT_MS.store(now_ms, Ordering::Relaxed);
     KB_EVENTS_SEEN.fetch_add(1, Ordering::Relaxed);
@@ -706,9 +723,9 @@ fn handle_kb_event(vk: u32, is_down: bool, is_up: bool, alt_flag: bool, injected
         false
     };
 
-    // CRITICAL INVARIANT: Clear & swallow paired/orphaned KEYUP BEFORE `try_read()`
-    // AND BEFORE any chat-guard check so lock contention or chat opening can never
-    // leave `vk` permanently trapped suppressed.
+    // CRITICAL INVARIANT: Clear & swallow paired/orphaned KEYUP BEFORE `recording_bypass`,
+    // BEFORE `try_read()`, and BEFORE any chat-guard check so recording mode, lock contention,
+    // or chat opening can never leave `vk` permanently trapped suppressed.
     if is_up && was_suppressed {
         HOOK_SUPPRESSED_KEYS.with(|c| {
             let mut tracker = c.borrow_mut();
@@ -718,19 +735,20 @@ fn handle_kb_event(vk: u32, is_down: bool, is_up: bool, alt_flag: bool, injected
         return true;
     }
 
+    if recording_bypass.load(Ordering::Acquire) {
+        return false;
+    }
+
     // Lock-free Layer-1 chat-guard prime (`VK_RETURN` -> 280 ms) & immediate cancel
     // (`VK_ESCAPE`), strictly before `vk_in_active_mask` early exit and ignoring injected keys.
     if is_down && !injected {
-        ACTIVE_CHAT_GUARD.observe_key_down(vk, now_ms);
+        chat_guard.observe_key_down(vk, now_ms);
     }
 
-    if was_suppressed || (is_down && vk_in_active_mask(vk)) {
-        let alt_pressed =
-            alt_flag || is_vk_down(i32::from(VK_MENU.0));
-        let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
-        let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
+    if was_suppressed || (is_down && vk_in_mask(vk)) {
+        let (alt_pressed, ctrl_pressed, shift_pressed) = read_mods();
         let mod_idx = kb_mod_combo_index(alt_pressed, ctrl_pressed, shift_pressed);
-        let mod_matches = is_down && vk_mod_in_active_mask(vk, mod_idx);
+        let mod_matches = is_down && mod_in_mask(vk, mod_idx);
 
         if was_suppressed || mod_matches {
             let fg_hwnd = foreground_hwnd();
@@ -754,12 +772,11 @@ fn handle_kb_event(vk: u32, is_down: bool, is_up: bool, alt_flag: bool, injected
             };
 
             if still_suppressed || mod_matches {
-                let chat_active = ACTIVE_CHAT_GUARD.is_active_at(now_ms);
-                if let Some(state) = kb_state_slot()
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(Arc::clone))
-                {
+                let chat_active = chat_guard.is_active_at(now_ms);
+                if let Some(state) = load_state() {
+                    if state.recording_bypass.load(Ordering::Acquire) {
+                        return false;
+                    }
                     if let Ok(bindings_guard) = state.bindings.try_read() {
                         let bindings = Arc::clone(&*bindings_guard);
                         drop(bindings_guard);
@@ -808,6 +825,33 @@ fn handle_kb_event(vk: u32, is_down: bool, is_up: bool, alt_flag: bool, injected
     false
 }
 
+/// Decides one keyboard event on the hook thread. `true` = swallow it before the game sees it.
+fn handle_kb_event(vk: u32, is_down: bool, is_up: bool, alt_flag: bool, injected: bool) -> bool {
+    handle_kb_event_with_hooks(
+        vk,
+        is_down,
+        is_up,
+        injected,
+        &ACTIVE_KB_RECORDING_BYPASS,
+        &ACTIVE_CHAT_GUARD,
+        vk_in_active_mask,
+        vk_mod_in_active_mask,
+        || {
+            (
+                alt_flag || is_vk_down(i32::from(VK_MENU.0)),
+                is_vk_down(i32::from(VK_CONTROL.0)),
+                is_vk_down(i32::from(VK_SHIFT.0)),
+            )
+        },
+        || {
+            kb_state_slot()
+                .try_read()
+                .ok()
+                .and_then(|g| g.as_ref().map(Arc::clone))
+        },
+    )
+}
+
 unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     let hhook_raw = kb_hhook_slot().load(Ordering::Acquire);
     let hhook = if hhook_raw == 0 {
@@ -843,7 +887,10 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: WPARAM, l_param: L
         Some(HHOOK(hhook_raw as *mut std::ffi::c_void))
     };
 
-    if n_code >= 0 && l_param.0 != 0 {
+    if n_code >= 0
+        && l_param.0 != 0
+        && !ACTIVE_MOUSE_RECORDING_BYPASS.load(Ordering::Acquire)
+    {
         let msg = w_param.0 as u32;
         let btn: Option<&'static str> = match msg {
             WM_MBUTTONDOWN => Some("middle"),
@@ -867,6 +914,7 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: WPARAM, l_param: L
                 .try_read()
                 .ok()
                 .and_then(|g| g.as_ref().map(Arc::clone))
+            && !state.recording_bypass.load(Ordering::Acquire)
             && let Ok(bindings_guard) = state.bindings.try_read()
         {
             let bindings = Arc::clone(&*bindings_guard);
@@ -943,8 +991,16 @@ fn sync_active_masks_from_shared(is_keyboard: bool, shared: &SharedHookState) {
             shared.chat_guard.prime_until_ms.load(Ordering::Acquire),
             Ordering::Release,
         );
+        ACTIVE_KB_RECORDING_BYPASS.store(
+            shared.recording_bypass.load(Ordering::Acquire),
+            Ordering::Release,
+        );
     } else {
         ACTIVE_MOUSE_MASK.store(shared.mouse_mask.load(Ordering::Acquire), Ordering::Release);
+        ACTIVE_MOUSE_RECORDING_BYPASS.store(
+            shared.recording_bypass.load(Ordering::Acquire),
+            Ordering::Release,
+        );
     }
 }
 
@@ -963,6 +1019,10 @@ fn start_hook_thread(
         sync_active_masks_from_shared(true, &shared);
     } else {
         if let Ok(mut slot) = mouse_state_slot().write() {
+            if let Some(prev) = slot.as_ref() {
+                prev.is_active_mouse_owner.store(false, Ordering::Release);
+            }
+            shared.is_active_mouse_owner.store(true, Ordering::Release);
             *slot = Some(Arc::clone(&shared));
         }
         sync_active_masks_from_shared(false, &shared);
@@ -1161,12 +1221,15 @@ fn clear_hook_state_slot(is_keyboard: bool, shared: &Arc<SharedHookState>) {
             store_kb_mod_mask(&ACTIVE_KB_VK_MOD_MASK, &[0u8; 256]);
             ACTIVE_CHAT_GUARD.reset();
             ACTIVE_CHAT_GUARD.set_enabled(true);
+            ACTIVE_KB_RECORDING_BYPASS.store(false, Ordering::Release);
         }
     } else if let Ok(mut slot) = mouse_state_slot().write()
         && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, shared))
     {
+        shared.is_active_mouse_owner.store(false, Ordering::Release);
         *slot = None;
         ACTIVE_MOUSE_MASK.store(0, Ordering::Release);
+        ACTIVE_MOUSE_RECORDING_BYPASS.store(false, Ordering::Release);
     }
 }
 
@@ -1235,6 +1298,7 @@ struct InnerManager {
 pub struct UnifiedHotkeyManager {
     shared: Arc<SharedHookState>,
     inner: Mutex<InnerManager>,
+    recording_bypass: Arc<AtomicBool>,
     is_running: AtomicBool,
     last_rearm_ms: AtomicU64,
     /// `false` under `GH_DESKTOP_SANDBOX=1`: bindings are parsed, validated and reported as
@@ -1266,6 +1330,7 @@ impl UnifiedHotkeyManager {
         should_suppress: Option<ShouldSuppressFn>,
         install_os_hooks: bool,
     ) -> Self {
+        let recording_bypass = Arc::new(AtomicBool::new(false));
         Self {
             shared: Arc::new(SharedHookState {
                 bindings: RwLock::new(Arc::new(Vec::new())),
@@ -1280,7 +1345,9 @@ impl UnifiedHotkeyManager {
                 kb_mod_mask: std::array::from_fn(|_| AtomicU8::new(0)),
                 mouse_mask: AtomicU8::new(0),
                 chat_guard: ChatUiHotkeyGuard::new(),
+                recording_bypass: Arc::clone(&recording_bypass),
                 is_active_kb_owner: AtomicBool::new(false),
+                is_active_mouse_owner: AtomicBool::new(false),
             }),
             inner: Mutex::new(InnerManager {
                 bindings: BTreeMap::new(),
@@ -1290,6 +1357,7 @@ impl UnifiedHotkeyManager {
                 mouse_hook: None,
                 callback_workers: Vec::new(),
             }),
+            recording_bypass,
             is_running: AtomicBool::new(false),
             last_rearm_ms: AtomicU64::new(0),
             install_os_hooks,
@@ -1498,6 +1566,7 @@ impl UnifiedHotkeyManager {
             self.refresh_snapshot_locked(&inner);
 
             self.shared.chat_guard.reset();
+            self.recording_bypass.store(false, Ordering::Release);
             clear_hook_state_slot(true, &self.shared);
             clear_hook_state_slot(false, &self.shared);
             let kb_rt = inner.kb_hook.take();
@@ -1643,6 +1712,19 @@ impl UnifiedHotkeyManager {
     pub fn set_should_suppress(&self, callback: Option<ShouldSuppressFn>) {
         if let Ok(mut g) = self.shared.should_suppress.write() {
             *g = callback;
+        }
+    }
+
+    /// Temporarily bypasses all hotkey matching and suppression while the user is recording
+    /// a new hotkey binding in settings. Paired/orphaned keyups for already-suppressed VKs are
+    /// still cleared and swallowed in the keyboard hook so no key can remain trapped down.
+    pub fn set_recording_bypass(&self, active: bool) {
+        self.recording_bypass.store(active, Ordering::Release);
+        if self.shared.is_active_kb_owner.load(Ordering::Acquire) {
+            ACTIVE_KB_RECORDING_BYPASS.store(active, Ordering::Release);
+        }
+        if self.shared.is_active_mouse_owner.load(Ordering::Acquire) {
+            ACTIVE_MOUSE_RECORDING_BYPASS.store(active, Ordering::Release);
         }
     }
 
@@ -2767,5 +2849,77 @@ mod tests {
         assert_eq!(typing.action, KbHookAction::PassToNextHook);
         assert!(typing.callbacks.is_empty());
         assert!(!tracker.contains(0x46));
+    }
+
+    #[test]
+    fn recording_bypass_passes_bound_combos_and_releases_suppressed_keyup() {
+        let mgr = UnifiedHotkeyManager::with_os_hooks(true, Some(Arc::new(|_| true)), false);
+        let (tx, rx) = mpsc::channel::<()>();
+        mgr.register(
+            "nav_mark",
+            "alt+f",
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+            true,
+            None,
+        );
+        assert!(mgr.start());
+
+        let fire_alt_f = |is_down: bool, is_up: bool| {
+            handle_kb_event_with_hooks(
+                0x46,
+                is_down,
+                is_up,
+                false,
+                &mgr.recording_bypass,
+                &mgr.shared.chat_guard,
+                |vk| {
+                    let word = mgr.shared.kb_vk_mask[(vk >> 6) as usize].load(Ordering::Acquire);
+                    ((word >> (vk & 63)) & 1) != 0
+                },
+                |vk, mod_idx| {
+                    (mgr.shared.kb_mod_mask[vk as usize].load(Ordering::Acquire) & (1u8 << mod_idx))
+                        != 0
+                },
+                || (true, false, false),
+                || Some(Arc::clone(&mgr.shared)),
+            )
+        };
+
+        // Ensure clean thread-local suppressed state before test.
+        HOOK_SUPPRESSED_KEYS.with(|c| {
+            c.borrow_mut().clear();
+            set_suppressed_count(0);
+        });
+
+        // 1. Keydown BEFORE recording bypass -> suppressed, tracked, and callback fired.
+        assert!(fire_alt_f(true, false));
+        assert!(HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(0x46)));
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_ok());
+
+        // 2. Enable recording bypass while 'F' is still held -> KEYUP MUST still clear & swallow!
+        mgr.set_recording_bypass(true);
+        assert!(fire_alt_f(false, true));
+        assert!(
+            !HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(0x46)),
+            "suppressed keyup must be cleared even after recording bypass turns on"
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+
+        // 3. Subsequent bound combo while recording bypass is active passes straight through
+        //    with zero suppression and zero callbacks fired.
+        assert!(!fire_alt_f(true, false));
+        assert!(!HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(0x46)));
+        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+
+        // 4. Disabling recording bypass restores normal hotkey matching & suppression.
+        mgr.set_recording_bypass(false);
+        assert!(fire_alt_f(true, false));
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_ok());
+        assert!(fire_alt_f(false, true));
+        assert!(!HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(0x46)));
+
+        mgr.stop();
     }
 }

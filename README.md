@@ -13,7 +13,7 @@
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%8810%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Download Setup v5.16.0 (~10.5 MB)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%888%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Download Setup v5.16.0 (~8.1 MB)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=en"><img src="https://img.shields.io/badge/Illustrated%20Encyclopedia-14%20Video%20Guides-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Illustrated Encyclopedia — 14 Interactive Video Guides" /></a>
     &nbsp;
@@ -112,7 +112,7 @@
 
 > ▶ **Prefer watching?** Follow the **[Step-by-Step A–Z Install Video Guide](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-install)** (includes 1-click copy buttons for `chrome://extensions` / `about:addons`).
 
-1. **Install Desktop App:** Download **`GenshinHelper-Setup-v5.16.0.exe`** (`~10.5 MB`) from [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and run as **Administrator** *(no main window — runs quietly in the System Tray `^`, downloads ~15 MB public map metadata on first run)*.
+1. **Install Desktop App:** Download **`GenshinHelper-Setup-v5.16.0.exe`** (`~8.1 MB`) from [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and run as **Administrator** *(no main window — runs quietly in the System Tray `^`, downloads ~15 MB public map metadata on first run)*.
 2. **Load Extension (1-Time):** Setup opens the Setup Guide automatically:
    - **Chrome / Edge / Brave:** Open `chrome://extensions` → **Developer mode** → **Load unpacked** → pick the **`extension` folder** inside your install folder (`C:\Program Files\Genshin Helper\extension`, NOT `manifest.json`) → pin the icon.
    - **Firefox 140+:** Drag Mozilla-signed **`GenshinHelper-Firefox-v5.16.0.xpi`** from Releases onto Firefox / `about:addons`.
@@ -189,7 +189,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 1. **"Which extension do I upload / load in Chrome?"**
    You do **not** download anything separately from the Chrome Web Store. Setup already copied the extension into `C:\Program Files\Genshin Helper\extension`. On `chrome://extensions`, enable **Developer mode** → **Load unpacked** → select that **`extension` folder itself** (not a file inside it). Need the path again? Open **Start Menu → Genshin Helper → Browser Extension Setup Guide**.
 2. **"Nothing opens when I launch GenshinHelper.exe!"**
-   By design, `GenshinHelper.exe` has **no main window** at launch — look for its compass icon in the **Windows System Tray** (`^` arrow next to the clock). Press **`Alt + M`** or double-click the tray icon to open the built-in World Map (no browser needed), or control web map sync from the pinned **Browser Extension Popup**.
+   By design, `GenshinHelper.exe` has **no main window** at launch — look for the Genshin Helper cat icon in the **Windows System Tray** (`^` arrow next to the clock). Press **`Alt + M`** or double-click the tray icon to open the built-in World Map (no browser needed), or control web map sync from the pinned **Browser Extension Popup**.
 3. **"Mini-HUD or Live Radar does not appear over Genshin"**
    - Make sure Genshin Impact is set to **Borderless Windowed** (Exclusive Fullscreen blocks Windows layered overlays; use **Launch Borderless** in the Popup).
    - Remember **Live Radar** is **OFF by default** — press ``Alt + ` `` (or toggle it in Popup), and verify Mini-HUD isn't hidden via `Alt + X`.

@@ -2,7 +2,7 @@
 //!
 //! Compiles cached `crossmap_hoyo_pts_map{id}_v1.json` into SHA-256-verified compact binary
 //! spatial indices (`pin_index_m{id}_v1.bin`) with a bounded 2-map RAM LRU and non-blocking
-//! `BelowNormal` background loading. Reuses `cross_map_service::ensure_hoyolab_cache_blocking`
+//! `BelowNormal` background loading. Reuses `cross_map_service::ensure_hoyolab_raw_cache_blocking`
 //! so zero HTTP/gzip/redirect/retry code is duplicated.
 
 use crate::hoyo_pts_stream::StreamedHoyoPoints;
@@ -22,6 +22,7 @@ const MAX_LOADED_TREES: usize = 4;
 const MAX_SOURCE_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LABEL_TREE_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_META_JSON_BYTES: usize = 4096;
+const STALE_REVALIDATE_SECS: u64 = 24 * 3600;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PinIndexMeta {
@@ -60,6 +61,14 @@ fn file_len_and_mtime(path: &Path) -> Option<(u64, u64, u32)> {
     Some((meta.len(), dur.as_secs(), dur.subsec_nanos()))
 }
 
+fn file_age_secs(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if gh_core::atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    meta.modified().ok()?.elapsed().ok().map(|d| d.as_secs())
+}
+
 fn read_index_meta(path: &Path) -> Option<PinIndexMeta> {
     let raw = read_bytes_no_follow_bounded(path, MAX_META_JSON_BYTES).ok()?;
     serde_json::from_slice(&raw).ok()
@@ -84,6 +93,7 @@ struct CatalogInner {
     loaded_indices: VecDeque<(i32, Arc<CompactPinIndex>)>,
     loaded_trees: VecDeque<(i32, Arc<LabelTree>)>,
     inflight_loads: HashSet<i32>,
+    inflight_revalidates: HashSet<i32>,
     inflight_callbacks: HashMap<i32, Vec<ReadyCallback>>,
     default_on_ready: Option<ReadyCallback>,
     last_error: Option<String>,
@@ -220,7 +230,14 @@ impl LocalCatalogManager {
         if let Some(existing) = self.get_loaded_index(map_id) {
             return Ok(Some(existing));
         }
+        self.load_or_build_from_disk_inner(map_id, false)
+    }
 
+    fn load_or_build_from_disk_inner(
+        &self,
+        map_id: i32,
+        reload_tree_from_disk: bool,
+    ) -> CoreResult<Option<Arc<CompactPinIndex>>> {
         let json_path = self.pts_json_path(map_id);
         if !json_path.is_file() {
             return Ok(None);
@@ -241,7 +258,7 @@ impl LocalCatalogManager {
         {
             let arc = Arc::new(cached);
             self.store_index_lru(map_id, Arc::clone(&arc));
-            let _ = self.load_label_tree_from_disk(map_id);
+            let _ = self.load_label_tree_from_disk_inner(map_id, reload_tree_from_disk);
             return Ok(Some(arc));
         }
 
@@ -254,7 +271,7 @@ impl LocalCatalogManager {
             }
             let arc = Arc::new(cached);
             self.store_index_lru(map_id, Arc::clone(&arc));
-            let _ = self.load_label_tree_from_disk(map_id);
+            let _ = self.load_label_tree_from_disk_inner(map_id, reload_tree_from_disk);
             return Ok(Some(arc));
         }
 
@@ -321,15 +338,25 @@ impl LocalCatalogManager {
         }
         let arc = Arc::new(index);
         self.store_index_lru(map_id, Arc::clone(&arc));
-        let _ = self.load_label_tree_from_disk(map_id);
+        let _ = self.load_label_tree_from_disk_inner(map_id, reload_tree_from_disk);
         Ok(Some(arc))
     }
 
     pub fn load_label_tree_from_disk(&self, map_id: i32) -> Option<Arc<LabelTree>> {
+        self.load_label_tree_from_disk_inner(map_id, false)
+    }
+
+    fn load_label_tree_from_disk_inner(
+        &self,
+        map_id: i32,
+        bypass_ram_cache: bool,
+    ) -> Option<Arc<LabelTree>> {
         if !Self::is_allowed_map_id(map_id) {
             return None;
         }
-        if let Some(existing) = self.get_loaded_tree(map_id) {
+        if !bypass_ram_cache
+            && let Some(existing) = self.get_loaded_tree(map_id)
+        {
             return Some(existing);
         }
         let path = self.tree_json_path(map_id);
@@ -343,13 +370,112 @@ impl LocalCatalogManager {
         Some(tree)
     }
 
+    /// Evicts in-memory LRU indices/trees and removes stale compiled binaries (plus raw JSON
+    /// caches when online) for one `map_id` or all maps (`None`) so the next access refreshes.
+    pub fn invalidate_map_cache(&self, map_id: Option<i32>) {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match map_id {
+                Some(mid) => {
+                    guard.loaded_indices.retain(|(m, _)| *m != mid);
+                    guard.loaded_trees.retain(|(m, _)| *m != mid);
+                }
+                None => {
+                    guard.loaded_indices.clear();
+                    guard.loaded_trees.clear();
+                }
+            }
+            guard.last_error = None;
+        }
+        let targets: Vec<i32> = match map_id {
+            Some(mid) if Self::is_allowed_map_id(mid) => vec![mid],
+            Some(_) => Vec::new(),
+            None => PERMANENT_MAP_IDS
+                .iter()
+                .filter_map(|&m| i32::try_from(m).ok())
+                .collect(),
+        };
+        for mid in targets {
+            let _ = gh_core::atomic_io::remove_file_no_follow(&self.pin_index_meta_path(mid));
+            let _ = gh_core::atomic_io::remove_file_no_follow(&self.pin_index_bin_path(mid));
+            if !self.offline {
+                let _ = gh_core::atomic_io::remove_file_no_follow(&self.pts_json_path(mid));
+                let _ = gh_core::atomic_io::remove_file_no_follow(&self.tree_json_path(mid));
+            }
+        }
+    }
+
+    fn is_disk_cache_stale(&self, map_id: i32) -> bool {
+        let pts_stale =
+            file_age_secs(&self.pts_json_path(map_id)).is_some_and(|age| age >= STALE_REVALIDATE_SECS);
+        let tree_stale = file_age_secs(&self.tree_json_path(map_id))
+            .is_some_and(|age| age >= STALE_REVALIDATE_SECS);
+        pts_stale || tree_stale
+    }
+
+    /// 24h stale-while-revalidate background refresh: keeps serving the loaded index while
+    /// fetching fresh static JSONs on a `BelowNormal` thread, then atomically swaps the LRU.
+    fn schedule_background_revalidate(self: &Arc<Self>, map_id: i32) {
+        if self.offline || !Self::is_allowed_map_id(map_id) || !self.is_disk_cache_stale(map_id) {
+            return;
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.inflight_revalidates.insert(map_id) {
+                return;
+            }
+        }
+        let this = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name(format!("gh-local-reval-{map_id}"))
+            .spawn(move || {
+                apply_worker_priority(WorkerPriority::BelowNormal);
+                let _ = crate::cross_map_service::ensure_hoyolab_tree_cache_blocking(
+                    &this.cache_dir,
+                    i64::from(map_id),
+                    true,
+                );
+                let refreshed = crate::cross_map_service::ensure_hoyolab_raw_cache_blocking(
+                    &this.cache_dir,
+                    i64::from(map_id),
+                    true,
+                )
+                .is_ok();
+                if refreshed
+                    && this
+                        .load_or_build_from_disk_inner(map_id, true)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    this.notify_ready(map_id, true, false);
+                }
+                this.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .inflight_revalidates
+                    .remove(&map_id);
+            });
+        if spawned.is_err() {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .inflight_revalidates
+                .remove(&map_id);
+        }
+    }
+
     /// Schedules non-blocking `BelowNormal` loading (and optional public static fetch if missing).
     pub fn ensure_map_loading_async(
         self: &Arc<Self>,
         map_id: i32,
         on_ready: Option<ReadyCallback>,
     ) {
-        if !Self::is_allowed_map_id(map_id) || self.get_loaded_index(map_id).is_some() {
+        if !Self::is_allowed_map_id(map_id) {
+            return;
+        }
+        if self.get_loaded_index(map_id).is_some() {
+            self.schedule_background_revalidate(map_id);
             return;
         }
         {
@@ -386,6 +512,7 @@ impl LocalCatalogManager {
                             && crate::cross_map_service::ensure_hoyolab_tree_cache_blocking(
                                 &this.cache_dir,
                                 i64::from(map_id),
+                                false,
                             )
                             .is_ok()
                             && this.load_label_tree_from_disk(map_id).is_some());
@@ -393,12 +520,17 @@ impl LocalCatalogManager {
                         this.notify_ready(map_id, true, false);
                     }
                 }
+                let mut loaded_from_existing_disk = false;
                 let result = match this.load_or_build_from_disk(map_id) {
-                    Ok(Some(_)) => Ok(true),
+                    Ok(Some(_)) => {
+                        loaded_from_existing_disk = true;
+                        Ok(true)
+                    }
                     Ok(None) if !this.offline => {
-                        match crate::cross_map_service::ensure_hoyolab_cache_blocking(
+                        match crate::cross_map_service::ensure_hoyolab_raw_cache_blocking(
                             &this.cache_dir,
                             i64::from(map_id),
+                            false,
                         ) {
                             Ok(()) => this.load_or_build_from_disk(map_id).map(|o| o.is_some()),
                             Err(e) => Err(e),
@@ -416,6 +548,9 @@ impl LocalCatalogManager {
                     }
                 };
                 this.notify_ready(map_id, ready, true);
+                if loaded_from_existing_disk {
+                    this.schedule_background_revalidate(map_id);
+                }
             });
         if spawned.is_err() {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -632,6 +767,14 @@ mod tests {
         }
         assert!(mgr.get_loaded_index(37).is_some());
         assert!(!mgr.is_loading(37));
+
+        // Invalidate single map clears RAM LRU + compiled bin/meta (preserving offline JSON).
+        mgr.invalidate_map_cache(Some(37));
+        assert!(mgr.get_loaded_index(37).is_none());
+        assert!(mgr.get_loaded_tree(37).is_none());
+        assert!(!dir.join("pin_index_m37_v1.bin").exists());
+        assert!(!dir.join("pin_index_m37_v1.meta").exists());
+        assert!(dir.join("crossmap_hoyo_pts_map37_v1.json").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

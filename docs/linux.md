@@ -83,6 +83,8 @@ terminal to quit.
 
 ## Not supported on Linux
 
+- Built-in World Map (`Alt+M`).
+- Native route file dialogs.
 - In-app updates. Pull the repo and run `install_linux.sh` again instead.
 - The borderless launcher and the elevated scheduled task.
 - Windows OCR.

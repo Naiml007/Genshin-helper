@@ -113,6 +113,9 @@ pub struct LoopbackPeerVerdict {
     pub same_session: bool,
     pub is_app_container: bool,
     pub is_low_integrity: bool,
+    /// True when the peer is a genuine Chromium `NetworkServiceSandbox` LPAC child spawned by a
+    /// non-sandboxed same-user browser parent running the same executable.
+    pub is_browser_network_service: bool,
     pub peer_is_elevated: bool,
     pub server_is_elevated: bool,
     pub peer_is_sibling_host_exe: bool,
@@ -203,6 +206,7 @@ struct PollState {
     active_waiters: usize,
     last_sync_info: Option<Value>,
     last_client_poll_ts: Option<Instant>,
+    last_map_tab_poll_ts: Option<Instant>,
     shutdown_requested: bool,
     shutdown_since: Option<Instant>,
     last_shutdown_poll_at: Option<Instant>,
@@ -218,6 +222,7 @@ impl PollState {
             active_waiters: 0,
             last_sync_info: None,
             last_client_poll_ts: None,
+            last_map_tab_poll_ts: None,
             shutdown_requested: false,
             shutdown_since: None,
             last_shutdown_poll_at: None,
@@ -974,6 +979,21 @@ impl SyncServer {
         }
     }
 
+    /// True while a live map tab is connected (active `/poll` waiter or recent map-tab traffic).
+    /// Popup-only `/status` probes do not refresh `last_map_tab_poll_ts`.
+    pub fn has_active_map_client(&self, max_age_s: f64) -> bool {
+        let st = self
+            .inner
+            .poll_state
+            .lock()
+            .expect("poll_state lock poisoned");
+        if st.active_waiters > 0 {
+            return true;
+        }
+        st.last_map_tab_poll_ts
+            .is_some_and(|t| t.elapsed().as_secs_f64() < max_age_s)
+    }
+
     /// Number of clients currently waiting inside a `/poll` long-poll request.
     pub fn active_poll_waiters(&self) -> usize {
         self.inner
@@ -1420,6 +1440,7 @@ impl OptionsPreListener {
 
         tokio::spawn(async move {
             let expected_port = local_addr.port();
+            let pre_accept_sem = Arc::new(tokio::sync::Semaphore::new(128));
             loop {
                 tokio::select! {
                     biased;
@@ -1433,6 +1454,10 @@ impl OptionsPreListener {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             continue;
                         };
+                        let Ok(pre_permit) = Arc::clone(&pre_accept_sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         inner.pending_pre_accepts.fetch_add(1, Ordering::AcqRel);
                         let pre_guard = PreAcceptGuard {
                             inner: Arc::clone(&inner),
@@ -1440,6 +1465,7 @@ impl OptionsPreListener {
                         let tx_conn = tx.clone();
                         let inner_conn = Arc::clone(&inner);
                         tokio::spawn(async move {
+                            let _pre_permit = pre_permit;
                             let mut prefix = [0u8; 8];
                             let mut len = 0usize;
                             let total_deadline =
@@ -2662,14 +2688,17 @@ fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, (
                 return Err(());
             }
             // The `Origin` header alone proves nothing: any native program can send it. Require a
-            // normal process on this desktop, so other logon sessions and sandboxed (AppContainer /
-            // Low-IL) programs cannot pose as the extension. The account may differ (see
-            // `is_cross_account_read_route`).
+            // normal process on this desktop (or a verified Chromium NetworkServiceSandbox LPAC
+            // child of a normal same-user browser parent), so other logon sessions and arbitrary
+            // sandboxed (AppContainer / Low-IL) programs cannot pose as the extension. The account
+            // may differ (see `is_cross_account_read_route`).
             if !input.is_options
                 && input.has_peer_inspector
-                && !input
-                    .peer_verdict
-                    .is_some_and(|v| v.same_session && !v.is_app_container && !v.is_low_integrity)
+                && !input.peer_verdict.is_some_and(|v| {
+                    v.same_session
+                        && ((!v.is_app_container && !v.is_low_integrity)
+                            || v.is_browser_network_service)
+                })
             {
                 return Err(());
             }
@@ -2722,13 +2751,30 @@ fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, (
                     return Err(());
                 };
                 if v.is_app_container || v.is_low_integrity {
-                    return Err(());
+                    // Narrow exception for Chromium Windows `NetworkServiceSandbox` (LPAC
+                    // AppContainer + Low-IL) MV3 service-worker GETs which omit `Origin`.
+                    // Never allow arbitrary AppContainer/Low-IL, un-Origined POSTs,
+                    // `/internal/firefox_token`, or `/shutdown`.
+                    let allow_browser_ns = v.is_browser_network_service
+                        && v.same_user_sid
+                        && is_extension_worker_get(&input)
+                        && input.path != "/internal/firefox_token";
+                    if !allow_browser_ns {
+                        return Err(());
+                    }
                 }
                 if !v.same_user_sid {
-                    return if v.same_session
+                    let allow_cross_account_worker_get = v.same_session
                         && is_cross_account_read_route(input.path)
-                        && is_extension_worker_get(&input)
-                    {
+                        && is_extension_worker_get(&input);
+                    let allow_cross_account_sibling_host = v.same_session
+                        && v.peer_is_sibling_host_exe
+                        && !input.is_options
+                        && ((matches!(input.path, "/internal/firefox_token" | "/status")
+                            && *input.method == Method::GET)
+                            || (matches!(input.path, "/set_engine_state" | "/shutdown")
+                                && *input.method == Method::POST));
+                    return if allow_cross_account_worker_get || allow_cross_account_sibling_host {
                         Ok(CorsGrant::None)
                     } else {
                         Err(())
@@ -3069,9 +3115,17 @@ fn mark_client_poll(inner: &SyncInner) {
     st.last_client_poll_ts = Some(Instant::now());
 }
 
+fn mark_map_tab_poll(inner: &SyncInner) {
+    let now = Instant::now();
+    let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
+    st.last_client_poll_ts = Some(now);
+    st.last_map_tab_poll_ts = Some(now);
+}
+
 fn clear_client_poll(inner: &SyncInner) {
     let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
     st.last_client_poll_ts = None;
+    st.last_map_tab_poll_ts = None;
 }
 
 fn json_truthy(v: Option<&Value>, default: bool) -> bool {
@@ -3376,15 +3430,15 @@ async fn handle_tab_visibility(
     let req = parse_lenient_json_map(&body);
     let closing = json_truthy(req.get("closing"), false);
     let no_tabs_remaining = json_truthy(req.get("no_tabs_remaining"), false);
-    if !closing {
-        mark_client_poll(&inner);
-    }
     let tab_id = json_str_trimmed(req.get("tab_id"));
     if tab_id.is_empty() || tab_id.len() > 64 {
         return json_response(
             StatusCode::BAD_REQUEST,
             &json!({"ok": false, "error": "Missing or invalid tab_id"}),
         );
+    }
+    if !closing {
+        mark_map_tab_poll(&inner);
     }
     let visible = json_truthy(req.get("visible"), false);
     let focused = req.get("focused").and_then(Value::as_bool);
@@ -3440,7 +3494,7 @@ async fn handle_tab_visibility(
             .lock()
             .expect("poll_state lock poisoned")
             .active_waiters;
-        if no_tabs_remaining || (tabs_empty && waiters == 0) {
+        if tabs_empty && (no_tabs_remaining || waiters == 0) {
             clear_client_poll(&inner);
             true
         } else {
@@ -4601,7 +4655,7 @@ fn is_valid_diag_folder_name(name: &str) -> bool {
 
 fn is_symlink_path(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
+        .map(|m| gh_core::atomic_io::is_reparse_or_symlink(&m))
         .unwrap_or(false)
 }
 
@@ -4672,7 +4726,10 @@ fn save_diagnostic_note_standalone(
     let report_path = bundle_dir.join("03_report.json");
     if !is_symlink_path(&report_path)
         && report_path.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&report_path)
+        && let Ok(raw) = gh_core::atomic_io::read_to_string_no_follow_bounded(
+            &report_path,
+            4 * 1024 * 1024,
+        )
         && let Ok(Value::Object(mut report_obj)) = serde_json::from_str::<Value>(&raw)
     {
         report_obj.insert("user_note".to_owned(), Value::String(note_clean.clone()));
@@ -5329,7 +5386,6 @@ async fn handle_nearby_pins(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    mark_client_poll(&inner);
     let mut req = parse_lenient_json_map(&body);
     strip_internal_owner_fields(&mut req);
     let caller_is_map_tab = is_map_tab_caller(&headers);
@@ -5371,6 +5427,7 @@ async fn handle_nearby_pins(
             }),
         );
     }
+    mark_map_tab_poll(&inner);
     let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
     notify_provider_if_switched(&inner, provider_id.as_deref()).await;
     notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref()).await;
@@ -6587,9 +6644,11 @@ async fn handle_local_sync(
                     &json!({"ok": false, "error": "Provider mismatch for map tab"}),
                 );
             }
-            mark_client_poll(&inner);
             let now = Instant::now();
-            if caller_is_map_tab || req.contains_key("tab_id") {
+            let is_ack_flush = action == "ack_flush_batch";
+            // Exempt `ack_flush_batch` from secondary-client owner rejection so switching tabs
+            // mid-flush never drops the lease acknowledgment (journal validates lease_id + tab_id).
+            if !is_ack_flush && (caller_is_map_tab || req.contains_key("tab_id")) {
                 let prev_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
                 let tab_id_opt = if req.get("tab_id").is_some_and(|v| !v.is_string()) {
                     Some("")
@@ -6631,7 +6690,10 @@ async fn handle_local_sync(
                 notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref())
                     .await;
             }
-            if let Some((owner, _)) = inner.current_owner_snapshot(now) {
+            mark_map_tab_poll(&inner);
+            if !is_ack_flush
+                && let Some((owner, _)) = inner.current_owner_snapshot(now)
+            {
                 req.insert("_active_owner_tab_id".to_owned(), Value::String(owner));
             }
             req.insert(
@@ -6695,7 +6757,6 @@ async fn handle_lan_pins(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    mark_client_poll(&inner);
     let Ok(val @ Value::Object(_)) = serde_json::from_slice::<Value>(&body) else {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -6745,6 +6806,7 @@ async fn handle_lan_pins(
                 }),
             );
         }
+        mark_map_tab_poll(&inner);
         let next_owner = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
         notify_provider_if_switched(&inner, provider_id.as_deref()).await;
         notify_owner_if_switched(&inner, prev_owner.as_deref(), next_owner.as_deref()).await;
@@ -7192,17 +7254,38 @@ struct WaiterGuard {
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        let notify_drain = {
+        let (notify_drain, became_disconnected) = {
             let mut st = self
                 .inner
                 .poll_state
                 .lock()
                 .expect("poll_state lock poisoned");
             st.active_waiters = st.active_waiters.saturating_sub(1);
-            st.shutdown_requested && st.active_waiters == 0
+            let drain = st.shutdown_requested && st.active_waiters == 0;
+            let disconnected = !st.shutdown_requested
+                && st.active_waiters == 0
+                && st.last_map_tab_poll_ts.is_none();
+            (drain, disconnected)
         };
         if notify_drain {
             self.inner.shutdown_drain_notify.notify_waiters();
+        }
+        if became_disconnected
+            && let Some(cb) = self
+                .inner
+                .callbacks
+                .read()
+                .expect("callbacks lock poisoned")
+                .clone()
+        {
+            let prov = self.inner.current_provider();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    cb.on_active_owner_change(None, &prov);
+                });
+            } else {
+                cb.on_active_owner_change(None, &prov);
+            }
         }
     }
 }
@@ -7211,7 +7294,7 @@ async fn handle_poll(
     State(inner): State<Arc<SyncInner>>,
     Query(query): Query<PollQuery>,
 ) -> Response {
-    mark_client_poll(&inner);
+    mark_map_tab_poll(&inner);
 
     let since_seq: Option<i64> = query
         .since
@@ -7268,7 +7351,7 @@ async fn handle_poll(
                 .poll_state
                 .lock()
                 .expect("poll_state lock poisoned");
-            if st.shutdown_requested {
+            let step = if st.shutdown_requested {
                 st.last_shutdown_poll_at = Some(Instant::now());
                 PollStep::Respond(Bytes::from_static(br#"{"type":"SHUTDOWN"}"#), true)
             } else if let Some(since) = since_seq {
@@ -7316,7 +7399,13 @@ async fn handle_poll(
                         inner: Arc::clone(&inner),
                     })
                 }
+            };
+            if matches!(step, PollStep::Respond(_, false)) && st.last_map_tab_poll_ts.is_some() {
+                let now = Instant::now();
+                st.last_client_poll_ts = Some(now);
+                st.last_map_tab_poll_ts = Some(now);
             }
+            step
         };
 
         let _guard = match step {
@@ -7351,6 +7440,11 @@ async fn handle_poll(
                         st.last_shutdown_poll_at = Some(Instant::now());
                         (true, st.event_seq)
                     } else {
+                        if st.last_map_tab_poll_ts.is_some() {
+                            let now = Instant::now();
+                            st.last_client_poll_ts = Some(now);
+                            st.last_map_tab_poll_ts = Some(now);
+                        }
                         (false, st.event_seq)
                     }
                 };
@@ -11006,6 +11100,7 @@ mod tests {
             same_session: true,
             is_app_container: false,
             is_low_integrity: false,
+            is_browser_network_service: false,
             peer_is_elevated: false,
             server_is_elevated: true,
             peer_is_sibling_host_exe: false,
@@ -11096,6 +11191,7 @@ mod tests {
             same_session: true,
             is_app_container,
             is_low_integrity,
+            is_browser_network_service: false,
             peer_is_elevated,
             server_is_elevated,
             peer_is_sibling_host_exe,
@@ -12306,6 +12402,551 @@ mod tests {
             ],
             "spoofed _active_owner_tab_id must be stripped and replaced with active owner"
         );
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn waiter_guard_drop_notifies_disconnect_after_clear_client_poll() {
+        type DisconnectEvents = Arc<Mutex<Vec<(Option<String>, String)>>>;
+        struct DisconnectCb {
+            events: DisconnectEvents,
+        }
+        impl ServerCallbacks for DisconnectCb {
+            fn get_status_overrides(&self) -> Value { json!({}) }
+            fn on_engine_state_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_action_feedback(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_quick_switch(&self) -> CoreResult<String> { Ok(String::new()) }
+            fn on_shutdown(&self) {}
+            fn on_set_hotkeys(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_language(&self, _l: &str) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_minimap_tracking(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_set_nav_hud(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_audio(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_nearby_pins(&self, _p: &Value) -> CoreResult<usize> { Ok(0) }
+            fn on_nav_command(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_plan_tsp_route(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_lan_companion(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_launch_borderless(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_cross_map_export(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_active_owner_change(&self, owner_tab_id: Option<&str>, provider_id: &str) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((owner_tab_id.map(str::to_owned), provider_id.to_owned()));
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            ..Default::default()
+        });
+        srv.set_callbacks(Some(Arc::new(DisconnectCb {
+            events: Arc::clone(&events),
+        })));
+        let _ = srv.inner.update_active_provider(Some("appsample"));
+
+        // Simulate a live long-poll waiter while `/tab_visibility { closing: true, no_tabs_remaining: true }`
+        // calls `clear_client_poll`, leaving `has_active_client` true until `WaiterGuard` drops.
+        let guard = {
+            let mut st = srv.inner.poll_state.lock().unwrap();
+            let now = Instant::now();
+            st.last_client_poll_ts = Some(now);
+            st.last_map_tab_poll_ts = Some(now);
+            st.active_waiters = 1;
+            WaiterGuard {
+                inner: Arc::clone(&srv.inner),
+            }
+        };
+        clear_client_poll(&srv.inner);
+        assert!(srv.has_active_client(10.0));
+        assert!(srv.has_active_map_client(10.0));
+        // Even if Popup calls `/status` before the final waiter drops, map-tab disconnect still fires.
+        mark_client_poll(&srv.inner);
+        drop(guard);
+        assert!(!srv.has_active_map_client(10.0));
+
+        // Wait briefly for the spawned blocking callback to fire.
+        for _ in 0..40 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![(None, "appsample".to_owned())],
+            "dropping the final waiter after clear_client_poll must notify disconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_network_service_lpac_peer_policy_and_restrictions() {
+        let lpac_browser_ns = LoopbackPeerVerdict {
+            pid: 5151,
+            same_pid: false,
+            same_user_sid: true,
+            same_session: true,
+            is_app_container: true,
+            is_low_integrity: true,
+            is_browser_network_service: true,
+            peer_is_elevated: false,
+            server_is_elevated: true,
+            peer_is_sibling_host_exe: false,
+        };
+        let slot = Arc::new(Mutex::new(lpac_browser_ns));
+        let slot_ref = Arc::clone(&slot);
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            peer_inspector: Some(Arc::new(move |_| Some(*slot_ref.lock().unwrap()))),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+        let ext_origin = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
+        let worker_get = |path: &str| {
+            cli.get(format!("{base}{path}"))
+                .header("Sec-Fetch-Site", "none")
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Dest", "empty")
+        };
+
+        // LPAC Chromium NetworkService passes for pinned ChromeExtension Origin and MV3 SW GETs.
+        assert_eq!(
+            cli.post(format!("{base}/set_engine_state"))
+                .header("Origin", &ext_origin)
+                .json(&json!({"active": true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(worker_get("/status").send().await.unwrap().status(), 200);
+        assert_eq!(worker_get("/poll?since=-1").send().await.unwrap().status(), 200);
+
+        // Must STILL fail 403 for un-Origined POSTs, plain GETs, and /internal/firefox_token.
+        assert_eq!(
+            cli.post(format!("{base}/set_engine_state"))
+                .json(&json!({"active": false}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            cli.post(format!("{base}/shutdown"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            cli.get(format!("{base}/status"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            worker_get("/internal/firefox_token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            cli.get(format!("{base}/internal/firefox_token"))
+                .header("Origin", &ext_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        // Arbitrary AppContainer (is_browser_network_service == false) stays blocked on all routes.
+        *slot.lock().unwrap() = LoopbackPeerVerdict {
+            is_browser_network_service: false,
+            ..lpac_browser_ns
+        };
+        assert_eq!(
+            cli.post(format!("{base}/set_engine_state"))
+                .header("Origin", &ext_origin)
+                .json(&json!({"active": true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(worker_get("/status").send().await.unwrap().status(), 403);
+
+        // Cross-user or cross-session LPAC remains blocked even if flagged.
+        *slot.lock().unwrap() = LoopbackPeerVerdict {
+            same_user_sid: false,
+            ..lpac_browser_ns
+        };
+        assert_eq!(worker_get("/status").send().await.unwrap().status(), 403);
+        *slot.lock().unwrap() = LoopbackPeerVerdict {
+            same_session: false,
+            ..lpac_browser_ns
+        };
+        assert_eq!(
+            cli.post(format!("{base}/set_engine_state"))
+                .header("Origin", &ext_origin)
+                .json(&json!({"active": true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cross_account_sibling_host_can_fetch_firefox_token_and_control_server() {
+        let sibling_host = LoopbackPeerVerdict {
+            pid: 6161,
+            same_pid: false,
+            same_user_sid: false,
+            same_session: true,
+            is_app_container: false,
+            is_low_integrity: false,
+            is_browser_network_service: false,
+            peer_is_elevated: false,
+            server_is_elevated: true,
+            peer_is_sibling_host_exe: true,
+        };
+        let slot = Arc::new(Mutex::new(sibling_host));
+        let slot_ref = Arc::clone(&slot);
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            peer_inspector: Some(Arc::new(move |_| Some(*slot_ref.lock().unwrap()))),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        let tok_resp = cli
+            .get(format!("{base}/internal/firefox_token"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tok_resp.status(), 200);
+        let tok_body: Value = tok_resp.json().await.unwrap();
+        assert_eq!(tok_body["ok"], true);
+        assert!(tok_body["token"].as_str().is_some_and(|s| !s.is_empty()));
+
+        assert_eq!(
+            cli.get(format!("{base}/status"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            cli.post(format!("{base}/set_engine_state"))
+                .json(&json!({"active": true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        // Sensitive unrelated routes remain 403 for cross-account sibling host.
+        assert_eq!(
+            cli.post(format!("{base}/wish_url"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            cli.get(format!("{base}/minimap_preview"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        // /shutdown POST is allowed for same-session cross-account sibling host, denied off-session.
+        let eval_shutdown = |verdict: LoopbackPeerVerdict| {
+            evaluate_request_access(RequestAccessInput {
+                host: Some("127.0.0.1:8765"),
+                host_count: 1,
+                origin: None,
+                origin_count: 0,
+                sec_fetch_site: None,
+                sec_fetch_site_count: 0,
+                sec_fetch_mode: None,
+                sec_fetch_mode_count: 0,
+                sec_fetch_dest: None,
+                sec_fetch_dest_count: 0,
+                acrm: None,
+                acrm_count: 0,
+                firefox_token: None,
+                firefox_token_count: 0,
+                expected_firefox_token: "tok",
+                caller_tier: None,
+                caller_tier_count: 0,
+                method: &Method::POST,
+                path: "/shutdown",
+                is_options: false,
+                expected_port: 8765,
+                peer_verdict: Some(verdict),
+                has_peer_inspector: true,
+            })
+        };
+        assert!(eval_shutdown(sibling_host).is_ok());
+        assert!(eval_shutdown(LoopbackPeerVerdict {
+            same_session: false,
+            ..sibling_host
+        })
+        .is_err());
+
+        // Cross-session sibling host is rejected on live /internal/firefox_token as well.
+        *slot.lock().unwrap() = LoopbackPeerVerdict {
+            same_session: false,
+            ..sibling_host
+        };
+        assert_eq!(
+            cli.get(format!("{base}/internal/firefox_token"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn map_client_liveness_multi_browser_close_and_ack_flush_exemption() {
+        type AckCalls = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+        struct LocalSyncTestCb {
+            calls: AckCalls,
+        }
+        impl ServerCallbacks for LocalSyncTestCb {
+            fn get_status_overrides(&self) -> Value { json!({}) }
+            fn on_engine_state_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_auto_sync_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_single_monitor_change(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_action_feedback(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_quick_switch(&self) -> CoreResult<String> { Ok(String::new()) }
+            fn on_shutdown(&self) {}
+            fn on_set_hotkeys(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_language(&self, _l: &str) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_minimap_tracking(&self, enabled: bool) -> CoreResult<bool> { Ok(enabled) }
+            fn on_set_nav_hud(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_set_audio(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_nearby_pins(&self, _p: &Value) -> CoreResult<usize> { Ok(0) }
+            fn on_nav_command(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_plan_tsp_route(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_lan_companion(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_launch_borderless(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_cross_map_export(&self, _p: &Value) -> CoreResult<Value> { Ok(json!({})) }
+            fn on_local_sync(&self, _method: &str, payload: &Value) -> CoreResult<Value> {
+                let action = payload
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let tab = payload
+                    .get("tab_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let active_owner = payload
+                    .get("_active_owner_tab_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.calls.lock().unwrap().push((action, tab, active_owner));
+                Ok(json!({ "ok": true, "acked": true }))
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let srv = SyncServer::new(SyncServerConfig {
+            port: 0,
+            callbacks: Some(Arc::new(LocalSyncTestCb {
+                calls: Arc::clone(&calls),
+            })),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start sync server");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // 1. Popup `/status` flips `has_active_client` but MUST NOT flip `has_active_map_client`.
+        assert!(!srv.has_active_client(10.0));
+        assert!(!srv.has_active_map_client(10.0));
+        assert_eq!(
+            cli.get(format!("{base}/status"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert!(srv.has_active_client(10.0));
+        assert!(
+            !srv.has_active_map_client(10.0),
+            "Popup /status must not mark has_active_map_client active"
+        );
+
+        // 2. Multi-browser: Browser A (`tab-a`) and Browser B (`tab-b`) both open map tabs.
+        for (tid, focused) in [("tab-a", true), ("tab-b", false)] {
+            assert_eq!(
+                cli.post(format!("{base}/tab_visibility"))
+                    .header("X-GH-Caller-Tier", "map-tab")
+                    .json(&json!({
+                        "tab_id": tid,
+                        "provider_id": "hoyolab",
+                        "visible": true,
+                        "focused": focused,
+                        "interacted": focused,
+                        "closing": false
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        }
+        assert!(srv.has_active_map_client(10.0));
+
+        // Closing Browser A's last map tab sends `no_tabs_remaining: true`, but Browser B's `tab-b`
+        // is still registered -> MUST NOT clear live map-client state.
+        assert_eq!(
+            cli.post(format!("{base}/tab_visibility"))
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({
+                    "tab_id": "tab-a",
+                    "provider_id": "hoyolab",
+                    "visible": false,
+                    "focused": false,
+                    "closing": true,
+                    "no_tabs_remaining": true
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert!(
+            srv.has_active_map_client(10.0),
+            "closing Browser A's last tab must not disconnect active Browser B"
+        );
+
+        // 3. `ack_flush_batch` multi-tab exemption: `tab-b` is active owner; `tab-a` flushes and
+        // sends `ack_flush_batch` after owner switched to `tab-b` -> must NOT be rejected.
+        assert_eq!(
+            cli.post(format!("{base}/tab_visibility"))
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({
+                    "tab_id": "tab-b",
+                    "provider_id": "hoyolab",
+                    "visible": true,
+                    "focused": true,
+                    "interacted": true,
+                    "closing": false
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        // Secondary `tab-a` claiming a new batch is still rejected.
+        let r_claim: Value = cli
+            .post(format!("{base}/local_sync"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "claim_flush_batch",
+                "tab_id": "tab-a",
+                "provider_id": "hoyolab",
+                "provider": "hoyolab",
+                "tab_visible": false,
+                "tab_focused": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_claim["ignored_secondary_client"], true);
+
+        // Secondary `tab-a` acking an in-flight flush batch MUST succeed without clobbering owner.
+        let r_ack: Value = cli
+            .post(format!("{base}/local_sync"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({
+                "action": "ack_flush_batch",
+                "tab_id": "tab-a",
+                "lease_id": "lease-123",
+                "provider_id": "hoyolab",
+                "provider": "hoyolab",
+                "tab_visible": false,
+                "tab_focused": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_ack["ok"], true);
+        assert_eq!(r_ack["acked"], true);
+        assert!(r_ack.get("ignored_secondary_client").is_none());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![("ack_flush_batch".to_owned(), Some("tab-a".to_owned()), None)]
+        );
+        assert_eq!(
+            srv.inner.current_owner_snapshot(Instant::now()).map(|(t, _)| t),
+            Some("tab-b".to_owned()),
+            "ack_flush_batch must not steal ownership back from tab-b"
+        );
+
+        // Now closing Browser B's last tab empties `tab_visibility` and clears map-client state.
+        assert_eq!(
+            cli.post(format!("{base}/tab_visibility"))
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({
+                    "tab_id": "tab-b",
+                    "provider_id": "hoyolab",
+                    "visible": false,
+                    "focused": false,
+                    "closing": true,
+                    "no_tabs_remaining": true
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert!(!srv.has_active_map_client(10.0));
+
         srv.stop().await;
     }
 }

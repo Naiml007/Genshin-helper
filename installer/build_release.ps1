@@ -106,7 +106,7 @@ $FlagList.Add("target-feature=+crt-static")
 $PrevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     $env:CARGO_ENCODED_RUSTFLAGS = $FlagList -join ([char]0x1F)
-    & $CargoCmd.Source build --manifest-path $RustManifest --release -p gh-app -p gh-host
+    & $CargoCmd.Source build --manifest-path $RustManifest --locked --release -p gh-app -p gh-host
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     if ($null -eq $PrevEncodedRustflags) {

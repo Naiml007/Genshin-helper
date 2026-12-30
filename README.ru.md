@@ -13,7 +13,7 @@
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-%D0%A3%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D1%89%D0%B8%D0%BA%20(%E2%89%8810%20%D0%9C%D0%91)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Скачать установщик v5.16.0 (~10.5 МБ)" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-%D0%A3%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D1%89%D0%B8%D0%BA%20(%E2%89%888%20%D0%9C%D0%91)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="Скачать установщик v5.16.0 (~8.1 МБ)" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=ru"><img src="https://img.shields.io/badge/%D0%AD%D0%BD%D1%86%D0%B8%D0%BA%D0%BB%D0%BE%D0%BF%D0%B5%D0%B4%D0%B8%D1%8F-14%20%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE%D0%B3%D0%B8%D0%B4%D0%BE%D0%B2-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Иллюстрированная Энциклопедия — 14 видеогидов" /></a>
     &nbsp;
@@ -112,7 +112,7 @@
 
 > ▶ **Удобнее по видео?** Откройте **[пошаговую видеоинструкцию по установке от А до Я](https://tuanminh26596.github.io/Genshin-helper/?lang=ru#sec-install)** (с кнопками копирования `chrome://extensions` / `about:addons`).
 
-1. **Установите приложение:** Скачайте **`GenshinHelper-Setup-v5.16.0.exe`** (`~10.5 МБ`) с [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) и запустите от имени **Администратора** *(без главного окна — тихо висит в трее `^` и при первом запуске загружает ~15 МБ публичных данных карт)*.
+1. **Установите приложение:** Скачайте **`GenshinHelper-Setup-v5.16.0.exe`** (`~8.1 МБ`) с [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) и запустите от имени **Администратора** *(без главного окна — тихо висит в трее `^` и при первом запуске загружает ~15 МБ публичных данных карт)*.
 2. **Подключите расширение (1 раз):** Мастер откроет страницу настройки автоматически:
    - **Chrome / Edge / Brave:** `chrome://extensions` → **Режим разработчика** → **Загрузить распакованное расширение** → выберите саму **папку `extension`** (`C:\Program Files\Genshin Helper\extension`, НЕ `manifest.json`) → закрепите значок.
    - **Firefox 140+:** Перетащите подписанный **`GenshinHelper-Firefox-v5.16.0.xpi`** из Releases в окно Firefox / `about:addons`.
@@ -191,7 +191,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 1. **«Какое расширение нужно загружать в Chrome?»**
    Отдельно в Chrome Web Store ничего скачивать не нужно. Установщик уже скопировал расширение в `C:\Program Files\Genshin Helper\extension`. На странице `chrome://extensions` включите **Режим разработчика** → **Загрузить распакованное расширение** → выберите саму **папку `extension`** (не файл внутри неё). Открыть памятку снова: **Пуск → Genshin Helper → Руководство по настройке расширения**.
 2. **«Запускаю GenshinHelper.exe — окно не открывается!»**
-   Это задумано: при запуске у приложения **нет главного окна** — ищите значок компаса в **системном трее Windows** (стрелка `^` у часов). Нажмите **`Alt + M`** или дважды кликните значок в трее, чтобы открыть встроенную карту мира (без браузера), а синхронизацией веб-карт управляйте из **окна расширения браузера**.
+   Это задумано: при запуске у приложения **нет главного окна** — ищите значок кота Genshin Helper в **системном трее Windows** (стрелка `^` у часов). Нажмите **`Alt + M`** или дважды кликните значок в трее, чтобы открыть встроенную карту мира (без браузера), а синхронизацией веб-карт управляйте из **окна расширения браузера**.
 3. **«Мини-HUD или Радар не отображаются поверх Genshin»**
    - Убедитесь, что игра в режиме **В окне без рамки** (эксклюзивный полный экран блокирует оверлеи Windows; кнопка **Запуск без рамок** есть в окне расширения).
    - Помните, что **Радар-карта** по умолчанию **ВЫКЛ** — нажмите ``Alt + ` `` (или включите в окне расширения), и проверьте `Alt + X` для Мини-HUD.

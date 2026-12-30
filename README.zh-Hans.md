@@ -13,7 +13,7 @@
     <a href="https://ko-fi.com/minmories"><img src="https://img.shields.io/badge/Ko--fi-minmories-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi"></a>
   </p>
   <p>
-    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%8810%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="下载安装包 v5.16.0（约 10.5 MB）" /></a>
+    <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><img src="https://img.shields.io/badge/Download-Setup%20(%E2%89%888%20MB)-0284c7?style=for-the-badge&logo=github&logoColor=white" alt="下载安装包 v5.16.0（约 8.1 MB）" /></a>
     &nbsp;
     <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans"><img src="https://img.shields.io/badge/Illustrated%20Encyclopedia-14%20Video%20Guides-d97706?style=for-the-badge&logo=readthedocs&logoColor=white" alt="图鉴 — 14 个互动视频指南" /></a>
     &nbsp;
@@ -112,7 +112,7 @@
 
 > ▶ **更喜欢看视频？** 请跟随**[完整安装视频指南](https://tuanminh26596.github.io/Genshin-helper/?lang=zh-hans#sec-install)**（含 `chrome://extensions` / `about:addons` 一键复制按钮）。
 
-1. **安装桌面应用：** 从 [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) 下载 **`GenshinHelper-Setup-v5.16.0.exe`**（约 `10.5 MB`），以**管理员身份**运行 *（没有主窗口，在系统托盘 `^` 中安静运行；首次运行会下载约 15 MB 公开地图数据）*。
+1. **安装桌面应用：** 从 [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) 下载 **`GenshinHelper-Setup-v5.16.0.exe`**（约 `8.1 MB`），以**管理员身份**运行 *（没有主窗口，在系统托盘 `^` 中安静运行；首次运行会下载约 15 MB 公开地图数据）*。
 2. **加载扩展（只需一次）：** 安装程序会自动打开安装指南：
    - **Chrome / Edge / Brave：** 打开 `chrome://extensions` → **开发者模式** → **加载已解压的扩展程序** → 选择安装目录中的 **`extension` 文件夹**（`C:\Program Files\Genshin Helper\extension`，不是 `manifest.json`）→ 固定图标。
    - **Firefox 140+：** 将 Releases 中经 Mozilla 签名的 **`GenshinHelper-Firefox-v5.16.0.xpi`** 拖到 Firefox / `about:addons`。
@@ -191,7 +191,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/register_dev_native_host.p
 1. **「我该在 Chrome 中加载哪个扩展？」**
    **无需**从 Chrome 应用商店另外下载任何东西。安装程序已将扩展复制到 `C:\Program Files\Genshin Helper\extension`。在 `chrome://extensions` 开启**开发者模式** → **加载已解压的扩展程序** → 选择该 **`extension` 文件夹本身**（不是其中的文件）。需要再次查看路径？打开**开始菜单 → Genshin Helper → 浏览器扩展安装指南**。
 2. **「启动 GenshinHelper.exe 后什么都没打开！」**
-   这是设计如此：启动时**没有主窗口** — 请在 **Windows 系统托盘**（时钟旁的 `^` 箭头）中找到它的罗盘图标。按 **`Alt + M`** 或双击托盘图标即可打开内置大地图（无需浏览器），网页地图同步则通过已固定的**浏览器扩展弹窗**控制。
+   这是设计如此：启动时**没有主窗口** — 请在 **Windows 系统托盘**（时钟旁的 `^` 箭头）中找到 Genshin Helper 猫咪图标。按 **`Alt + M`** 或双击托盘图标即可打开内置大地图（无需浏览器），网页地图同步则通过已固定的**浏览器扩展弹窗**控制。
 3. **「迷你 HUD 或实时雷达没有显示在原神上」**
    - 确认原神设为**无边框窗口**（独占全屏会阻止 Windows 分层浮窗；可用弹窗中的**无边框启动**）。
    - 请记住**实时雷达默认关闭** — 按 ``Alt + ` ``（或在弹窗中开启），并确认迷你 HUD 没有被 `Alt + X` 隐藏。

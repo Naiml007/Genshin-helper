@@ -67,6 +67,7 @@
       openSource: true,
       defaultUrl: 'https://v3.yuanshen.site/',
       tabQueryUrl: 'https://v3.yuanshen.site/*',
+      tabQueryUrls: ['https://v3.yuanshen.site/*', 'https://yuanshen.site/*'],
       matchesUrl: (url) => {
         try {
           const u = new URL(String(url || ''));
@@ -109,7 +110,9 @@
   const PROVIDER_ORDER = ['hoyolab', 'miyoushe', 'kongying', 'appsample'];
   // The two official maps share pin ids, so marks and routes of one are readable on the other.
   const OFFICIAL_PROVIDERS = ['hoyolab', 'miyoushe'];
-  const ALL_TAB_QUERY_URLS = PROVIDER_ORDER.map((id) => PROVIDERS[id].tabQueryUrl);
+  const ALL_TAB_QUERY_URLS = PROVIDER_ORDER.flatMap((id) =>
+    Array.isArray(PROVIDERS[id].tabQueryUrls) ? PROVIDERS[id].tabQueryUrls : [PROVIDERS[id].tabQueryUrl]
+  );
 
   function detectProviderFromUrl(url) {
     if (typeof url !== 'string' || !url) return null;

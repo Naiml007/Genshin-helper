@@ -200,20 +200,26 @@ fn morph_ellipse_3x3() -> &'static Array2<u8> {
 }
 
 /// Returns true when a 4-channel BGRA minimap frame carries a live non-opaque alpha mask
-/// (Tier-1 GPU alpha cone path). Opaque BGRA (`A == 255`) and 3-channel BGR return false.
+/// (Tier-1 GPU alpha cone path). Constant alpha (opaque `A == 255` or GDI XRGB `A == 0`)
+/// and 3-channel BGR return false.
 pub fn has_non_opaque_alpha(minimap_img: ArrayView3<'_, u8>) -> bool {
-    if minimap_img.dim().2 != 4 {
+    if minimap_img.dim().2 != 4 || minimap_img.is_empty() {
         return false;
     }
     if let Some(s) = minimap_img.as_slice() {
-        for px in s.as_chunks::<4>().0 {
-            if px[3] != 255 {
-                return true;
-            }
-        }
-        false
+        let chunks = s.as_chunks::<4>().0;
+        let Some((first, rest)) = chunks.split_first() else {
+            return false;
+        };
+        let first_a = first[3];
+        rest.iter().any(|px| px[3] != first_a)
     } else {
-        minimap_img.slice(s![.., .., 3]).iter().any(|&a| a != 255)
+        let alpha = minimap_img.slice(s![.., .., 3]);
+        let mut iter = alpha.iter().copied();
+        let Some(first_a) = iter.next() else {
+            return false;
+        };
+        iter.any(|a| a != first_a)
     }
 }
 
@@ -3695,5 +3701,25 @@ mod tests {
             }
             assert_eq!(g.to_bits(), acc.to_bits(), "shift {shift}");
         }
+    }
+
+    #[test]
+    fn has_non_opaque_alpha_rejects_constant_zero_and_opaque_accepts_varying() {
+        let mut zero_a = Array3::<u8>::from_elem((8, 8, 4), 100);
+        zero_a.slice_mut(s![.., .., 3]).fill(0);
+        assert!(!has_non_opaque_alpha(zero_a.view()));
+
+        let mut opaque = Array3::<u8>::from_elem((8, 8, 4), 100);
+        opaque.slice_mut(s![.., .., 3]).fill(255);
+        assert!(!has_non_opaque_alpha(opaque.view()));
+
+        let mut varying = opaque.clone();
+        varying[[3, 4, 3]] = 128;
+        assert!(has_non_opaque_alpha(varying.view()));
+        assert!(has_non_opaque_alpha(varying.slice(s![..;1, ..;2, ..])));
+        assert!(!has_non_opaque_alpha(zero_a.slice(s![..;1, ..;2, ..])));
+
+        let bgr = Array3::<u8>::from_elem((8, 8, 3), 100);
+        assert!(!has_non_opaque_alpha(bgr.view()));
     }
 }

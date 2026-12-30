@@ -151,21 +151,50 @@ pub fn collect_display_topology() -> DisplayTopology {
     }
 }
 
+fn evaluate_game_window_diag(
+    found: bool,
+    is_foreground: bool,
+    client_rect: Option<[i32; 4]>,
+    topology: &DisplayTopology,
+) -> GameWindowDiag {
+    let mut monitor_index = None;
+    let mut monitor_scale_pct = None;
+    let mut fills_monitor = false;
+    if let Some([rx, ry, rw, rh]) = client_rect {
+        let cx = rx + rw / 2;
+        let cy = ry + rh / 2;
+        if let Some(m) = topology.monitors.iter().find(|m| {
+            let [mx, my, mw, mh] = m.bounds;
+            cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+        }) {
+            monitor_index = Some(m.index);
+            monitor_scale_pct = Some(m.scale_pct);
+            fills_monitor = (rx - m.bounds[0]).abs() <= 2
+                && (ry - m.bounds[1]).abs() <= 2
+                && (rw - m.bounds[2]).abs() <= 2
+                && (rh - m.bounds[3]).abs() <= 2;
+        }
+    }
+    GameWindowDiag {
+        found,
+        is_foreground,
+        is_minimized: false,
+        is_borderless_guess: found && fills_monitor,
+        client_rect,
+        window_rect: client_rect,
+        monitor_index,
+        monitor_scale_pct,
+    }
+}
+
 pub fn probe_game_window_diag(
     hwnd: Option<isize>,
     client_rect: Option<[i32; 4]>,
-    _topology: &DisplayTopology,
+    topology: &DisplayTopology,
 ) -> GameWindowDiag {
-    GameWindowDiag {
-        found: hwnd.is_some(),
-        is_foreground: false,
-        is_minimized: false,
-        is_borderless_guess: false,
-        client_rect,
-        window_rect: client_rect,
-        monitor_index: None,
-        monitor_scale_pct: None,
-    }
+    let valid_hwnd = hwnd.filter(|&h| h > 0);
+    let is_foreground = valid_hwnd.is_some_and(crate::capture::WindowFinder::is_window_foreground);
+    evaluate_game_window_diag(valid_hwnd.is_some(), is_foreground, client_rect, topology)
 }
 
 /// Opens the folder containing `path` (or `path` itself if it is a directory) in the file manager.
@@ -211,5 +240,44 @@ mod tests {
         assert_eq!(infos[1].bounds, [1920, 0, 1920, 1080]);
         assert_eq!(infos[2].bounds, [3840, 0, 1080, 1920]);
         assert_eq!((infos[2].index, infos[2].is_primary), (2, false));
+    }
+
+    #[test]
+    fn evaluate_game_window_diag_resolves_monitor_and_borderless() {
+        let topo = DisplayTopology {
+            monitor_count: 2,
+            primary_screen: [1920, 1080],
+            monitors: vec![
+                MonitorInfo {
+                    index: 0,
+                    is_primary: true,
+                    bounds: [0, 0, 1920, 1080],
+                    work_area: [0, 0, 1920, 1080],
+                    dpi_x: 96,
+                    dpi_y: 96,
+                    scale_pct: 100,
+                    refresh_hz: 60,
+                },
+                MonitorInfo {
+                    index: 1,
+                    is_primary: false,
+                    bounds: [1920, 0, 2560, 1440],
+                    work_area: [1920, 0, 2560, 1440],
+                    dpi_x: 120,
+                    dpi_y: 120,
+                    scale_pct: 125,
+                    refresh_hz: 144,
+                },
+            ],
+        };
+        let borderless = evaluate_game_window_diag(true, true, Some([1920, 0, 2560, 1440]), &topo);
+        assert!(borderless.found && borderless.is_foreground && borderless.is_borderless_guess);
+        assert_eq!(borderless.monitor_index, Some(1));
+        assert_eq!(borderless.monitor_scale_pct, Some(125));
+
+        let windowed = evaluate_game_window_diag(true, false, Some([100, 80, 1600, 900]), &topo);
+        assert!(windowed.found && !windowed.is_foreground && !windowed.is_borderless_guess);
+        assert_eq!(windowed.monitor_index, Some(0));
+        assert_eq!(windowed.monitor_scale_pct, Some(100));
     }
 }

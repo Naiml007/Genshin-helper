@@ -58,6 +58,8 @@ pub struct WorldMapRenderOutput {
     pub hits: Vec<WorldMapHitRegion>,
     pub visible_pins: usize,
     pub visible_pins_screen: Vec<(f32, f32, String, bool)>,
+    pub hits_preserved: bool,
+    pub vis_pins_skipped: bool,
     pub dirty_rect_px: Option<(u32, u32, u32, u32)>,
     pub sidebar_max_scroll_y: f32,
     pub group_rail_max_scroll_y: f32,
@@ -306,6 +308,28 @@ impl CachedUiLayer {
     }
 }
 
+fn reuse_layer_pixmap(slot: &mut Option<CachedUiLayer>, w: u32, h: u32) -> Option<Pixmap> {
+    if let Some(mut old) = slot.take()
+        && old.pixmap.width() == w
+        && old.pixmap.height() == h
+    {
+        old.pixmap.fill(Color::TRANSPARENT);
+        return Some(old.pixmap);
+    }
+    Pixmap::new(w, h)
+}
+
+fn reuse_pixmap(slot: &mut Option<Pixmap>, w: u32, h: u32) -> Option<Pixmap> {
+    if let Some(mut old) = slot.take()
+        && old.width() == w
+        && old.height() == h
+    {
+        old.fill(Color::TRANSPARENT);
+        return Some(old);
+    }
+    Pixmap::new(w, h)
+}
+
 pub struct TileCanvasCache {
     pub map_id: i32,
     pub zoom_bits: u64,
@@ -336,7 +360,7 @@ pub struct WorldMapAssetsCache {
     pub main_pixmap: Option<Pixmap>,
     pub tile_canvas: Option<TileCanvasCache>,
     pub baked_pins: HashMap<BakedPinKey, BakedSprite>,
-    pub baked_route_badges: HashMap<(String, bool, bool, u16), Arc<Pixmap>>,
+    pub baked_route_badges: HashMap<(String, bool, bool, u16, u32), Arc<Pixmap>>,
     pub baked_dense_dots: Option<(u16, Arc<Pixmap>, Arc<Pixmap>)>,
     pub baked_map_id: i32,
     pub baked_dpi_q: u16,
@@ -345,6 +369,7 @@ pub struct WorldMapAssetsCache {
     pub active_rail_layer: Option<CachedUiLayer>,
     pub top_pills_layer: Option<CachedUiLayer>,
     pub right_drawer_layer: Option<CachedUiLayer>,
+    pub drawer_sub_pixmap: Option<Pixmap>,
     pub floating_ctrl_strips: Option<(u64, Vec<CachedUiLayer>)>,
     pub zoom_badge_layer: Option<CachedUiLayer>,
     pub telemetry_layer: Option<CachedUiLayer>,
@@ -352,9 +377,9 @@ pub struct WorldMapAssetsCache {
     pub guide_img_cache: Option<(String, usize, Arc<Pixmap>)>,
     pub static_scene_pixmap: Option<Pixmap>,
     pub static_scene_key: Option<u64>,
+    pub static_scene_layer1_key: Option<u64>,
+    pub last_layer1_cam: Option<(i32, u64, u64, u64)>,
     pub static_scene_clear_rect: Option<(u32, u32, u32, u32)>,
-    pub static_scene_hits: Vec<WorldMapHitRegion>,
-    pub static_scene_vis_pins: Vec<(f32, f32, String, bool)>,
     pub static_scene_vis_count: usize,
     pub static_scene_max_scrolls: (f32, f32, f32, f32),
     pub static_scene_slider: Option<(f32, f32)>,
@@ -387,6 +412,7 @@ impl WorldMapAssetsCache {
             active_rail_layer: None,
             top_pills_layer: None,
             right_drawer_layer: None,
+            drawer_sub_pixmap: None,
             floating_ctrl_strips: None,
             zoom_badge_layer: None,
             telemetry_layer: None,
@@ -394,9 +420,9 @@ impl WorldMapAssetsCache {
             guide_img_cache: None,
             static_scene_pixmap: None,
             static_scene_key: None,
+            static_scene_layer1_key: None,
+            last_layer1_cam: None,
             static_scene_clear_rect: None,
-            static_scene_hits: Vec::new(),
-            static_scene_vis_pins: Vec::new(),
             static_scene_vis_count: 0,
             static_scene_max_scrolls: (0.0, 0.0, 0.0, 0.0),
             static_scene_slider: None,
@@ -422,6 +448,7 @@ impl WorldMapAssetsCache {
         self.active_rail_layer = None;
         self.top_pills_layer = None;
         self.right_drawer_layer = None;
+        self.drawer_sub_pixmap = None;
         self.floating_ctrl_strips = None;
         self.zoom_badge_layer = None;
         self.telemetry_layer = None;
@@ -429,9 +456,9 @@ impl WorldMapAssetsCache {
         self.guide_img_cache = None;
         self.static_scene_pixmap = None;
         self.static_scene_key = None;
+        self.static_scene_layer1_key = None;
+        self.last_layer1_cam = None;
         self.static_scene_clear_rect = None;
-        self.static_scene_hits.clear();
-        self.static_scene_vis_pins.clear();
         self.static_scene_vis_count = 0;
         self.prev_player_dirty_rect = None;
         self.last_player_pose_drawn = None;
@@ -448,6 +475,7 @@ impl WorldMapAssetsCache {
         let ar = self.active_rail_layer.as_ref().map_or(0, CachedUiLayer::approx_bytes);
         let tp = self.top_pills_layer.as_ref().map_or(0, CachedUiLayer::approx_bytes);
         let rd = self.right_drawer_layer.as_ref().map_or(0, CachedUiLayer::approx_bytes);
+        let ds = self.drawer_sub_pixmap.as_ref().map_or(0, |p| p.data().len());
         let fc: usize = self
             .floating_ctrl_strips
             .as_ref()
@@ -462,7 +490,7 @@ impl WorldMapAssetsCache {
             .as_ref()
             .map_or(0, |(_, _, p)| p.data().len());
         let ss = self.static_scene_pixmap.as_ref().map_or(0, |p| p.data().len());
-        mp + tc + bp + rb + sb + ar + tp + rd + fc + zb + tl + gi + ss
+        mp + tc + bp + rb + sb + ar + tp + rd + ds + fc + zb + tl + gi + ss
     }
 
     fn sync_baked_scope(&mut self, map_id: i32, dpi_q: u16, ui_count: usize) {
@@ -658,19 +686,39 @@ fn hash_sidebar(
     bank_icon_rev: u64,
 ) -> u64 {
     let mut h = DefaultHasher::new();
-    snap.snapshot_rev.hash(&mut h);
     snap.lang.hash(&mut h);
     snap.version.hash(&mut h);
     snap.app_update_available.hash(&mut h);
     snap.viewed_map_id.hash(&mut h);
     snap.viewed_area_id.hash(&mut h);
+    snap.current_region_label.hash(&mut h);
+    snap.current_map_name.hash(&mut h);
+    snap.region_collected.hash(&mut h);
+    snap.region_total.hash(&mut h);
     snap.pin_source_mode.hash(&mut h);
     snap.active_web_provider.hash(&mut h);
     snap.web_filter_overridden.hash(&mut h);
     snap.catalog_loading.hash(&mut h);
     snap.catalog_available.hash(&mut h);
+    snap.pin_index_bytes.hash(&mut h);
+    snap.presets.hash(&mut h);
     snap.show_marked.hash(&mut h);
     snap.focused_label_ids.hash(&mut h);
+    if ui.sidebar_collapsed {
+        snap.groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .filter(|it| it.selected)
+            .count()
+            .hash(&mut h);
+    } else {
+        snap.groups.hash(&mut h);
+        let eff = ui.effective_search_text();
+        let trimmed = eff.trim();
+        if trimmed.starts_with('#') || trimmed.chars().count() >= 2 {
+            build_matching_pin_hits(snap, ui).hash(&mut h);
+        }
+    }
     ui.sidebar_collapsed.hash(&mut h);
     ui.region_picker_open.hash(&mut h);
     ui.selected_only.hash(&mut h);
@@ -696,7 +744,6 @@ fn hash_sidebar(
 
 fn hash_top_pills(snap: &WorldMapSnapshot, ui: &WorldMapUiState, logical_w: f32, dpi_q: u16) -> u64 {
     let mut h = DefaultHasher::new();
-    snap.snapshot_rev.hash(&mut h);
     snap.lang.hash(&mut h);
     snap.engine_active.hash(&mut h);
     snap.pin_source_mode.hash(&mut h);
@@ -736,19 +783,25 @@ fn hash_floating_controls(
     dpi_q: u16,
 ) -> u64 {
     let mut h = DefaultHasher::new();
-    snap.snapshot_rev.hash(&mut h);
     snap.lang.hash(&mut h);
     snap.viewed_map_id.hash(&mut h);
     snap.player_map_id.hash(&mut h);
+    snap.player_map_name.hash(&mut h);
     snap.player_pos.is_some().hash(&mut h);
+    snap.player_is_underground.hash(&mut h);
     ui.live_pose_override.as_ref().is_some_and(|p| p.pos.is_some()).hash(&mut h);
     snap.manual_floor_locked.hash(&mut h);
+    snap.manual_floor_label.hash(&mut h);
     snap.focused_label_ids.hash(&mut h);
     snap.target.as_ref().map(|t| (&t.id, t.is_locked)).hash(&mut h);
+    snap.target_display_name.hash(&mut h);
     snap.show_waypoints.hash(&mut h);
-    snap.active_route_title.is_some().hash(&mut h);
+    snap.active_route_title.hash(&mut h);
     snap.route_section_idx.hash(&mut h);
     snap.route_section_count.hash(&mut h);
+    snap.route_section_color.hash(&mut h);
+    snap.route_section_done.hash(&mut h);
+    snap.route_section_total.hash(&mut h);
     effective_floors.hash(&mut h);
     snap.pins.is_empty().hash(&mut h);
     ui.empty_guide_dismissed.hash(&mut h);
@@ -760,6 +813,7 @@ fn hash_floating_controls(
     ui.manual_lock_floor.hash(&mut h);
     ui.clear_route_confirm_armed.hash(&mut h);
     ui.route_reset_menu_open.hash(&mut h);
+    (!matches!(ui.right_drawer, RightDrawerMode::None)).hash(&mut h);
     matches!(ui.right_drawer, RightDrawerMode::RouteSections).hash(&mut h);
     if let Some(ref ht) = ui.hovered_target
         && is_floating_ctrl_hover(ht)
@@ -1415,7 +1469,7 @@ pub(crate) fn render_world_map(
         .groups
         .iter()
         .flat_map(|g| g.items.iter())
-        .any(|it| it.selected);
+        .any(|it| it.selected && it.label_id > 0);
     let map_left = if sidebar_open {
         SIDEBAR_MARGIN + SIDEBAR_W + 8.0 + if has_active_rail { ACTIVE_RAIL_W + 6.0 } else { 24.0 }
     } else if has_active_rail {
@@ -1457,6 +1511,7 @@ pub(crate) fn render_world_map(
     // Layer 1: Overscanned crisp Bilinear Tile Canvas with zero-jitter integer-locked pan blit,
     // zero-hitch drag edge-crossing (direct opaque tile blitter), and smooth scaled-blit zoom.
     let visible_pins_count;
+    let vis_pins_skipped;
     let mut visible_pins_screen: Vec<(f32, f32, String, bool)> = Vec::new();
     let mut pin_hits: Vec<WorldMapHitRegion> = Vec::new();
     let mut hovered_pin_info: Option<(&RadarPin, f32, f32)> = None;
@@ -1529,6 +1584,7 @@ pub(crate) fn render_world_map(
             || ui.lang_menu_open
             || ui.route_reset_menu_open
             || ui.hovered_pin_id.is_some()
+            || control_hover_draws_tooltip(snap, ui)
             || ui.active_toast().is_some()
             || (snap.pins.is_empty() && snap.target.is_none() && !ui.empty_guide_dismissed);
         let static_key = {
@@ -1553,6 +1609,11 @@ pub(crate) fn render_world_map(
             icon_gen.hash(&mut h);
             bank_icon_rev.hash(&mut h);
             ui.floor_view_mode.hash(&mut h);
+            ui.selected_floor_id.hash(&mut h);
+            ui.view_underground.hash(&mut h);
+            live_mid.hash(&mut h);
+            live_ug.hash(&mut h);
+            live_fid.hash(&mut h);
             ui.selected_pin_id.hash(&mut h);
             ui.hovered_target.hash(&mut h);
             ui.sidebar_collapsed.hash(&mut h);
@@ -1602,7 +1663,17 @@ pub(crate) fn render_world_map(
             has_blocking_overlay.hash(&mut h);
             h.finish()
         };
-        can_save_static = !ui.dragging && !ui.fast_interactive && !has_blocking_overlay;
+        let cur_cam_key = (
+            snap.viewed_map_id,
+            raw_cam.center_wx.to_bits(),
+            raw_cam.center_wy.to_bits(),
+            zoom_bits,
+        );
+        let cam_moved = wm_cache
+            .last_layer1_cam
+            .is_some_and(|prev| prev != cur_cam_key);
+        let can_use_static = !ui.dragging && !ui.fast_interactive && !has_blocking_overlay;
+        can_save_static = can_use_static && !(ui.follow_player && ui.player_gliding && cam_moved);
 
         let new_pose_info = if snap.viewed_map_id == live_mid {
             if let Some((smid, pwx, pwy, body, cam_d)) = ui.smooth_player
@@ -1635,7 +1706,7 @@ pub(crate) fn render_world_map(
                 && r.0.saturating_add(r.2) <= clear.0.saturating_add(clear.2)
                 && r.1.saturating_add(r.3) <= clear.1.saturating_add(clear.3)
         };
-        if can_save_static
+        if can_use_static
             && wm_cache.static_scene_key == Some(static_key)
             && let Some(ref static_pm) = wm_cache.static_scene_pixmap
             && static_pm.width() == pw
@@ -1677,9 +1748,11 @@ pub(crate) fn render_world_map(
                 let paint_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 return Ok(WorldMapRenderOutput {
                     pixmap: pm,
-                    hits: wm_cache.static_scene_hits.clone(),
+                    hits: Vec::new(),
                     visible_pins: wm_cache.static_scene_vis_count,
-                    visible_pins_screen: wm_cache.static_scene_vis_pins.clone(),
+                    visible_pins_screen: Vec::new(),
+                    hits_preserved: true,
+                    vis_pins_skipped: false,
                     dirty_rect_px: Some(union_r),
                     sidebar_max_scroll_y: wm_cache.static_scene_max_scrolls.0,
                     group_rail_max_scroll_y: wm_cache.static_scene_max_scrolls.1,
@@ -2139,9 +2212,11 @@ pub(crate) fn render_world_map(
             .as_ref()
             .and_then(|t| t.accent)
             .unwrap_or(DEFAULT_RADAR_ROUTE_COLOR);
-        let skip_hits = ui.skip_pin_hits || ((ui.dragging || ui.fast_interactive) && visible_pins_count > 800);
+        let skip_vis_screen = (ui.dragging || ui.fast_interactive) && visible_pins_count > 800;
+        vis_pins_skipped = skip_vis_screen;
+        let skip_pin_hits = ui.skip_pin_hits || skip_vis_screen;
         let mut drew_target = false;
-        if !skip_hits {
+        if !skip_vis_screen {
             visible_pins_screen.reserve(visible.len());
         }
 
@@ -2154,7 +2229,7 @@ pub(crate) fn render_world_map(
             }
             let lx = *sx / dpi;
             let ly = *sy / dpi;
-            if !skip_hits {
+            if !skip_vis_screen {
                 visible_pins_screen.push((lx, ly, pin.id.clone(), *same_floor));
             }
             let is_locked = *is_target && snap.target.as_ref().is_some_and(|t| t.is_locked);
@@ -2184,7 +2259,7 @@ pub(crate) fn render_world_map(
                         op_u8,
                     );
                 }
-                if !skip_hits {
+                if !skip_pin_hits {
                     pin_hits.push(WorldMapHitRegion {
                         rect: LogicalRect::new(lx - 8.0, ly - 8.0, 16.0, 16.0),
                         target: WorldMapHitTarget::PinHit(pin.id.clone()),
@@ -2307,7 +2382,7 @@ pub(crate) fn render_world_map(
                     dpi,
                 );
             }
-            if !skip_hits {
+            if !skip_pin_hits {
                 pin_hits.push(WorldMapHitRegion {
                     rect: LogicalRect::new(lx - 18.0, ly - 18.0, 36.0, 36.0),
                     target: WorldMapHitTarget::PinHit(pin.id.clone()),
@@ -2364,15 +2439,115 @@ pub(crate) fn render_world_map(
         }
 
         // Save static map+pins+routes scene BEFORE drawing player arrow so future player-only
-        // glide ticks can copy back just the ~88x88 dirty patch.
+        // glide ticks can copy back just the ~88x88 dirty patch. Skip the 15-33 MB memcpy when
+        // Layer 1 inputs haven't changed since the cached snapshot.
+        wm_cache.last_layer1_cam = Some(cur_cam_key);
         if can_save_static && static_scene_clear_rect_now.is_some() {
-            match wm_cache.static_scene_pixmap.as_mut() {
-                Some(ss) if ss.width() == pw && ss.height() == ph => {
-                    ss.data_mut().copy_from_slice(pm.data());
+            let layer1_key = {
+                let mut h = DefaultHasher::new();
+                snap.viewed_map_id.hash(&mut h);
+                pw.hash(&mut h);
+                ph.hash(&mut h);
+                dpi_q.hash(&mut h);
+                cam.center_wx.to_bits().hash(&mut h);
+                cam.center_wy.to_bits().hash(&mut h);
+                zoom_bits.hash(&mut h);
+                show_ug.hash(&mut h);
+                ug_floor_key.hash(&mut h);
+                ui.floor_view_mode.hash(&mut h);
+                ui.selected_floor_id.hash(&mut h);
+                ui.view_underground.hash(&mut h);
+                live_mid.hash(&mut h);
+                live_ug.hash(&mut h);
+                live_fid.hash(&mut h);
+                bank_rev.hash(&mut h);
+                bank_icon_rev.hash(&mut h);
+                assets_tile_gen.hash(&mut h);
+                icon_gen.hash(&mut h);
+                ui_sprites.len().hash(&mut h);
+                interactive_now.hash(&mut h);
+                wm_cache
+                    .tile_canvas
+                    .as_ref()
+                    .map(|tc| (tc.hq, tc.has_missing_tiles))
+                    .hash(&mut h);
+                snap.show_waypoints.hash(&mut h);
+                snap.show_marked.hash(&mut h);
+                snap.focused_label_ids.hash(&mut h);
+                snap.pins.len().hash(&mut h);
+                for p in snap.pins.iter() {
+                    (&p.id, p.marked, p.label_id, p.lat.to_bits(), p.lng.to_bits()).hash(&mut h);
                 }
-                _ => {
-                    wm_cache.static_scene_pixmap = Some(pm.clone());
+                hash_str_set(&snap.excluded_ids, &mut h);
+                hash_str_set(&snap.focus_keys, &mut h);
+                snap.route_legs.len().hash(&mut h);
+                for l in snap.route_legs.iter() {
+                    (
+                        l.step_index,
+                        l.done,
+                        l.emphasized,
+                        l.color,
+                        l.from_lat.to_bits(),
+                        l.from_lng.to_bits(),
+                        l.to_lat.to_bits(),
+                        l.to_lng.to_bits(),
+                    )
+                        .hash(&mut h);
                 }
+                snap.target
+                    .as_ref()
+                    .map(|t| {
+                        (
+                            &t.id,
+                            t.lat.to_bits(),
+                            t.lng.to_bits(),
+                            t.is_locked,
+                            t.is_underground,
+                            t.is_route_stop,
+                            t.accent,
+                        )
+                    })
+                    .hash(&mut h);
+                snap.route_anchor
+                    .as_ref()
+                    .map(|a| (&a.id, a.lat.to_bits(), a.lng.to_bits(), a.accent))
+                    .hash(&mut h);
+                snap.route_teleport_leg
+                    .map(|((a, b), (c, d))| (a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()))
+                    .hash(&mut h);
+                snap.route_active_stops.len().hash(&mut h);
+                for s in &snap.route_active_stops {
+                    (s.step, &s.pin_id, s.lat.to_bits(), s.lng.to_bits(), s.done).hash(&mut h);
+                }
+                snap.route_overview_badges.len().hash(&mut h);
+                for b in &snap.route_overview_badges {
+                    (
+                        b.section_index,
+                        b.lat.to_bits(),
+                        b.lng.to_bits(),
+                        b.color_rgba,
+                        b.enabled,
+                    )
+                        .hash(&mut h);
+                }
+                ui.selected_pin_id.hash(&mut h);
+                h.finish()
+            };
+            let already_fresh = wm_cache.static_scene_layer1_key == Some(layer1_key)
+                && wm_cache
+                    .static_scene_pixmap
+                    .as_ref()
+                    .is_some_and(|ss| ss.width() == pw && ss.height() == ph);
+            if !already_fresh {
+                match wm_cache.static_scene_pixmap.as_mut() {
+                    Some(ss) if ss.width() == pw && ss.height() == ph => {
+                        ss.data_mut().copy_from_slice(pm.data());
+                    }
+                    _ => {
+                        wm_cache.static_scene_pixmap = Some(pm.clone());
+                    }
+                }
+                wm_cache.static_scene_layer1_key = Some(layer1_key);
             }
         }
 
@@ -2533,7 +2708,7 @@ pub(crate) fn render_world_map(
         };
         let spw = (lw_sb * dpi).ceil().max(1.0) as u32;
         let sph = (lh_sb * dpi).ceil().max(1.0) as u32;
-        if let Some(mut sb_pm) = Pixmap::new(spw, sph) {
+        if let Some(mut sb_pm) = reuse_layer_pixmap(&mut wm_cache.sidebar_layer, spw, sph) {
             let mut sb_ctx = UiCtx {
                 pm: &mut sb_pm,
                 tr: ctx.tr,
@@ -2599,9 +2774,17 @@ pub(crate) fn render_world_map(
 
     // Layer 2b: Dirty-keyed outer Active-Categories Vertical Cart Rail with prominent `★` Focus Stars.
     let mut ar_h = DefaultHasher::new();
-    snap.snapshot_rev.hash(&mut ar_h);
+    snap.lang.hash(&mut ar_h);
     snap.viewed_map_id.hash(&mut ar_h);
     snap.focused_label_ids.hash(&mut ar_h);
+    for g in &snap.groups {
+        for it in &g.items {
+            if it.selected && it.label_id > 0 {
+                it.label_id.hash(&mut ar_h);
+                it.name.hash(&mut ar_h);
+            }
+        }
+    }
     ui.sidebar_collapsed.hash(&mut ar_h);
     (ui.active_rail_scroll_y.round() as i32).hash(&mut ar_h);
     (logical_h.round() as i32).hash(&mut ar_h);
@@ -2636,9 +2819,11 @@ pub(crate) fn render_world_map(
         let ry_l = SIDEBAR_MARGIN + 50.0;
         let rw_l = ACTIVE_RAIL_W + 6.0;
         let rh_l = (logical_h - ry_l - 12.0).max(64.0);
-        if let Some(mut ar_pm) =
-            Pixmap::new((rw_l * dpi).ceil().max(1.0) as u32, (rh_l * dpi).ceil().max(1.0) as u32)
-        {
+        if let Some(mut ar_pm) = reuse_layer_pixmap(
+            &mut wm_cache.active_rail_layer,
+            (rw_l * dpi).ceil().max(1.0) as u32,
+            (rh_l * dpi).ceil().max(1.0) as u32,
+        ) {
             let mut ar_ctx = UiCtx {
                 pm: &mut ar_pm,
                 tr: ctx.tr,
@@ -2709,7 +2894,11 @@ pub(crate) fn render_world_map(
         let oy_l = 8.0;
         let tp_w = (logical_w - ox_l).max(64.0);
         let tp_h = 38.0;
-        if let Some(mut tp_pm) = Pixmap::new((tp_w * dpi).ceil() as u32, (tp_h * dpi).ceil() as u32) {
+        if let Some(mut tp_pm) = reuse_layer_pixmap(
+            &mut wm_cache.top_pills_layer,
+            (tp_w * dpi).ceil() as u32,
+            (tp_h * dpi).ceil() as u32,
+        ) {
             let mut tp_ctx = UiCtx {
                 pm: &mut tp_pm,
                 tr: ctx.tr,
@@ -2767,6 +2956,22 @@ pub(crate) fn render_world_map(
             ctx.hits.extend(strip.hits.iter().cloned());
         }
     } else {
+        let mut old_strips = wm_cache
+            .floating_ctrl_strips
+            .take()
+            .map(|(_, s)| s)
+            .unwrap_or_default();
+        let mut take_strip_pm = |w: u32, h: u32| -> Option<Pixmap> {
+            if let Some(pos) = old_strips
+                .iter()
+                .position(|l| l.pixmap.width() == w && l.pixmap.height() == h)
+            {
+                let mut pm = old_strips.swap_remove(pos).pixmap;
+                pm.fill(Color::TRANSPARENT);
+                return Some(pm);
+            }
+            Pixmap::new(w, h)
+        };
         let mut strips: Vec<CachedUiLayer> = Vec::with_capacity(3);
         let right_edge = if drawer_open {
             (logical_w - DRAWER_W - DRAWER_MARGIN - 12.0).max(map_left + 80.0)
@@ -2780,7 +2985,7 @@ pub(crate) fn render_world_map(
         let r_w = 56.0f32;
         let r_h = (logical_h - r_oy_l - 8.0).max(160.0);
         if let Some(mut r_pm) =
-            Pixmap::new((r_w * dpi).ceil().max(1.0) as u32, (r_h * dpi).ceil().max(1.0) as u32)
+            take_strip_pm((r_w * dpi).ceil().max(1.0) as u32, (r_h * dpi).ceil().max(1.0) as u32)
         {
             let mut r_ctx = UiCtx {
                 pm: &mut r_pm,
@@ -2830,7 +3035,7 @@ pub(crate) fn render_world_map(
         let b_w = (map_right - map_left + 8.0).max(64.0);
         let b_h = 112.0f32;
         if let Some(mut b_pm) =
-            Pixmap::new((b_w * dpi).ceil().max(1.0) as u32, (b_h * dpi).ceil().max(1.0) as u32)
+            take_strip_pm((b_w * dpi).ceil().max(1.0) as u32, (b_h * dpi).ceil().max(1.0) as u32)
         {
             let mut b_ctx = UiCtx {
                 pm: &mut b_pm,
@@ -2881,7 +3086,7 @@ pub(crate) fn render_world_map(
             let t_w = (map_right - map_left + 8.0).max(64.0);
             let t_h = 44.0f32;
             if let Some(mut t_pm) =
-                Pixmap::new((t_w * dpi).ceil().max(1.0) as u32, (t_h * dpi).ceil().max(1.0) as u32)
+                take_strip_pm((t_w * dpi).ceil().max(1.0) as u32, (t_h * dpi).ceil().max(1.0) as u32)
             {
                 let mut t_ctx = UiCtx {
                     pm: &mut t_pm,
@@ -2947,9 +3152,11 @@ pub(crate) fn render_world_map(
         {
             blit_premul_over(ctx.pm, &cached.pixmap, cached.ox, cached.oy, 255);
             ctx.hits.extend(cached.hits.iter().cloned());
-        } else if let Some(mut z_pm) =
-            Pixmap::new(((btn_w + 2.0) * dpi).ceil() as u32, (23.0 * dpi).ceil() as u32)
-        {
+        } else if let Some(mut z_pm) = reuse_layer_pixmap(
+            &mut wm_cache.zoom_badge_layer,
+            ((btn_w + 2.0) * dpi).ceil() as u32,
+            (23.0 * dpi).ceil() as u32,
+        ) {
             let mut z_ctx = UiCtx {
                 pm: &mut z_pm,
                 tr: ctx.tr,
@@ -3027,7 +3234,7 @@ pub(crate) fn render_world_map(
             let oy_l = tel_y - 2.0;
             let tw_px = ((tel_w + 4.0) * dpi).ceil().max(1.0) as u32;
             let th_px = (30.0 * dpi).ceil().max(1.0) as u32;
-            if let Some(mut tel_pm) = Pixmap::new(tw_px, th_px) {
+            if let Some(mut tel_pm) = reuse_layer_pixmap(&mut wm_cache.telemetry_layer, tw_px, th_px) {
                 let mut tel_ctx = UiCtx {
                     pm: &mut tel_pm,
                     tr: ctx.tr,
@@ -3105,7 +3312,11 @@ pub(crate) fn render_world_map(
             let oy_l = DRAWER_TOP - 2.0;
             let rw = DRAWER_W + 4.0;
             let rh = dh + 4.0;
-            if let Some(mut rd_pm) = Pixmap::new((rw * dpi).ceil() as u32, (rh * dpi).ceil() as u32) {
+            if let Some(mut rd_pm) = reuse_layer_pixmap(
+                &mut wm_cache.right_drawer_layer,
+                (rw * dpi).ceil() as u32,
+                (rh * dpi).ceil() as u32,
+            ) {
                 let mut rd_ctx = UiCtx {
                     pm: &mut rd_pm,
                     tr: ctx.tr,
@@ -3130,15 +3341,38 @@ pub(crate) fn render_world_map(
                         assets.is_some(),
                         &mut missing,
                     ),
-                    RightDrawerMode::RouteSections => {
-                        render_route_sections_drawer(&mut rd_ctx, snap, ui, 2.0, 2.0, DRAWER_W, dh)
-                    }
-                    RightDrawerMode::Routes(tab) => {
-                        render_routes_drawer(&mut rd_ctx, snap, ui, *tab, 2.0, 2.0, DRAWER_W, dh)
-                    }
-                    RightDrawerMode::Settings(tab) => {
-                        render_settings_drawer(&mut rd_ctx, snap, ui, *tab, 2.0, 2.0, DRAWER_W, dh)
-                    }
+                    RightDrawerMode::RouteSections => render_route_sections_drawer(
+                        &mut rd_ctx,
+                        snap,
+                        ui,
+                        2.0,
+                        2.0,
+                        DRAWER_W,
+                        dh,
+                        &mut wm_cache.drawer_sub_pixmap,
+                    ),
+                    RightDrawerMode::Routes(tab) => render_routes_drawer(
+                        &mut rd_ctx,
+                        snap,
+                        ui,
+                        *tab,
+                        2.0,
+                        2.0,
+                        DRAWER_W,
+                        dh,
+                        &mut wm_cache.drawer_sub_pixmap,
+                    ),
+                    RightDrawerMode::Settings(tab) => render_settings_drawer(
+                        &mut rd_ctx,
+                        snap,
+                        ui,
+                        *tab,
+                        2.0,
+                        2.0,
+                        DRAWER_W,
+                        dh,
+                        &mut wm_cache.drawer_sub_pixmap,
+                    ),
                     RightDrawerMode::None => 0.0,
                 };
                 let mut hits_win = rd_ctx.hits;
@@ -3182,6 +3416,7 @@ pub(crate) fn render_world_map(
         }
     } else {
         wm_cache.right_drawer_layer = None;
+        wm_cache.drawer_sub_pixmap = None;
     }
 
     // Layer 5b: Region Switcher Popup, Language Menu, Route Reset Dropdown, Hover Tooltips, Context Menu, Toast.
@@ -3227,11 +3462,9 @@ pub(crate) fn render_world_map(
     let hits = ctx.hits;
     let slider_track_logical = ctx.slider_track;
     let ime_anchor_logical = ctx.ime_anchor;
-    if can_save_static {
+    if can_save_static && static_scene_clear_rect_now.is_some() {
         wm_cache.static_scene_key = static_scene_key_now;
         wm_cache.static_scene_clear_rect = static_scene_clear_rect_now;
-        wm_cache.static_scene_hits = hits.clone();
-        wm_cache.static_scene_vis_pins = visible_pins_screen.clone();
         wm_cache.static_scene_vis_count = visible_pins_count;
         wm_cache.static_scene_max_scrolls = (
             sidebar_max_scroll_y,
@@ -3271,6 +3504,8 @@ pub(crate) fn render_world_map(
         hits,
         visible_pins: visible_pins_count,
         visible_pins_screen,
+        hits_preserved: false,
+        vis_pins_skipped,
         dirty_rect_px: None,
         sidebar_max_scroll_y,
         group_rail_max_scroll_y,
@@ -3839,10 +4074,10 @@ fn render_left_sidebar(
         let src_name = web_provider_display_name(lang, &snap.active_web_provider);
         let is_foreign = !snap.active_web_provider.is_empty()
             && !matches!(snap.active_web_provider.as_str(), "hoyolab" | "miyoushe");
-        let is_override = !is_foreign && snap.web_filter_overridden;
+        let is_override = snap.web_filter_overridden;
         let bar_h = if is_override { 24.0 } else { 20.0 };
         let notice_rect = LogicalRect::new(inner_x, list_y, inner_w, bar_h);
-        let (bg, border, accent) = if is_foreign || is_override {
+        let (bg, border, accent) = if is_override {
             (
                 [0x3D, 0x22, 0x16, 0xEB],
                 [0xF5, 0x9E, 0x0B, 0xA8],
@@ -3886,7 +4121,7 @@ fn render_left_sidebar(
                 accent,
             );
         }
-        let msg = if is_foreign {
+        let msg = if is_override && is_foreign {
             tr(lang, "ui.wm.browser_live_foreign").replace("{source}", src_name)
         } else if is_override {
             tr(lang, "ui.wm.browser_live_override").replace("{source}", src_name)
@@ -3895,7 +4130,16 @@ fn render_left_sidebar(
         } else {
             tr(lang, "ui.wm.browser_live_notice")
         };
-        let btn_w = if is_override { 86.0 } else { 0.0 };
+        let sync_lbl = if is_override {
+            tr(lang, "ui.wm.btn.sync_from_web")
+        } else {
+            String::new()
+        };
+        let btn_w = if is_override {
+            (c.measure_label_w(&sync_lbl, 8.8) + 14.0).clamp(58.0, 92.0)
+        } else {
+            0.0
+        };
         c.text_trunc(
             &msg,
             notice_rect.x + 18.0,
@@ -3914,7 +4158,7 @@ fn render_left_sidebar(
                     btn_w,
                     bar_h - 6.0,
                 ),
-                &tr(lang, "ui.wm.btn.sync_from_web"),
+                &sync_lbl,
                 false,
                 Some(AMBER_STANDBY),
                 WorldMapHitTarget::SyncFiltersFromWeb,
@@ -4055,7 +4299,7 @@ fn render_left_sidebar(
         );
         return (0.0, 0.0);
     }
-    if !snap.catalog_available {
+    if !snap.catalog_available && snap.groups.is_empty() {
         c.text_trunc(
             &tr(lang, "ui.cc.pins.empty_catalog"),
             inner_x,
@@ -4305,8 +4549,9 @@ fn render_left_sidebar(
                         continue;
                     }
                     let rect = LogicalRect::new(pane_x, item_y + 2.0, card_w, card_h);
+                    let interactive = item.label_id > 0;
                     let target = WorldMapHitTarget::ToggleLabel(item.label_id);
-                    let hov = c.is_hovered(&target);
+                    let hov = interactive && c.is_hovered(&target);
                     let bg = if item.selected {
                         TAB_ACTIVE_WASH
                     } else if hov {
@@ -4353,11 +4598,11 @@ fn render_left_sidebar(
                         has_assets,
                         missing,
                     );
-                    let is_focused = snap.focused_label_ids.contains(&item.label_id);
+                    let is_focused = interactive && snap.focused_label_ids.contains(&item.label_id);
                     let star_rect = LogicalRect::new(rect.x + rect.w - 23.0, rect.y + 7.0, 20.0, 20.0);
                     let star_target = WorldMapHitTarget::ToggleFocusLabel(item.label_id);
-                    let star_hov = c.is_hovered(&star_target);
-                    let show_star = item.selected;
+                    let star_hov = interactive && c.is_hovered(&star_target);
+                    let show_star = interactive && item.selected;
                     if show_star {
                         let scx = (star_rect.x + star_rect.w * 0.5) * d;
                         let scy = (star_rect.y + star_rect.h * 0.5) * d;
@@ -4437,7 +4682,9 @@ fn render_left_sidebar(
                         if item.selected { BRIGHT_GOLD } else { MUTED_INK },
                         TextAlign::Left,
                     );
-                    c.hit(rect, target);
+                    if interactive {
+                        c.hit(rect, target);
+                    }
                     if show_star {
                         c.hit(star_rect, star_target);
                     }
@@ -5452,6 +5699,45 @@ fn render_active_route_bar(
     );
 }
 
+fn hash_str_set(set: &std::collections::HashSet<String>, h: &mut DefaultHasher) {
+    set.len().hash(h);
+    let mut xor_acc = 0u64;
+    let mut sum_acc = 0u64;
+    for s in set {
+        let mut ih = DefaultHasher::new();
+        s.hash(&mut ih);
+        let v = ih.finish();
+        xor_acc ^= v;
+        sum_acc = sum_acc.wrapping_add(v);
+    }
+    xor_acc.hash(h);
+    sum_acc.hash(h);
+}
+
+fn control_hover_draws_tooltip(snap: &WorldMapSnapshot, ui: &WorldMapUiState) -> bool {
+    let Some(ref hov) = ui.hovered_target else {
+        return false;
+    };
+    match hov {
+        WorldMapHitTarget::ToggleFollow
+        | WorldMapHitTarget::ZoomIn
+        | WorldMapHitTarget::ZoomOut
+        | WorldMapHitTarget::SetFloor(_)
+        | WorldMapHitTarget::ToggleLangMenu
+        | WorldMapHitTarget::ToggleSyncDrawer
+        | WorldMapHitTarget::ToggleRoutesDrawer
+        | WorldMapHitTarget::ToggleSettingsDrawer
+        | WorldMapHitTarget::CloseWindow
+        | WorldMapHitTarget::RouteClear => true,
+        WorldMapHitTarget::ToggleSidebar => !ui.sidebar_collapsed,
+        WorldMapHitTarget::RecordHotkey(act) => snap
+            .hotkeys
+            .iter()
+            .any(|r| &r.action == act && !r.conflict_hint.is_empty()),
+        _ => false,
+    }
+}
+
 fn render_control_hover_tooltip(
     c: &mut UiCtx<'_>,
     snap: &WorldMapSnapshot,
@@ -5852,8 +6138,13 @@ fn render_pin_drawer(
     };
     let meta_coords = format!("({:.0}, {:.0}) · {floor_txt}", det.lat, det.lng);
     c.text_trunc(&meta_coords, pad, y + 60.0, inner_w, 10.6, FontWeightRole::Regular, TELEMETRY_CYAN, TextAlign::Left);
-    if let Some((px, py)) = snap.player_pos
-        && snap.viewed_map_id == snap.player_map_id
+    let (live_mid, live_pos) = if let Some(ref lp) = ui.live_pose_override {
+        (lp.map_id, lp.pos)
+    } else {
+        (snap.player_map_id, snap.player_pos)
+    };
+    if let Some((px, py)) = live_pos
+        && snap.viewed_map_id == live_mid
     {
         let dist = (det.lng - px).hypot(det.lat - py);
         let dist_txt = tr_fmt(lang, "ui.wm.drawer.distance", &[("dist", &format!("{dist:.0} m"))]);
@@ -5971,7 +6262,11 @@ fn render_pin_drawer(
     let scroll_y = ui.drawer_scroll_y.clamp(0.0, max_scroll);
     let text_w = if max_scroll > 1.0 { inner_w - 10.0 } else { inner_w };
 
-    if let Some(mut sub_pm) = Pixmap::new((w * d).ceil().max(1.0) as u32, (body_h * d).ceil().max(1.0) as u32) {
+    if let Some(mut sub_pm) = reuse_pixmap(
+        &mut wm_cache.drawer_sub_pixmap,
+        (w * d).ceil().max(1.0) as u32,
+        (body_h * d).ceil().max(1.0) as u32,
+    ) {
         let mut sy = -scroll_y;
         let lx_in = 18.0;
         if let Some(gp) = guide_pm {
@@ -6027,6 +6322,7 @@ fn render_pin_drawer(
             Transform::identity(),
             None,
         );
+        wm_cache.drawer_sub_pixmap = Some(sub_pm);
     }
     if max_scroll > 1.0 {
         let mut pm_mut = c.pm.as_mut();
@@ -6089,6 +6385,7 @@ fn render_settings_drawer(
     y: f32,
     w: f32,
     h: f32,
+    drawer_sub_pixmap: &mut Option<Pixmap>,
 ) -> f32 {
     let d = c.dpi;
     let lang = c.lang;
@@ -6243,7 +6540,7 @@ fn render_settings_drawer(
 
     let sub_pw = (w * d).round().max(1.0) as u32;
     let sub_ph = (body_h * d).round().max(1.0) as u32;
-    let Some(mut sub_pm) = Pixmap::new(sub_pw, sub_ph) else {
+    let Some(mut sub_pm) = reuse_pixmap(drawer_sub_pixmap, sub_pw, sub_ph) else {
         return max_scroll;
     };
     let mut sub_ctx = UiCtx {
@@ -6282,6 +6579,7 @@ fn render_settings_drawer(
         Transform::identity(),
         None,
     );
+    *drawer_sub_pixmap = Some(sub_pm);
 
     // Remap sub-surface hit regions clamped vertically to visible scroll viewport.
     for mut hr in sub_hits {
@@ -6970,6 +7268,7 @@ fn render_routes_drawer(
     y: f32,
     w: f32,
     h: f32,
+    drawer_sub_pixmap: &mut Option<Pixmap>,
 ) -> f32 {
     let d = c.dpi;
     let lang = c.lang;
@@ -7240,7 +7539,7 @@ fn render_routes_drawer(
     let scroll_y = ui.drawer_scroll_y.clamp(0.0, max_scroll);
     let clip_w = (w * d).ceil().max(1.0) as u32;
     let clip_h = (body_h * d).ceil().max(1.0) as u32;
-    if let Some(mut sub_pm) = Pixmap::new(clip_w, clip_h) {
+    if let Some(mut sub_pm) = reuse_pixmap(drawer_sub_pixmap, clip_w, clip_h) {
         let mut sub_ctx = UiCtx {
             pm: &mut sub_pm,
             tr: c.tr,
@@ -7903,6 +8202,7 @@ fn render_routes_drawer(
             Transform::identity(),
             None,
         );
+        *drawer_sub_pixmap = Some(sub_pm);
         for mut hr in sub_hits {
             let cy0 = hr.rect.y.max(0.0);
             let cy1 = (hr.rect.y + hr.rect.h).min(body_h);
@@ -8061,7 +8361,7 @@ fn render_active_categories_rail(
         .groups
         .iter()
         .flat_map(|g| g.items.iter())
-        .filter(|it| it.selected)
+        .filter(|it| it.selected && it.label_id > 0)
         .collect();
     if selected_items.is_empty() {
         return 0.0;
@@ -8417,6 +8717,7 @@ fn render_route_reset_menu(
 }
 
 /// Renders the Web Map-identical Route Section Picker Drawer (`#gh-route-drawer`, opened via `S5/30 ▾`).
+#[allow(clippy::too_many_arguments)]
 fn render_route_sections_drawer(
     c: &mut UiCtx<'_>,
     snap: &WorldMapSnapshot,
@@ -8425,6 +8726,7 @@ fn render_route_sections_drawer(
     y: f32,
     w: f32,
     h: f32,
+    drawer_sub_pixmap: &mut Option<Pixmap>,
 ) -> f32 {
     let d = c.dpi;
     let lang = c.lang;
@@ -8547,7 +8849,7 @@ fn render_route_sections_drawer(
 
     let clip_w = (w * d).ceil().max(1.0) as u32;
     let clip_h = (list_h * d).ceil().max(1.0) as u32;
-    if let Some(mut sub_pm) = Pixmap::new(clip_w, clip_h) {
+    if let Some(mut sub_pm) = reuse_pixmap(drawer_sub_pixmap, clip_w, clip_h) {
         let mut sub_ctx = UiCtx {
             pm: &mut sub_pm,
             tr: c.tr,
@@ -8705,6 +9007,7 @@ fn render_route_sections_drawer(
         }
         let sub_hits = sub_ctx.hits;
         blit_premul_over(c.pm, &sub_pm, (x * d).round() as i32, (list_y * d).round() as i32, 255);
+        *drawer_sub_pixmap = Some(sub_pm);
         for mut hr in sub_hits {
             let cy0 = hr.rect.y.max(0.0);
             let cy1 = (hr.rect.y + hr.rect.h).min(list_h);
@@ -8805,7 +9108,13 @@ fn draw_world_map_route_overlay(
             continue;
         }
         let lbl = format!("S{}", badge.section_index + 1);
-        let bkey = (lbl.clone(), badge.enabled, false, dpi_q);
+        let bkey = (
+            lbl.clone(),
+            badge.enabled,
+            false,
+            dpi_q,
+            u32::from_ne_bytes(badge.color_rgba),
+        );
         let sp = if let Some(cached) = wm_cache.baked_route_badges.get(&bkey) {
             Arc::clone(cached)
         } else {
@@ -8852,7 +9161,7 @@ fn draw_world_map_route_overlay(
         }
         let is_first = first_undone == Some(stop.step);
         let num_str = stop.step.to_string();
-        let skey = (num_str.clone(), !stop.done, is_first, dpi_q);
+        let skey = (num_str.clone(), !stop.done, is_first, dpi_q, 0u32);
         let sp = if let Some(cached) = wm_cache.baked_route_badges.get(&skey) {
             Arc::clone(cached)
         } else {

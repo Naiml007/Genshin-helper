@@ -194,7 +194,9 @@
   const MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS = new Set([
     'ingest_snapshot',
     'claim_flush_batch',
-    'ack_flush_batch'
+    'ack_flush_batch',
+    'adopt_offline_ops',
+    'discard_offline_ops'
   ]);
 
   function inferRouteActionFromPayload(body, normMethod) {
