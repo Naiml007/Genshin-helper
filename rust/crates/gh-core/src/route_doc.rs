@@ -1897,13 +1897,15 @@ pub fn bettergi_to_hoyolab(map_id: i32, bx: f64, by: f64) -> Option<(f64, f64)> 
 
 /// Where the player stands at a BetterGI point, `(lat, lng)`.
 ///
-/// Teleport icons sit 8.5 m north of the ground on Teyvat and in The Chasm. The other maps have too few icons for a
-/// fit that good: there one step in the game is one step on the map, with offsets from the item and enemy pins.
-/// Checked beside BetterGI in the real game (tests/realgame) on maps 2, 9 and 36: within 1 m.
+/// Teleport icons sit 8.5 m north of the ground on Teyvat and in The Chasm, and 2 m east of it on Teyvat. The other
+/// maps have too few icons for a fit that good: there one step in the game is one step on the map, with offsets from
+/// the item and enemy pins. Checked beside BetterGI in the real game (tests/realgame, 200 arrivals) in five regions
+/// of map 2 and on maps 9 and 36: at most 1.5 m off to one side.
 fn bettergi_to_ground(map_id: i32, bx: f64, by: f64) -> Option<(f64, f64)> {
     let (lat, lng) = bettergi_to_hoyolab(map_id, bx, by)?;
     Some(match map_id {
-        2 | 9 => (lat + WORLD_ANCHOR_Y_OFFSET, lng),
+        2 => (lat + WORLD_ANCHOR_Y_OFFSET, lng - 2.0),
+        9 => (lat + WORLD_ANCHOR_Y_OFFSET, lng),
         7 => (269.0 - by, 198.6 - bx),
         34 => (1445.0 - by, 4000.4 - bx),
         36 => (224.5 - by, -152.2 - bx),
@@ -3368,9 +3370,11 @@ mod tests {
         // (map, BetterGI x, y, HoYoLAB lat, lng). Maps 2, 9 and 36: where the app saw the player when BetterGI got
         // there in the real game. Maps 7 and 34: the HoYoLAB pin of the same plant or ore.
         let spots = [
-            ("Teyvat", 8787.9, -3017.8, 5335.9, -9536.0),
-            ("Teyvat", 8623.9, -1949.9, 4268.9, -9370.7),
-            ("Teyvat", 8787.0, -1366.2, 3684.7, -9536.2),
+            ("Teyvat", -1551.9, 2114.1, 205.2, 800.4),    // Mondstadt
+            ("Teyvat", 1655.7, -636.2, 2955.1, -2406.6),  // Liyue
+            ("Teyvat", -2381.1, -4130.4, 6447.5, 1629.8), // Inazuma
+            ("Teyvat", 3083.4, 3452.5, -1132.1, -3834.2), // Fontaine
+            ("Teyvat", 8185.4, -1933.6, 4251.4, -8934.2), // Natlan
             ("Enkanomiya", 573.5, -538.6, 806.2, -377.5),
             ("Enkanomiya", 1479.2, -141.5, 411.2, -1281.7),
             ("Enkanomiya", 542.1, 772.0, -502.0, -344.5),
@@ -3397,6 +3401,7 @@ mod tests {
             let doc = parse_route_auto(&route(map, x, y), None).expect("bettergi route");
             let stop = &doc.sections[0].stops[1];
             let miss = (stop.lat - lat).hypot(stop.lng - lng);
+            // The player passed this close while running by: 1 to 4.5 m, well inside the auto-pass.
             assert!(miss < 5.0, "{map} ({x}, {y}): {miss:.1} m from where the player stands");
             let again = parse_route_auto(&doc.to_value().unwrap(), None).expect("reload");
             assert_eq!(again.sections, doc.sections, "{map}: a saved route must not move again");
@@ -4066,20 +4071,20 @@ mod tests {
         assert_eq!(sec.collectible_count(), 8);
 
         // Path at (-855, 2120) survived orientation skip as a Waypoint.
-        let (exp_lat, exp_lng) = bettergi_to_hoyolab(2, -855.0, 2120.0).unwrap();
+        let (exp_lat, exp_lng) = bettergi_to_ground(2, -855.0, 2120.0).unwrap();
         assert!(sec.stops.iter().any(|s| {
             s.kind == RouteStopKind::Waypoint
-                && (s.lat - exp_lat - WORLD_ANCHOR_Y_OFFSET).abs() < 1e-4
+                && (s.lat - exp_lat).abs() < 1e-4
                 && (s.lng - exp_lng).abs() < 1e-4
         }));
 
         // Movement-only path helpers became Waypoints, not Collectibles.
         for wp_bx in [-880.0, -900.0, -920.0, -940.0] {
-            let (wlat, wlng) = bettergi_to_hoyolab(2, wp_bx, 2980.0 + wp_bx).unwrap();
+            let (wlat, wlng) = bettergi_to_ground(2, wp_bx, 2980.0 + wp_bx).unwrap();
             assert!(
                 sec.stops.iter().any(|s| {
                     s.kind == RouteStopKind::Waypoint
-                        && (s.lat - wlat - WORLD_ANCHOR_Y_OFFSET).abs() < 1e-4
+                        && (s.lat - wlat).abs() < 1e-4
                         && (s.lng - wlng).abs() < 1e-4
                 }),
                 "expected Waypoint for bx={wp_bx}"

@@ -8,12 +8,12 @@ export function loadConversion() {
   const num = (v) => Number(v.replaceAll('_', '')), body = (name) => { const i = doc.indexOf(`fn ${name}(`); return doc.slice(i, doc.indexOf('\n}\n', i)); };
   const pins = new Map([...body('bettergi_pin_affine').matchAll(/(\d+) => \(([^)]+)\)/g)].map((m) => [Number(m[1]), m[2].split(',').map((v) => num(v.trim()))]));
   const shift = num(lib.match(/WORLD_ANCHOR_Y_OFFSET: f64 = ([-\d._]+)/)[1]), ground = body('bettergi_to_ground');
-  const shifted = (ground.match(/([\d |]+) => \(lat \+ WORLD_ANCHOR_Y_OFFSET, lng\)/)?.[1] ?? '').split('|').map(Number);
+  const shifted = new Map([...ground.matchAll(/(\d+) => \(lat \+ WORLD_ANCHOR_Y_OFFSET, lng(?: - ([\d.]+))?\)/g)].map((m) => [Number(m[1]), Number(m[2] ?? 0)]));
   const direct = new Map([...ground.matchAll(/(\d+) => \(([-\d._]+) - by, ([-\d._]+) - bx\)/g)].map((m) => [Number(m[1]), [num(m[2]), num(m[3])]]));
-  if (pins.size < 7 || !shifted.includes(2) || direct.size < 3) throw new Error('tests/realgame: the conversion in route_doc.rs moved, update score.mjs');
+  if (pins.size < 7 || !shifted.has(2) || direct.size < 3) throw new Error('tests/realgame: the conversion in route_doc.rs moved, update score.mjs');
   return (mapId, x, y) => {
     if (direct.has(mapId)) { const [n, e] = direct.get(mapId); return { lng: e - x, lat: n - y }; }
-    const [ax, ox, ay, oy] = pins.get(mapId); return { lng: ax * x + ox, lat: ay * y + oy + (shifted.includes(mapId) ? shift : 0) };
+    const [ax, ox, ay, oy] = pins.get(mapId); return { lng: ax * x + ox - (shifted.get(mapId) ?? 0), lat: ay * y + oy + (shifted.has(mapId) ? shift : 0) };
   };
 }
 
