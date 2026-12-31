@@ -3240,14 +3240,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const isVideo = cur && typeof cur.url === 'string' &&
               (/^https:\/\/(?:www|m)\.youtube\.com\/(?:watch\b|live\/)/.test(cur.url) ||
                 /^https:\/\/(?:www|m)\.bilibili\.com\/(?:[a-z]{2}\/)?(?:video\/|list\/)/.test(cur.url));
-            if (
-              isVideo &&
-              chrome.tabCapture &&
-              typeof chrome.tabCapture.getMediaStreamId === 'function'
-            ) {
+            const tabCaptureApi = chrome.tabCapture;
+            if (isVideo && tabCaptureApi && typeof tabCaptureApi.getMediaStreamId === 'function') {
               try {
                 // Capture media streamId directly in popup click turn to preserve MV3 activeTab gesture.
-                chrome.tabCapture.getMediaStreamId({ targetTabId: cur.id }, (streamId) => {
+                tabCaptureApi.getMediaStreamId({ targetTabId: cur.id }, (streamId) => {
                   const err = chrome.runtime && chrome.runtime.lastError;
                   sendToggle(cur.id, !err && streamId ? streamId : null);
                 });

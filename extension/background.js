@@ -4237,6 +4237,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // Read once: it is undefined on Firefox, and Mozilla's linter reports every direct use of it.
 const OFFSCREEN_API = chrome.offscreen;
+const TAB_CAPTURE_API = chrome.tabCapture;
 const GUIDE_VIDEO_OFFSCREEN = Boolean(OFFSCREEN_API && typeof OFFSCREEN_API.createDocument === 'function');
 const GUIDE_VIDEO_BILIBILI_MATCH = 'https://player.bilibili.com/player.html*';
 const GUIDE_VIDEO_YOUTUBE_MATCH = 'https://www.youtube.com/embed/*';
@@ -4769,12 +4770,12 @@ async function startVfTabCaptureKeepAlive(tabId, preCapturedStreamId = null) {
   try {
     let streamId = typeof preCapturedStreamId === 'string' && preCapturedStreamId ? preCapturedStreamId : null;
     if (!streamId) {
-      if (!chrome.tabCapture || typeof chrome.tabCapture.getMediaStreamId !== 'function') {
+      if (!TAB_CAPTURE_API || typeof TAB_CAPTURE_API.getMediaStreamId !== 'function') {
         vfKeepAliveActive = false;
         return false;
       }
       streamId = await new Promise((resolve, reject) => {
-        chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
+        TAB_CAPTURE_API.getMediaStreamId({ targetTabId: tabId }, (id) => {
           if (chrome.runtime && chrome.runtime.lastError) {
             reject(new Error(chrome.runtime.lastError.message));
           } else {
