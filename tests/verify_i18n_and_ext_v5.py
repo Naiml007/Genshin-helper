@@ -289,6 +289,7 @@ def verify_extension_i18n_and_manifest() -> None:
     )
     iss_txt = _read_text("installer/GenshinHelper.iss")
     assert "/sd 01/01/2000" not in iss_txt, "installer/GenshinHelper.iss must not use locale-dependent /sd 01/01/2000"
+    assert ".RegisterTaskDefinition(" not in iss_txt, "installer/GenshinHelper.iss must not pass a COM object to a COM method: older Inno Setup releases it twice and Setup crashes now and then"
     for required_iss in (
         "Schedule.Service",
         "DisallowStartIfOnBatteries := False",
