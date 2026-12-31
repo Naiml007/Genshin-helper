@@ -2147,13 +2147,15 @@ mod win32_impl {
                 LRESULT(0)
             }
             WM_APP_VO_SYNC | WM_TIMER => {
-                if let Ok(mut rt) = cell.try_borrow_mut() {
-                    if !rt.running.load(Ordering::Acquire) {
-                        unsafe {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                        return LRESULT(0);
+                // Release the borrow before destroying: WM_DESTROY runs inside the call and needs it to clean up.
+                let stopped = cell.try_borrow().is_ok_and(|rt| !rt.running.load(Ordering::Acquire));
+                if stopped {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
                     }
+                    return LRESULT(0);
+                }
+                if let Ok(mut rt) = cell.try_borrow_mut() {
                     if msg == WM_TIMER && wparam.0 == TIMER_VO_WDA {
                         if rt.applied_wda == WDA_EXCLUDEFROMCAPTURE.0 {
                             let _ = gh_win32::game_settings::refresh_exclude_from_capture(
