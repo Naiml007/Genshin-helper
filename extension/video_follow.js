@@ -337,6 +337,18 @@
    * deterministic unit/regression verification.
    */
   function detectMinimapCircleFromRgba(rgba, pw, ph, vw, vh) {
+    // The player arrow is far more vivid than snow, water or icons. Old, pale videos lack such an
+    // arrow: there the looser rule decides, and also where it sees a clearly better standard circle or
+    // knows the exact size of the one around the same arrow.
+    const vivid = detectCircleAroundCyan(rgba, pw, ph, vw, vh, 165, false);
+    const any = detectCircleAroundCyan(rgba, pw, ph, vw, vh, 70, true);
+    if (!vivid) return any;
+    const standard = any && any.area > 0 && !any.mode.startsWith('zoom');
+    const sameArrow = standard && Math.hypot(any.cx - vivid.cx, any.cy - vivid.cy) <= 20;
+    return standard && (sameArrow || any.score > vivid.score + 20) ? any : vivid;
+  }
+
+  function detectCircleAroundCyan(rgba, pw, ph, vw, vh, minBlueOverRed, allowHiddenArrow) {
     const n = pw * ph;
     if (pw < 32 || ph < 32 || n > MAX_PROBE_PIXELS || rgba.length < n * 4) return null;
 
@@ -352,7 +364,7 @@
         b >= 170 &&
         g >= 165 &&
         r <= 140 &&
-        b - r >= 70 &&
+        b - r >= minBlueOverRed &&
         g - r >= 55 &&
         b - g <= 55 &&
         g - b <= 40;
@@ -570,7 +582,7 @@
       chosen = bestStandard;
     } else if (bestZoomed && bestZoomed.score >= 15) {
       chosen = bestZoomed;
-    } else {
+    } else if (allowHiddenArrow) {
       // Fallback when a waypoint briefly hides the cyan arrow on standard 1x PC minimap.
       const rimPc = scoreRadialRim(pcCx, pcCy, pcR);
       if (rimPc >= 22) {

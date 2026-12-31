@@ -6734,21 +6734,31 @@ impl AppState {
                         ndarray::ArrayView3::from_shape((h as usize, w as usize, 3), &bgr)
                 {
                     use gh_cv::minimap_tracker::TrackerState;
-                    // Near the player first: it takes a few milliseconds and also works in cities and
-                    // on every floor, where the search of the whole map is slow and finds nothing.
-                    let near_player = |tr: &mut HybridMinimapTracker| {
-                        let p = player_sample.filter(|p| p.map_id == target_map_id)?;
+                    // A look around one place takes a few milliseconds and works in cities and on every
+                    // floor, where the search of the whole map is slow and finds nothing.
+                    let near = |tr: &mut HybridMinimapTracker, p: Option<gh_core::follow_play::WorldPoseSample>| {
+                        let p = p.filter(|p| p.map_id == target_map_id)?;
                         let floor = p.floor_id.filter(|_| p.is_underground);
                         tr.try_video_vicinity_lock(target_map_id, p.world_x, p.world_y, floor, view, now_s)
                     };
                     let was_tracking = tr.state() == TrackerState::Tracking;
-                    let mut locked_pose = if was_tracking { None } else { near_player(tr) };
-                    if locked_pose.is_none() {
+                    let guide = vf_ref.engine.active_streamer(now_s);
+                    // Following by movement alone slowly drifts off among streets and floors: there every
+                    // picture is matched with the map again.
+                    let detailed = guide.is_some_and(|g| g.is_underground)
+                        || tr.zoom_regime() == gh_cv::minimap_tracker::ZoomRegime::City;
+                    let minimap = HybridMinimapTracker::video_shows_minimap(view);
+                    let mut locked_pose = if !minimap || (was_tracking && !detailed) {
+                        None
+                    } else {
+                        near(tr, guide.filter(|_| !cut)).or_else(|| near(tr, player_sample))
+                    };
+                    if minimap && locked_pose.is_none() {
                         locked_pose = tr.step_array3(Some(view), Some(now_s), None).ok().filter(|p| {
                             p.state == TrackerState::Tracking && p.world_x.is_some() && p.world_y.is_some()
                         });
-                        if locked_pose.is_none() && was_tracking {
-                            locked_pose = near_player(tr);
+                        if locked_pose.is_none() && was_tracking && !detailed {
+                            locked_pose = near(tr, player_sample);
                         }
                     }
                     if let Some(pose) = locked_pose.take() {

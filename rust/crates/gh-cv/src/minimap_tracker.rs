@@ -2212,6 +2212,9 @@ const TELEPORT_SOBEL_RADIUS_W: f64 = 36.0;
 /// `zoom_tier` of the full-detail cells that find a video guide near the player. City streets and
 /// building floors need the detail: at half size the right place gets too few matches to be sure.
 const VIDEO_TIER: i32 = 1;
+/// The same with the dimmed floors below, as the game draws them. Some floors match only alone, some
+/// only like this.
+const VIDEO_STACKED_TIER: i32 = 2;
 /// The minimap picture the extension sends, used at its own size.
 const VIDEO_MM_PX: usize = 192;
 /// On real guide videos the wrong place never got more than 5 matches, the right one 10 or more.
@@ -2219,6 +2222,8 @@ const VIDEO_MIN_INLIERS: usize = 10;
 /// Enough to stop looking at the other floors.
 const VIDEO_SURE_INLIERS: usize = 20;
 const VIDEO_FLOOR_PAD_W: f64 = 100.0;
+/// Real minimaps in videos have 0.07 or more, menus and the big map 0.02 or less.
+const VIDEO_MIN_ARROW_FRAC: f64 = 0.05;
 /// Preparing a floor takes tens of milliseconds; the rest waits for the next picture.
 const VIDEO_NEW_CELLS_PER_FRAME: usize = 2;
 /// When the game itself singled out the destination, start tracking from it after this long even if
@@ -2552,8 +2557,8 @@ pub struct HybridMinimapTracker {
     sift_ref: SiftExtractor,
     video_sift_mm: SiftExtractor,
     video_sift_ref: SiftExtractor,
-    /// Layer (`None` = surface) where the video guide was last found; looked at first.
-    video_layer: Option<i32>,
+    /// Layer (`None` = surface) and tier where the video guide was last found; looked at first.
+    video_layer: (Option<i32>, i32),
     ref_cells_built: u64,
     cell_cache: VecDeque<(RefCellKey, RefCellRecord)>,
     max_cells: usize,
@@ -2764,7 +2769,7 @@ impl HybridMinimapTracker {
             sift_ref: SiftExtractor::new(950, 0.011, 15.0),
             video_sift_mm: SiftExtractor::new(600, 0.012, 15.0),
             video_sift_ref: SiftExtractor::new(2000, 0.011, 15.0),
-            video_layer: None,
+            video_layer: (None, VIDEO_TIER),
             ref_cells_built: 0,
             cell_cache: VecDeque::with_capacity(18),
             max_cells: 18,
@@ -4296,10 +4301,23 @@ impl HybridMinimapTracker {
         self.confirmed_span_world
     }
 
-    /// Floors around `(x, y)` in the order worth trying: where the guide was last found, the player's
-    /// own floor, the surface, the other floors of that building, then every other floor nearby.
-    fn video_layers_near(&self, map_id: i32, x: f64, y: f64, player_floor: Option<i32>) -> Vec<Option<i32>> {
-        let mut layers = vec![self.video_layer, player_floor, None];
+    /// Whether the player arrow is in the middle of a video picture. In a menu or on the big map it is
+    /// not, though the piece of map there may well match somewhere.
+    pub fn video_shows_minimap(mm_bgr: ArrayView3<'_, u8>) -> bool {
+        Self::center_cyan_arrow_frac(mm_bgr) >= VIDEO_MIN_ARROW_FRAC
+    }
+
+    /// Map cuts around `(x, y)` in the order worth trying, as `(floor, tier)`: where the guide was last
+    /// found, the player's own floor, the surface, the other floors of that building, every other floor
+    /// nearby, the same floors stacked, and last a wider and coarser cut of the open world.
+    fn video_layers_near(
+        &self,
+        map_id: i32,
+        x: f64,
+        y: f64,
+        player_floor: Option<i32>,
+    ) -> Vec<(Option<i32>, i32)> {
+        let mut layers = vec![player_floor, None];
         if let Some(db) = self.multimap_db.as_ref() {
             let group = player_floor.and_then(|f| db.resolve_floor_group_id(map_id, f));
             let mut near: Vec<_> = db
@@ -4313,9 +4331,15 @@ impl HybridMinimapTracker {
             near.sort_by_key(|r| Some(r.group_id) != group);
             layers.extend(near.iter().map(|r| Some(r.floor_id)));
         }
+        let stacked = layers.iter().filter(|f| f.is_some()).map(|f| (*f, VIDEO_STACKED_TIER));
         let mut seen = std::collections::HashSet::new();
-        layers.retain(|l| seen.insert(*l));
-        layers
+        [self.video_layer]
+            .into_iter()
+            .chain(layers.iter().map(|f| (*f, VIDEO_TIER)))
+            .chain(stacked)
+            .chain([(None, -1)])
+            .filter(|l| seen.insert(*l))
+            .collect()
     }
 
     /// Finds the guide of a video near the player `(hint_x, hint_y)`, in the open, in a city or on any
@@ -4348,16 +4372,11 @@ impl HybridMinimapTracker {
             ninl: usize,
             span_w: f64,
             theta_map_deg: f64,
-            fid: Option<i32>,
+            layer: (Option<i32>, i32),
         }
         let mut winner: Option<VicinityHit> = None;
         let mut new_cells = 0;
-        let probes = self
-            .video_layers_near(map_id, hint_x, hint_y, hint_floor_id)
-            .into_iter()
-            .map(|fid| (fid, VIDEO_TIER))
-            .chain([(None, -1)]); // the open world: a wider, coarser cut
-        for (fid, tier) in probes {
+        for (fid, tier) in self.video_layers_near(map_id, hint_x, hint_y, hint_floor_id) {
             if winner.as_ref().is_some_and(|b| b.ninl >= VIDEO_SURE_INLIERS) {
                 break;
             }
@@ -4396,12 +4415,13 @@ impl HybridMinimapTracker {
                     .is_some_and(|(sx, sy, sc)| sc >= 0.35 && (sx - wx).hypot(sy - wy) <= 10.0);
             }
             if verified && winner.as_ref().is_none_or(|b| ninl > b.ninl) {
-                winner = Some(VicinityHit { wx, wy, ninl, span_w, theta_map_deg, fid });
+                winner = Some(VicinityHit { wx, wy, ninl, span_w, theta_map_deg, layer: (fid, tier) });
             }
         }
 
-        let VicinityHit { wx, wy, ninl, span_w, theta_map_deg, fid } = winner?;
-        self.video_layer = fid;
+        let VicinityHit { wx, wy, ninl, span_w, theta_map_deg, layer } = winner?;
+        self.video_layer = layer;
+        let fid = layer.0;
         self.land_at(map_id, (wx, wy), fid, ts);
         self.confirmed_span_world = span_w;
         self.span_confirmed = true;
@@ -5920,7 +5940,7 @@ impl HybridMinimapTracker {
         zoom_tier: i32,
     ) -> Option<usize> {
         self.last_ug_cell_pending = false;
-        let z_eff = if zoom_tier == VIDEO_TIER || (!is_underground && zoom_tier == 0) {
+        let z_eff = if zoom_tier >= VIDEO_TIER || (!is_underground && zoom_tier == 0) {
             zoom_tier
         } else {
             -1
@@ -5958,8 +5978,11 @@ impl HybridMinimapTracker {
 
         let (patch_opt, meta) = if is_underground {
             let fid = floor_id?;
-            let (p, m, pending) =
-                self.extract_ug_pure_patch(map_id, fid, cx_cell, cy_cell, half_ext, ppu);
+            let (p, m, pending) = if z_eff == VIDEO_STACKED_TIER {
+                self.extract_ug_composite_patch(map_id, fid, cx_cell, cy_cell, half_ext, ppu)
+            } else {
+                self.extract_ug_pure_patch(map_id, fid, cx_cell, cy_cell, half_ext, ppu)
+            };
             self.last_ug_cell_pending = pending;
             (p, m)
         } else {
@@ -5971,7 +5994,7 @@ impl HybridMinimapTracker {
             return None;
         }
         let eq = clahe_u8(patch.view(), 2.0, (8, 8)).ok()?;
-        let sift = if z_eff == VIDEO_TIER { &self.video_sift_ref } else { &self.sift_ref };
+        let sift = if z_eff >= VIDEO_TIER { &self.video_sift_ref } else { &self.sift_ref };
         let (kp, des) = sift.detect_and_compute(eq.view(), None).ok()?;
         let sobel = sobel_magnitude_u8_f32(patch.view()).ok()?;
         let rec = RefCellRecord {
@@ -20819,6 +20842,20 @@ mod tests {
             tracker.try_video_vicinity_lock(2, -2600.0, -6775.0, None, crop.view(), 2.0).is_none(),
             "nothing there matches when the player is far away"
         );
+    }
+
+    #[test]
+    fn video_picture_counts_as_minimap_only_with_the_arrow_in_the_middle() {
+        // BGR: icy ground, with a 17 px arrow in the middle, off to the side, or missing.
+        let with_arrow_at = |at: Option<(usize, usize)>| {
+            Array3::from_shape_fn((192, 192, 3), |(y, x, c)| match at {
+                Some((ax, ay)) if x.abs_diff(ax) <= 8 && y.abs_diff(ay) <= 8 => [255, 235, 40][c],
+                _ => [200, 175, 150][c],
+            })
+        };
+        assert!(HybridMinimapTracker::video_shows_minimap(with_arrow_at(Some((96, 96))).view()));
+        assert!(!HybridMinimapTracker::video_shows_minimap(with_arrow_at(Some((40, 150))).view()));
+        assert!(!HybridMinimapTracker::video_shows_minimap(with_arrow_at(None).view()));
     }
 
     #[test]

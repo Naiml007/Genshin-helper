@@ -2743,6 +2743,17 @@ async function main() {
           drawChevron(ctx, 84, 62, 6);
         });
 
+        // Zoomed minimap over snow: the pale cyan patch above the arrow is bigger than the arrow.
+        const detSnow = probeSynth((ctx) => {
+          ctx.fillStyle = '#7f9fb4';
+          ctx.beginPath(); ctx.arc(118, 116, 111, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+          for (let x = 0; x < 320; x += 8) ctx.fillRect(x, 0, 4, 280);
+          ctx.fillStyle = '#82d2f0';
+          ctx.beginPath(); ctx.ellipse(120, 60, 20, 14, 0, 0, Math.PI * 2); ctx.fill();
+          drawChevron(ctx, 118, 116, 11);
+        });
+
         const gotFirst = await waitCond(() => frames.length >= 1 && frames[0].b64Len > 500);
         const firstCut = frames[0] ? frames[0].cut : false;
         const lockedGeo = window.__GH_VIDEO_FOLLOW__.getLockedGeo();
@@ -2802,6 +2813,7 @@ async function main() {
           detBlankNull: detBlank === null,
           detGpMode: detGp ? detGp.mode : null,
           detIcyMode: detIcy ? detIcy.mode : null,
+          detSnowAt: detSnow ? [Math.round(detSnow.cx), Math.round(detSnow.cy)] : null,
           detZoomMode: detZoom ? detZoom.mode : null,
           detZoomR: detZoom ? Math.round(detZoom.r) : 0,
           lockedCalibrated: Boolean(lockedGeo && lockedGeo.spanCalibrated),
@@ -2824,6 +2836,8 @@ async function main() {
         !res.detBlankNull ||
         res.detGpMode !== 'gamepad' ||
         res.detIcyMode !== 'pc_1x' ||
+        !res.detSnowAt ||
+        Math.hypot(res.detSnowAt[0] - 236, res.detSnowAt[1] - 232) > 14 ||
         !String(res.detZoomMode || '').startsWith('zoom_') ||
         res.detZoomR < 190 ||
         res.detZoomR > 250 ||
