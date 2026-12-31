@@ -5,7 +5,7 @@
 use crate::atomic_io;
 use crate::multimap::{MultimapDb, WaypointEntry};
 use crate::tsp_route::{MAX_TSP_PINS, TspCoordInput, TspId, TspPinInput, TspPlanOptions, plan_route};
-use crate::{CoreError, CoreResult};
+use crate::{CoreError, CoreResult, WORLD_ANCHOR_MAP_IDS, WORLD_ANCHOR_Y_OFFSET};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -178,6 +178,9 @@ pub struct RouteDocument {
     pub map_name: String,
     pub source: RouteSource,
     pub sections: Vec<RouteSection>,
+    /// The BetterGI stops are on the ground. Files saved by older versions lack this and are moved once when loaded.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bgi_on_ground: bool,
 }
 
 impl Default for RouteDocument {
@@ -194,6 +197,7 @@ impl Default for RouteDocument {
                 ..Default::default()
             },
             sections: Vec::new(),
+            bgi_on_ground: false,
         }
     }
 }
@@ -378,6 +382,15 @@ impl RouteAdapter for GhRouteJsonAdapter {
                     return Err(CoreError::InvalidData(
                         "Route stop contains non-finite coordinates".to_owned(),
                     ));
+                }
+            }
+        }
+        if !doc.bgi_on_ground {
+            let map_id = doc.map_id;
+            for stop in doc.sections.iter_mut().flat_map(|s| &mut s.stops) {
+                if stop.id.starts_with("bgi:") {
+                    stop.lat += bettergi_ground_shift(map_id);
+                    doc.bgi_on_ground = true;
                 }
             }
         }
@@ -570,6 +583,7 @@ impl RouteAdapter for HoYoLabRouteAdapter {
                 author,
             },
             sections,
+            ..Default::default()
         };
         doc.normalize_and_enrich(db);
         Ok(doc)
@@ -1852,8 +1866,8 @@ fn opt_f64(val: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// Verified affine transform from BetterGI coordinates `(bx = unity_z, by = unity_x)`
-/// into canonical HoYoLAB world coordinates `(lat = y_pos, lng = x_pos)`.
+/// Affine transform from BetterGI coordinates `(bx = unity_z, by = unity_x)` into HoYoLAB world coordinates
+/// `(lat = y_pos, lng = x_pos)`, fitted on teleport pins: add [`bettergi_ground_shift`] for a spot on the ground.
 pub fn bettergi_to_hoyolab(map_id: i32, bx: f64, by: f64) -> Option<(f64, f64)> {
     if !bx.is_finite() || !by.is_finite() {
         return None;
@@ -1871,6 +1885,16 @@ pub fn bettergi_to_hoyolab(map_id: i32, bx: f64, by: f64) -> Option<(f64, f64)> 
     let lng = ax * bx + ox;
     let lat = ay * by + oy;
     (lat.is_finite() && lng.is_finite()).then_some((lat, lng))
+}
+
+/// How far (in `lat`) the ground lies from the teleport-icon anchor that [`bettergi_to_hoyolab`] returns.
+/// Measured with the app beside BetterGI in the real game: 8.8 m on Teyvat (47 arrivals, tests/realgame).
+fn bettergi_ground_shift(map_id: i32) -> f64 {
+    if WORLD_ANCHOR_MAP_IDS.contains(&map_id) {
+        WORLD_ANCHOR_Y_OFFSET
+    } else {
+        0.0
+    }
 }
 
 fn parse_bettergi_map_id(name: &str) -> i32 {
@@ -2257,6 +2281,9 @@ impl RouteAdapter for BetterGiRouteAdapter {
                 ));
             }
 
+            if stop_id.starts_with("bgi:") {
+                lat += bettergi_ground_shift(map_id);
+            }
             let mut stop = RouteStop {
                 id: stop_id,
                 kind,
@@ -2341,6 +2368,7 @@ impl RouteAdapter for BetterGiRouteAdapter {
                 author,
             },
             sections,
+            bgi_on_ground: true,
         };
         doc.normalize_and_enrich(db);
         Ok(doc)
@@ -2461,6 +2489,7 @@ pub fn merge_route_documents(
             author: None,
         },
         sections,
+        bgi_on_ground: true,
     };
     out.normalize_and_enrich(db);
     Ok(out)
@@ -2822,6 +2851,7 @@ pub fn build_route_doc_from_pins(
             author: None,
         },
         sections,
+        bgi_on_ground: true,
     };
     doc.normalize_and_enrich(db);
     Ok(doc)
@@ -3316,6 +3346,64 @@ mod tests {
         assert_eq!(doc.sections[0].collectible_count(), 1);
     }
 
+    /// BetterGI records where the character stands. The affine alone ends on HoYoLAB's teleport-icon anchor, 8.5 m
+    /// north of the ground on maps 2, 9, 34 and 36, too far for the 5 m farm auto-pass.
+    #[test]
+    fn bettergi_stops_land_on_the_ground_and_old_saved_routes_move_once() {
+        let route = |map: &str| {
+            json!({
+                "info": { "name": "R", "map_name": map },
+                "positions": [
+                    { "x": 100.0, "y": -50.0, "type": "teleport" },
+                    { "x": 160.0, "y": -50.0, "type": "path" },
+                    { "x": 200.0, "y": -50.0, "type": "target" }
+                ]
+            })
+        };
+        let north = |doc: &RouteDocument, i: usize| {
+            let bx = [100.0, 160.0, 200.0][i];
+            doc.sections[0].stops[i].lat - bettergi_to_hoyolab(doc.map_id, bx, -50.0).unwrap().0
+        };
+        for (map, shift) in [
+            ("Teyvat", -8.5),
+            ("TheChasm", -8.5),
+            ("SeaOfBygoneEras", -8.5),
+            ("AncientSacredMountain", -8.5),
+            ("Enkanomiya", 0.0),
+            ("MoonCanon", 0.0),
+        ] {
+            let doc = parse_route_auto(&route(map), None).expect("bettergi route");
+            for i in 0..3 {
+                assert!((north(&doc, i) - shift).abs() < 1e-6, "{map} stop {i}: {}", north(&doc, i));
+            }
+            let again = parse_route_auto(&doc.to_value().unwrap(), None).expect("reload");
+            assert_eq!(again.sections, doc.sections, "{map}: a saved route must not move again");
+        }
+
+        // A teleport snapped to its HoYoLAB pin stays on the pin.
+        let db = mock_db();
+        let doc = parse_route_auto(&route("Teyvat"), Some(&db)).expect("with waypoints");
+        for stop in doc.sections[0].stops.iter().filter(|s| !s.id.starts_with("bgi:")) {
+            assert!(db.waypoints_for_map(2).iter().any(|w| w.y_pos == stop.lat && w.x_pos == stop.lng));
+        }
+
+        // Saved by an older version: no marker, still on the icon anchor.
+        let old = json!({
+            "format": ROUTE_FORMAT, "version": 1, "title": "Old", "map_id": 2, "source": { "provider": "merged" },
+            "sections": [{ "stops": [
+                { "id": "42", "kind": "teleport", "lat": 10.0, "lng": 20.0 },
+                { "id": "bgi:0123456789abcdef:1", "kind": "collectible", "lat": 30.0, "lng": 40.0 }
+            ] }]
+        });
+        let doc = parse_route_auto(&old, None).expect("old route");
+        assert_eq!(doc.sections[0].stops.iter().map(|s| s.lat).collect::<Vec<_>>(), [10.0, 21.5]);
+        let again = parse_route_auto(&doc.to_value().unwrap(), None).expect("reload");
+        assert_eq!(again.sections, doc.sections);
+        let merged = merge_route_documents("Merged", vec![doc.clone(), doc.clone()], None, None).expect("merge");
+        let again = parse_route_auto(&merged.to_value().unwrap(), None).expect("reload merged");
+        assert_eq!(again.sections, merged.sections);
+    }
+
     #[test]
     fn bettergi_7_map_affine_and_auto_parse_split_teleports() {
         for mid in [2, 7, 9, 34, 36, 37, 40] {
@@ -3449,6 +3537,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         };
 
         let out = merge_route_documents("", vec![single.clone()], None, Some(&db))
@@ -3947,7 +4036,7 @@ mod tests {
         let (exp_lat, exp_lng) = bettergi_to_hoyolab(2, -855.0, 2120.0).unwrap();
         assert!(sec.stops.iter().any(|s| {
             s.kind == RouteStopKind::Waypoint
-                && (s.lat - exp_lat).abs() < 1e-4
+                && (s.lat - exp_lat - WORLD_ANCHOR_Y_OFFSET).abs() < 1e-4
                 && (s.lng - exp_lng).abs() < 1e-4
         }));
 
@@ -3957,7 +4046,7 @@ mod tests {
             assert!(
                 sec.stops.iter().any(|s| {
                     s.kind == RouteStopKind::Waypoint
-                        && (s.lat - wlat).abs() < 1e-4
+                        && (s.lat - wlat - WORLD_ANCHOR_Y_OFFSET).abs() < 1e-4
                         && (s.lng - wlng).abs() < 1e-4
                 }),
                 "expected Waypoint for bx={wp_bx}"
