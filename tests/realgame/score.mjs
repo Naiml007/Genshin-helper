@@ -27,13 +27,16 @@ export function readBetterGi(text, dayStartMs) {
   return { arrivals, routes };
 }
 
-/** The farm spots of a followed route that BetterGI reached, and whether the app passed them. Stop ids end with the raw position's index. */
+/** The farm spots of a followed route that BetterGI reached, and whether the app passed them. Stop ids end with the point's own id in the file. */
 export function passedSpots(route, arrivals) {
   const spots = new Map();
   for (const a of arrivals) {
     if (a.at < route.from || a.at > (route.to ?? Infinity)) continue;
-    const i = route.positions.findIndex(([x, y]) => Math.abs(x - a.x) < 0.06 && Math.abs(y - a.y) < 0.06), stop = route.stops[i];
-    if (stop?.kind === 'collectible') spots.set(i, { passed: stop.passed });
+    // One place can be listed several times (fight, then pick up); the app keeps one farm spot for it.
+    for (const p of route.positions) {
+      const stop = Math.abs(p.x - a.x) < 0.06 && Math.abs(p.y - a.y) < 0.06 && route.stops[p.id];
+      if (stop && stop.kind === 'collectible') spots.set(p.id, { id: p.id, at: a.at, passed: stop.passed });
+    }
   }
   return [...spots.values()];
 }

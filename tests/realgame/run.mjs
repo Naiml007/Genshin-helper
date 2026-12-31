@@ -78,7 +78,7 @@ try {
     if (!files.has(file)) return;
     const raw = JSON.parse(readFileSync(files.get(file), 'utf8').replace(/^\uFEFF/, '')), answer = await api('/route', { action: 'import', raw });
     if (!answer || answer.ok === false || answer.error) throw new Error(`the app refused ${file}: ${JSON.stringify(answer)}`);
-    open = { file, from: Date.now(), positions: raw.positions.map((p) => [p.x, p.y]), stops: {} }; run.routes.push(open);
+    open = { file, from: Date.now(), positions: raw.positions.map((p, i) => ({ id: String(p.id ?? i), x: p.x, y: p.y })), stops: {} }; run.routes.push(open);
   };
   const running = readBetterGi(tail, run.day).routes.at(-1) ?? readBetterGi(read(Math.max(0, seen - 3000000)).toString('utf8'), run.day).routes.at(-1);
   if (running) await follow(running.file);
