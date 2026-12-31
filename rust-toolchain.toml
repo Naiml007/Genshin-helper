@@ -1,0 +1,7 @@
+# One Rust version for this PC, every contributor and GitHub. GitHub used to take the newest one by itself, so a new
+# Rust release (new clippy rules) broke CI on code that had passed here. Raise it on purpose, in its own commit, after
+# the full gate passed with it; the caches of the old version are dead then.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

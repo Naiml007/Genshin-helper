@@ -1,0 +1,18 @@
+2026-12-29T14:58:38.2316584Z [31;1m [0m [31;1mstderr[0m [31;1m───[0m
+2026-12-29T14:58:38.2316984Z 
+2026-12-29T14:58:38.2318022Z     [0m[31;1mthread 'state::tests::world_map_wave5_controls_audio_live_override_focus_submaps_and_journal_isolation' (4048) panicked at crates/gh-app/src/state.rs:19028:9:[0m
+2026-12-29T14:58:38.2319903Z     [31;1massertion `left == right` failed: alt+f4 must report blocking error severity[0m
+2026-12-29T14:58:38.2320644Z       left: "ok"
+2026-12-29T14:58:38.2321058Z      right: "error"
+2026-12-29T14:58:38.2321968Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+2026-12-29T14:58:38.2322537Z 
+2026-12-29T14:58:38.2425728Z [32;1m        PASS[0m [   0.113s] ( 126/1053) [35;1mgh-app[0m [36mstate::tests[0m[36m::[0m[34;1msuppress_ctx_tracks_flags_lock_free_and_hud_radar_config_watcher_never_deadlock[0m
+2026-12-29T14:59:17.9529876Z [31;1m        FAIL[0m [   0.016s] ( 125/1053) [35;1mgh-app[0m [36mstate::tests[0m[36m::[0m[34;1mworld_map_wave5_controls_audio_live_override_focus_submaps_and_journal_isolation[0m
+2026-12-29T14:59:17.9555957Z [31;1merror[0m: test run failed
+2026-12-29T14:59:17.9586441Z ##[error]Process completed with exit code 100.
+2026-12-29T14:59:17.9750023Z Post job cleanup.
+2026-12-29T14:59:18.0707710Z [command]/usr/bin/git version
+2026-12-29T14:59:18.0763052Z git version 2.56.1
+2026-12-29T14:59:18.0791763Z Temporarily overriding HOME='/home/runner/work/_temp/04e8ad16-d3e7-4f56-8b3f-117b1b41b644' before making global git config changes
+2026-12-29T14:59:18.0793536Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-29T14:59:18.0801310Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/Genshin-helper/Genshin-helper

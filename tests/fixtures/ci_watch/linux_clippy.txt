@@ -1,0 +1,23 @@
+2026-12-24T15:24:59.5935491Z [1m[92m    Checking[0m gh-hud (/home/runner/work/Genshin-helper/Genshin-helper/rust/crates/gh-hud)
+2026-12-24T15:24:59.6245032Z [1m[92m   Compiling[0m gh-app (/home/runner/work/Genshin-helper/Genshin-helper/rust/crates/gh-app)
+2026-12-24T15:24:59.8545329Z [1m[92m   Compiling[0m gh-sim (/home/runner/work/Genshin-helper/Genshin-helper/rust/crates/gh-sim)
+2026-12-24T15:25:02.5994599Z [1m[91merror[0m[1m: function `point_in_rect` is never used[0m
+2026-12-24T15:25:02.6024632Z    [1m[94m--> [0mcrates/gh-hud/src/nav_hud.rs:782:4
+2026-12-24T15:25:02.6044716Z     [1m[94m|[0m
+2026-12-24T15:25:02.6074319Z [1m[94m782[0m [1m[94m|[0m fn point_in_rect(px: i32, py: i32, rect: RectI32) -> bool {
+2026-12-24T15:25:02.6084091Z     [1m[94m|[0m    [1m[91m^^^^^^^^^^^^^[0m
+2026-12-24T15:25:02.6113817Z     [1m[94m|[0m
+2026-12-24T15:25:02.6164364Z     [1m[94m= [0m[1mnote[0m: `-D dead-code` implied by `-D warnings`
+2026-12-24T15:25:02.6174576Z     [1m[94m= [0m[1mhelp[0m: to override `-D warnings` add `#[expect(dead_code)]` or `#[allow(dead_code)]`
+2026-12-24T15:25:02.6193610Z 
+2026-12-24T15:25:02.8374984Z [1m[91merror[0m: could not compile `gh-hud` (lib test) due to 1 previous error
+2026-12-24T15:25:02.8376245Z [1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+2026-12-24T15:25:08.7036458Z ##[error]Process completed with exit code 101.
+2026-12-24T15:25:08.7172628Z Post job cleanup.
+2026-12-24T15:25:08.8043351Z [command]/usr/bin/git version
+2026-12-24T15:25:08.8089089Z git version 2.56.1
+2026-12-24T15:25:08.8130053Z Temporarily overriding HOME='/home/runner/work/_temp/f80ff777-6dd1-4cde-a74b-ebe376beea43' before making global git config changes
+2026-12-24T15:25:08.8131272Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-24T15:25:08.8136630Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/Genshin-helper/Genshin-helper
+2026-12-24T15:25:08.8176570Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-24T15:25:08.8208400Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"

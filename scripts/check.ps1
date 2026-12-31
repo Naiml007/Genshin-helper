@@ -16,8 +16,8 @@ scratch\web_scenario_all.json) are absent from the current worktree, they are
 resolved automatically from the main checkout reported by `git worktree list`.
 
 Canonical check order & default parallel schedule:
-  Stage 1 (parallel):  guards, audit, ext-i18n, multimap-unit
-  Stage 2 (serial):    clippy
+  Stage 1 (parallel):  guards, audit, ext-i18n, multimap-unit, ci-static
+  Stage 2 (parallel):  clippy || linux
   Stage 3 (alone):     nextest (isolated for real WH_KEYBOARD_LL/WH_MOUSE_LL hooks)
   Stage 4a (parallel): Track A [frames] || Track B [provider-fixtures -> ext-smoke -> blackbox]
   Stage 4b (alone):    qa (full CPU mask)
@@ -25,6 +25,10 @@ Canonical check order & default parallel schedule:
   Stage 6 (alone):     web-bench
   Stage 7 (alone):     provider-live
   Stage 8 (alone):     player-long (opt-in pre-release soak via -LongSession or -Checks player-long)
+
+`ci-static` and `linux` are the parts of GitHub CI that no other check covers, run from the very files GitHub uses
+(scripts/ci/static.ps1 and scripts/ci/linux.sh), so that a push does not find out there. `linux` builds and tests a clean
+copy of the commit in WSL and reads SKIPPED until `scripts/ci/linux_local.ps1 -Setup` made the Linux box.
 
 `player` runs tests/player: the whole app and the real extension, played against recorded games in
 real time. After the summary the script lists what this change still needs a person in the game for.
@@ -139,7 +143,9 @@ $script:CheckOrder = @(
     'audit'
     'ext-i18n'
     'multimap-unit'
+    'ci-static'
     'clippy'
+    'linux'
     'nextest'
     'frames'
     'provider-fixtures'
@@ -381,7 +387,19 @@ function Select-CheckPlan {
     )
     # assets/** files are compiled into the crates (include_str!/include_bytes!: locales,
     # category aliases, tray icons, zoom thumb template), so they need the Rust checks too.
-    $rustMatches = @($paths | Where-Object { $_ -like 'rust/*' -or $_ -like 'assets/*' })
+    $rustMatches = @($paths | Where-Object { $_ -like 'rust/*' -or $_ -like 'assets/*' -or $_ -eq 'rust-toolchain.toml' })
+    # Parts of GitHub CI that no other check covers.
+    $ciStaticMatches = @(
+        $paths | Where-Object {
+            $_ -like 'extension/*' -or
+            $_ -like 'scripts/*' -or
+            $_ -like 'tests/*.py' -or
+            $_ -like 'tests/fixtures/ci_watch/*' -or
+            $_ -like 'rust/*' -or
+            $_ -eq 'rust-toolchain.toml'
+        }
+    )
+    $linuxMatches = @($rustMatches) + @($paths | Where-Object { $_ -like 'scripts/ci/linux*' })
     $framesSimPaths = @(
         'rust/crates/gh-sim/src/frames.rs'
         'rust/crates/gh-sim/src/qa_cache.rs'
@@ -587,6 +605,18 @@ function Select-CheckPlan {
                     if ($multimapUnitMatches.Count -gt 0) {
                         $selected = $true
                         $reason = Format-MatchReason -MatchedPaths $multimapUnitMatches
+                    }
+                }
+                'ci-static' {
+                    if ($ciStaticMatches.Count -gt 0) {
+                        $selected = $true
+                        $reason = Format-MatchReason -MatchedPaths $ciStaticMatches
+                    }
+                }
+                'linux' {
+                    if ($linuxMatches.Count -gt 0) {
+                        $selected = $true
+                        $reason = Format-MatchReason -MatchedPaths $linuxMatches
                     }
                 }
                 'clippy' {
@@ -1678,9 +1708,10 @@ function Get-CheckSchedule {
                 [PSCustomObject]@{ Names = @('audit') }
                 [PSCustomObject]@{ Names = @('ext-i18n') }
                 [PSCustomObject]@{ Names = @('multimap-unit') }
+                [PSCustomObject]@{ Names = @('ci-static') }
             )
         }
-        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('clippy') }) }
+        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('clippy') }, [PSCustomObject]@{ Names = @('linux') }) }
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('nextest') }) }
         [PSCustomObject]@{
             Tracks = @(
@@ -2668,6 +2699,26 @@ function Build-RealExecutors {
             $outcome.ExitCode = $rc
         }.GetNewClosure()
 
+        'ci-static' = {
+            param($outcome)
+            if ([string]::IsNullOrWhiteSpace($EnvInfo.PythonExe)) {
+                [Console]::Out.WriteLine('[ci-static] FAIL: .venv\Scripts\python.exe not found in current tree or main checkout.')
+                $outcome.ExitCode = 1
+                return
+            }
+            # The skipped steps are the checks guards, audit, ext-i18n and multimap-unit.
+            $outcome.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', (Join-Path $repoRoot 'scripts\ci\static.ps1'), '-Python', $EnvInfo.PythonExe, '-Skip', 'versions,locales,coverage,multimap,travel,i18n,audit')
+        }.GetNewClosure()
+
+        'linux' = {
+            param($outcome)
+            $outcome.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', (Join-Path $repoRoot 'scripts\ci\linux_local.ps1'))
+            if ($outcome.ExitCode -eq 3) {
+                $outcome.Skipped = $true
+                $outcome.ExitCode = 0
+            }
+        }.GetNewClosure()
+
         'clippy' = {
             param($outcome)
             if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -2675,7 +2726,7 @@ function Build-RealExecutors {
                 $outcome.ExitCode = 1
                 return
             }
-            $outcome.ExitCode = Invoke-NativeStream -FilePath 'cargo' -ArgumentList @('clippy', '--manifest-path', $manifestPath, '--workspace', '--all-targets', '--', '-D', 'warnings')
+            $outcome.ExitCode = Invoke-NativeStream -FilePath 'cargo' -ArgumentList @('clippy', '--manifest-path', $manifestPath, '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings')
         }.GetNewClosure()
 
         'nextest' = {
@@ -2685,7 +2736,7 @@ function Build-RealExecutors {
                 $outcome.ExitCode = 1
                 return
             }
-            $outcome.ExitCode = Invoke-NativeStream -FilePath 'cargo' -ArgumentList @('nextest', 'run', '--manifest-path', $manifestPath, '--workspace')
+            $outcome.ExitCode = Invoke-NativeStream -FilePath 'cargo' -ArgumentList @('nextest', 'run', '--manifest-path', $manifestPath, '--locked', '--workspace')
         }.GetNewClosure()
 
         'frames' = {
@@ -2988,25 +3039,25 @@ function Invoke-SelfTest {
         @{
             Name     = 'extension/** -> ext-i18n, multimap-unit, provider-fixtures, ext-smoke + web-bench recommendation'
             Paths    = @('extension/popup.js')
-            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'provider-fixtures', 'ext-smoke', 'player')
+            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'ci-static', 'provider-fixtures', 'ext-smoke', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'assets/locales/** -> ext-i18n, clippy, nextest (bundles are include_str! into gh-core)'
             Paths    = @('assets/locales/en.json')
-            Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'tests/verify_i18n_and_ext_v5.py -> ext-i18n'
             Paths    = @('tests/verify_i18n_and_ext_v5.py')
-            Expected = @('guards', 'audit', 'ext-i18n')
+            Expected = @('guards', 'audit', 'ext-i18n', 'ci-static')
             RecWb    = $false
         }
         @{
             Name     = 'assets/zoom_thumb_template.png -> clippy, nextest, frames, qa (CV template compiled into gh-cv)'
             Paths    = @('assets/zoom_thumb_template.png')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa', 'player')
+            Expected = @('guards', 'audit', 'clippy', 'linux', 'nextest', 'frames', 'qa', 'player')
             RecWb    = $false
         }
         @{
@@ -3036,7 +3087,7 @@ function Invoke-SelfTest {
         @{
             Name     = 'rust/crates/gh-core/src/map_bridge.rs -> multimap-unit, clippy, nextest, qa'
             Paths    = @('rust/crates/gh-core/src/map_bridge.rs')
-            Expected = @('guards', 'audit', 'multimap-unit', 'clippy', 'nextest', 'qa', 'player')
+            Expected = @('guards', 'audit', 'multimap-unit', 'ci-static', 'clippy', 'linux', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
@@ -3060,205 +3111,205 @@ function Invoke-SelfTest {
         @{
             Name     = 'rust/** (gh-hud) -> clippy, nextest only'
             Paths    = @('rust/crates/gh-hud/src/lib.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-net/** (sync_server) -> clippy, nextest, blackbox + web-bench rec'
             Paths    = @('rust/crates/gh-net/src/sync_server.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'rust/crates/gh-net/src/hd_assets* -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-net/src/hd_assets.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/tracking_loop.rs -> clippy, nextest, blackbox, qa + web-bench rec'
             Paths    = @('rust/crates/gh-app/src/tracking_loop.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'rust/crates/gh-app/src/callbacks.rs -> clippy, nextest, blackbox, qa + web-bench rec'
             Paths    = @('rust/crates/gh-app/src/callbacks.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'rust/crates/gh-app/src/state.rs (kept in qa) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/state.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/tracking_stack.rs (kept in qa) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/tracking_stack.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/mmap_view.rs (kept in qa) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/mmap_view.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/session_recorder.rs (kept in qa) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/session_recorder.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/diagnostics.rs (kept in qa: on the replay path) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/diagnostics.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/config_watcher.rs (qa-excluded) -> clippy, nextest, blackbox (no qa)'
             Paths    = @('rust/crates/gh-app/src/config_watcher.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/log_buffer.rs (kept in qa: on the replay path) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/log_buffer.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/main.rs (qa-excluded) -> clippy, nextest, blackbox (no qa)'
             Paths    = @('rust/crates/gh-app/src/main.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/minimap_recorder.rs (qa-excluded) -> clippy, nextest, blackbox (no qa)'
             Paths    = @('rust/crates/gh-app/src/minimap_recorder.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/mmap_guide.rs (qa-excluded) -> clippy, nextest, blackbox (no qa)'
             Paths    = @('rust/crates/gh-app/src/mmap_guide.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-sim/src/video.rs (qa-excluded, non-frames sim) -> clippy, nextest, player'
             Paths    = @('rust/crates/gh-sim/src/video.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-sim/src/frames.rs (qa-excluded, frames sim) -> clippy, nextest, frames, player'
             Paths    = @('rust/crates/gh-sim/src/frames.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'frames', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-sim/src/web_bench.rs (qa-excluded, non-frames sim) -> clippy, nextest, player'
             Paths    = @('rust/crates/gh-sim/src/web_bench.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/local_pins.rs (qa-excluded) -> clippy, nextest, player'
             Paths    = @('rust/crates/gh-core/src/local_pins.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/sync_journal.rs (qa-excluded) -> clippy, nextest, player'
             Paths    = @('rust/crates/gh-core/src/sync_journal.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-win32/src/sys_info.rs (kept in qa) -> clippy, nextest, qa, player'
             Paths    = @('rust/crates/gh-win32/src/sys_info.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-app/src/updater.rs (kept in qa: on the replay path) -> clippy, nextest, blackbox, qa'
             Paths    = @('rust/crates/gh-app/src/updater.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'blackbox', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/cross_map_import.rs (qa-excluded) -> clippy, nextest (no qa)'
             Paths    = @('rust/crates/gh-core/src/cross_map_import.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/gamepad.rs (qa-excluded) -> clippy, nextest (no qa)'
             Paths    = @('rust/crates/gh-core/src/gamepad.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/i18n.rs (qa-excluded locale-only) -> clippy, nextest (no qa)'
             Paths    = @('rust/crates/gh-core/src/i18n.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'assets/locales/vi.json (locale-only) -> ext-i18n, clippy, nextest (no qa)'
             Paths    = @('assets/locales/vi.json')
-            Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'nextest', 'player')
+            Expected = @('guards', 'audit', 'ext-i18n', 'clippy', 'linux', 'nextest', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/nav_controller.rs (kept in qa) -> clippy, nextest, qa'
             Paths    = @('rust/crates/gh-core/src/nav_controller.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-win32/src/win_ocr.rs (replay reads map names by OCR) -> clippy, nextest, qa'
             Paths    = @('rust/crates/gh-win32/src/win_ocr.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'tests/test_blackbox_contracts.py -> blackbox'
             Paths    = @('tests/test_blackbox_contracts.py')
-            Expected = @('guards', 'audit', 'blackbox')
+            Expected = @('guards', 'audit', 'ci-static', 'blackbox')
             RecWb    = $false
         }
         @{
             Name     = 'tests/blackbox_contracts/** -> blackbox'
             Paths    = @('tests/blackbox_contracts/test_tier1_routes.py')
-            Expected = @('guards', 'audit', 'blackbox')
+            Expected = @('guards', 'audit', 'ci-static', 'blackbox')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-cv/** -> clippy, nextest, frames, qa'
             Paths    = @('rust/crates/gh-cv/src/locator.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'frames', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/** (non-ui_layout) -> clippy, nextest, qa'
             Paths    = @('rust/crates/gh-core/src/lib.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-core/src/ui_layout.rs -> clippy, nextest, frames, qa'
             Paths    = @('rust/crates/gh-core/src/ui_layout.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'frames', 'qa', 'player')
             RecWb    = $false
         }
         @{
             Name     = 'rust/crates/gh-sim/src/qa.rs -> clippy, nextest, qa (no frames, no player)'
             Paths    = @('rust/crates/gh-sim/src/qa.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest', 'qa')
             RecWb    = $false
         }
         @{
@@ -3288,14 +3339,32 @@ function Invoke-SelfTest {
         @{
             Name     = 'mixed paths (README + extension + gh-cv)'
             Paths    = @('README.md', 'extension/i18n.js', 'rust/crates/gh-cv/src/minimap_tracker.rs')
-            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'clippy', 'nextest', 'frames', 'provider-fixtures', 'ext-smoke', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'ci-static', 'clippy', 'linux', 'nextest', 'frames', 'provider-fixtures', 'ext-smoke', 'qa', 'player')
             RecWb    = $true
         }
         @{
             Name     = 'Windows backslash separators'
             Paths    = @('extension\page_main.js', 'rust\crates\gh-net\src\hd_assets_cache.rs', 'tests\blackbox_contracts\sandbox.py', 'tests\scenarios\s1.json')
-            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'clippy', 'nextest', 'provider-fixtures', 'ext-smoke', 'blackbox', 'qa', 'player')
+            Expected = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'ci-static', 'clippy', 'linux', 'nextest', 'provider-fixtures', 'ext-smoke', 'blackbox', 'qa', 'player')
             RecWb    = $true
+        }
+        @{
+            Name     = 'rust-toolchain.toml -> ci-static, clippy, linux, nextest'
+            Paths    = @('rust-toolchain.toml')
+            Expected = @('guards', 'audit', 'ci-static', 'clippy', 'linux', 'nextest')
+            RecWb    = $false
+        }
+        @{
+            Name     = 'scripts/ci/linux.sh -> ci-static, linux'
+            Paths    = @('scripts/ci/linux.sh')
+            Expected = @('guards', 'audit', 'ci-static', 'linux')
+            RecWb    = $false
+        }
+        @{
+            Name     = 'scripts/ci_watch.mjs and its logs -> ci-static'
+            Paths    = @('scripts/ci_watch.mjs', 'tests/fixtures/ci_watch/linux_test.txt')
+            Expected = @('guards', 'audit', 'ci-static')
+            RecWb    = $false
         }
     )
 
@@ -3311,7 +3380,7 @@ function Invoke-SelfTest {
     # Tier full, -WebBench, -ProviderLive, explicit -Checks ordering
     $fullPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full'
     $fullGot = (@($fullPlan.Plan | Where-Object { $_.Selected } | ForEach-Object { $_.Name }) -join ',')
-    $fullExp = 'guards,audit,ext-i18n,multimap-unit,clippy,nextest,frames,provider-fixtures,ext-smoke,blackbox,qa,player'
+    $fullExp = 'guards,audit,ext-i18n,multimap-unit,ci-static,clippy,linux,nextest,frames,provider-fixtures,ext-smoke,blackbox,qa,player'
     Assert-True ($fullGot -eq $fullExp) "tier full without -WebBench/-ProviderLive: expected=[$fullExp] got=[$fullGot]"
 
     $fullWbPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full' -WebBench
@@ -3344,7 +3413,7 @@ function Invoke-SelfTest {
 
     $autoWbPlan = Select-CheckPlan -ChangedPaths @('extension/popup.js') -Tier 'auto' -WebBench
     $autoWbGot = (@($autoWbPlan.Plan | Where-Object { $_.Selected } | ForEach-Object { $_.Name }) -join ',')
-    Assert-True ($autoWbGot -eq 'guards,audit,ext-i18n,multimap-unit,provider-fixtures,ext-smoke,player,web-bench') "auto with -WebBench: got=[$autoWbGot]"
+    Assert-True ($autoWbGot -eq 'guards,audit,ext-i18n,multimap-unit,ci-static,provider-fixtures,ext-smoke,player,web-bench') "auto with -WebBench: got=[$autoWbGot]"
     Assert-True (-not $autoWbPlan.RecommendWebBench) 'auto with -WebBench should not duplicate recommendation'
 
     $autoPlPlan = Select-CheckPlan -ChangedPaths @('README.md') -Tier 'auto' -ProviderLive
@@ -3479,7 +3548,7 @@ function Invoke-SelfTest {
 
     # 3. Runner tests (-Serial equivalence + parallel schedule + fail-fast + priority + buffering + history)
     $runnerPlan = (Select-CheckPlan -ChangedPaths @('rust/crates/gh-cv/src/lib.rs') -Tier 'auto').Plan
-    # Selected: guards, audit, clippy, nextest, frames, qa, player
+    # Selected: guards, audit, ci-static, clippy, linux, nextest, frames, qa, player
 
     $passInvoked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     $passExecs = @{}
@@ -3495,7 +3564,7 @@ function Invoke-SelfTest {
     Assert-True ($passRun.ExitCode -eq 0) "runner serial all-pass: ExitCode expected=0 got=$($passRun.ExitCode)"
     Assert-True ($passRun.ResultLine -eq 'RESULT: PASS') "runner serial all-pass: ResultLine expected='RESULT: PASS' got='$($passRun.ResultLine)'"
     Assert-True ($passRun.SummaryLines[-1] -eq 'RESULT: PASS') "runner serial all-pass: last summary line is RESULT: PASS"
-    Assert-True (($passInvoked.ToArray() -join ',') -eq 'guards,audit,clippy,nextest,frames,qa,player') "runner serial all-pass: invoked=[$($passInvoked.ToArray() -join ',')]"
+    Assert-True (($passInvoked.ToArray() -join ',') -eq 'guards,audit,ci-static,clippy,linux,nextest,frames,qa,player') "runner serial all-pass: invoked=[$($passInvoked.ToArray() -join ',')]"
 
     # Seeded fault under -Serial: flip clippy from 0 -> 1
     $failInvoked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
@@ -3512,7 +3581,7 @@ function Invoke-SelfTest {
     Assert-True ($failRun.ExitCode -ne 0) "runner serial seeded-fault: ExitCode expected!=0 got=$($failRun.ExitCode)"
     Assert-True ($failRun.ResultLine -eq 'RESULT: FAIL (clippy)') "runner serial seeded-fault: ResultLine expected='RESULT: FAIL (clippy)' got='$($failRun.ResultLine)'"
     Assert-True ($failRun.SummaryLines[-1] -eq 'RESULT: FAIL (clippy)') "runner serial seeded-fault: last summary line is RESULT: FAIL (clippy)"
-    Assert-True (($failInvoked.ToArray() -join ',') -eq 'guards,audit,clippy') "runner serial seeded-fault: stopped at clippy, invoked=[$($failInvoked.ToArray() -join ',')]"
+    Assert-True (($failInvoked.ToArray() -join ',') -eq 'guards,audit,ci-static,clippy') "runner serial seeded-fault: stopped at clippy, invoked=[$($failInvoked.ToArray() -join ',')]"
 
     $statusByCheck = @{}
     foreach ($row in $failRun.Rows) {
@@ -3548,8 +3617,8 @@ function Invoke-SelfTest {
     $fullSelPlan = (Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full' -WebBench -ProviderLive -LongSession).Plan
     $parTimings = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new()
     $parSleeps = @{
-        'guards' = 70; 'audit' = 70; 'ext-i18n' = 70; 'multimap-unit' = 70
-        'clippy' = 40; 'nextest' = 50
+        'guards' = 70; 'audit' = 70; 'ext-i18n' = 70; 'multimap-unit' = 70; 'ci-static' = 70
+        'clippy' = 40; 'linux' = 60; 'nextest' = 50
         'frames' = 120; 'blackbox' = 50; 'qa' = 50
         'provider-fixtures' = 60; 'ext-smoke' = 60
         'player' = 35; 'web-bench' = 35; 'provider-live' = 35; 'player-long' = 35
@@ -3575,7 +3644,7 @@ function Invoke-SelfTest {
         return ($a.Start -lt $b.End) -and ($b.Start -lt $a.End)
     }
     # Stage 1 checks must overlap each other and all finish before clippy
-    $s1Names = @('guards', 'audit', 'ext-i18n', 'multimap-unit')
+    $s1Names = @('guards', 'audit', 'ext-i18n', 'multimap-unit', 'ci-static')
     $s1OverlapCount = 0
     for ($ai = 0; $ai -lt $s1Names.Count; $ai++) {
         Assert-True ($parTimings[$s1Names[$ai]].End -le $parTimings['clippy'].Start) "parallel Stage 1: $($s1Names[$ai]) ended before clippy started"
@@ -3584,7 +3653,8 @@ function Invoke-SelfTest {
         }
     }
     Assert-True ($s1OverlapCount -ge 1) "parallel Stage 1: expected concurrent overlap (got $s1OverlapCount overlapping pairs)"
-    Assert-True ($parTimings['clippy'].End -le $parTimings['nextest'].Start) 'parallel Stage 2->3: clippy finished before nextest started'
+    Assert-True (& $overlaps $parTimings['clippy'] $parTimings['linux']) 'parallel Stage 2: clippy and linux ran side by side'
+    Assert-True ($parTimings['clippy'].End -le $parTimings['nextest'].Start -and $parTimings['linux'].End -le $parTimings['nextest'].Start) 'parallel Stage 2->3: clippy and linux finished before nextest started'
     $nextestOverlapped = $false
     foreach ($otherName in $script:CheckOrder) {
         if ($otherName -eq 'nextest') { continue }

@@ -7,7 +7,7 @@ Thank you for your interest in improving Genshin-Helper! Because this project in
 ## 1. Development Environment (Windows 10/11 64-bit)
 
 Prerequisites:
-- **Rust toolchain:** `rustc >= 1.92` (`edition = "2024"`, `x86_64-pc-windows-msvc` target) with `clippy`, `rustfmt`, and [`cargo-nextest`](https://nexte.st/)
+- **Rust toolchain:** [rustup](https://rustup.rs/) (`x86_64-pc-windows-msvc` target), which installs the version pinned in `rust-toolchain.toml` (the one GitHub uses) with `clippy` and `rustfmt`; and [`cargo-nextest`](https://nexte.st/)
 - **MSVC Build Tools:** Visual Studio 2022 C++ Desktop workload
 - **Node.js 20+** (for Extension JS syntax/runtime checks) & **Python 3.12+** (only for stdlib-based release/audit/black-box tooling; `cv2`+`numpy` in `.venv` only needed for optional `cv-heavy` Python-oracle parity benchmarks)
 
@@ -65,6 +65,8 @@ Use the unified check runner (auto-selects checks by changed paths, or `-Tier fu
 pwsh -NoProfile -File scripts/check.ps1          # auto by changed paths
 pwsh -NoProfile -File scripts/check.ps1 -Tier full
 ```
+
+GitHub runs the same files as the `ci-static` and `linux` checks (`scripts/ci/static.ps1`, `scripts/ci/linux.sh`). To check the Linux build on Windows before you push, make the Linux box once with `pwsh -NoProfile -File scripts/ci/linux_local.ps1 -Setup` (WSL, about 2 minutes and 3 GB); on Linux run `bash scripts/ci/linux.sh`. After a push, `node scripts/ci_watch.mjs` returns as soon as a job fails, with the reason.
 
 Individual gates can also be run directly:
 

@@ -6,7 +6,13 @@ on:
   push:
     tags:
       - "v*"
+  # A dry run on the release/ branch, before the tag: everything below except signing and publishing.
   workflow_dispatch:
+    inputs:
+      gates:
+        description: "Also run clippy and all tests (leave off when CI runs on the same commit)"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -17,8 +23,10 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      actions: read
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../gh-cargo-target
+      CARGO_INCREMENTAL: "0"
     defaults:
       run:
         shell: pwsh
@@ -29,17 +37,33 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: clippy
+      - name: Set up the Rust version of rust-toolchain.toml
+        uses: ./.github/actions/rust
 
+      # Saved by the "Windows Release Build" job of ci.yml on main; a tag cannot use caches of other tags.
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "rust -> ../../gh-cargo-target"
+          shared-key: windows-release
+          save-if: false
+
+      # The tag points to a commit that CI already checked on its release/ branch, on Windows and Linux. Then clippy and
+      # the tests (14 minutes) are not run a second time. No green CI run of this very commit: they run here.
+      - name: Look for a green CI run of this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATES: ${{ github.event_name != 'workflow_dispatch' || inputs.gates }}
+        run: |
+          $Green = [int](gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$env:GITHUB_SHA&status=success&per_page=1" --jq .total_count)
+          $global:LASTEXITCODE = 0
+          $Run = ($env:GATES -eq "true") -and ($Green -eq 0)
+          "gates=$($Run.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Green CI runs of $($env:GITHUB_SHA): $Green. Clippy and tests here: $Run."
 
       - name: Install cargo-nextest
+        if: steps.ci.outputs.gates == 'true'
         uses: taiki-e/install-action@3823b5ea9591600c17b76a66e90cd604c935272c # cargo-nextest
 
       - name: Set up Python 3.12 (stdlib tooling)
@@ -50,18 +74,22 @@ jobs:
       - name: Install Inno Setup 6
         run: choco install innosetup --version 6.7.1 -y --no-progress
 
-      - name: Verify pre-build gates (clippy, nextest, i18n/ext, XPI tests, version/IP audit)
+      - name: Run clippy and all tests (only without a green CI run)
+        if: steps.ci.outputs.gates == 'true'
         run: |
-          $env:PYTHONUTF8 = "1"
           cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --manifest-path rust/Cargo.toml --locked --workspace
+          cargo nextest run --manifest-path rust/Cargo.toml --locked --workspace --profile ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify version, texts and privacy
+        run: |
+          $env:PYTHONUTF8 = "1"
+          python scripts/bump_version.py --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/verify_i18n_and_ext_v5.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest tests/test_build_firefox_xpi.py -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/bump_version.py --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/audit_release.py --strict-ip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

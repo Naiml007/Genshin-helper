@@ -5,7 +5,8 @@
 > pull request ports them.
 
 Linux support is a port of the Windows app: same tracking, HUD, web-map sync and hotkeys.
-Linux code lives in the `gh-linux` crate and Windows behaviour is unchanged. So far it has been
+Linux code lives in the `gh-linux` crate and Windows behaviour is unchanged. `bash scripts/ci/linux.sh`
+runs what GitHub checks for Linux on every change (needs [cargo-nextest](https://nexte.st/)). So far it has been
 tested on Hyprland, with the game running through Proton or Wine under XWayland and Firefox
 as the browser.
 
@@ -14,7 +15,7 @@ as the browser.
 - A Wayland compositor with `wlr-layer-shell` (Hyprland, Sway, KDE Plasma, ...) for the HUD.
 - The game running under XWayland. Proton and Wine do this by default; don't use Wine's
   Wayland driver for the game, because capture and hotkeys go through X11.
-- A Rust toolchain (stable), plus `python3` for the install script.
+- [rustup](https://rustup.rs/) (it installs the Rust version pinned in `rust-toolchain.toml`), plus `python3` for the install script.
 - Optional:
   - `pw-play` (PipeWire), `paplay` or `aplay` for sounds.
   - A status bar with a system tray (StatusNotifierItem) for the tray icon.
