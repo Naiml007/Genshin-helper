@@ -32,7 +32,7 @@ export const world = {
 const ALT = 0x12;
 
 /** Builds a temp copy of extension/ with optional_host_permissions granted (headless Chrome cannot click permission prompts). */
-function makePermittedExtensionCopy() {
+export function makePermittedExtensionCopy() {
   const dir = mkdtempSync(join(tmpdir(), 'gh_vf_ov_ext_'));
   const extDir = join(dir, 'ext');
   cpSync(join(ROOT, 'extension'), extDir, { recursive: true });

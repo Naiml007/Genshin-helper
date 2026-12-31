@@ -777,7 +777,9 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         video_follow: Mutex::new(crate::state::VideoFollowRuntime::default()),
         video_overlay: Mutex::new(None),
         video_overlay_active: AtomicBool::new(false),
-        video_follow_cmd_seq: std::sync::atomic::AtomicU64::new(0),
+        video_follow_cmd_seq: std::sync::atomic::AtomicU64::new(
+            crate::state::initial_video_follow_cmd_seq(),
+        ),
         kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog,
         local_catalog,

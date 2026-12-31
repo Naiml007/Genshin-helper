@@ -2941,7 +2941,7 @@ document.addEventListener('DOMContentLoaded', () => {
     );
     const tabs = Array.isArray(vfTabsCache.tabs) ? vfTabsCache.tabs : [];
     const overlayOn = Boolean(
-      vfTabsCache.overlayEnabled || (currentLastStatus && currentLastStatus.video_overlay_enabled)
+      vfTabsCache.overlayEnabled || (currentLastStatus && currentLastStatus.video_overlay_active)
     );
     if (btnVfOverlay) {
       if (!enabled && !overlayOn) {
@@ -2978,7 +2978,7 @@ document.addEventListener('DOMContentLoaded', () => {
     );
     if (!enabled) {
       if (btnVfPinTab) btnVfPinTab.hidden = true;
-      if (btnVfOverlay && !(currentLastStatus && currentLastStatus.video_overlay_enabled)) {
+      if (btnVfOverlay && !(currentLastStatus && currentLastStatus.video_overlay_active)) {
         btnVfOverlay.hidden = true;
       }
       videoFollowFrozenHinted = false;
@@ -3192,7 +3192,7 @@ document.addEventListener('DOMContentLoaded', () => {
       vfOverlayBusy = true;
       btnVfOverlay.disabled = true;
       const want = !(
-        vfTabsCache.overlayEnabled || (currentLastStatus && currentLastStatus.video_overlay_enabled)
+        vfTabsCache.overlayEnabled || (currentLastStatus && currentLastStatus.video_overlay_active)
       );
       const sendToggle = (preferredTabId, streamId = null) => {
         try {
@@ -3209,7 +3209,7 @@ document.addEventListener('DOMContentLoaded', () => {
               btnVfOverlay.disabled = false;
               if (resp && resp.ok) {
                 vfTabsCache.overlayEnabled = Boolean(resp.enabled);
-                if (currentLastStatus) currentLastStatus.video_overlay_enabled = Boolean(resp.enabled);
+                if (currentLastStatus) currentLastStatus.video_overlay_active = Boolean(resp.enabled);
                 renderVideoFollowTabPin();
                 if (resp.enabled && resp.tabCaptureActive === false) {
                   showFeedback(t('popup.nav_hud.video_follow_overlay_on_no_capture'), 'warning', 6500);
@@ -3239,7 +3239,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const cur = Array.isArray(curTabs) && curTabs[0] ? curTabs[0] : null;
             const isVideo = cur && typeof cur.url === 'string' &&
               (/^https:\/\/(?:www|m)\.youtube\.com\/(?:watch\b|live\/)/.test(cur.url) ||
-                /^https:\/\/(?:www|m)\.bilibili\.com\/(?:video\/|list\/)/.test(cur.url));
+                /^https:\/\/(?:www|m)\.bilibili\.com\/(?:[a-z]{2}\/)?(?:video\/|list\/)/.test(cur.url));
             if (
               isVideo &&
               chrome.tabCapture &&

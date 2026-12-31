@@ -2732,6 +2732,17 @@ async function main() {
           drawChevron(ctx, 118, 116, 14);
         });
 
+        // Standard minimap over an icy map area: the big cyan patch left of the arrow is not a zoomed arrow.
+        const detIcy = probeSynth((ctx) => {
+          ctx.fillStyle = '#7f9fb4';
+          ctx.beginPath(); ctx.arc(84, 62, 54, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)'; // map texture, so that a wrong circle finds edges too
+          for (let x = 0; x < 320; x += 8) ctx.fillRect(x, 0, 4, 280);
+          ctx.fillStyle = '#80e0ff';
+          ctx.beginPath(); ctx.ellipse(62, 62, 8, 7, 0, 0, Math.PI * 2); ctx.fill();
+          drawChevron(ctx, 84, 62, 6);
+        });
+
         const gotFirst = await waitCond(() => frames.length >= 1 && frames[0].b64Len > 500);
         const firstCut = frames[0] ? frames[0].cut : false;
         const lockedGeo = window.__GH_VIDEO_FOLLOW__.getLockedGeo();
@@ -2790,6 +2801,7 @@ async function main() {
           firstLen: frames[0] ? frames[0].b64Len : 0,
           detBlankNull: detBlank === null,
           detGpMode: detGp ? detGp.mode : null,
+          detIcyMode: detIcy ? detIcy.mode : null,
           detZoomMode: detZoom ? detZoom.mode : null,
           detZoomR: detZoom ? Math.round(detZoom.r) : 0,
           lockedCalibrated: Boolean(lockedGeo && lockedGeo.spanCalibrated),
@@ -2811,6 +2823,7 @@ async function main() {
         !res.firstCut ||
         !res.detBlankNull ||
         res.detGpMode !== 'gamepad' ||
+        res.detIcyMode !== 'pc_1x' ||
         !String(res.detZoomMode || '').startsWith('zoom_') ||
         res.detZoomR < 190 ||
         res.detZoomR > 250 ||
@@ -2985,7 +2998,7 @@ async function main() {
         const ctx = vm.createContext(sandbox);
         vm.runInContext(
           vfBlock +
-            '\nthis.__vf = { setVideoFollowEnabled, syncVideoFollowTabs, listVideoFollowTabs, forwardVideoFollowFrame, handleVideoFollowCommand, enableVideoOverlay, disableVideoOverlay, sanitizeVfTelemetry, sendVfWsTelemetry, restoreVideoFollowSession, deprioritizedVideoTabs, getState: () => ({ activeVideoFollowTabId, pinnedVideoFollowTabId, verifiedVideoFollowTabId, autoPausedVideoFollowTabId, frozenVideoFollowTabId, videoOverlayEnabled, videoOverlayTabId, videoOverlayTitleToken, vfKeepAliveActive }), setProbeMiss: (tid) => { if (videoFollowEnabled && tid === activeVideoFollowTabId && tid !== pinnedVideoFollowTabId && tid !== verifiedVideoFollowTabId && tid !== autoPausedVideoFollowTabId) { deprioritizedVideoTabs.set(tid, Date.now() + VF_DEPRIORITIZE_MS); return syncVideoFollowTabs(); } } };',
+            '\nthis.__vf = { isVideoFollowTabUrl, setVideoFollowEnabled, syncVideoFollowTabs, listVideoFollowTabs, forwardVideoFollowFrame, handleVideoFollowCommand, enableVideoOverlay, disableVideoOverlay, sanitizeVfTelemetry, sendVfWsTelemetry, restoreVideoFollowSession, deprioritizedVideoTabs, getState: () => ({ activeVideoFollowTabId, pinnedVideoFollowTabId, verifiedVideoFollowTabId, autoPausedVideoFollowTabId, frozenVideoFollowTabId, videoOverlayEnabled, videoOverlayTabId, videoOverlayTitleToken, vfKeepAliveActive }), setProbeMiss: (tid) => { if (videoFollowEnabled && tid === activeVideoFollowTabId && tid !== pinnedVideoFollowTabId && tid !== verifiedVideoFollowTabId && tid !== autoPausedVideoFollowTabId) { deprioritizedVideoTabs.set(tid, Date.now() + VF_DEPRIORITIZE_MS); return syncVideoFollowTabs(); } } };',
           ctx
         );
         return {
@@ -3008,6 +3021,15 @@ async function main() {
 
       const sessionStore = {};
       const h = makeHarness(sessionStore);
+      for (const [url, want] of [
+        ['https://www.bilibili.com/video/BV1bCpKe7EGz/?p=2', true],
+        ['https://www.bilibili.com/en/video/BV1bCpKe7EGz/?p=2', true], // where Bilibili sends browsers outside China
+        ['https://www.bilibili.com/en/list/watchlater', true],
+        ['https://www.bilibili.com/en/', false],
+        ['https://www.bilibili.com/evil/video/BV1bCpKe7EGz', false]
+      ]) {
+        if (h.vf.isVideoFollowTabUrl(url) !== want) throw new Error('isVideoFollowTabUrl(' + url + ') should be ' + want);
+      }
       h.vf.setVideoFollowEnabled(true);
       await h.vf.syncVideoFollowTabs();
       // Initially audible active Music tab (20) is tried first.

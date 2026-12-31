@@ -1206,6 +1206,8 @@ function syncStatusCacheFromApi(path, ok, data, statusStartMutSeq = apiMutationS
       }
     }
     lastStatus = normalized;
+    // Saved as on in the app: a restarted browser or service worker learns it only here.
+    if (data.video_follow_enabled === true && !videoFollowEnabled) setVideoFollowEnabled(true);
     reconcileUpdateStateFromStatus(normalized);
     if (typeof data.version === 'string' && data.version) {
       maybeAutoReloadForAppUpgrade(data.version);
@@ -5018,8 +5020,9 @@ function isVideoFollowTabUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || rawUrl.length > 512) return false;
   return (
     /^https:\/\/(?:www|m)\.youtube\.com\/(?:watch\b|live\/[^/?#]+)/.test(rawUrl) ||
-    /^https:\/\/(?:www|m)\.bilibili\.com\/video\/(?:BV[A-Za-z0-9]{10}|av\d{1,12})\b/.test(rawUrl) ||
-    /^https:\/\/www\.bilibili\.com\/list\/[^/?#]+/.test(rawUrl)
+    // Outside China Bilibili adds a language to the path: /en/video/BV...
+    /^https:\/\/(?:www|m)\.bilibili\.com\/(?:[a-z]{2}\/)?video\/(?:BV[A-Za-z0-9]{10}|av\d{1,12})\b/.test(rawUrl) ||
+    /^https:\/\/www\.bilibili\.com\/(?:[a-z]{2}\/)?list\/[^/?#]+/.test(rawUrl)
   );
 }
 
@@ -5300,7 +5303,11 @@ async function forwardVideoFollowFrame(tabId, msg) {
 
 if (EXT.tabs && EXT.tabs.onUpdated && typeof EXT.tabs.onUpdated.addListener === 'function') {
   EXT.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (!videoFollowEnabled && !videoOverlayEnabled) return;
+    if (!videoFollowEnabled && !videoOverlayEnabled) {
+      // The app may have started after the browser: ask it now, not at the next one-minute alarm.
+      if (changeInfo && changeInfo.status === 'complete' && tab && isVideoFollowTabUrl(tab.url || '')) refreshStatusQuietly();
+      return;
+    }
     const url = (changeInfo && changeInfo.url) || (tab && tab.url) || '';
     if (videoOverlayEnabled && tabId === videoOverlayTabId) {
       if (changeInfo && changeInfo.url && !isVideoFollowTabUrl(changeInfo.url)) {

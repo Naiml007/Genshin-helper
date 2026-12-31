@@ -198,6 +198,15 @@ pub struct GameState {
     pub uipi_status: Option<UipiStatus>,
 }
 
+/// Where `cmd_seq` starts in this run. The extension drops a command whose `cmd_seq` is not above the
+/// last one it saw, and it keeps running while the app restarts, so every run must start higher.
+pub fn initial_video_follow_cmd_seq() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
 /// Lazy opt-in runtime for Video Follow-Play (strict zero-overhead when `video_follow_enabled == false`).
 pub struct VideoFollowRuntime {
     pub engine: gh_core::follow_play::FollowPlayEngine,
@@ -6323,7 +6332,7 @@ impl AppState {
         }
     }
 
-    pub fn handle_video_follow_ws_message(&self, browser_id: &str, msg: &Value) {
+    pub fn handle_video_follow_ws_message(self: &Arc<Self>, browser_id: &str, msg: &Value) {
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
         if kind != "telemetry" {
             return;
@@ -6346,8 +6355,15 @@ impl AppState {
                 vf.last_video_telemetry = Some(telemetry.clone());
             }
         }
-        if self.video_overlay_active.load(Ordering::Acquire)
-            && let Ok(guard) = self.video_overlay.lock()
+        if !self.video_overlay_active.load(Ordering::Acquire) {
+            // Saved as on but not running: the app was restarted. Come back only while a browser
+            // really mirrors a video, so no empty window covers the game.
+            if telemetry.mirror_active && self.is_video_overlay_enabled() {
+                self.apply_video_overlay_enabled(true);
+            }
+            return;
+        }
+        if let Ok(guard) = self.video_overlay.lock()
             && let Some(ref ctrl) = *guard
         {
             ctrl.update_telemetry(telemetry);
@@ -16731,7 +16747,7 @@ fn make_test_state_full(
         video_follow: Mutex::new(VideoFollowRuntime::default()),
         video_overlay: Mutex::new(None),
         video_overlay_active: AtomicBool::new(false),
-        video_follow_cmd_seq: AtomicU64::new(0),
+        video_follow_cmd_seq: AtomicU64::new(initial_video_follow_cmd_seq()),
         kongying_video_index: Arc::new(KongyingVideoIndex::new()),
         label_catalog: test_label_catalog,
         local_catalog: Arc::new(LocalCatalogManager::new(
@@ -24118,12 +24134,34 @@ mod tests {
             assert!((tel.current_time_s - 88.5).abs() < 0.01);
         }
 
+        // 3b. App restart: saved as on, controller gone. Only a browser that mirrors brings it back.
+        let telemetry = |mirror: bool| {
+            json!({ "type": "telemetry", "tab_id": 77, "title_token": "GH-VF-a1b2", "mirror_active": mirror })
+        };
+        state.shutdown_video_overlay();
+        assert!(state.is_video_overlay_enabled());
+        state.handle_video_follow_ws_message("chrome-ov", &telemetry(false));
+        assert!(!state.is_video_overlay_active());
+        state.handle_video_follow_ws_message("chrome-ov", &telemetry(true));
+        assert!(state.is_video_overlay_active());
+
         // 4. Overlay CloseOverlay command persists off & tears down controller to None.
         state.handle_video_overlay_command(gh_core::follow_play::FollowPlayOverlayCommand::SeekTo(120.0));
         state.handle_video_overlay_command(gh_core::follow_play::FollowPlayOverlayCommand::CloseOverlay);
         assert!(!state.is_video_overlay_enabled());
         assert!(!state.is_video_overlay_active());
         assert!(state.video_overlay.lock().unwrap().is_none());
+
+        // 5. Closed by the player: late telemetry must not open it again.
+        state.handle_video_follow_ws_message("chrome-ov", &telemetry(true));
+        assert!(!state.is_video_overlay_active());
+
+        // 6. The extension ignores a cmd_seq that is not above the last one it saw, also across an
+        //    app restart, and reads it as a JS number.
+        let last_seq = state.video_follow_cmd_seq.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1));
+        let next_run = initial_video_follow_cmd_seq();
+        assert!(next_run > last_seq && next_run < (1 << 53));
 
         state.shutdown_video_overlay();
         state.nav_hud.close();

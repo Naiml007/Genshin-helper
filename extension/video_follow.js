@@ -557,10 +557,11 @@
       }
     }
 
-    // Prefer genuine large zoomed minimap over a small stray icon inside it.
+    // Prefer genuine large zoomed minimap over a small stray icon inside it, but not over a clearly
+    // better standard circle: icy map areas look like the big arrow of a zoomed minimap.
     let chosen = null;
     if (bestZoomed && bestZoomed.area >= 480 && bestZoomed.score >= 40) {
-      if (bestStandard && bestStandard.area >= 260 && bestStandard.score > bestZoomed.score + 40) {
+      if (bestStandard && bestStandard.score > bestZoomed.score + 20) {
         chosen = bestStandard;
       } else {
         chosen = bestZoomed;
