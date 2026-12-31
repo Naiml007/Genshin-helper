@@ -172,6 +172,14 @@ export async function run(w, t) {
     await app.tray('launch_borderless');
     t.check('tray launch_borderless answers that the game already runs',
       await untilReads(app, 'toast', 'đang chạy sẵn', 3000));
+    // With the game closed, the same item starts it.
+    await app.desktop({ game_open: false, focus: 'other' });
+    const sinceLaunch = app.mark();
+    await app.tray('launch_borderless');
+    const launched = await app.waitEvent((e) => e.ev === 'opened', 3000, 'the game started by the tray', sinceLaunch);
+    t.check('tray launch_borderless starts the game when it is closed', launched.target === 'genshin-borderless', launched);
+    await app.desktop({ game_open: true, focus: 'game' });
+    await until('nav_hud', (o) => o, 8000, 'the Mini-HUD after the game is open again');
 
     // Tray Engine toggle (Standby / Resume).
     await app.tray('toggle_engine');

@@ -139,7 +139,7 @@
     "lan:GET /ws/{*token}": {"tests": ["blackbox:test_06_lan_ws_handshake_initial_state_and_ping_pong"], "level": "part", "hand_checks": []},
     "tray:on_toggle_engine": {"tests": [], "level": "none", "hand_checks": ["untested_app", "tray_icon"]},
     "tray:on_open_world_map": {"tests": ["journey:no-browser-map"], "level": "e2e", "hand_checks": []},
-    "tray:on_launch_borderless": {"tests": ["journey:popup-links-tray"], "level": "e2e", "hand_checks": []},
+    "tray:on_launch_borderless": {"tests": ["journey:popup-links-tray"], "level": "e2e", "hand_checks": ["borderless"]},
     "tray:on_quit": {"tests": ["rust:gh-win32::tray_handles_wm_queryendsession_and_wm_close_cleanly"], "level": "part", "hand_checks": ["tray_icon"]},
     "tray:on_stop_session_rec": {"tests": [], "level": "none", "hand_checks": [], "unreachable": {"kind": "dev_flag_only", "flag": "--record-session", "reason": "Tray item only appears when started with hidden developer CLI flag --record-session"}},
     "popup:btn-lang-toggle": {"tests": ["node:tests/firefox_extension_smoke.mjs"], "level": "part", "hand_checks": []},
