@@ -16,12 +16,9 @@
 //!   forcing `WDA_EXCLUDEFROMCAPTURE` whenever the overlay overlaps the game's top-left minimap /
 //!   Paimon CV zones.
 
-use crate::combat_fade::COMBAT_FADE_MIN_ALPHA;
 use crate::fonts::{FontWeightRole, HudFonts, TextAlign, TextEffect, TextStyle};
-use crate::layered::{OFFSCREEN_TEST_OFFSET, is_hud_offscreen_env, resolve_screen_offset};
 use crate::map_viewport::build_rounded_rect_path;
 use crate::nav_hud::VideoFollowHudState;
-use crate::radar_map::{radar_overlaps_cv_zones, radar_rect_to_relative};
 use crate::ui_theme;
 use cosmic_text::{Ellipsize, EllipsizeHeightLimit, Wrap};
 use gh_core::config::{
@@ -1242,6 +1239,9 @@ impl Drop for VideoOverlayController {
 #[cfg(windows)]
 mod win32_impl {
     use super::*;
+    use crate::combat_fade::COMBAT_FADE_MIN_ALPHA;
+    use crate::layered::{OFFSCREEN_TEST_OFFSET, is_hud_offscreen_env, resolve_screen_offset};
+    use crate::radar_map::{radar_overlaps_cv_zones, radar_rect_to_relative};
     use gh_core::WM_APP;
     use gh_win32::virtual_desktop;
     use std::cell::RefCell;
@@ -2352,6 +2352,7 @@ mod win32_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radar_map::radar_overlaps_cv_zones;
 
     #[test]
     fn default_rect_is_16_by_9_plus_bar_and_avoids_cv_zones() {
