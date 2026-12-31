@@ -6602,15 +6602,9 @@ impl AppState {
             vf.owner_last_seen_s = now_s;
         }
 
-        let (player_sample, player_floor_name) = {
+        let player_sample = {
             let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
-            let fname = gs
-                .last_pos
-                .as_ref()
-                .and_then(|lp| lp.get("floor_name").and_then(Value::as_str))
-                .unwrap_or("G")
-                .to_owned();
-            let sample = gs.last_pos.as_ref().and_then(|lp| {
+            gs.last_pos.as_ref().and_then(|lp| {
                 let wx = lp.get("world_x").and_then(Value::as_f64)?;
                 let wy = lp.get("world_y").and_then(Value::as_f64)?;
                 let map_id = lp.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32;
@@ -6636,8 +6630,7 @@ impl AppState {
                     confidence: 1.0,
                     timestamp_s: (now_s - age_s).max(0.0),
                 })
-            });
-            (sample, fname)
+            })
         };
         let target_map_id = player_sample.map(|p| p.map_id).unwrap_or(2);
 
@@ -6691,6 +6684,8 @@ impl AppState {
                         tcfg.hold_on_phase_exhausted = false;
                         tcfg.max_phase_fallback_frames = 2;
                         tcfg.lost_timeout_seconds = 1.5;
+                        // Runs beside the game: `try_video_vicinity_lock` covers cities and caves.
+                        tcfg.enable_waypoint_search = false;
                         let mut tr = HybridMinimapTracker::new(cache, tcfg)
                             .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?
                             .with_multimap_db(Arc::clone(&assets.maps_db))
@@ -6738,35 +6733,24 @@ impl AppState {
                     && let Ok(view) =
                         ndarray::ArrayView3::from_shape((h as usize, w as usize, 3), &bgr)
                 {
-                    let step_res = tr.step_array3(Some(view), Some(now_s), None);
-                    let mut locked_pose = match step_res {
-                        Ok(pose)
-                            if pose.state == gh_cv::minimap_tracker::TrackerState::Tracking
-                                && pose.world_x.is_some()
-                                && pose.world_y.is_some() =>
-                        {
-                            Some(pose)
-                        }
-                        Ok(pose)
-                            if pose.match_method != "gate_rejected"
-                                && player_sample.is_some_and(|p| p.map_id == target_map_id) =>
-                        {
-                            // Strictly verified local city (z=0 HD) / underground cave (ug_provider)
-                            // fallback when global z=-2 surface index misses near the player.
-                            let p = player_sample.unwrap();
-                            tr.try_video_vicinity_lock(
-                                target_map_id,
-                                p.world_x,
-                                p.world_y,
-                                p.is_underground,
-                                p.floor_id,
-                                &player_floor_name,
-                                view,
-                                now_s,
-                            )
-                        }
-                        _ => None,
+                    use gh_cv::minimap_tracker::TrackerState;
+                    // Near the player first: it takes a few milliseconds and also works in cities and
+                    // on every floor, where the search of the whole map is slow and finds nothing.
+                    let near_player = |tr: &mut HybridMinimapTracker| {
+                        let p = player_sample.filter(|p| p.map_id == target_map_id)?;
+                        let floor = p.floor_id.filter(|_| p.is_underground);
+                        tr.try_video_vicinity_lock(target_map_id, p.world_x, p.world_y, floor, view, now_s)
                     };
+                    let was_tracking = tr.state() == TrackerState::Tracking;
+                    let mut locked_pose = if was_tracking { None } else { near_player(tr) };
+                    if locked_pose.is_none() {
+                        locked_pose = tr.step_array3(Some(view), Some(now_s), None).ok().filter(|p| {
+                            p.state == TrackerState::Tracking && p.world_x.is_some() && p.world_y.is_some()
+                        });
+                        if locked_pose.is_none() && was_tracking {
+                            locked_pose = near_player(tr);
+                        }
+                    }
                     if let Some(pose) = locked_pose.take() {
                         vf_ref.lost_streak = 0;
                         vf_ref.owner_verified = true;

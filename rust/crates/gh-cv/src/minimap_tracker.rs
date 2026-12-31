@@ -544,6 +544,9 @@ pub struct MinimapTrackerConfig {
     pub interframe_sobel_k: usize,
     pub interframe_sobel_min_corr: f64,
     pub enable_global_relocate: bool,
+    /// Compare the minimap with every waypoint and cave floor of the map when lost. Takes over half a
+    /// second of all cores each time.
+    pub enable_waypoint_search: bool,
     pub hold_on_phase_exhausted: bool,
     pub arrow_gate_change_diff: f64,
     pub enable_kalman_filter: bool,
@@ -618,6 +621,7 @@ impl Default for MinimapTrackerConfig {
             interframe_sobel_k: 3,
             interframe_sobel_min_corr: 0.38,
             enable_global_relocate: true,
+            enable_waypoint_search: true,
             hold_on_phase_exhausted: false,
             arrow_gate_change_diff: 1.8,
             enable_kalman_filter: false,
@@ -2205,6 +2209,18 @@ const TELEPORT_TARGET_RETRY_S: f64 = 0.1;
 /// Players appear up to ~33w from the waypoint.
 const TELEPORT_SIFT_RADIUS_W: f64 = 60.0;
 const TELEPORT_SOBEL_RADIUS_W: f64 = 36.0;
+/// `zoom_tier` of the full-detail cells that find a video guide near the player. City streets and
+/// building floors need the detail: at half size the right place gets too few matches to be sure.
+const VIDEO_TIER: i32 = 1;
+/// The minimap picture the extension sends, used at its own size.
+const VIDEO_MM_PX: usize = 192;
+/// On real guide videos the wrong place never got more than 5 matches, the right one 10 or more.
+const VIDEO_MIN_INLIERS: usize = 10;
+/// Enough to stop looking at the other floors.
+const VIDEO_SURE_INLIERS: usize = 20;
+const VIDEO_FLOOR_PAD_W: f64 = 100.0;
+/// Preparing a floor takes tens of milliseconds; the rest waits for the next picture.
+const VIDEO_NEW_CELLS_PER_FRAME: usize = 2;
 /// When the game itself singled out the destination, start tracking from it after this long even if
 /// the ground there has too little texture to match.
 const TELEPORT_TRUST_AFTER_S: f64 = 1.0;
@@ -2534,6 +2550,11 @@ pub struct HybridMinimapTracker {
     annulus_masks: VecDeque<AnnulusMaskEntry>,
     sift_mm: SiftExtractor,
     sift_ref: SiftExtractor,
+    video_sift_mm: SiftExtractor,
+    video_sift_ref: SiftExtractor,
+    /// Layer (`None` = surface) where the video guide was last found; looked at first.
+    video_layer: Option<i32>,
+    ref_cells_built: u64,
     cell_cache: VecDeque<(RefCellKey, RefCellRecord)>,
     max_cells: usize,
     ug_overlay_cache: VecDeque<(UgOverlayKey, CachedUgOverlay)>,
@@ -2741,6 +2762,10 @@ impl HybridMinimapTracker {
             annulus_masks: VecDeque::with_capacity(MAX_ANNULUS_MASK_CACHE),
             sift_mm: SiftExtractor::new(300, 0.012, 15.0),
             sift_ref: SiftExtractor::new(950, 0.011, 15.0),
+            video_sift_mm: SiftExtractor::new(600, 0.012, 15.0),
+            video_sift_ref: SiftExtractor::new(2000, 0.011, 15.0),
+            video_layer: None,
+            ref_cells_built: 0,
             cell_cache: VecDeque::with_capacity(18),
             max_cells: 18,
             ug_overlay_cache: VecDeque::with_capacity(12),
@@ -4271,49 +4296,51 @@ impl HybridMinimapTracker {
         self.confirmed_span_world
     }
 
-    /// Strictly verified local relocation around a live player hint `(hint_x, hint_y)` for Video
-    /// Follow-Play cold-starts inside cities (`z = 0` HD tiles) or underground caves (`ug_provider`)
-    /// where the global `z = -2` surface RootSIFT index cannot lock on its own.
+    /// Floors around `(x, y)` in the order worth trying: where the guide was last found, the player's
+    /// own floor, the surface, the other floors of that building, then every other floor nearby.
+    fn video_layers_near(&self, map_id: i32, x: f64, y: f64, player_floor: Option<i32>) -> Vec<Option<i32>> {
+        let mut layers = vec![self.video_layer, player_floor, None];
+        if let Some(db) = self.multimap_db.as_ref() {
+            let group = player_floor.and_then(|f| db.resolve_floor_group_id(map_id, f));
+            let mut near: Vec<_> = db
+                .floor_overlays_for_map(map_id)
+                .into_iter()
+                .filter(|r| {
+                    (r.lx - VIDEO_FLOOR_PAD_W..=r.rx + VIDEO_FLOOR_PAD_W).contains(&x)
+                        && (r.ly - VIDEO_FLOOR_PAD_W..=r.ry + VIDEO_FLOOR_PAD_W).contains(&y)
+                })
+                .collect();
+            near.sort_by_key(|r| Some(r.group_id) != group);
+            layers.extend(near.iter().map(|r| Some(r.floor_id)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        layers.retain(|l| seen.insert(*l));
+        layers
+    }
+
+    /// Finds the guide of a video near the player `(hint_x, hint_y)`, in the open, in a city or on any
+    /// floor of a building or cave there. Cheap, so it comes before the search of the whole map.
     ///
-    /// Never trusts the hint blindly: requires a circular minimap crop passing the gate AND strong
-    /// partial-2D RANSAC consensus (`>= 14` inliers, or `>= 10` corroborated by Sobel ZNCC `>= 0.35`
-    /// within `10 w`) within `320 w` of the player.
-    #[allow(clippy::too_many_arguments)]
+    /// Never trusts the hint blindly: needs [`VIDEO_MIN_INLIERS`] matches in one consistent place, or a
+    /// few less with an agreeing Sobel ZNCC (`>= 0.35` within `10 w`), within `320 w` of the player.
     pub fn try_video_vicinity_lock(
         &mut self,
         map_id: i32,
         hint_x: f64,
         hint_y: f64,
-        hint_ug: bool,
         hint_floor_id: Option<i32>,
-        hint_floor_name: &str,
         mm_bgr: ArrayView3<'_, u8>,
         ts: f64,
     ) -> Option<MinimapPose> {
-        if !hint_x.is_finite() || !hint_y.is_finite() {
-            return None;
-        }
         let (h, w, c) = mm_bgr.dim();
-        if h.min(w) < 48 || c < 3 {
+        if !hint_x.is_finite() || !hint_y.is_finite() || h.min(w) < 48 || c < 3 {
             return None;
         }
         let mm_gray = crate::ops::color::bgr_to_gray(mm_bgr).ok()?;
-        let (gate_ok, _) = self.gate.check_border_stateless(mm_bgr);
-        if !gate_ok {
+        let (kp_m, des_m, mm_sz) = self.extract_mm_sift(mm_gray.view(), Some(mm_bgr), VIDEO_MM_PX);
+        if kp_m.len() < VIDEO_MIN_INLIERS || des_m.is_empty() {
             return None;
         }
-
-        let (kp_m, des_m, mm_sz) = self.extract_mm_sift(mm_gray.view(), Some(mm_bgr), 128);
-        if kp_m.len() < 10 || des_m.is_empty() {
-            return None;
-        }
-
-        let mut probes: Vec<(bool, Option<i32>, i32)> = Vec::with_capacity(3);
-        if hint_ug && hint_floor_id.is_some() && self.ug_provider.is_some() {
-            probes.push((true, hint_floor_id, 0));
-        }
-        probes.push((false, None, 0));
-        probes.push((false, None, -1));
 
         struct VicinityHit {
             wx: f64,
@@ -4321,19 +4348,28 @@ impl HybridMinimapTracker {
             ninl: usize,
             span_w: f64,
             theta_map_deg: f64,
-            is_ug: bool,
             fid: Option<i32>,
         }
         let mut winner: Option<VicinityHit> = None;
-        for (is_ug, fid, z_tile) in probes {
-            let Some(cell_idx) = self.get_or_build_ref_cell(
-                map_id,
-                hint_x,
-                hint_y,
-                is_ug,
-                fid,
-                z_tile,
-            ) else {
+        let mut new_cells = 0;
+        let probes = self
+            .video_layers_near(map_id, hint_x, hint_y, hint_floor_id)
+            .into_iter()
+            .map(|fid| (fid, VIDEO_TIER))
+            .chain([(None, -1)]); // the open world: a wider, coarser cut
+        for (fid, tier) in probes {
+            if winner.as_ref().is_some_and(|b| b.ninl >= VIDEO_SURE_INLIERS) {
+                break;
+            }
+            let started = self.ref_cells_built;
+            if new_cells >= VIDEO_NEW_CELLS_PER_FRAME
+                && !self.has_ref_cell(map_id, hint_x, hint_y, fid, tier)
+            {
+                continue;
+            }
+            let cell = self.get_or_build_ref_cell(map_id, hint_x, hint_y, fid.is_some(), fid, tier);
+            new_cells += (self.ref_cells_built != started) as usize;
+            let Some(cell_idx) = cell else {
                 continue;
             };
             let Some((wx, wy, ninl, span_w, theta_map_deg)) =
@@ -4341,112 +4377,53 @@ impl HybridMinimapTracker {
             else {
                 continue;
             };
-            let mut verified = ninl >= 14;
-            if !verified && ninl >= 10 {
+            let mut verified = ninl >= VIDEO_MIN_INLIERS;
+            if !verified && ninl >= 7 {
                 let is_fv = theta_map_deg.abs() > 10.0;
-                if let Some((sx, sy, sc)) = self.match_sobel_fast_clean(
-                    mm_gray.view(),
-                    Some(mm_bgr),
-                    is_ug,
-                    cell_idx,
-                    wx,
-                    wy,
-                    span_w,
-                    16.0,
-                    if is_fv { -theta_map_deg } else { 0.0 },
-                    if is_fv { Some(0.0) } else { self.cone_mask_heading() },
-                ) && sc >= 0.35
-                    && (sx - wx).hypot(sy - wy) <= 10.0
-                {
-                    verified = true;
-                }
+                verified = self
+                    .match_sobel_fast_clean(
+                        mm_gray.view(),
+                        Some(mm_bgr),
+                        fid.is_some(),
+                        cell_idx,
+                        wx,
+                        wy,
+                        span_w,
+                        16.0,
+                        if is_fv { -theta_map_deg } else { 0.0 },
+                        if is_fv { Some(0.0) } else { self.cone_mask_heading() },
+                    )
+                    .is_some_and(|(sx, sy, sc)| sc >= 0.35 && (sx - wx).hypot(sy - wy) <= 10.0);
             }
             if verified && winner.as_ref().is_none_or(|b| ninl > b.ninl) {
-                winner = Some(VicinityHit {
-                    wx,
-                    wy,
-                    ninl,
-                    span_w,
-                    theta_map_deg,
-                    is_ug,
-                    fid,
-                });
+                winner = Some(VicinityHit { wx, wy, ninl, span_w, theta_map_deg, fid });
             }
         }
 
-        let VicinityHit {
-            wx,
-            wy,
-            ninl,
-            span_w,
-            theta_map_deg,
-            is_ug,
-            fid,
-        } = winner?;
-        let fname = if is_ug {
-            if hint_floor_name.is_empty() {
-                "B1"
-            } else {
-                hint_floor_name
-            }
-        } else {
-            "G"
-        };
-        let conf = (0.65 + (ninl.saturating_sub(10) as f64) * 0.025).clamp(0.65, 1.0);
+        let VicinityHit { wx, wy, ninl, span_w, theta_map_deg, fid } = winner?;
+        self.video_layer = fid;
+        self.land_at(map_id, (wx, wy), fid, ts);
         self.confirmed_span_world = span_w;
         self.span_confirmed = true;
-        self.fsm.state = TrackerState::Tracking;
-        self.fsm.map_id = Some(map_id);
-        self.fsm.x = Some(wx);
-        self.fsm.y = Some(wy);
-        self.fsm.is_underground = is_ug;
-        self.fsm.floor_id = if is_ug { fid } else { None };
-        self.fsm.floor_name = fname.to_owned();
-        self.fsm.confidence = conf;
-        self.fsm.clear_candidate();
-        self.global_vote_bins.clear();
-        self.global_query_count = 0;
-        self.global_consec_fails = 0;
+        self.zoom_regime = if span_w < 210.0 * Self::minimap_span_scale(map_id) {
+            ZoomRegime::City
+        } else {
+            ZoomRegime::OpenWorld
+        };
+        self.apply_rotation_mode(theta_map_deg, ninl);
+        self.last_sift_inliers = ninl;
         self.seed_phase_keyframe_lazy(mm_gray.view(), 0.0, Some((wx, wy)));
-
-        Some(MinimapPose {
-            state: TrackerState::Tracking,
-            map_id: Some(map_id),
-            world_x: Some(wx),
-            world_y: Some(wy),
-            lat: Some(wy),
-            lng: Some(wx),
-            camera_heading: None,
-            body_heading: None,
-            view_heading: None,
-            minimap_mode: if theta_map_deg.abs() > 10.0 {
-                MinimapMode::FollowView
-            } else {
-                MinimapMode::LockDirection
-            },
-            zoom_regime: if span_w < 210.0 {
-                ZoomRegime::City
-            } else {
-                ZoomRegime::OpenWorld
-            },
-            is_underground: is_ug,
-            floor_id: if is_ug { fid } else { None },
-            confidence: conf,
-            timestamp: ts,
-            hdr_clipped: false,
-            floor_name: fname.to_owned(),
-            stationary: false,
-            match_method: "video_vicinity_lock".to_owned(),
-            map_rotation_deg: theta_map_deg,
-            reason: Some("video_vicinity_lock".to_owned()),
-            should_broadcast_web: false,
-            span_world: span_w,
-            paimon_score: 0.0,
-            sift_inliers: ninl,
-            zoom_tier: 0,
-            cal_dx_px: 0,
-            cal_dy_px: 0,
-        })
+        let mut pose = self.build_pose(
+            ts,
+            false,
+            "video_vicinity_lock",
+            Some("video_vicinity_lock".to_owned()),
+            false,
+            0.0,
+            ninl,
+        );
+        pose.confidence = (0.65 + ninl.saturating_sub(VIDEO_MIN_INLIERS) as f64 * 0.025).min(1.0);
+        Some(pose)
     }
 
     /// Drops the current local lock and relocation backoff after a video cut, seek, or map switch
@@ -5922,6 +5899,17 @@ impl HybridMinimapTracker {
         }
     }
 
+    fn has_ref_cell(&self, map_id: i32, x: f64, y: f64, floor_id: Option<i32>, tier: i32) -> bool {
+        let step_w = if tier == -1 { 128.0 } else { 96.0 };
+        let at = |v: f64| ((v / step_w).round_ties_even() * step_w) as i64;
+        self.cell_cache.iter().any(|(k, _)| {
+            k.map_id == map_id
+                && k.floor_id == floor_id
+                && k.zoom_tier == tier
+                && (k.cx, k.cy) == (at(x), at(y))
+        })
+    }
+
     fn get_or_build_ref_cell(
         &mut self,
         map_id: i32,
@@ -5932,15 +5920,15 @@ impl HybridMinimapTracker {
         zoom_tier: i32,
     ) -> Option<usize> {
         self.last_ug_cell_pending = false;
-        let z_eff = if !is_underground && zoom_tier == 0 {
-            0
+        let z_eff = if zoom_tier == VIDEO_TIER || (!is_underground && zoom_tier == 0) {
+            zoom_tier
         } else {
             -1
         };
-        let (step_w, ppu, half_ext) = if z_eff == 0 {
-            (96.0, 1.0, 176.0)
-        } else {
+        let (step_w, ppu, half_ext) = if z_eff == -1 {
             (128.0, 0.5, 280.0)
+        } else {
+            (96.0, 1.0, 176.0)
         };
         let cx_cell = (anchor_x / step_w).round_ties_even() * step_w;
         let cy_cell = (anchor_y / step_w).round_ties_even() * step_w;
@@ -5983,7 +5971,8 @@ impl HybridMinimapTracker {
             return None;
         }
         let eq = clahe_u8(patch.view(), 2.0, (8, 8)).ok()?;
-        let (kp, des) = self.sift_ref.detect_and_compute(eq.view(), None).ok()?;
+        let sift = if z_eff == VIDEO_TIER { &self.video_sift_ref } else { &self.sift_ref };
+        let (kp, des) = sift.detect_and_compute(eq.view(), None).ok()?;
         let sobel = sobel_magnitude_u8_f32(patch.view()).ok()?;
         let rec = RefCellRecord {
             sobel,
@@ -5995,6 +5984,7 @@ impl HybridMinimapTracker {
             ppu: meta.px_per_unit,
             dl_seq,
         };
+        self.ref_cells_built += 1;
         self.cell_cache.push_back((ckey, rec));
         while self.cell_cache.len() > self.max_cells {
             self.cell_cache.pop_front();
@@ -6093,7 +6083,8 @@ impl HybridMinimapTracker {
         let Ok(eq) = clahe_u8(sq_g.view(), 2.0, (8, 8)) else {
             return (Vec::new(), Vec::new(), use_sz);
         };
-        match self.sift_mm.detect_and_compute(eq.view(), Some(mask.view())) {
+        let sift = if use_sz == VIDEO_MM_PX { &self.video_sift_mm } else { &self.sift_mm };
+        match sift.detect_and_compute(eq.view(), Some(mask.view())) {
             Ok((kp, des)) => (kp, des, use_sz),
             Err(_) => (Vec::new(), Vec::new(), use_sz),
         }
@@ -9231,6 +9222,7 @@ impl HybridMinimapTracker {
         t_match_start: Instant,
     ) -> Option<MinimapPose> {
         if !self.config.enable_global_relocate
+            || !self.config.enable_waypoint_search
             || self.awaits_certain_target()
             || (ts > 0.0 && ts < self.city_wp_next_ts)
         {
@@ -9284,7 +9276,9 @@ impl HybridMinimapTracker {
         cone_excl: f64,
         t_match_start: Instant,
     ) -> Option<MinimapPose> {
-        if !self.config.enable_global_relocate || (near.is_none() && self.awaits_certain_target()) {
+        if !self.config.enable_global_relocate
+            || (near.is_none() && (self.awaits_certain_target() || !self.config.enable_waypoint_search))
+        {
             return None;
         }
         let attempt_start = Instant::now();
@@ -20771,6 +20765,63 @@ mod tests {
     }
 
     #[test]
+    fn video_vicinity_finds_the_guide_on_an_unknown_floor_at_city_zoom() {
+        // Two floors over the same streets, 1 px per world unit, with details 4 units wide.
+        let street = |x: u32, y: u32, floor: u32| -> u8 {
+            let h = (x / 4)
+                .wrapping_mul(374_761_393)
+                .wrapping_add((y / 4).wrapping_mul(668_265_263))
+                .wrapping_add(floor.wrapping_mul(1_442_695_041));
+            ((h ^ (h >> 13)).wrapping_mul(1_274_126_177) >> 24) as u8
+        };
+        let png = |floor: u32| {
+            make_rgba_png_from_fn(520, 520, |x, y| {
+                let v = street(x, y, floor);
+                [v, v, v, 255]
+            })
+        };
+        let overlay = r#""overlay": { "url": "https://example.invalid/f.png",
+            "l_x": -4000.0, "l_y": -7000.0, "r_x": -3480.0, "r_y": -6480.0 }"#;
+        let db = format!(
+            r#"{{ "version": "4", "maps": {{ "2": {{ "id": 2, "name": "Teyvat", "waypoints": [], "point_groups": [{{
+                "id": 10, "map_id": 2, "name": "Mansion", "floors": [
+                    {{ "id": 101, "floor_name": "2F", "floor_name_short": "2F", "index": 0, {overlay} }},
+                    {{ "id": 102, "floor_name": "1F", "floor_name_short": "1F", "index": 1, {overlay} }}] }}] }} }} }}"#
+        );
+        let cache = Arc::new(LruTerrainTileCache::new(8, 256).expect("tile cache"));
+        let mut tracker = HybridMinimapTracker::new(cache, MinimapTrackerConfig::production_defaults())
+            .unwrap()
+            .with_multimap_db(Arc::new(MultimapDb::from_json_str(&db).unwrap()))
+            .with_ug_provider(Arc::new(MockUgFloorProvider {
+                overlays: HashMap::from([((2, 10, 101), png(1)), ((2, 10, 102), png(2))]),
+            }));
+        // The guide is on the lower floor at (-3740, -6740); a city minimap shows 104 units.
+        let seen = Array2::from_shape_fn((104, 104), |(y, x)| street(x as u32 + 208, y as u32 + 208, 2));
+        let seen = resize_u8(seen.view(), 192, 192, Interpolation::Linear).unwrap();
+        let crop = Array3::from_shape_fn((192, 192, 3), |(y, x, _)| seen[[y, x]]);
+
+        // Each picture prepares only a few layers, so the right floor may take a second one.
+        let pose = (0..2)
+            .find_map(|i| {
+                tracker.try_video_vicinity_lock(2, -3690.0, -6775.0, None, crop.view(), 1.0 + 0.4 * f64::from(i))
+            })
+            .expect("the guide is 60 units from the player");
+        assert_eq!(pose.state, TrackerState::Tracking);
+        assert_eq!(pose.floor_id, Some(102));
+        // A floor map at half size, as the live tracker uses, gives 12: too close to the limit.
+        assert!(pose.sift_inliers >= 3 * VIDEO_MIN_INLIERS, "{} matches", pose.sift_inliers);
+        let off = (pose.world_x.unwrap() + 3740.0).hypot(pose.world_y.unwrap() + 6740.0);
+        assert!(off <= 6.0, "{off} units off");
+        assert!((pose.span_world - 104.0).abs() <= 8.0, "span {}", pose.span_world);
+
+        tracker.reset_for_video_cut(Some(2));
+        assert!(
+            tracker.try_video_vicinity_lock(2, -2600.0, -6775.0, None, crop.view(), 2.0).is_none(),
+            "nothing there matches when the player is far away"
+        );
+    }
+
+    #[test]
     fn reset_for_video_cut_clears_prior_lock_and_rejects_non_minimap_crops() {
         let cache = Arc::new(LruTerrainTileCache::new(8, 256).expect("tile cache"));
         let mut cfg = MinimapTrackerConfig::production_defaults();
@@ -20811,16 +20862,7 @@ mod tests {
                 "non-minimap crop {k} must never report Tracking"
             );
             assert!(
-                tr.try_video_vicinity_lock(
-                    2,
-                    120.0,
-                    -80.0,
-                    false,
-                    None,
-                    "G",
-                    crop.view(),
-                    2.0 + f64::from(k) * 0.4,
-                )
+                tr.try_video_vicinity_lock(2, 120.0, -80.0, None, crop.view(), 2.0 + f64::from(k) * 0.4)
                 .is_none(),
                 "non-minimap crop {k} must never lock via try_video_vicinity_lock"
             );
