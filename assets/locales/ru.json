@@ -6,6 +6,7 @@
   "tray.tooltip.offline": "Genshin Helper — Не в сети",
   "tray.menu.pause": "Пауза синхронизации (Standby)",
   "tray.menu.resume": "Возобновить синхронизацию",
+  "tray.menu.launch_borderless": "Запустить Genshin (без рамки)",
   "tray.menu.quit": "Выйти из Genshin Helper",
   "hud.title": "Мини-HUD навигатор",
   "hud.state.arrived": "На месте!",

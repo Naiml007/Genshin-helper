@@ -6,6 +6,7 @@
   "tray.tooltip.offline": "Genshin Helper — オフライン",
   "tray.menu.pause": "同期を一時停止 (Standby)",
   "tray.menu.resume": "同期を再開 (Active)",
+  "tray.menu.launch_borderless": "原神を起動 (ボーダーレス)",
   "tray.menu.quit": "Genshin Helper を終了",
   "hud.title": "ミニHUDナビ",
   "hud.state.arrived": "目的地に到着！",

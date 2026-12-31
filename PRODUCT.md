@@ -57,4 +57,4 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 ## Accessibility & Inclusion
 
 - Keyboard-accessible tablist (`role="tablist"`), native language dropdowns, `aria-labelledby` + tooltips across all 34 KB/GP hotkey slots, focus-trapped/inert drawers, global `:focus-visible` rings, and `@media (prefers-reduced-motion: reduce)` across Popup, Route Center, Importer, WebMap, Paimon Bar, Mobile LAN Companion, and Illustrated Encyclopedia.
-- Full 5-language `VI | EN | JA | RU | 简` UI switching synchronized live across the Extension, Built-in World Map (`Alt + M`), minimal 4-item System Tray (Status, World Map, Pause/Resume, Quit), synced **Start with Windows** toggle (Popup Tab 2 & World Map Settings), and in-game Win32 overlays (`tiny-skia` + `cosmic-text` with CJK fallback).
+- Full 5-language `VI | EN | JA | RU | 简` UI switching synchronized live across the Extension, Built-in World Map (`Alt + M`), minimal 5-item System Tray (Status, World Map, Launch Genshin, Pause/Resume, Quit), synced **Start with Windows** toggle (Popup Tab 2 & World Map Settings), and in-game Win32 overlays (`tiny-skia` + `cosmic-text` with CJK fallback).

@@ -1609,6 +1609,7 @@ impl Host {
         let cb = match action {
             "toggle_engine" => &t.on_toggle_engine,
             "open_world_map" => &t.on_open_world_map,
+            "launch_borderless" => &t.on_launch_borderless,
             "stop_session_rec" => &t.on_stop_session_rec,
             "quit" => &t.on_quit,
             _ => return Err(format!("unknown tray action {action}")),

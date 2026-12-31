@@ -6,6 +6,7 @@
   "tray.tooltip.offline": "Genshin Helper — 离线",
   "tray.menu.pause": "暂停同步（待机）",
   "tray.menu.resume": "恢复同步（运行）",
+  "tray.menu.launch_borderless": "无边框启动原神",
   "tray.menu.quit": "退出 Genshin Helper",
   "hud.title": "迷你 HUD 导航",
   "hud.state.arrived": "已到达！",

@@ -6,6 +6,7 @@
   "tray.tooltip.offline": "Genshin Helper — Offline",
   "tray.menu.pause": "Pause Sync (Standby)",
   "tray.menu.resume": "Resume Sync (Active)",
+  "tray.menu.launch_borderless": "Launch Genshin (Borderless)",
   "tray.menu.quit": "Quit Genshin Helper",
   "hud.title": "Mini-HUD Navigator",
   "hud.state.arrived": "Arrived!",

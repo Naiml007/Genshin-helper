@@ -6,6 +6,7 @@
   "tray.tooltip.offline": "Genshin Helper — Offline",
   "tray.menu.pause": "Tạm dừng đồng bộ (Standby)",
   "tray.menu.resume": "Bật lại đồng bộ (Active)",
+  "tray.menu.launch_borderless": "Mở Genshin (Borderless)",
   "tray.menu.quit": "Thoát hẳn Genshin Helper",
   "hud.title": "Mini-HUD Chỉ Đường",
   "hud.state.arrived": "Đã tới đích!",
