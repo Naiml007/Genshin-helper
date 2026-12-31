@@ -23,7 +23,7 @@ function report(run) {
   const reached = (routes || []).flatMap((r) => passedSpots(r, arrivals).map((s) => ({ ...s, file: r.file })));
   if (reached.length) checks.push(['farm spots BetterGI reached are passed by themselves', reached.filter((s) => s.passed).length >= reached.length * 0.8, `${reached.filter((s) => s.passed).length} of ${reached.length} on ${new Set(reached.map((s) => s.file)).size} route(s)`]);
   for (const [what, ok, got] of checks) console.log(`${ok ? '[OK]  ' : '[FAIL]'} ${what}: ${got}`);
-  console.log(`median distance ${median} m over ${off.length} arrivals`);
+  console.log(`closest to the point: ${median} m (median of ${off.length} arrivals)`);
   return checks.every((c) => c[1]);
 }
 
@@ -101,7 +101,8 @@ try {
 } finally {
   if (existsSync(home)) writeFileSync(join(home, 'stop'), '');
   run.used = (await appDone)?.match(/(USED|CRASHED).*/)?.[0];
-  rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  // A file still held for a moment must not cost the run its result.
+  try { rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch (err) { console.log(`[warn] left behind: ${work} (${err.code})`); }
 }
 const folder = join(SAVED, new Date().toISOString().slice(0, 19).replaceAll(':', '-')); mkdirSync(folder, { recursive: true });
 writeFileSync(join(folder, 'run.json'), JSON.stringify(run));

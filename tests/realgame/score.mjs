@@ -67,15 +67,17 @@ export function score(poses, arrivals, convert) {
     while (k + 1 < poses.length && Math.abs(poses[k + 1].at - a.at) <= Math.abs(poses[k].at - a.at)) k++;
     const p = poses[k];
     if (!p || Math.abs(p.at - a.at) > 700) { blind++; continue; }
-    const want = convert(p.map_id, a.x, a.y);
-    off.push({ at: a.at, east: want.lng - p.lng, north: want.lat - p.lat });
+    const want = convert(p.map_id, a.x, a.y), miss = (q) => Math.hypot(want.lng - q.lng, want.lat - q.lat);
+    // The app passes a farm spot the moment it sees the player within 5 m, not when BetterGI reports it.
+    const closest = Math.min(...poses.filter((q) => Math.abs(q.at - a.at) < 3000).map(miss));
+    off.push({ at: a.at, east: want.lng - p.lng, north: want.lat - p.lat, closest });
   }
-  const pull = pullOf(off, poses), far = off.map((o) => Math.hypot(o.east, o.north)), near = far.filter((d) => d <= 5).length;
+  const pull = pullOf(off, poses), near = off.filter((o) => o.closest <= 5).length;
   const checks = [
     ['enough arrivals on the move to judge', pull.walking >= 10, `${pull.walking} of 10`],
     ['the app knows the place when BetterGI arrives', blind <= arrivals.length * 0.15, `${off.length} of ${arrivals.length}`],
     ['no pull to one side', Math.hypot(pull.east, pull.north) <= 2, `east ${r1(pull.east)} m, north ${r1(pull.north)} m (BetterGI reports ${r1(pull.early)} m early)`],
-    ['within the 5 m the farm auto-pass needs', near >= off.length * 0.8, `${near} of ${off.length}`],
+    ['comes within the 5 m the farm auto-pass needs', near >= off.length * 0.9, `${near} of ${off.length}`],
   ];
-  return { off, checks, median: r1(mid(far)) };
+  return { off, checks, median: r1(mid(off.map((o) => o.closest))) };
 }

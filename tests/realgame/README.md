@@ -14,7 +14,7 @@ Exit code: 0 pass, 1 fail, 3 skipped (BetterGI is not playing in a session of it
 
 | Checked | Against |
 |---|---|
-| Position when BetterGI arrives at a point: none missing, no pull to one side, within 5 m | `到达路径点附近` and the point before it in BetterGI's log |
+| Position when BetterGI arrives at a point: none missing, no pull to one side, within 5 m at the closest | `到达路径点附近` and the point before it in BetterGI's log |
 | The route BetterGI starts is imported into the app; farm spots the app passes by itself | shown for each route |
 | Game FPS and 1% low with and without the app | `gh-sim game-fps`, which only counts the window's new pictures |
 | The app stays up; CPU seconds and memory | its process |
