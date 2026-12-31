@@ -41,6 +41,22 @@ export function passedSpots(route, arrivals) {
 const mid = (v) => { const s = [...v].sort((a, b) => a - b); return s.length ? s[s.length >> 1] : NaN; };
 const r1 = (v) => Math.round(v * 10) / 10;
 
+/**
+ * BetterGI reports an arrival a little early, so every distance holds a part that points the way the player walks.
+ * Least squares splits error = pull + early * walking direction; only the pull is the app's (or the conversion's) fault.
+ */
+function pullOf(off, poses) {
+  const rows = [];
+  for (const o of off) {
+    const now = poses.findLast((p) => p.at <= o.at), before = now && poses.findLast((p) => p.at < now.at - 600 && p.at > now.at - 2000);
+    const dx = before ? now.lng - before.lng : 0, dy = before ? now.lat - before.lat : 0, d = Math.hypot(dx, dy);
+    if (d >= 2) rows.push({ e: o.east, n: o.north, u: dx / d, v: dy / d });
+  }
+  const avg = (f) => rows.reduce((t, r) => t + f(r), 0) / rows.length, u = avg((r) => r.u), v = avg((r) => r.v), e = avg((r) => r.e), n = avg((r) => r.n);
+  const early = (avg((r) => r.u * r.e + r.v * r.n) - u * e - v * n) / (1 - u * u - v * v);
+  return { walking: rows.length, early, east: e - early * u, north: n - early * v };
+}
+
 /** poses: { at, map_id, lat, lng } from the app. The app is right when nothing pulls to one side and most arrivals lie within reach. */
 export function score(poses, arrivals, convert) {
   const off = []; let blind = 0, k = 0;
@@ -51,11 +67,11 @@ export function score(poses, arrivals, convert) {
     const want = convert(p.map_id, a.x, a.y);
     off.push({ at: a.at, east: want.lng - p.lng, north: want.lat - p.lat });
   }
-  const east = mid(off.map((o) => o.east)), north = mid(off.map((o) => o.north)), far = off.map((o) => Math.hypot(o.east, o.north)), near = far.filter((d) => d <= 5).length;
+  const pull = pullOf(off, poses), far = off.map((o) => Math.hypot(o.east, o.north)), near = far.filter((d) => d <= 5).length;
   const checks = [
-    ['enough arrivals to judge', off.length >= 15, `${off.length} of 15`],
+    ['enough arrivals on the move to judge', pull.walking >= 10, `${pull.walking} of 10`],
     ['the app knows the place when BetterGI arrives', blind <= arrivals.length * 0.15, `${off.length} of ${arrivals.length}`],
-    ['no pull to one side', Math.hypot(east, north) <= 2.5, `east ${r1(east)} m, north ${r1(north)} m`],
+    ['no pull to one side', Math.hypot(pull.east, pull.north) <= 2, `east ${r1(pull.east)} m, north ${r1(pull.north)} m (BetterGI reports ${r1(pull.early)} m early)`],
     ['within the 5 m the farm auto-pass needs', near >= off.length * 0.8, `${near} of ${off.length}`],
   ];
   return { off, checks, median: r1(mid(far)) };

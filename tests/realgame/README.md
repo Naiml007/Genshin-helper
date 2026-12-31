@@ -19,8 +19,8 @@ Exit code: 0 pass, 1 fail, 3 skipped (BetterGI is not playing in a session of it
 | Game FPS and 1% low with and without the app | `gh-sim game-fps`, which only counts the window's new pictures |
 | The app stays up; CPU seconds and memory | its process |
 
-BetterGI says it has arrived a few metres before the point, so single distances of 2-4 m are normal; a pull to one
-side is not. `score.mjs` reads the coordinate conversion from `route_doc.rs`, so a wrong number there fails the test.
+BetterGI says it has arrived about 2 m before the point, so single distances of 2-4 m are normal. The score takes that
+part out along the walking direction; what is left, a pull to one side, is a real error. `score.mjs` reads the coordinate conversion from `route_doc.rs`, so a wrong number there fails the test.
 
 Every run is kept in `%LOCALAPPDATA%\GenshinHelperDev\realgame\<time>\run.json`.
 
