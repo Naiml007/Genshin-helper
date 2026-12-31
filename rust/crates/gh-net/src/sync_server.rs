@@ -13527,13 +13527,14 @@ mod tests {
             "Firefox WS with valid ?firefox_token= must upgrade cleanly"
         );
         drop(ff_tcp);
-        for _ in 0..40 {
-            if srv.video_follow_ws_client_count() == 0 {
+        // The callback comes after the client count drops, on another thread: wait for the callback itself.
+        for _ in 0..500 {
+            if !disconnected.lock().unwrap().is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        disconnected.lock().unwrap().clear();
+        assert_eq!(std::mem::take(&mut *disconnected.lock().unwrap()), ["br-ff-1"]);
 
         // 2. Real RFC 6455 WebSocket handshake with pinned Chrome extension Origin succeeds (101)
         //    and preserves Connection: upgrade (never overwritten by Connection: close).
@@ -13567,7 +13568,7 @@ mod tests {
         );
 
         // Wait until active WS client counter reaches 1, then push a command from Rust -> client.
-        for _ in 0..40 {
+        for _ in 0..500 {
             if srv.video_follow_ws_client_count() >= 1 {
                 break;
             }
@@ -13588,7 +13589,7 @@ mod tests {
         tcp.write_all(&frame).await.unwrap();
 
         let mut got_tel = false;
-        for _ in 0..50 {
+        for _ in 0..500 {
             if !received.lock().unwrap().is_empty() {
                 got_tel = true;
                 break;
@@ -13604,7 +13605,7 @@ mod tests {
 
         // Drop client socket -> disconnect callback fires cleanly and client count drops to 0.
         drop(tcp);
-        for _ in 0..50 {
+        for _ in 0..500 {
             if srv.video_follow_ws_client_count() == 0 && !disconnected.lock().unwrap().is_empty() {
                 break;
             }

@@ -705,6 +705,14 @@ mod tests {
 
         // Changing source JSON invalidates the old .bin fingerprint and triggers rebuild.
         write_sample_map(&dir, 2, 1002, 1);
+        // The new JSON is as long as the old one, so only its time differs, and on a fast Linux disk both writes can
+        // fall into the same clock tick.
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("crossmap_hoyo_pts_map2_v1.json"))
+            .unwrap()
+            .set_modified(bin_mtime_before + std::time::Duration::from_secs(1))
+            .unwrap();
         let mgr2 = LocalCatalogManager::new(dir.clone(), true);
         let m2_rebuilt = mgr2.load_or_build_from_disk(2).unwrap().unwrap();
         assert!(m2_rebuilt.get_by_id(1002).unwrap().is_underground());
