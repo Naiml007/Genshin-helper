@@ -19,8 +19,8 @@
         ? 'https://api-takumi.mihoyo.com/common/map_user/ys_obc'
         : 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
 
-    const SCRIPT_VERSION = 'v5.16.1';
-    const SCRIPT_BUILD = '5.16.1-r1';
+    const SCRIPT_VERSION = 'v5.17.0';
+    const SCRIPT_BUILD = '5.17.0-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
