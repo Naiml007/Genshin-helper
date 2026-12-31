@@ -5,7 +5,7 @@
 use crate::atomic_io;
 use crate::multimap::{MultimapDb, WaypointEntry};
 use crate::tsp_route::{MAX_TSP_PINS, TspCoordInput, TspId, TspPinInput, TspPlanOptions, plan_route};
-use crate::{CoreError, CoreResult, WORLD_ANCHOR_MAP_IDS, WORLD_ANCHOR_Y_OFFSET};
+use crate::{CoreError, CoreResult, WORLD_ANCHOR_Y_OFFSET};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -388,8 +388,11 @@ impl RouteAdapter for GhRouteJsonAdapter {
         if !doc.bgi_on_ground {
             let map_id = doc.map_id;
             for stop in doc.sections.iter_mut().flat_map(|s| &mut s.stops) {
-                if stop.id.starts_with("bgi:") {
-                    stop.lat += bettergi_ground_shift(map_id);
+                if stop.id.starts_with("bgi:")
+                    && let Some((ax, ox, ay, oy)) = bettergi_pin_affine(map_id)
+                    && let Some(ground) = bettergi_to_ground(map_id, (stop.lng - ox) / ax, (stop.lat - oy) / ay)
+                {
+                    (stop.lat, stop.lng) = ground;
                     doc.bgi_on_ground = true;
                 }
             }
@@ -1866,13 +1869,10 @@ fn opt_f64(val: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// Affine transform from BetterGI coordinates `(bx = unity_z, by = unity_x)` into HoYoLAB world coordinates
-/// `(lat = y_pos, lng = x_pos)`, fitted on teleport pins: add [`bettergi_ground_shift`] for a spot on the ground.
-pub fn bettergi_to_hoyolab(map_id: i32, bx: f64, by: f64) -> Option<(f64, f64)> {
-    if !bx.is_finite() || !by.is_finite() {
-        return None;
-    }
-    let (ax, ox, ay, oy) = match map_id {
+/// `(ax, ox, ay, oy)`: a BetterGI point `(x, y)` lies at `lng = ax * x + ox`, `lat = ay * y + oy` beside HoYoLAB's
+/// teleport pins. Good enough to find the pin of a teleport; [`bettergi_to_ground`] says where the player stands.
+fn bettergi_pin_affine(map_id: i32) -> Option<(f64, f64, f64, f64)> {
+    Some(match map_id {
         2 => (-0.999_884_49, -748.1445, -0.999_854_22, 2327.7110),
         7 => (-0.998_865, 199.045, -0.997_924, 271.811),
         9 => (-1.002_076, 545.458, -0.996_720, 609.322),
@@ -1881,20 +1881,34 @@ pub fn bettergi_to_hoyolab(map_id: i32, bx: f64, by: f64) -> Option<(f64, f64)> 
         37 => (-0.948_984_42, 394.8749, -0.938_383_36, 153.0542),
         40 => (-0.574_052_71, 3973.5567, -0.574_938_89, -352.9879),
         _ => return None,
-    };
+    })
+}
+
+/// BetterGI coordinates `(bx = unity_z, by = unity_x)` to HoYoLAB `(lat = y_pos, lng = x_pos)` on the teleport pins.
+pub fn bettergi_to_hoyolab(map_id: i32, bx: f64, by: f64) -> Option<(f64, f64)> {
+    if !bx.is_finite() || !by.is_finite() {
+        return None;
+    }
+    let (ax, ox, ay, oy) = bettergi_pin_affine(map_id)?;
     let lng = ax * bx + ox;
     let lat = ay * by + oy;
     (lat.is_finite() && lng.is_finite()).then_some((lat, lng))
 }
 
-/// How far (in `lat`) the ground lies from the teleport-icon anchor that [`bettergi_to_hoyolab`] returns.
-/// Measured with the app beside BetterGI in the real game: 8.8 m on Teyvat (47 arrivals, tests/realgame).
-fn bettergi_ground_shift(map_id: i32) -> f64 {
-    if WORLD_ANCHOR_MAP_IDS.contains(&map_id) {
-        WORLD_ANCHOR_Y_OFFSET
-    } else {
-        0.0
-    }
+/// Where the player stands at a BetterGI point, `(lat, lng)`.
+///
+/// Teleport icons sit 8.5 m north of the ground on Teyvat and in The Chasm. The other maps have too few icons for a
+/// fit that good: there one step in the game is one step on the map, with offsets from the item and enemy pins.
+/// Checked beside BetterGI in the real game (tests/realgame) on maps 2, 9 and 36: within 1 m.
+fn bettergi_to_ground(map_id: i32, bx: f64, by: f64) -> Option<(f64, f64)> {
+    let (lat, lng) = bettergi_to_hoyolab(map_id, bx, by)?;
+    Some(match map_id {
+        2 | 9 => (lat + WORLD_ANCHOR_Y_OFFSET, lng),
+        7 => (269.0 - by, 198.6 - bx),
+        34 => (1445.0 - by, 4000.4 - bx),
+        36 => (224.5 - by, -152.2 - bx),
+        _ => (lat, lng),
+    })
 }
 
 fn parse_bettergi_map_id(name: &str) -> i32 {
@@ -2281,8 +2295,10 @@ impl RouteAdapter for BetterGiRouteAdapter {
                 ));
             }
 
-            if stop_id.starts_with("bgi:") {
-                lat += bettergi_ground_shift(map_id);
+            if stop_id.starts_with("bgi:")
+                && let Some(ground) = bettergi_to_ground(map_id, bx, by)
+            {
+                (lat, lng) = ground;
             }
             let mut stop = RouteStop {
                 id: stop_id,
@@ -3346,43 +3362,60 @@ mod tests {
         assert_eq!(doc.sections[0].collectible_count(), 1);
     }
 
-    /// BetterGI records where the character stands. The affine alone ends on HoYoLAB's teleport-icon anchor, 8.5 m
-    /// north of the ground on maps 2, 9, 34 and 36, too far for the 5 m farm auto-pass.
+    /// BetterGI records where the character stands, and the farm auto-pass needs the app within 5 m of that.
     #[test]
     fn bettergi_stops_land_on_the_ground_and_old_saved_routes_move_once() {
-        let route = |map: &str| {
+        // (map, BetterGI x, y, HoYoLAB lat, lng). Maps 2, 9 and 36: where the app saw the player when BetterGI got
+        // there in the real game. Maps 7 and 34: the HoYoLAB pin of the same plant or ore.
+        let spots = [
+            ("Teyvat", 8787.9, -3017.8, 5335.9, -9536.0),
+            ("Teyvat", 8623.9, -1949.9, 4268.9, -9370.7),
+            ("Teyvat", 8787.0, -1366.2, 3684.7, -9536.2),
+            ("Enkanomiya", 573.5, -538.6, 806.2, -377.5),
+            ("Enkanomiya", 1479.2, -141.5, 411.2, -1281.7),
+            ("Enkanomiya", 542.1, 772.0, -502.0, -344.5),
+            ("TheChasm", 640.4, 698.6, -97.9, -97.4),
+            ("TheChasm", 285.0, 955.2, -349.6, 258.9),
+            ("TheChasm", 700.5, 1050.5, -445.7, -155.9),
+            ("SeaOfBygoneEras", 3929.6, 1251.0, 192.2, 73.2),
+            ("SeaOfBygoneEras", 4492.3, 1624.3, -179.8, -490.2),
+            ("SeaOfBygoneEras", 4627.4, 1734.1, -293.0, -627.0),
+            ("AncientSacredMountain", -266.6, -278.8, 502.4, 113.4),
+            ("AncientSacredMountain", -96.0, -253.2, 476.0, -58.8),
+            ("AncientSacredMountain", 1.9, 539.7, -314.0, -154.1),
+        ];
+        let route = |map: &str, x: f64, y: f64| {
             json!({
                 "info": { "name": "R", "map_name": map },
                 "positions": [
-                    { "x": 100.0, "y": -50.0, "type": "teleport" },
-                    { "x": 160.0, "y": -50.0, "type": "path" },
-                    { "x": 200.0, "y": -50.0, "type": "target" }
+                    { "x": x + 60.0, "y": y, "type": "teleport" },
+                    { "x": x, "y": y, "type": "target" }
                 ]
             })
         };
-        let north = |doc: &RouteDocument, i: usize| {
-            let bx = [100.0, 160.0, 200.0][i];
-            doc.sections[0].stops[i].lat - bettergi_to_hoyolab(doc.map_id, bx, -50.0).unwrap().0
-        };
-        for (map, shift) in [
-            ("Teyvat", -8.5),
-            ("TheChasm", -8.5),
-            ("SeaOfBygoneEras", -8.5),
-            ("AncientSacredMountain", -8.5),
-            ("Enkanomiya", 0.0),
-            ("MoonCanon", 0.0),
-        ] {
-            let doc = parse_route_auto(&route(map), None).expect("bettergi route");
-            for i in 0..3 {
-                assert!((north(&doc, i) - shift).abs() < 1e-6, "{map} stop {i}: {}", north(&doc, i));
-            }
+        for (map, x, y, lat, lng) in spots {
+            let doc = parse_route_auto(&route(map, x, y), None).expect("bettergi route");
+            let stop = &doc.sections[0].stops[1];
+            let miss = (stop.lat - lat).hypot(stop.lng - lng);
+            assert!(miss < 5.0, "{map} ({x}, {y}): {miss:.1} m from where the player stands");
             let again = parse_route_auto(&doc.to_value().unwrap(), None).expect("reload");
             assert_eq!(again.sections, doc.sections, "{map}: a saved route must not move again");
+
+            // Saved by an older version: on the teleport pins, without the marker.
+            let mut old = doc.clone();
+            old.bgi_on_ground = false;
+            for (stop, bx) in old.sections[0].stops.iter_mut().zip([x + 60.0, x]) {
+                (stop.lat, stop.lng) = bettergi_to_hoyolab(doc.map_id, bx, y).unwrap();
+            }
+            let moved = parse_route_auto(&old.to_value().unwrap(), None).expect("old route");
+            for (a, b) in moved.sections[0].stops.iter().zip(&doc.sections[0].stops) {
+                assert!((a.lat - b.lat).hypot(a.lng - b.lng) < 1e-6, "{map}: {a:?} should be {b:?}");
+            }
         }
 
         // A teleport snapped to its HoYoLAB pin stays on the pin.
         let db = mock_db();
-        let doc = parse_route_auto(&route("Teyvat"), Some(&db)).expect("with waypoints");
+        let doc = parse_route_auto(&route("Teyvat", 100.0, -50.0), Some(&db)).expect("with waypoints");
         for stop in doc.sections[0].stops.iter().filter(|s| !s.id.starts_with("bgi:")) {
             assert!(db.waypoints_for_map(2).iter().any(|w| w.y_pos == stop.lat && w.x_pos == stop.lng));
         }
