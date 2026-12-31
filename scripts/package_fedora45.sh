@@ -19,8 +19,8 @@ install -Dm755 "$target_dir/release/GenshinHelper" "$payload_dir/usr/bin/Genshin
 install -Dm755 "$target_dir/release/GenshinHelperHost" "$payload_dir/usr/bin/GenshinHelperHost"
 install -Dm644 "$repo/packaging/fedora/genshin-helper.desktop" \
     "$payload_dir/usr/share/applications/genshin-helper.desktop"
-install -Dm644 "$repo/assets/icons/app_compass_origin.png" \
-    "$payload_dir/usr/share/icons/hicolor/256x256/apps/genshin-helper.png"
+install -Dm644 "$repo/extension/icons/icon128.png" \
+    "$payload_dir/usr/share/icons/hicolor/128x128/apps/genshin-helper.png"
 install -Dm644 "$repo/LICENSE" \
     "$payload_dir/usr/share/licenses/genshin-helper/LICENSE"
 install -Dm644 "$repo/THIRD_PARTY_NOTICES.md" \

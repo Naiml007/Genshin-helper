@@ -84,7 +84,7 @@ done
 
 icon_path="$lib_dir/genshin-helper.png"
 desktop_file="$data_home/applications/genshin-helper.desktop"
-install -m 644 "$repo/assets/icons/app_compass_origin.png" "$icon_path"
+install -m 644 "$repo/extension/icons/icon128.png" "$icon_path"
 mkdir -p "$(dirname "$desktop_file")"
 python3 - "$lib_dir/GenshinHelper" "$icon_path" "$desktop_file" <<'EOF'
 from pathlib import Path

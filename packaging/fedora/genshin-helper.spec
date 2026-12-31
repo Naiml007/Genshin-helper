@@ -30,7 +30,7 @@ tar -xzf %{SOURCE0} -C %{buildroot}
 %{_bindir}/GenshinHelper
 %{_bindir}/GenshinHelperHost
 %{_datadir}/applications/genshin-helper.desktop
-%{_datadir}/icons/hicolor/256x256/apps/genshin-helper.png
+%{_datadir}/icons/hicolor/128x128/apps/genshin-helper.png
 %license %{_datadir}/licenses/genshin-helper/LICENSE
 %license %{_datadir}/licenses/genshin-helper/THIRD_PARTY_NOTICES.md
 %license %{_datadir}/licenses/genshin-helper/THIRD_PARTY_LICENSES.md
