@@ -24,6 +24,7 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 - Runs as a Manifest V3 browser extension (Chrome, Edge, Brave, and Mozilla-signed Firefox `140+` `.xpi`) talking strictly to the local pure-Rust desktop companion (`GenshinHelper.exe` + `GenshinHelperHost.exe`, 7-crate Cargo workspace in `rust/`) over `http://127.0.0.1:8765` and Native Messaging (`com.genshinhelper.host`).
 - Browser popup sits directly above the HoYoLAB Interactive Map (`https://act.hoyolab.com/ys/app/interactive-map/*`); Chromium caps popup height at 600 px while permitting up to 800 px width.
 - Operated alongside Genshin Impact in Borderless Windowed mode on 1080p/1440p/4K displays (including Map 37 Temple of Space, Dynamic Focus Mode `★` stars, 16 auto-TSP Oculi packs + character-name search, and browser-local Overwolf Travel Guide `.ldb`/`.log`/`.json` import), often in low-light gaming environments (dark surface context).
+- Opt-in, experimental Video Follow-Play: follow a YouTube or Bilibili guide video whose minimap the app reads, with auto-pause/resume, the guide shown on Radar and Map, and a click-through floating video window over the game. Combat Auto-Fade (on by default) dims the Mini-HUD, Radar and video window during fights.
 - 5-language runtime switching (`VI | EN | JA | RU | 简`) synchronized live across the Extension Popup, Route Center, Multi-Way Importer, injected map scripts, localized pin labels, System Tray, and in-game Win32 Mini-HUD (`tiny-skia` + `cosmic-text`).
 
 ## Capabilities and Constraints
