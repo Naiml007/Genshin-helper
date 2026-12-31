@@ -124,6 +124,8 @@ async function main() {
   const proc = spawn(chrome, [
     '--headless=new', '--mute-audio', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     `--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`,
+    '--force-prefers-reduced-motion', '--enable-features=ThrottleMainFrameTo60Hz',
+    '--disable-renderer-backgrounding', '--disable-component-extensions-with-background-pages',
     '--no-first-run', '--no-default-browser-check', '--lang=en-US', 'about:blank',
   ], { stdio: 'ignore' });
   const sessions = [];
@@ -141,8 +143,8 @@ async function main() {
   };
   try {
     let port = null;
-    for (let i = 0; i < 150 && !port; i++) {
-      await sleep(200);
+    for (let i = 0; i < 600 && !port; i++) {
+      await sleep(50);
       const f = join(profile, 'DevToolsActivePort');
       // Chromium may still be writing the file (EBUSY): look again.
       try { port = readFileSync(f, 'utf8').split('\n')[0].trim(); } catch (e) {}
@@ -245,9 +247,9 @@ async function main() {
     sessions.push(ext);
     await ext.ready;
     let extReady = null;
-    for (let i = 0; i < 50 && extReady !== 'object'; i++) {
+    for (let i = 0; i < 200 && extReady !== 'object'; i++) {
       extReady = await ext.eval('typeof (window.chrome && chrome.storage)').catch(() => null);
-      if (extReady !== 'object') await sleep(200);
+      if (extReady !== 'object') await sleep(50);
     }
     if (extReady !== 'object') throw new Error('chrome.storage not available on the extension page');
     const getBgState = (extClient = ext) => extClient.eval(`new Promise((r) => chrome.runtime.sendMessage({ kind: 'GET_STATE' }, r))`);
@@ -335,7 +337,7 @@ async function main() {
           lastErr = e && e.message ? e.message : String(e);
         }
         if (s && pred(s)) return s;
-        await sleep(300);
+        await sleep(100);
       }
       return s || (lastErr ? { evalError: lastErr } : null);
     };
@@ -351,7 +353,7 @@ async function main() {
       await new Promise((res) => setTimeout(res, 160));
       c.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x + 60, clientY: y + 10, button: 0 }));
       window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-      await new Promise((res) => setTimeout(res, 300));
+      await new Promise((res) => setTimeout(res, 100));
       return true;
     })()`);
     // The map (and its drag-unpin listeners) may still be loading: retry until the button shows.
@@ -376,7 +378,7 @@ async function main() {
             })()`).catch(() => false);
           }
         }
-        await sleep(300);
+        await sleep(100);
       }
       return s;
     };

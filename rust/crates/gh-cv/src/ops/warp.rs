@@ -464,6 +464,14 @@ thread_local! {
     static CONE_WARP_LUT: RefCell<Option<ConeWarpLut>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn release_thread_scratch() {
+    let _ = CONE_WARP_LUT.try_with(|cell| {
+        if let Ok(mut lut) = cell.try_borrow_mut() {
+            *lut = None;
+        }
+    });
+}
+
 fn build_cone_warp_lut(h: usize, w: usize) -> ConeWarpLut {
     let cx = w as f64 * 0.5;
     let cy = h as f64 * 0.5;

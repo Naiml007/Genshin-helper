@@ -656,7 +656,7 @@ impl LayeredHandler for ToastHandler {
         if timer_id == TIMER_FADE {
             let (Some(tl), Some(start)) = (self.active_timeline, self.show_start) else {
                 ctx.kill_timer(TIMER_FADE);
-                ctx.hide();
+                ctx.hide_and_release_surface();
                 return;
             };
             let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -675,7 +675,7 @@ impl LayeredHandler for ToastHandler {
                     if has_queued {
                         self.handle_show(ctx);
                     } else {
-                        ctx.hide();
+                        ctx.hide_and_release_surface();
                         self.active_timeline = None;
                         self.show_start = None;
                     }

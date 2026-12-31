@@ -1163,12 +1163,13 @@ pub fn update_cached_assets_atomic(
         )));
     }
 
-    let manifest = build_manifest(
+    let mut manifest = build_manifest(
         stage.path(),
         &REQUIRED_ASSETS,
         &OPTIONAL_ASSETS,
         "sync_hoyolab_data",
     )?;
+    manifest.semantic_verified = true;
     let staged_manifest = write_manifest(stage.path(), &manifest)?;
 
     atomic_io::create_dir_all_no_reparse(target_cache)?;
@@ -1274,7 +1275,10 @@ fn build_http_client(allow_loopback: bool) -> CoreResult<reqwest::Client> {
             attempt.error("redirect target blocked by trusted HoYoLAB URL policy")
         }
     });
-    let mut builder = reqwest::Client::builder().redirect(policy);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
+        .redirect(policy);
     if allow_loopback {
         builder = builder.no_proxy();
     }

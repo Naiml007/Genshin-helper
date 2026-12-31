@@ -48,21 +48,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateIconFromResourceEx,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, HICON, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    IDC_IBEAM, IDC_SIZEALL, IsIconic, IsWindow, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
-    MINMAXINFO, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
+    AdjustWindowRectEx, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HICON,
+    HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+    IMAGE_ICON, IsIconic, IsWindow, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW,
+    MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SIZE_MINIMIZED, SM_CXICON,
+    SM_CXSCREEN, SM_CYICON, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, UnregisterClassW, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
     WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER,
+    WM_XBUTTONDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -91,7 +93,6 @@ const WM_DECODER_QUEUE_CAP: usize = 512;
 
 const VIRTUAL_WM_HWND: isize = 0x7FFF_FFE2;
 const VIRTUAL_WM_NAME: &str = "GenshinHelperWorldMap_1";
-const APP_ICON_BYTES: &[u8] = include_bytes!("../../../../../assets/icons/app.ico");
 
 const WM_TILE_CAP: usize = 384;
 const WM_TILE_BYTES: usize = 112 * 1024 * 1024;
@@ -226,6 +227,7 @@ struct SharedWmState {
     pose_urgent: AtomicBool,
     asset_wake_pending: AtomicBool,
     virtual_only_flag: AtomicBool,
+    recording_bypass_active: AtomicBool,
     #[cfg(test)]
     suppress_show_for_test: AtomicBool,
 }
@@ -297,6 +299,7 @@ impl SharedWmState {
             pose_urgent: AtomicBool::new(false),
             asset_wake_pending: AtomicBool::new(false),
             virtual_only_flag: AtomicBool::new(false),
+            recording_bypass_active: AtomicBool::new(false),
             #[cfg(test)]
             suppress_show_for_test: AtomicBool::new(false),
         }
@@ -1057,16 +1060,18 @@ impl RunningWindow {
         };
         let (lw, lh) = *self.shared.logical_size.lock().unwrap_or_else(|e| e.into_inner());
         let dpi = *self.shared.dpi_scale.lock().unwrap_or_else(|e| e.into_inner());
-        let action = {
+        let (action, rec_change) = {
             let snap = Arc::clone(&self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()));
             let mut ui = self.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
-            if ui.context_menu.is_some()
+            let was_rec = ui.recording_hotkey.is_some();
+            let act = if ui.context_menu.is_some()
                 && matches!(
                     target,
                     WorldMapHitTarget::CanvasEmpty | WorldMapHitTarget::PinHit(_)
                 )
             {
                 ui.context_menu = None;
+                ui.recording_hotkey = None;
                 None
             } else if ui.manual_pick_mode
                 && matches!(
@@ -1098,8 +1103,13 @@ impl RunningWindow {
                 } else {
                     act
                 }
-            }
+            };
+            let is_rec = ui.recording_hotkey.is_some();
+            (act, (is_rec != was_rec).then_some(is_rec))
         };
+        if let Some(on) = rec_change {
+            self.shared.emit(WorldMapAction::SetRecordingHotkey(on));
+        }
         if let Some(a) = action {
             self.shared.emit(a);
         }
@@ -1117,14 +1127,22 @@ impl RunningWindow {
     ) -> bool {
         let (lw, lh) = *self.shared.logical_size.lock().unwrap_or_else(|e| e.into_inner());
         let dpi = *self.shared.dpi_scale.lock().unwrap_or_else(|e| e.into_inner());
-        let picked = {
+        let (picked, rec_off) = {
             let snap = Arc::clone(&self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()));
             let mut ui = self.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
+            let rec_off = ui.recording_hotkey.take().is_some();
             if ui.is_over_panel(lx, ly, lw, lh) {
+                drop(ui);
+                if rec_off {
+                    self.shared.emit(WorldMapAction::SetRecordingHotkey(false));
+                    if self.is_open() {
+                        self.request_repaint(perf_slot);
+                    }
+                }
                 return false;
             }
             let cam = ui.canvas_camera(lw, lh, dpi);
-            if let Some(pid) = hit_test_pin_or_target(&snap, &cam, lx * dpi, ly * dpi) {
+            let picked = if let Some(pid) = hit_test_pin_or_target(&snap, &cam, lx * dpi, ly * dpi) {
                 ui.context_menu = None;
                 Some((snap.viewed_map_id, pid))
             } else {
@@ -1136,8 +1154,12 @@ impl RunningWindow {
                     world_wy: wy,
                 });
                 None
-            }
+            };
+            (picked, rec_off)
         };
+        if rec_off {
+            self.shared.emit(WorldMapAction::SetRecordingHotkey(false));
+        }
         if let Some((map_id, pin_id)) = picked {
             self.shared
                 .emit(WorldMapAction::TogglePinMark { map_id, pin_id });
@@ -1156,16 +1178,28 @@ impl RunningWindow {
     ) -> bool {
         let (lw, lh) = *self.shared.logical_size.lock().unwrap_or_else(|e| e.into_inner());
         let dpi = *self.shared.dpi_scale.lock().unwrap_or_else(|e| e.into_inner());
-        let picked = {
+        let (picked, rec_off) = {
             let snap = Arc::clone(&self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()));
-            let ui = self.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
+            let rec_off = ui.recording_hotkey.take().is_some();
             if ui.is_over_panel(lx, ly, lw, lh) {
+                drop(ui);
+                if rec_off {
+                    self.shared.emit(WorldMapAction::SetRecordingHotkey(false));
+                    if self.is_open() {
+                        self.request_repaint(perf_slot);
+                    }
+                }
                 return false;
             }
             let cam = ui.canvas_camera(lw, lh, dpi);
-            hit_test_pin_or_target(&snap, &cam, lx * dpi, ly * dpi)
-                .map(|pid| (snap.viewed_map_id, pid))
+            let picked = hit_test_pin_or_target(&snap, &cam, lx * dpi, ly * dpi)
+                .map(|pid| (snap.viewed_map_id, pid));
+            (picked, rec_off)
         };
+        if rec_off {
+            self.shared.emit(WorldMapAction::SetRecordingHotkey(false));
+        }
         if let Some((map_id, pin_id)) = picked {
             self.shared
                 .emit(WorldMapAction::TogglePinLock { map_id, pin_id });
@@ -1295,7 +1329,7 @@ impl RunningWindow {
                 }),
                 "esc" | "escape" => {
                     if ui.recording_hotkey.take().is_some() {
-                        None
+                        Some(WorldMapAction::SetRecordingHotkey(false))
                     } else if ui.focused_input.take().is_some() {
                         ui.ime_composition.clear();
                         None
@@ -1423,12 +1457,9 @@ fn render_to_virtual_surface(
         if let Some(bytes) = shared.assets.get_marker_ui_asset_or_request(kind.key())
             && let Some(pm) = decode_image_bytes_to_pixmap(&bytes)
         {
-            shared
-                .bank
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .ui_sprites
-                .insert(kind, pm);
+            let mut b = shared.bank.lock().unwrap_or_else(|e| e.into_inner());
+            b.ui_sprites.insert(kind, pm);
+            b.icon_rev = b.icon_rev.wrapping_add(1);
         }
     };
     let mut on_ug = |mid: i32, gid: i32, fid: i32| {
@@ -1475,12 +1506,20 @@ fn render_to_virtual_surface(
             out.ime_anchor_logical,
             false,
         );
-        *shared.hits.lock().unwrap_or_else(|e| e.into_inner()) = out.hits;
-        if !out.visible_pins_screen.is_empty() || out.visible_pins == 0 {
-            *shared
-                .visible_pins_screen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = out.visible_pins_screen;
+        if !out.hits_preserved {
+            *shared.hits.lock().unwrap_or_else(|e| e.into_inner()) = out.hits;
+            if out.vis_pins_skipped {
+                shared
+                    .visible_pins_screen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            } else {
+                *shared
+                    .visible_pins_screen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = out.visible_pins_screen;
+            }
         }
         let out_w = out.pixmap.width();
         let out_h = out.pixmap.height();
@@ -1573,6 +1612,7 @@ fn run_decoder_loop(shared: Arc<SharedWmState>, rx: Arc<Mutex<mpsc::Receiver<WmD
                 if let Some(pm) = decoded {
                     bank.ui_miss_gen.remove(&kind);
                     bank.ui_sprites.insert(kind, pm);
+                    bank.icon_rev = bank.icon_rev.wrapping_add(1);
                     ready = true;
                 } else {
                     bank.ui_miss_gen.insert(kind, icon_gen);
@@ -1598,6 +1638,7 @@ fn run_decoder_loop(shared: Arc<SharedWmState>, rx: Arc<Mutex<mpsc::Receiver<WmD
                 }
                 if let Some(pm) = decoded {
                     bank.guide_image = Some((pin_id, byte_len, pm));
+                    bank.icon_rev = bank.icon_rev.wrapping_add(1);
                     ready = true;
                 }
             }
@@ -1969,10 +2010,31 @@ struct Win32WmCtx {
     active_window_prio: bool,
     destroy_requested: bool,
     urgent_frame: bool,
-    last_slider_vol: Option<i32>,
+    last_slider_vol: Option<u8>,
+    was_recording: bool,
+    pending_record_release_vk: Option<u32>,
 }
 
 impl Win32WmCtx {
+    fn take_recording_change(&mut self) -> Option<bool> {
+        let now = self.pending_record_release_vk.is_some()
+            || self
+                .shared
+                .ui
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recording_hotkey
+                .is_some();
+        if now != self.was_recording {
+            self.was_recording = now;
+            self.shared
+                .recording_bypass_active
+                .store(now, Ordering::Release);
+            Some(now)
+        } else {
+            None
+        }
+    }
     /// Marks the window dirty for the DWM-VSync interactive loop (`PeekMessageW` + `DwmFlush`).
     /// Eliminates Windows `SetTimer(14 ms)` 15.625 ms tick quantization (~30 FPS cap) so pan &
     /// zoom run at native monitor refresh (locked 60 Hz / 120 Hz / 144 Hz) and 0% CPU when idle.
@@ -2482,13 +2544,21 @@ impl Win32WmCtx {
                 out.ime_anchor_logical,
                 missing_now,
             );
-            *self.shared.hits.lock().unwrap_or_else(|e| e.into_inner()) = out.hits;
-            if !out.visible_pins_screen.is_empty() || out.visible_pins == 0 {
-                *self
-                    .shared
-                    .visible_pins_screen
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = out.visible_pins_screen;
+            if !out.hits_preserved {
+                *self.shared.hits.lock().unwrap_or_else(|e| e.into_inner()) = out.hits;
+                if out.vis_pins_skipped {
+                    self.shared
+                        .visible_pins_screen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                } else {
+                    *self
+                        .shared
+                        .visible_pins_screen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = out.visible_pins_screen;
+                }
             }
             let pw = out.pixmap.width();
             let ph = out.pixmap.height();
@@ -2812,7 +2882,7 @@ fn wm_wnd_proc_inner(
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
-            if let Ok(mut ctx) = cell.try_borrow_mut() {
+            let rec_off = cell.try_borrow_mut().ok().and_then(|mut ctx| {
                 if ctx.active_window_prio != active {
                     ctx.active_window_prio = active;
                     gh_core::apply_worker_priority(if active {
@@ -2824,7 +2894,28 @@ fn wm_wnd_proc_inner(
                 if active {
                     ctx.urgent_frame = true;
                     ctx.request_frame(hwnd, false);
+                    None
+                } else {
+                    ctx.pending_record_release_vk = None;
+                    let had_rec = ctx
+                        .shared
+                        .ui
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recording_hotkey
+                        .take()
+                        .is_some();
+                    let rec_change = ctx
+                        .take_recording_change()
+                        .map(|on| (Arc::clone(&ctx.shared), on));
+                    if had_rec {
+                        ctx.request_frame(hwnd, false);
+                    }
+                    rec_change
                 }
+            });
+            if let Some((shared, on)) = rec_off {
+                shared.emit(WorldMapAction::SetRecordingHotkey(on));
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -2918,13 +3009,22 @@ fn wm_wnd_proc_inner(
             LRESULT(0)
         }
         WM_DESTROY => {
-            if let Ok(mut ctx) = cell.try_borrow_mut() {
+            let rec_off = cell.try_borrow_mut().ok().and_then(|mut ctx| {
                 ctx.destroy_requested = true;
                 ctx.stop_timers(hwnd);
                 save_window_rect(hwnd, &ctx.shared);
                 ctx.shared.open.store(false, Ordering::Release);
                 ctx.shared.hwnd.store(0, Ordering::Release);
                 ctx.shared.notify_hwnd(None);
+                ctx.pending_record_release_vk = None;
+                ctx.shared
+                    .ui
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recording_hotkey = None;
+                let rec_change = ctx
+                    .take_recording_change()
+                    .map(|on| (Arc::clone(&ctx.shared), on));
                 if let Some(reply) = ctx
                     .shared
                     .capture_png_req
@@ -2936,6 +3036,10 @@ fn wm_wnd_proc_inner(
                 }
                 ctx.dib = None;
                 ctx.wm_cache.clear();
+                rec_change
+            });
+            if let Some((shared, on)) = rec_off {
+                shared.emit(WorldMapAction::SetRecordingHotkey(on));
             }
             LRESULT(0)
         }
@@ -2947,30 +3051,50 @@ fn wm_wnd_proc_inner(
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_KILLFOCUS => {
-            let commit_vol = cell.try_borrow_mut().ok().and_then(|mut ctx| {
-                let was_slider = {
-                    let mut ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
-                    let s = ui.active_slider_drag;
-                    ui.active_slider_drag = false;
-                    ui.dragging = false;
-                    ui.drag_moved = false;
+            let (commit_vol, rec_off) = cell
+                .try_borrow_mut()
+                .ok()
+                .map(|mut ctx| {
+                    let was_slider = {
+                        let mut ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
+                        let s = ui.active_slider_drag;
+                        ui.active_slider_drag = false;
+                        ui.dragging = false;
+                        ui.drag_moved = false;
+                        if msg == WM_KILLFOCUS {
+                            ui.recording_hotkey = None;
+                            ui.ime_composition.clear();
+                        }
+                        s
+                    };
+                    let rec_change = if msg == WM_KILLFOCUS {
+                        ctx.pending_record_release_vk = None;
+                        ctx.take_recording_change()
+                            .map(|on| (Arc::clone(&ctx.shared), on))
+                    } else {
+                        None
+                    };
+                    let last_vol = ctx.last_slider_vol.take();
+                    ctx.pending_high_surrogate = None;
                     if msg == WM_KILLFOCUS {
-                        ui.recording_hotkey = None;
-                        ui.ime_composition.clear();
+                        ctx.request_frame(hwnd, false);
                     }
-                    s
-                };
-                let last_vol = ctx.last_slider_vol.take();
-                ctx.pending_high_surrogate = None;
-                if msg == WM_KILLFOCUS {
-                    ctx.request_frame(hwnd, false);
-                }
-                if was_slider {
-                    last_vol.map(|v| (Arc::clone(&ctx.shared), WorldMapAction::SetAudioVolume(v)))
-                } else {
-                    None
-                }
-            });
+                    let vol_act = if was_slider {
+                        last_vol.map(|v| {
+                            (
+                                Arc::clone(&ctx.shared),
+                                WorldMapAction::SetAudioVolume(i32::from(v)),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    (vol_act, rec_change)
+                })
+                .unwrap_or((None, None));
+            if let Some((shared, on)) = rec_off {
+                shared.emit(WorldMapAction::SetRecordingHotkey(on));
+            }
             if let Some((shared, action)) = commit_vol {
                 shared.emit(action);
             }
@@ -3125,9 +3249,12 @@ fn wm_wnd_proc_inner(
         WM_LBUTTONDOWN => {
             let (px, py) = lparam_xy(lparam);
             enum PressOutcome {
-                None { capture: bool },
-                Close(Arc<SharedWmState>),
-                Emit(Arc<SharedWmState>, WorldMapAction, bool),
+                None {
+                    capture: bool,
+                    rec: Option<(Arc<SharedWmState>, bool)>,
+                },
+                Close(Arc<SharedWmState>, Option<bool>),
+                Emit(Arc<SharedWmState>, WorldMapAction, bool, Option<bool>),
             }
             let outcome = cell.try_borrow_mut().ok().map(|mut ctx| {
                 let lx = px as f32 / ctx.dpi_scale;
@@ -3147,9 +3274,17 @@ fn wm_wnd_proc_inner(
                         || std::mem::take(&mut ui.route_reset_menu_open)
                         || std::mem::take(&mut ui.lang_menu_open);
                     if closed_popup {
+                        ui.recording_hotkey = None;
                         drop(ui);
+                        ctx.pending_record_release_vk = None;
+                        let rec = ctx
+                            .take_recording_change()
+                            .map(|on| (Arc::clone(&ctx.shared), on));
                         ctx.request_frame(hwnd, false);
-                        return PressOutcome::None { capture: false };
+                        return PressOutcome::None {
+                            capture: false,
+                            rec,
+                        };
                     }
                     ui.dragging = true;
                     ui.drag_moved = false;
@@ -3159,8 +3294,12 @@ fn wm_wnd_proc_inner(
                     ui.recording_hotkey = None;
                     ui.reset_confirms();
                     drop(ui);
+                    ctx.pending_record_release_vk = None;
+                    let rec = ctx
+                        .take_recording_change()
+                        .map(|on| (Arc::clone(&ctx.shared), on));
                     // Defer SetCapture until after `cell` borrow drops so re-entrant WM_CAPTURECHANGED cannot conflict.
-                    PressOutcome::None { capture: true }
+                    PressOutcome::None { capture: true, rec }
                 } else if let Some(target) = hit {
                     if matches!(target, WorldMapHitTarget::ZoomIn | WorldMapHitTarget::ZoomOut) {
                         let step = if matches!(target, WorldMapHitTarget::ZoomIn) {
@@ -3173,10 +3312,18 @@ fn wm_wnd_proc_inner(
                         ui.region_picker_open = false;
                         ui.route_reset_menu_open = false;
                         ui.lang_menu_open = false;
+                        ui.recording_hotkey = None;
                         drop(ui);
+                        ctx.pending_record_release_vk = None;
+                        let rec = ctx
+                            .take_recording_change()
+                            .map(|on| (Arc::clone(&ctx.shared), on));
                         let center = (ctx.logical_w * 0.5, ctx.logical_h * 0.5);
                         ctx.start_zoom_anim(hwnd, step, center);
-                        return PressOutcome::None { capture: false };
+                        return PressOutcome::None {
+                            capture: false,
+                            rec,
+                        };
                     }
                     let is_slider = matches!(target, WorldMapHitTarget::VolumeSlider);
                     let (action, slider_vol) = {
@@ -3188,8 +3335,11 @@ fn wm_wnd_proc_inner(
                             && sw > 1.0
                         {
                             let pct = ((lx - sx) / sw).clamp(0.0, 1.0);
-                            let vol = (pct * 100.0).round() as i32;
-                            (Some(WorldMapAction::PreviewAudioVolume(vol)), Some(vol))
+                            let vol = (pct * 100.0).round().clamp(0.0, 100.0) as u8;
+                            (
+                                Some(WorldMapAction::PreviewAudioVolume(i32::from(vol))),
+                                Some(vol),
+                            )
                         } else {
                             (act, None)
                         }
@@ -3197,40 +3347,57 @@ fn wm_wnd_proc_inner(
                     if let Some(vol) = slider_vol {
                         ctx.last_slider_vol = Some(vol);
                     }
+                    ctx.pending_record_release_vk = None;
+                    let rec = ctx.take_recording_change();
                     if let Some(a) = action {
                         if matches!(a, WorldMapAction::Closed) {
                             ctx.shared.open.store(false, Ordering::Release);
                             ctx.destroy_requested = true;
-                            return PressOutcome::Close(Arc::clone(&ctx.shared));
+                            return PressOutcome::Close(Arc::clone(&ctx.shared), rec);
                         }
-                        return PressOutcome::Emit(Arc::clone(&ctx.shared), a, is_slider);
+                        return PressOutcome::Emit(Arc::clone(&ctx.shared), a, is_slider, rec);
                     }
                     ctx.sync_toast_timer(hwnd);
                     ctx.request_frame(hwnd, false);
-                    PressOutcome::None { capture: is_slider }
+                    PressOutcome::None {
+                        capture: is_slider,
+                        rec: rec.map(|on| (Arc::clone(&ctx.shared), on)),
+                    }
                 } else {
-                    PressOutcome::None { capture: false }
+                    PressOutcome::None {
+                        capture: false,
+                        rec: None,
+                    }
                 }
             });
             match outcome {
-                Some(PressOutcome::None { capture }) => {
+                Some(PressOutcome::None { capture, rec }) => {
                     if capture {
                         unsafe {
                             let _ = SetCapture(hwnd);
                         }
                     }
+                    if let Some((shared, on)) = rec {
+                        shared.emit(WorldMapAction::SetRecordingHotkey(on));
+                    }
                 }
-                Some(PressOutcome::Close(shared)) => {
+                Some(PressOutcome::Close(shared, rec)) => {
+                    if let Some(on) = rec {
+                        shared.emit(WorldMapAction::SetRecordingHotkey(on));
+                    }
                     unsafe {
                         let _ = DestroyWindow(hwnd);
                     }
                     shared.emit(WorldMapAction::Closed);
                 }
-                Some(PressOutcome::Emit(shared, action, capture)) => {
+                Some(PressOutcome::Emit(shared, action, capture, rec)) => {
                     if capture {
                         unsafe {
                             let _ = SetCapture(hwnd);
                         }
+                    }
+                    if let Some(on) = rec {
+                        shared.emit(WorldMapAction::SetRecordingHotkey(on));
                     }
                     shared.emit(action);
                     if let Ok(mut ctx) = cell.try_borrow_mut() {
@@ -3265,15 +3432,19 @@ fn wm_wnd_proc_inner(
                         && sw > 1.0
                     {
                         let pct = ((lx - sx) / sw).clamp(0.0, 1.0);
-                        let vol = (pct * 100.0).round() as i32;
+                        let vol = (pct * 100.0).round().clamp(0.0, 100.0) as u8;
+                        if ctx.last_slider_vol == Some(vol) {
+                            return None;
+                        }
                         ctx.last_slider_vol = Some(vol);
                         return Some((
                             Arc::clone(&ctx.shared),
-                            WorldMapAction::PreviewAudioVolume(vol),
+                            WorldMapAction::PreviewAudioVolume(i32::from(vol)),
                         ));
                     }
                     return None;
                 }
+                ctx.last_slider_vol = None;
                 if dragging_map {
                     let dirty = ctx
                         .shared
@@ -3329,7 +3500,7 @@ fn wm_wnd_proc_inner(
                     if let Some(vol) = ctx.last_slider_vol.take() {
                         return Some((
                             Arc::clone(&ctx.shared),
-                            WorldMapAction::SetAudioVolume(vol),
+                            WorldMapAction::SetAudioVolume(i32::from(vol)),
                         ));
                     }
                     return None;
@@ -3393,44 +3564,74 @@ fn wm_wnd_proc_inner(
         }
         WM_LBUTTONDBLCLK => {
             let (px, py) = lparam_xy(lparam);
-            let emit_opt = cell.try_borrow_mut().ok().and_then(|mut ctx| {
-                let lx = px as f32 / ctx.dpi_scale;
-                let ly = py as f32 / ctx.dpi_scale;
-                let hit = {
-                    let hits = ctx.shared.hits.lock().unwrap_or_else(|e| e.into_inner());
-                    hit_test_world_map(&hits, lx, ly)
-                };
-                if !matches!(
-                    hit,
-                    None | Some(WorldMapHitTarget::CanvasEmpty) | Some(WorldMapHitTarget::PinHit(_))
-                ) {
-                    return None;
-                }
-                let snap = Arc::clone(&ctx.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()));
-                let cam = {
-                    let ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
-                    ui.canvas_camera(ctx.logical_w, ctx.logical_h, ctx.dpi_scale)
-                };
-                let picked = {
-                    let vis = ctx
-                        .shared
-                        .visible_pins_screen
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    hit_test_screen_pin_or_target(&vis, &snap, &cam, lx, ly)
-                        .map(|pid| (snap.viewed_map_id, pid))
-                };
-                if let Some((map_id, pin_id)) = picked {
-                    ctx.request_frame(hwnd, false);
-                    Some((
-                        Arc::clone(&ctx.shared),
-                        WorldMapAction::TogglePinLock { map_id, pin_id },
-                    ))
-                } else {
-                    ctx.start_zoom_anim(hwnd, WM_ZOOM_STEP, (lx, ly));
-                    None
-                }
-            });
+            let (emit_opt, rec_off) = cell
+                .try_borrow_mut()
+                .ok()
+                .map(|mut ctx| {
+                    let lx = px as f32 / ctx.dpi_scale;
+                    let ly = py as f32 / ctx.dpi_scale;
+                    let hit = {
+                        let hits = ctx.shared.hits.lock().unwrap_or_else(|e| e.into_inner());
+                        hit_test_world_map(&hits, lx, ly)
+                    };
+                    let rec_off = if !matches!(hit, Some(WorldMapHitTarget::RecordHotkey(_))) {
+                        ctx.pending_record_release_vk = None;
+                        let had_rec = ctx
+                            .shared
+                            .ui
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .recording_hotkey
+                            .take()
+                            .is_some();
+                        let rc = ctx
+                            .take_recording_change()
+                            .map(|on| (Arc::clone(&ctx.shared), on));
+                        if had_rec {
+                            ctx.request_frame(hwnd, false);
+                        }
+                        rc
+                    } else {
+                        None
+                    };
+                    if !matches!(
+                        hit,
+                        None | Some(WorldMapHitTarget::CanvasEmpty)
+                            | Some(WorldMapHitTarget::PinHit(_))
+                    ) {
+                        return (None, rec_off);
+                    }
+                    let snap =
+                        Arc::clone(&ctx.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()));
+                    let cam = {
+                        let ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
+                        ui.canvas_camera(ctx.logical_w, ctx.logical_h, ctx.dpi_scale)
+                    };
+                    let picked = {
+                        let vis = ctx
+                            .shared
+                            .visible_pins_screen
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        hit_test_screen_pin_or_target(&vis, &snap, &cam, lx, ly)
+                            .map(|pid| (snap.viewed_map_id, pid))
+                    };
+                    let emit = if let Some((map_id, pin_id)) = picked {
+                        ctx.request_frame(hwnd, false);
+                        Some((
+                            Arc::clone(&ctx.shared),
+                            WorldMapAction::TogglePinLock { map_id, pin_id },
+                        ))
+                    } else {
+                        ctx.start_zoom_anim(hwnd, WM_ZOOM_STEP, (lx, ly));
+                        None
+                    };
+                    (emit, rec_off)
+                })
+                .unwrap_or((None, None));
+            if let Some((shared, on)) = rec_off {
+                shared.emit(WorldMapAction::SetRecordingHotkey(on));
+            }
             if let Some((shared, action)) = emit_opt {
                 shared.emit(action);
             }
@@ -3438,56 +3639,81 @@ fn wm_wnd_proc_inner(
         }
         WM_RBUTTONUP => {
             let (px, py) = lparam_xy(lparam);
-            let emit_opt = cell.try_borrow_mut().ok().and_then(|mut ctx| {
-                let lx = px as f32 / ctx.dpi_scale;
-                let ly = py as f32 / ctx.dpi_scale;
-                let hit = {
-                    let hits = ctx.shared.hits.lock().unwrap_or_else(|e| e.into_inner());
-                    hit_test_world_map(&hits, lx, ly)
-                };
-                if !matches!(
-                    hit,
-                    None | Some(WorldMapHitTarget::CanvasEmpty) | Some(WorldMapHitTarget::PinHit(_))
-                ) {
-                    return None;
-                }
-                let snap = Arc::clone(&ctx.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()));
-                let cam = {
-                    let ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
-                    ui.canvas_camera(ctx.logical_w, ctx.logical_h, ctx.dpi_scale)
-                };
-                let hit_pin = {
-                    let vis = ctx
+            let (emit_opt, rec_off) = cell
+                .try_borrow_mut()
+                .ok()
+                .map(|mut ctx| {
+                    ctx.pending_record_release_vk = None;
+                    let had_rec = ctx
                         .shared
-                        .visible_pins_screen
+                        .ui
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    hit_test_screen_pin_or_target(&vis, &snap, &cam, lx, ly)
-                };
-                let picked = {
-                    let mut ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(pid) = hit_pin {
-                        ui.context_menu = None;
-                        Some((snap.viewed_map_id, pid))
-                    } else {
-                        let (wx, wy) = cam.px_to_world(lx * ctx.dpi_scale, ly * ctx.dpi_scale);
-                        ui.context_menu = Some(ContextMenuState {
-                            lx,
-                            ly,
-                            world_wx: wx,
-                            world_wy: wy,
-                        });
-                        None
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recording_hotkey
+                        .take()
+                        .is_some();
+                    let rec_off = ctx
+                        .take_recording_change()
+                        .map(|on| (Arc::clone(&ctx.shared), on));
+                    if had_rec {
+                        ctx.request_frame(hwnd, false);
                     }
-                };
-                ctx.request_frame(hwnd, false);
-                picked.map(|(map_id, pin_id)| {
-                    (
-                        Arc::clone(&ctx.shared),
-                        WorldMapAction::TogglePinMark { map_id, pin_id },
-                    )
+                    let lx = px as f32 / ctx.dpi_scale;
+                    let ly = py as f32 / ctx.dpi_scale;
+                    let hit = {
+                        let hits = ctx.shared.hits.lock().unwrap_or_else(|e| e.into_inner());
+                        hit_test_world_map(&hits, lx, ly)
+                    };
+                    if !matches!(
+                        hit,
+                        None | Some(WorldMapHitTarget::CanvasEmpty)
+                            | Some(WorldMapHitTarget::PinHit(_))
+                    ) {
+                        return (None, rec_off);
+                    }
+                    let snap =
+                        Arc::clone(&ctx.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()));
+                    let cam = {
+                        let ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
+                        ui.canvas_camera(ctx.logical_w, ctx.logical_h, ctx.dpi_scale)
+                    };
+                    let hit_pin = {
+                        let vis = ctx
+                            .shared
+                            .visible_pins_screen
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        hit_test_screen_pin_or_target(&vis, &snap, &cam, lx, ly)
+                    };
+                    let picked = {
+                        let mut ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(pid) = hit_pin {
+                            ui.context_menu = None;
+                            Some((snap.viewed_map_id, pid))
+                        } else {
+                            let (wx, wy) = cam.px_to_world(lx * ctx.dpi_scale, ly * ctx.dpi_scale);
+                            ui.context_menu = Some(ContextMenuState {
+                                lx,
+                                ly,
+                                world_wx: wx,
+                                world_wy: wy,
+                            });
+                            None
+                        }
+                    };
+                    ctx.request_frame(hwnd, false);
+                    let emit = picked.map(|(map_id, pin_id)| {
+                        (
+                            Arc::clone(&ctx.shared),
+                            WorldMapAction::TogglePinMark { map_id, pin_id },
+                        )
+                    });
+                    (emit, rec_off)
                 })
-            });
+                .unwrap_or((None, None));
+            if let Some((shared, on)) = rec_off {
+                shared.emit(WorldMapAction::SetRecordingHotkey(on));
+            }
             if let Some((shared, action)) = emit_opt {
                 shared.emit(action);
             }
@@ -3521,6 +3747,8 @@ fn wm_wnd_proc_inner(
                 if alt { parts.push("alt"); }
                 if shift { parts.push("shift"); }
                 parts.push(button);
+                ctx.pending_record_release_vk = None;
+                let rec_off = ctx.take_recording_change();
                 ctx.request_frame(hwnd, false);
                 Some((
                     Arc::clone(&ctx.shared),
@@ -3528,10 +3756,14 @@ fn wm_wnd_proc_inner(
                         action: action_key,
                         binding: parts.join("+"),
                     },
+                    rec_off,
                 ))
             });
-            if let Some((shared, action)) = emit_opt {
+            if let Some((shared, action, rec_off)) = emit_opt {
                 shared.emit(action);
+                if let Some(on) = rec_off {
+                    shared.emit(WorldMapAction::SetRecordingHotkey(on));
+                }
                 return LRESULT(1);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -3649,18 +3881,42 @@ fn wm_wnd_proc_inner(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SYSCHAR => {
-            let recording = cell
-                .try_borrow()
-                .ok()
-                .is_some_and(|ctx| {
-                    ctx.shared
+            let swallow = cell.try_borrow().ok().is_some_and(|ctx| {
+                ctx.pending_record_release_vk.is_some()
+                    || ctx
+                        .shared
                         .ui
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .recording_hotkey
                         .is_some()
-                });
-            if recording {
+            });
+            if swallow {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let vk = wparam.0 as u32;
+            let (matched, rec_off) = cell
+                .try_borrow_mut()
+                .ok()
+                .map(|mut ctx| {
+                    if ctx.pending_record_release_vk == Some(vk) {
+                        ctx.pending_record_release_vk = None;
+                        let rec = ctx
+                            .take_recording_change()
+                            .map(|on| (Arc::clone(&ctx.shared), on));
+                        (true, rec)
+                    } else {
+                        (false, None)
+                    }
+                })
+                .unwrap_or((false, None));
+            if let Some((shared, on)) = rec_off {
+                shared.emit(WorldMapAction::SetRecordingHotkey(on));
+            }
+            if matched {
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -3675,15 +3931,24 @@ fn wm_wnd_proc_inner(
                     .unwrap_or_else(|e| e.into_inner())
                     .recording_hotkey
                     .clone();
-                let action_key = rec?;
+                let Some(action_key) = rec else {
+                    if ctx.pending_record_release_vk == Some(vk) {
+                        return Some((None, None));
+                    }
+                    return None;
+                };
                 if vk == VK_ESCAPE.0 as u32 {
+                    ctx.pending_record_release_vk = None;
                     ctx.shared
                         .ui
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .recording_hotkey = None;
+                    let rec_off = ctx
+                        .take_recording_change()
+                        .map(|on| (Arc::clone(&ctx.shared), on));
                     ctx.request_frame(hwnd, false);
-                    return Some(None);
+                    return Some((None, rec_off));
                 }
                 if let Some(binding) = format_recorded_hotkey(vk) {
                     ctx.shared
@@ -3691,20 +3956,29 @@ fn wm_wnd_proc_inner(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .recording_hotkey = None;
+                    // Defer disabling global hotkey bypass until the recorded key is released
+                    // so OS key auto-repeat cannot immediately fire the newly bound hotkey.
+                    ctx.pending_record_release_vk = Some(vk);
                     ctx.request_frame(hwnd, false);
-                    return Some(Some((
-                        Arc::clone(&ctx.shared),
-                        WorldMapAction::SetHotkey {
-                            action: action_key,
-                            binding,
-                        },
-                    )));
+                    return Some((
+                        Some((
+                            Arc::clone(&ctx.shared),
+                            WorldMapAction::SetHotkey {
+                                action: action_key,
+                                binding,
+                            },
+                        )),
+                        None,
+                    ));
                 }
-                Some(None)
+                Some((None, None))
             });
-            if let Some(maybe_action) = rec_emit {
+            if let Some((maybe_action, rec_off)) = rec_emit {
                 if let Some((shared, action)) = maybe_action {
                     shared.emit(action);
+                }
+                if let Some((shared, on)) = rec_off {
+                    shared.emit(WorldMapAction::SetRecordingHotkey(on));
                 }
                 return LRESULT(0);
             }
@@ -3935,11 +4209,11 @@ fn wm_wnd_proc_inner(
                 if ctrl_down || alt_down {
                     return KeyOutcome::DefProc;
                 }
-                let action = {
+                let (handled, action) = {
                     let snap = Arc::clone(&ctx.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()));
                     let mut ui = ctx.shared.ui.lock().unwrap_or_else(|e| e.into_inner());
                     if vk16 == VK_TAB.0 {
-                        ui.apply_hit(WorldMapHitTarget::ToggleSidebar, &snap)
+                        (true, ui.apply_hit(WorldMapHitTarget::ToggleSidebar, &snap))
                     } else if vk16 == VK_LEFT.0
                         || vk16 == VK_RIGHT.0
                         || vk16 == VK_UP.0
@@ -3958,29 +4232,38 @@ fn wm_wnd_proc_inner(
                         } else {
                             ui.camera.center_wy += pan_px / scale;
                         }
-                        None
+                        (true, None)
                     } else if vk16 == VK_SPACE.0 || vk16 == b'C' as u16 {
-                        ui.apply_hit(WorldMapHitTarget::CenterPlayer, &snap)
+                        (true, ui.apply_hit(WorldMapHitTarget::CenterPlayer, &snap))
                     } else if vk16 == b'F' as u16 {
-                        ui.apply_hit(WorldMapHitTarget::ToggleFollow, &snap)
+                        (true, ui.apply_hit(WorldMapHitTarget::ToggleFollow, &snap))
                     } else if vk16 == b'M' as u16 {
-                        ui.selected_pin_id
-                            .clone()
-                            .map(|pid| WorldMapAction::TogglePinMark {
-                                map_id: snap.viewed_map_id,
-                                pin_id: pid,
-                            })
+                        (
+                            true,
+                            ui.selected_pin_id
+                                .clone()
+                                .map(|pid| WorldMapAction::TogglePinMark {
+                                    map_id: snap.viewed_map_id,
+                                    pin_id: pid,
+                                }),
+                        )
                     } else if vk16 == b'L' as u16 {
-                        ui.selected_pin_id
-                            .clone()
-                            .map(|pid| WorldMapAction::TogglePinLock {
-                                map_id: snap.viewed_map_id,
-                                pin_id: pid,
-                            })
+                        (
+                            true,
+                            ui.selected_pin_id
+                                .clone()
+                                .map(|pid| WorldMapAction::TogglePinLock {
+                                    map_id: snap.viewed_map_id,
+                                    pin_id: pid,
+                                }),
+                        )
                     } else {
-                        None
+                        (false, None)
                     }
                 };
+                if !handled {
+                    return KeyOutcome::DefProc;
+                }
                 if let Some(a) = action {
                     return KeyOutcome::Emit(Arc::clone(&ctx.shared), a);
                 }
@@ -4125,17 +4408,26 @@ fn validate_saved_window_rect(saved: WorldMapSavedUi) -> Option<(i32, i32, i32, 
 }
 
 fn load_app_icon() -> Option<HICON> {
-    if APP_ICON_BYTES.len() < 22 {
-        return None;
+    let hinst = unsafe { GetModuleHandleW(None).ok() }.map(HINSTANCE::from);
+    let cx = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+    let cy = unsafe { GetSystemMetrics(SM_CYICON) }.max(32);
+    let handle = unsafe {
+        LoadImageW(
+            hinst,
+            // MAKEINTRESOURCEW(1): winresource compiles the app icon as integer resource ID 1.
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?
+    };
+    if handle.is_invalid() {
+        None
+    } else {
+        Some(HICON(handle.0))
     }
-    let count = u16::from_le_bytes([APP_ICON_BYTES[4], APP_ICON_BYTES[5]]) as usize;
-    if count == 0 {
-        return None;
-    }
-    let off = u32::from_le_bytes(APP_ICON_BYTES[18..22].try_into().ok()?) as usize;
-    let len = u32::from_le_bytes(APP_ICON_BYTES[14..18].try_into().ok()?) as usize;
-    let slice = APP_ICON_BYTES.get(off..off.saturating_add(len))?;
-    unsafe { CreateIconFromResourceEx(slice, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR).ok() }
 }
 
 /// LIFO scope guard declared strictly after `ctx_box` inside `run_win32_loop` so unwind/early-return
@@ -4170,6 +4462,21 @@ impl Drop for Win32WindowGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         self.shared.notify_hwnd(None);
+        let had_ui_rec = self
+            .shared
+            .ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recording_hotkey
+            .take()
+            .is_some();
+        let had_bypass = self
+            .shared
+            .recording_bypass_active
+            .swap(false, Ordering::AcqRel);
+        if had_ui_rec || had_bypass {
+            self.shared.emit(WorldMapAction::SetRecordingHotkey(false));
+        }
         if let Some(reply) = self
             .shared
             .capture_png_req
@@ -4265,6 +4572,8 @@ fn run_win32_loop(
         destroy_requested: false,
         urgent_frame: false,
         last_slider_vol: None,
+        was_recording: false,
+        pending_record_release_vk: None,
     }));
     // Declared strictly AFTER `ctx_box` so LIFO drop cleans up `hwnd` before `ctx_box` is freed.
     let mut win_guard = Win32WindowGuard {
@@ -4474,43 +4783,54 @@ fn run_win32_loop(
         }
         let mut render_started = None;
         let mut should_dwm_flush = false;
+        let mut bg_wait_ms: Option<u32> = None;
         if let Ok(mut ctx) = ctx_box.try_borrow_mut() {
             ctx.flush_pending_hover(hwnd);
             if ctx.zoom_anim_active {
                 ctx.step_zoom_anim(hwnd);
             }
-            if ctx.motion_animating {
-                ctx.step_player_motion();
-            }
             let is_fg = unsafe { GetForegroundWindow().0 as isize == hwnd.0 as isize };
             let bg_glide_only = !is_fg && !ctx.zoom_anim_active && !ctx.is_dragging();
-            let paced_ok = if ctx.urgent_frame || !bg_glide_only {
-                true
+            let remaining = if ctx.urgent_frame || !bg_glide_only {
+                Duration::ZERO
             } else {
                 let min_gap = Duration::from_secs_f64(
                     (ctx.ewma_paint_ms * 5.0).clamp(WM_ADAPTIVE_BG_MIN_INTERVAL_MS, 50.0) / 1000.0,
                 );
-                ctx.last_present.is_none_or(|t| t.elapsed() >= min_gap)
+                ctx.last_present
+                    .map_or(Duration::ZERO, |t| min_gap.saturating_sub(t.elapsed()))
             };
-            if paced_ok && ctx.frame_dirty && ctx.window_ready && shared.open.load(Ordering::Acquire) {
-                let t0 = Instant::now();
-                render_started = Some(t0);
-                ctx.frame_dirty = false;
-                ctx.urgent_frame = false;
-                ctx.repaint();
-                ctx.last_present = Some(Instant::now());
-                ctx.present_immediate(hwnd);
-                ctx.sync_asset_watch_timer(hwnd);
-                ctx.sync_toast_timer(hwnd);
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                // Skip post-present DwmFlush if frame already exceeded ~14ms (avoids 30 FPS cliff).
-                should_dwm_flush =
-                    !bg_glide_only && elapsed_ms < 14.0 && (ctx.zoom_anim_active || ctx.motion_animating || ctx.is_dragging());
-            } else if bg_glide_only && ctx.frame_dirty {
-                std::thread::sleep(Duration::from_millis(4));
+            if !remaining.is_zero() {
+                if ctx.frame_dirty || ctx.motion_animating {
+                    bg_wait_ms = Some(u32::try_from(remaining.as_millis()).unwrap_or(50).clamp(1, 50));
+                }
+            } else {
+                if ctx.motion_animating {
+                    ctx.step_player_motion();
+                }
+                if ctx.frame_dirty && ctx.window_ready && shared.open.load(Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    render_started = Some(t0);
+                    ctx.frame_dirty = false;
+                    ctx.urgent_frame = false;
+                    ctx.repaint();
+                    ctx.last_present = Some(Instant::now());
+                    ctx.present_immediate(hwnd);
+                    ctx.sync_asset_watch_timer(hwnd);
+                    ctx.sync_toast_timer(hwnd);
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    // Skip post-present DwmFlush if frame already exceeded ~14ms (avoids 30 FPS cliff).
+                    should_dwm_flush = !bg_glide_only
+                        && elapsed_ms < 14.0
+                        && (ctx.zoom_anim_active || ctx.motion_animating || ctx.is_dragging());
+                }
             }
         }
-        if let Some(_t0) = render_started
+        if let Some(wait_ms) = bg_wait_ms {
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        } else if let Some(_t0) = render_started
             && should_dwm_flush
         {
             let f0 = Instant::now();
@@ -4955,5 +5275,227 @@ mod tests {
             user_after_2 <= user_after_1 + 2,
             "USER handle leak across real Win32 cycles: {user_after_1} -> {user_after_2}"
         );
+    }
+
+    #[test]
+    fn real_win32_recording_hotkey_cancels_and_defers_release_until_keyup() {
+        use super::super::layout::SettingsTab;
+
+        let make_lparam = |x: i32, y: i32| -> LPARAM {
+            LPARAM((((y as u16) as u32) << 16 | ((x as u16) as u32)) as isize)
+        };
+        fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if pred() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            pred()
+        }
+        fn find_hit_center(
+            hits: &[WorldMapHitRegion],
+            pred: impl Fn(&WorldMapHitTarget) -> bool,
+        ) -> Option<(f32, f32)> {
+            hits.iter().find(|h| pred(&h.target)).map(|h| {
+                (h.rect.x + h.rect.w * 0.5, h.rect.y + h.rect.h * 0.5)
+            })
+        }
+
+        let snap = super::super::sample_snapshot("en", false);
+        let perf = Arc::new(Mutex::new(WorldMapPerf::default()));
+        let saved_ui = Arc::new(Mutex::new(None));
+        let action_log: Arc<Mutex<Vec<WorldMapAction>>> = Arc::new(Mutex::new(Vec::new()));
+        let action_cb: WorldMapActionCallback = {
+            let log = Arc::clone(&action_log);
+            Arc::new(move |a: WorldMapAction| {
+                log.lock().unwrap().push(a);
+            })
+        };
+
+        let win = RunningWindow::open_hidden_real_win32_for_test(
+            snap,
+            Arc::new(EmptyAssets),
+            Some(action_cb),
+            None,
+            &perf,
+            saved_ui,
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                win.hwnd_raw().is_some() && !win.hits_snapshot().is_empty()
+            }),
+            "real Win32 window failed to initialize"
+        );
+        let h = HWND(win.hwnd_raw().unwrap() as *mut _);
+        let dpi = *win.shared.dpi_scale.lock().unwrap();
+        let (lw, lh) = *win.shared.logical_size.lock().unwrap();
+
+        let click_and_paint = |lx: f32, ly: f32| {
+            let lp = make_lparam((lx * dpi).round() as i32, (ly * dpi).round() as i32);
+            unsafe {
+                let _ = SendMessageW(h, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+                let _ = SendMessageW(h, WM_LBUTTONUP, Some(WPARAM(0)), Some(lp));
+                let _ = SendMessageW(h, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+        };
+
+        // Open Settings -> Hotkeys tab to expose `RecordHotkey("nav_mark")`.
+        let (sx, sy) = find_hit_center(&win.hits_snapshot(), |t| {
+            matches!(t, WorldMapHitTarget::ToggleSettingsDrawer)
+        })
+        .expect("ToggleSettingsDrawer hit");
+        click_and_paint(sx, sy);
+
+        let (hx, hy) = find_hit_center(&win.hits_snapshot(), |t| {
+            matches!(t, WorldMapHitTarget::SettingsTab(SettingsTab::Hotkeys))
+        })
+        .expect("Hotkeys tab hit");
+        click_and_paint(hx, hy);
+
+        let (rx, ry) = find_hit_center(&win.hits_snapshot(), |t| {
+            matches!(t, WorldMapHitTarget::RecordHotkey(act) if act == "nav_mark")
+        })
+        .expect("RecordHotkey(nav_mark) hit");
+
+        let arm_recording = || {
+            action_log.lock().unwrap().clear();
+            click_and_paint(rx, ry);
+            let log = action_log.lock().unwrap().clone();
+            assert!(
+                log.contains(&WorldMapAction::SetRecordingHotkey(true)),
+                "clicking RecordHotkey must emit SetRecordingHotkey(true), got: {log:?}"
+            );
+            assert_eq!(
+                win.shared.ui.lock().unwrap().recording_hotkey.as_deref(),
+                Some("nav_mark")
+            );
+            action_log.lock().unwrap().clear();
+        };
+
+        let canvas_lp = make_lparam(
+            (lw * 0.45 * dpi).round() as i32,
+            (lh * 0.50 * dpi).round() as i32,
+        );
+
+        // F15: recording a hotkey via WM_KEYDOWN must defer SetRecordingHotkey(false) across
+        // OS key auto-repeat until the matching WM_KEYUP arrives.
+        arm_recording();
+        const VK_F8: usize = 0x77;
+        unsafe {
+            let _ = SendMessageW(h, WM_KEYDOWN, Some(WPARAM(VK_F8)), Some(LPARAM(0)));
+            let _ = SendMessageW(h, WM_KEYDOWN, Some(WPARAM(VK_F8)), Some(LPARAM(0x4000_0001)));
+        }
+        {
+            let log = action_log.lock().unwrap();
+            let set_hk_count = log
+                .iter()
+                .filter(|a| matches!(a, WorldMapAction::SetHotkey { action, .. } if action == "nav_mark"))
+                .count();
+            assert_eq!(set_hk_count, 1, "auto-repeat must not re-emit SetHotkey: {log:?}");
+            assert!(
+                !log.contains(&WorldMapAction::SetRecordingHotkey(false)),
+                "SetRecordingHotkey(false) must be deferred until WM_KEYUP: {log:?}"
+            );
+        }
+        unsafe {
+            let _ = SendMessageW(h, WM_KEYUP, Some(WPARAM(VK_F8)), Some(LPARAM(0)));
+        }
+        assert!(
+            action_log
+                .lock()
+                .unwrap()
+                .contains(&WorldMapAction::SetRecordingHotkey(false)),
+            "matching WM_KEYUP must release recording bypass"
+        );
+
+        // F9 #1: WM_RBUTTONUP cancels recording and emits SetRecordingHotkey(false).
+        arm_recording();
+        unsafe {
+            let _ = SendMessageW(h, WM_RBUTTONUP, Some(WPARAM(0)), Some(canvas_lp));
+        }
+        assert!(win.shared.ui.lock().unwrap().recording_hotkey.is_none());
+        assert!(
+            action_log
+                .lock()
+                .unwrap()
+                .contains(&WorldMapAction::SetRecordingHotkey(false)),
+            "WM_RBUTTONUP must emit SetRecordingHotkey(false)"
+        );
+
+        // F9 #2: WM_LBUTTONDBLCLK cancels recording and emits SetRecordingHotkey(false).
+        arm_recording();
+        unsafe {
+            let _ = SendMessageW(h, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(canvas_lp));
+        }
+        assert!(win.shared.ui.lock().unwrap().recording_hotkey.is_none());
+        assert!(
+            action_log
+                .lock()
+                .unwrap()
+                .contains(&WorldMapAction::SetRecordingHotkey(false)),
+            "WM_LBUTTONDBLCLK must emit SetRecordingHotkey(false)"
+        );
+
+        // F9 #3: closed_popup branch of WM_LBUTTONDOWN cancels recording and emits SetRecordingHotkey(false).
+        arm_recording();
+        win.shared.ui.lock().unwrap().region_picker_open = true;
+        unsafe {
+            let _ = SendMessageW(h, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(canvas_lp));
+            let _ = SendMessageW(h, WM_LBUTTONUP, Some(WPARAM(0)), Some(canvas_lp));
+        }
+        assert!(!win.shared.ui.lock().unwrap().region_picker_open);
+        assert!(win.shared.ui.lock().unwrap().recording_hotkey.is_none());
+        assert!(
+            action_log
+                .lock()
+                .unwrap()
+                .contains(&WorldMapAction::SetRecordingHotkey(false)),
+            "WM_LBUTTONDOWN closed_popup branch must emit SetRecordingHotkey(false)"
+        );
+
+        // F9 #4: WM_ACTIVATE(WA_INACTIVE) cancels recording and emits SetRecordingHotkey(false).
+        arm_recording();
+        unsafe {
+            let _ = SendMessageW(
+                h,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(win.shared.ui.lock().unwrap().recording_hotkey.is_none());
+        assert!(
+            action_log
+                .lock()
+                .unwrap()
+                .contains(&WorldMapAction::SetRecordingHotkey(false)),
+            "WM_ACTIVATE(WA_INACTIVE) must emit SetRecordingHotkey(false)"
+        );
+
+        // F15 safety net: WM_KILLFOCUS clears deferred pending_record_release_vk if keyup is lost.
+        arm_recording();
+        unsafe {
+            let _ = SendMessageW(h, WM_KEYDOWN, Some(WPARAM(VK_F8)), Some(LPARAM(0)));
+        }
+        assert!(
+            !action_log
+                .lock()
+                .unwrap()
+                .contains(&WorldMapAction::SetRecordingHotkey(false))
+        );
+        unsafe {
+            let _ = SendMessageW(h, WM_KILLFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(
+            action_log
+                .lock()
+                .unwrap()
+                .contains(&WorldMapAction::SetRecordingHotkey(false)),
+            "WM_KILLFOCUS must release deferred recording bypass when keyup is lost"
+        );
+
+        win.close(&perf);
     }
 }

@@ -760,13 +760,12 @@ fn match_calibrated_video(
 }
 
 fn read_cache_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<(T, bool)> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    if raw.len() > 24 * 1024 * 1024 {
-        return None;
-    }
-    let recent = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < VIDEO_LISTS_MAX_AGE));
+    let raw = gh_core::atomic_io::read_to_string_no_follow_bounded(path, 24 * 1024 * 1024).ok()?;
+    let recent = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| !gh_core::atomic_io::is_reparse_or_symlink(m) && m.is_file())
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|t| t.elapsed().is_ok_and(|age| age < VIDEO_LISTS_MAX_AGE));
     Some((serde_json::from_str(&raw).ok()?, recent))
 }
 

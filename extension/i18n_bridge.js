@@ -103,6 +103,24 @@
     });
   }
 
+  function filterPageBundles(bundles) {
+    if (!bundles || typeof bundles !== 'object') return null;
+    const out = {};
+    for (const lang of ['vi', 'en', 'ja', 'ru', 'zh-hans']) {
+      const src = bundles[lang];
+      const dst = {};
+      if (src && typeof src === 'object') {
+        for (const k of Object.keys(src)) {
+          if (k.startsWith('page.')) {
+            dst[k] = src[k];
+          }
+        }
+      }
+      out[lang] = dst;
+    }
+    return out;
+  }
+
   function hasAnyBundle(bundles) {
     return Boolean(
       bundles && ['vi', 'en', 'ja', 'ru', 'zh-hans'].some((l) => Object.keys(bundles[l] || {}).length > 0)
@@ -114,7 +132,7 @@
       return cachedBundles;
     }
     // Prefer Service Worker delivery first (100% immune to Brave Shields & cross-origin page CSP)
-    const bgBundles = await requestBundlesFromBg();
+    const bgBundles = filterPageBundles(await requestBundlesFromBg());
     if (hasAnyBundle(bgBundles)) {
       cachedBundles = bgBundles;
       return cachedBundles;
@@ -126,7 +144,7 @@
       fetchJsonSafe(chrome.runtime.getURL('locales/ru.json')),
       fetchJsonSafe(chrome.runtime.getURL('locales/zh-hans.json'))
     ]);
-    const fetched = { vi, en, ja, ru, 'zh-hans': zhHans };
+    const fetched = filterPageBundles({ vi, en, ja, ru, 'zh-hans': zhHans });
     if (hasAnyBundle(fetched)) {
       cachedBundles = fetched;
     }
@@ -197,6 +215,14 @@
     });
   }
 
+  let fallbackPushTimer = null;
+  function cancelFallbackPushTimer() {
+    if (fallbackPushTimer !== null) {
+      clearTimeout(fallbackPushTimer);
+      fallbackPushTimer = null;
+    }
+  }
+
   window.addEventListener('message', (e) => {
     if (
       e.source !== window ||
@@ -211,6 +237,7 @@
       return;
     }
     if (e.data.kind === 'I18N_REQUEST') {
+      cancelFallbackPushTimer();
       pushStateToPage(cachedLang);
     } else if (e.data.kind === 'I18N_SET_LANG' && storedLang(e.data.lang)) {
       const norm = storedLang(e.data.lang);
@@ -221,5 +248,8 @@
   });
 
   pushStateToPage(null);
-  setTimeout(() => pushStateToPage(cachedLang), 450);
+  fallbackPushTimer = setTimeout(() => {
+    fallbackPushTimer = null;
+    pushStateToPage(cachedLang);
+  }, 450);
 })();

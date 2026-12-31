@@ -686,6 +686,7 @@ pub enum WorldMapAction {
     TestSound,
     ToggleAudioCue(&'static str),
     SetHotkey { action: String, binding: String },
+    SetRecordingHotkey(bool),
     ResetHotkeys,
     RoutePrev,
     RouteNext,

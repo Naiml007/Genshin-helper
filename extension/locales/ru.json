@@ -156,7 +156,7 @@
   "popup.diag.discord_footer": "Прикрепите {zip} (UID и личные данные скрыты)",
   "popup.diag.footer_title": "Собрать диагностику и отправить баг в Discord",
   "popup.diag.footer_btn": "Баг-репорт",
-  "popup.diag.offline_error": "Приложение выключено — нажмите ВКЛ или запустите GenshinHelper.",
+  "popup.diag.offline_error": "Нет связи с приложением — нажмите ВКЛ, либо, если оно уже работает в трее, нажмите Alt + F12 или откройте App Map (Alt + M) → Настройки, чтобы создать .zip напрямую.",
   "popup.diag.error_status": "Ошибка упаковки — проверьте, запущено ли приложение.",
   "popup.quit.hint": "Завершить фоновый процесс и трей",
   "popup.quit.btn": "Выйти из приложения",

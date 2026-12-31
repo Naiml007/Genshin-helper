@@ -1,5 +1,3 @@
-#[cfg(windows)]
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,7 +11,8 @@ fn main() {
     emit_build_stamp(&manifest_dir);
 
     #[cfg(windows)]
-    if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some(OsStr::new("windows")) {
+    if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some(std::ffi::OsStr::new("windows"))
+    {
         let mut res = winresource::WindowsResource::new();
 
         let icon_path = manifest_dir

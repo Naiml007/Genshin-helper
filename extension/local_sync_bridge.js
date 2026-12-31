@@ -315,6 +315,7 @@
     let retryTimer = null;
     let toastTimer = null;
     let lastPendingCount = 0;
+    let lastOfflinePendingOps = 0;
     let lastFlushedHistory = [];
     let lastAllowConfirmedLarge = false;
     let lastAuthSnapshot = null;
@@ -576,13 +577,15 @@
             provider,
             account_hash: auth.accountHash,
             tab_visible: typeof document !== 'undefined' ? !document.hidden : false,
-            tab_focused: typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false
+            tab_focused: typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
+            user_initiated: true
           });
           if (!res.ok || !res.data || res.data.ignored_secondary_tab || res.data.ignored_secondary_client) {
             adoptBtn.disabled = false;
             discardBtn.disabled = false;
             return;
           }
+          lastOfflinePendingOps = 0;
           const adopted = Number(res.data.adopted || 0);
           if (adopted > 0) {
             updateBannerProgress(0, adopted);
@@ -599,13 +602,20 @@
         async () => {
           adoptBtn.disabled = true;
           discardBtn.disabled = true;
-          await callLocalSync('POST', {
+          const res = await callLocalSync('POST', {
             action: 'discard_offline_ops',
             provider,
             account_hash: auth.accountHash,
             tab_visible: typeof document !== 'undefined' ? !document.hidden : false,
-            tab_focused: typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false
+            tab_focused: typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
+            user_initiated: true
           });
+          if (!res.ok || (res.data && (res.data.ignored_secondary_tab || res.data.ignored_secondary_client))) {
+            adoptBtn.disabled = false;
+            discardBtn.disabled = false;
+            return;
+          }
+          lastOfflinePendingOps = 0;
           hideBanner();
         }
       );
@@ -701,6 +711,7 @@
       let hadFailure = false;
       let sawNotLoggedIn = false;
       let sawMismatch = false;
+      let sawIgnoredSecondary = false;
 
       try {
         for (let chunk = 0; chunk < MAX_FLUSH_CHUNKS; chunk++) {
@@ -723,6 +734,7 @@
             break;
           }
           if (claimRes.data.ignored_secondary_tab || claimRes.data.ignored_secondary_client) {
+            sawIgnoredSecondary = true;
             break;
           }
           const batch = claimRes.data.batch;
@@ -827,6 +839,10 @@
       } else {
         hideBanner();
       }
+      if (!destroyed && !hadFailure && !sawMismatch && !sawNotLoggedIn && !sawIgnoredSecondary && lastOfflinePendingOps > 0) {
+        lastOfflinePendingOps = 0;
+        scheduleSnapshot({ force: true }, 0);
+      }
       return { acked: totalAcked, failed: hadFailure, notLoggedIn: sawNotLoggedIn, accountMismatch: sawMismatch };
     }
 
@@ -911,6 +927,10 @@
       lastIngestedSig = sig;
       const decision = res.data.flush_decision || { kind: 'nothing_to_flush' };
       lastDecision = decision;
+      const rawOfflinePending = Number(res.data.offline_pending_ops);
+      lastOfflinePendingOps = Number.isFinite(rawOfflinePending) && rawOfflinePending >= 0
+        ? rawOfflinePending
+        : (decision.kind === 'confirm_adopt_offline' ? Number(decision.count || 0) : 0);
 
       if (decision.kind === 'nothing_to_flush') {
         if (bannerState === 'confirm-large' || bannerState === 'mismatch' || bannerState === 'retry' || bannerState === 'adopt-offline') {

@@ -283,6 +283,8 @@ impl HoyolabHdTileProvider {
         }
 
         if self.inner.offline {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.missing.insert(key);
             return None;
         }
 
@@ -364,6 +366,8 @@ impl HoyolabHdTileProvider {
         }
 
         if self.inner.offline {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.missing.insert(key);
             return None;
         }
 
@@ -1770,13 +1774,23 @@ mod tests {
         let t0 = Instant::now();
         assert!(hd_off.request_tile(2, -1, 12, 12, false).is_none());
         assert!(t0.elapsed() < Duration::from_millis(25));
+        assert!(
+            hd_off
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .missing
+                .contains(&(2, -1, 12, 12)),
+            "offline miss must be memoized in st.missing to avoid repeated NTFS opens"
+        );
 
-        let (png_path, _) = hd_off.tile_paths(2, -1, 12, 12);
+        let (png_path, _) = hd_off.tile_paths(2, -1, 12, 13);
         std::fs::create_dir_all(png_path.parent().unwrap()).unwrap();
         std::fs::write(&png_path, make_gray_png(123)).unwrap();
 
         let bytes = hd_off
-            .request_tile(2, -1, 12, 12, false)
+            .request_tile(2, -1, 12, 13, false)
             .expect("disk hit tile");
         assert_eq!(bytes.len(), 256 * 256);
         assert_eq!(bytes[0], 123);

@@ -252,12 +252,38 @@ pub fn run(args: CliArgs, overrides: RunOverrides) {
     rt.block_on(async_main(args, overrides));
 }
 
+fn parse_rust_log_targets(raw: Option<&str>) -> tracing_subscriber::filter::Targets {
+    use std::str::FromStr;
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+
+    let mut targets = Targets::new().with_default(LevelFilter::INFO);
+    let Some(spec) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return targets;
+    };
+    for part in spec.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((target, lvl_str)) = token.split_once('=') {
+            let target = target.trim();
+            if !target.is_empty()
+                && let Ok(level) = LevelFilter::from_str(lvl_str.trim())
+            {
+                targets = targets.with_target(target.to_owned(), level);
+            }
+        } else if let Ok(level) = LevelFilter::from_str(token) {
+            targets = targets.with_default(level);
+        }
+    }
+    targets
+}
+
 async fn async_main(args: CliArgs, overrides: RunOverrides) {
     let log_buffer = LogRingBuffer::default();
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let log_filter = parse_rust_log_targets(std::env::var("RUST_LOG").ok().as_deref());
     let _ = tracing_subscriber::registry()
-        .with(env_filter)
+        .with(log_filter)
         .with(tracing_subscriber::fmt::layer())
         .with(log_buffer.clone())
         .try_init();
@@ -449,7 +475,21 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
                 return Some(verdict);
             }
         }
-        let info = gh_win32::peer_auth::inspect_process_identity(pid)?;
+        let Some(info) = gh_win32::peer_auth::inspect_process_identity(pid) else {
+            // OpenProcess succeeded for creation time, but OpenProcessToken was denied (e.g.
+            // non-elevated server vs elevated browser or AV/EDR token query block). Fall back
+            // to the session-scoped foreign-account verdict instead of rejecting as unknown peer.
+            let mut cached = foreign_peer_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let same_session = match *cached {
+                Some((p, ts, s)) if p == pid && now.duration_since(ts) < FOREIGN_PEER_TTL => s,
+                _ => {
+                    let s = gh_win32::peer_auth::is_process_in_current_session(pid);
+                    *cached = Some((pid, now, s));
+                    s
+                }
+            };
+            return Some(foreign_account_verdict(pid, same_session, server_is_elevated));
+        };
         if info.creation_time_100ns != Some(ct) {
             return None;
         }
@@ -475,6 +515,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
                 || gh_win32::peer_auth::is_process_in_current_session(pid),
             is_app_container: info.is_app_container,
             is_low_integrity: info.is_low_integrity,
+            is_browser_network_service: info.is_browser_network_service,
             peer_is_elevated: info.is_elevated,
             server_is_elevated,
             peer_is_sibling_host_exe,
@@ -708,6 +749,11 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
         radar_pins_gen: AtomicU64::new(0),
+        foreign_pins_cache: Mutex::new(crate::state::CachedWebPinsSnapshot::load_from_disk(
+            &paths.cache_dir.join(crate::state::FOREIGN_PINS_CACHE_FILENAME),
+        )),
+        foreign_pins_cache_gen: AtomicU64::new(0),
+        foreign_pins_writer: Mutex::new(None),
         radar_overlay_cache: Mutex::new(None),
         radar_nearby_coverage: Mutex::new(None),
         radar_screen_offset: (0, 0),
@@ -747,8 +793,11 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
         wm_snapshot_rev: std::sync::atomic::AtomicU64::new(0),
         wm_refresh_pending: AtomicBool::new(false),
         wm_comm_skip_marked: AtomicBool::new(true),
+        wm_open_epoch: std::sync::atomic::AtomicU64::new(0),
         wm_action_tx: Mutex::new(None),
+        wm_action_handle: Mutex::new(None),
         autostart_cache: Mutex::new(None),
+        wm_last_manual_floor_locked: AtomicBool::new(false),
         sync_journal_writer: Mutex::new(None),
         restored_route_notice_pending: Mutex::new(None),
         wm_routes: Mutex::new(crate::state::WmRoutesRuntimeState::default()),
@@ -1304,7 +1353,9 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     state.updater.cancel_download();
     state.shutdown_radar();
     state.close_world_map();
+    state.drain_wm_action_worker_bounded(Duration::from_secs(2));
     state.flush_sync_journal_sync();
+    state.flush_foreign_pins_cache_sync();
     state.mmap_overlay.close();
     state.nav_hud.close();
     state.hud_toast.close();
@@ -1572,6 +1623,7 @@ fn foreign_account_verdict(
         same_session,
         is_app_container: false,
         is_low_integrity: false,
+        is_browser_network_service: false,
         peer_is_elevated: false,
         server_is_elevated,
         peer_is_sibling_host_exe: false,
@@ -1749,6 +1801,7 @@ mod tests {
             same_session: true,
             is_app_container: false,
             is_low_integrity: false,
+            is_browser_network_service: false,
             peer_is_elevated: false,
             server_is_elevated: false,
             peer_is_sibling_host_exe: false,
@@ -1807,5 +1860,23 @@ mod tests {
         } else {
             panic!("expected Some value");
         }
+    }
+
+    #[test]
+    fn parse_rust_log_targets_supports_default_and_per_target_directives() {
+        use tracing::Level;
+        use tracing_subscriber::filter::LevelFilter;
+
+        let def = parse_rust_log_targets(None);
+        assert_eq!(def.default_level(), Some(LevelFilter::INFO));
+        assert!(def.would_enable("gh_app", &Level::INFO));
+        assert!(!def.would_enable("gh_app", &Level::DEBUG));
+
+        let custom = parse_rust_log_targets(Some("warn, gh_cv=debug, gh_net::sync=trace, bad=nope"));
+        assert_eq!(custom.default_level(), Some(LevelFilter::WARN));
+        assert!(custom.would_enable("gh_app", &Level::WARN));
+        assert!(!custom.would_enable("gh_app", &Level::INFO));
+        assert!(custom.would_enable("gh_cv::minimap", &Level::DEBUG));
+        assert!(custom.would_enable("gh_net::sync", &Level::TRACE));
     }
 }

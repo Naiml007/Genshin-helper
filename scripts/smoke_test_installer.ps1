@@ -24,14 +24,27 @@ $PinnedExtOrigin = "chrome-extension://nfkijdoblmphmdljfogooajhbldkeojh/"
 $PinnedGeckoId = "genshin-helper@tuanminh26596.github.io"
 $ChromiumNativeHostRegistryKeys = @(
     "HKLM:\Software\Google\Chrome\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\WOW6432Node\Google\Chrome\NativeMessagingHosts\com.genshinhelper.host",
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.genshinhelper.host",
     "HKLM:\Software\Microsoft\Edge\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\WOW6432Node\Microsoft\Edge\NativeMessagingHosts\com.genshinhelper.host",
     "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.genshinhelper.host",
     "HKLM:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.genshinhelper.host",
-    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.genshinhelper.host"
+    "HKLM:\Software\WOW6432Node\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.genshinhelper.host",
+    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\CocCoc\Browser\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\WOW6432Node\CocCoc\Browser\NativeMessagingHosts\com.genshinhelper.host",
+    "HKCU:\Software\CocCoc\Browser\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\Chromium\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\WOW6432Node\Chromium\NativeMessagingHosts\com.genshinhelper.host",
+    "HKCU:\Software\Chromium\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\Vivaldi\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\WOW6432Node\Vivaldi\NativeMessagingHosts\com.genshinhelper.host",
+    "HKCU:\Software\Vivaldi\NativeMessagingHosts\com.genshinhelper.host"
 )
 $FirefoxNativeHostRegistryKeys = @(
     "HKLM:\Software\Mozilla\NativeMessagingHosts\com.genshinhelper.host",
+    "HKLM:\Software\WOW6432Node\Mozilla\NativeMessagingHosts\com.genshinhelper.host",
     "HKCU:\Software\Mozilla\NativeMessagingHosts\com.genshinhelper.host"
 )
 $NativeHostRegistryKeys = $ChromiumNativeHostRegistryKeys + $FirefoxNativeHostRegistryKeys
@@ -57,7 +70,7 @@ if ($DryRun) {
     Write-Host "[DryRun] InstallDir      : $InstallDir"
     Write-Host "[DryRun] Planned stages:"
     Write-Host "  1. Silent install (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /AUTOUPDATE=exit)"
-    Write-Host "  2. Verify layout, Chrome+Firefox Native Messaging JSONs + 8 HKLM/HKCU registry keys, and $ElevatedTaskName task XML"
+    Write-Host "  2. Verify layout, Chrome+Firefox Native Messaging JSONs + $($NativeHostRegistryKeys.Count) HKLM/HKLM32/HKCU registry keys, and $ElevatedTaskName task XML"
     Write-Host "  3. First-launch sandboxed smoke (GH_DESKTOP_SANDBOX=1 --no-tray --standby --no-elevate --no-mutex --port 18765 --lan-port 18766 -> /status -> POST /shutdown)"
     Write-Host "  4. In-place silent upgrade (/CLOSEAPPLICATIONS /AUTOUPDATE=exit) + layout/task/registry re-check"
     Write-Host "  5. Silent uninstall (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PURGEDATA) + cleanup verification"

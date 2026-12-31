@@ -291,7 +291,7 @@ jobs:
 
   firefox-amo:
     name: Lint & Sign Firefox Extension (.xpi)
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
@@ -430,7 +430,7 @@ jobs:
     needs: [build-windows, build-linux, build-fedora-45, firefox-amo]
     # Linux and Fedora are experimental: a failure there must not block the Windows release.
     if: ${{ always() && !cancelled() && needs.build-windows.result == 'success' && needs.firefox-amo.result == 'success' }}
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
@@ -556,7 +556,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           $Tag = $env:GITHUB_REF_NAME
-          $OutPath = "dist/installer/RELEASE_NOTES.md"
+          $OutPath = Join-Path (Resolve-Path "dist/installer").Path "RELEASE_NOTES.md"
           $NotesFile = ".github/release-notes/$Tag.md"
           if (Test-Path -LiteralPath $NotesFile) {
             Copy-Item -LiteralPath $NotesFile -Destination $OutPath -Force

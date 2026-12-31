@@ -1,4 +1,4 @@
-# Genshin Helper — Browser Extension Control Center (MV3, v5.16.0)
+# Genshin Helper — Browser Extension Control Center (MV3, v5.16.1)
 
 *Bilingual Guide: **English** below · **Tiếng Việt** further down.*
 
@@ -17,11 +17,11 @@ Manifest V3 extension (`VI | EN | JA | RU | 简`) for **Google Chrome**, **Micro
 - **Off-Store Installation on Chrome / Edge / Brave (`extension/`):**
   1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
   2. Enable **Developer mode**, click **Load unpacked**, and select the **`extension/` folder itself** (default `C:\Program Files\Genshin Helper\extension`; pinned Extension ID: `nfkijdoblmphmdljfogooajhbldkeojh`). Do **not** pick an individual file inside it.
-  3. Pin the **Genshin Helper compass icon** to your toolbar and refresh any open interactive map tabs (`F5`).
+  3. Pin the **Genshin Helper cat icon** to your toolbar and refresh any open interactive map tabs (`F5`).
 
 ### Firefox (`140+`)
 
-1. **Recommended (Permanent Signed `.xpi`):** Download `GenshinHelper-Firefox-v5.16.0.xpi` from [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and drag it onto Firefox (or open `about:addons` → gear icon → **Install Add-on From File...**). The Windows Setup Installer already registers `com.genshinhelper.host` for Firefox (`genshin-helper@tuanminh26596.github.io`), so the Popup **ON/OFF** button works out of the box.
+1. **Recommended (Permanent Signed `.xpi`):** Download `GenshinHelper-Firefox-v5.16.1.xpi` from [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and drag it onto Firefox (or open `about:addons` → gear icon → **Install Add-on From File...**). The Windows Setup Installer already registers `com.genshinhelper.host` for Firefox (`genshin-helper@tuanminh26596.github.io`), so the Popup **ON/OFF** button works out of the box.
 2. **Temporary Dev Fallback (`128+`):** Run `python scripts/build_firefox_xpi.py --stage-dir scratch/firefox-stage`, then open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `scratch/firefox-stage/manifest.json`.
 3. Open HoYoLAB, Miyoushe, AppSample, or Kongying Tavern and pin the extension to your toolbar.
 
@@ -44,11 +44,11 @@ Tiện ích mở rộng Manifest V3 (`VI | EN | JA | RU | 简`) cho **Google Chr
 - **Cài đặt trên Chrome / Edge / Brave (`extension/`):**
   1. Mở `chrome://extensions` (hoặc `edge://extensions` / `brave://extensions`).
   2. Bật **Developer mode** → nhấn **Load unpacked** → chọn đúng **thư mục `extension/`** (mặc định `C:\Program Files\Genshin Helper\extension`; giữ nguyên ID cố định `nfkijdoblmphmdljfogooajhbldkeojh`). Không chọn file lẻ bên trong.
-  3. Ghim **biểu tượng la bàn Genshin Helper** lên thanh công cụ và bấm **F5** tải lại các tab bản đồ đang mở.
+  3. Ghim **biểu tượng chú mèo Genshin Helper** lên thanh công cụ và bấm **F5** tải lại các tab bản đồ đang mở.
 
 ### Firefox (`140+`)
 
-1. **Khuyên dùng (Bản `.xpi` đã ký cài cố định):** Tải `GenshinHelper-Firefox-v5.16.0.xpi` từ [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) rồi kéo thả vào Firefox (hoặc mở `about:addons` → biểu tượng bánh răng → **Install Add-on From File...**). Bộ cài Windows đã đăng ký sẵn Native Messaging (`com.genshinhelper.host`) cho Firefox (`genshin-helper@tuanminh26596.github.io`), nên nút **BẬT/TẮT** trong Popup hoạt động ngay.
+1. **Khuyên dùng (Bản `.xpi` đã ký cài cố định):** Tải `GenshinHelper-Firefox-v5.16.1.xpi` từ [GitHub Releases](https://github.com/tuanminh26596/Genshin-helper/releases/latest) rồi kéo thả vào Firefox (hoặc mở `about:addons` → biểu tượng bánh răng → **Install Add-on From File...**). Bộ cài Windows đã đăng ký sẵn Native Messaging (`com.genshinhelper.host`) cho Firefox (`genshin-helper@tuanminh26596.github.io`), nên nút **BẬT/TẮT** trong Popup hoạt động ngay.
 2. **Nạp tạm để test/dev (`128+`):** Chạy `python scripts/build_firefox_xpi.py --stage-dir scratch/firefox-stage`, rồi mở `about:debugging#/runtime/this-firefox`, chọn **Load Temporary Add-on** và trỏ tới `scratch/firefox-stage/manifest.json`.
 3. Mở HoYoLAB, Miyoushe, AppSample hoặc Kongying Tavern và ghim extension lên thanh công cụ.
 

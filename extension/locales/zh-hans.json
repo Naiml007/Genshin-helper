@@ -156,7 +156,7 @@
   "popup.diag.discord_footer": "附上 {zip}（已去除 UID 和个人信息）",
   "popup.diag.footer_title": "截取诊断信息并在 Discord 报告问题",
   "popup.diag.footer_btn": "报告问题",
-  "popup.diag.offline_error": "桌面应用离线 — 请先点击「开启」或启动 GenshinHelper。",
+  "popup.diag.offline_error": "无法连接桌面应用 — 请点击「开启」，或若已在托盘运行，可直接按 Alt + F12 或打开 App Map (Alt + M) → 设置直接生成 .zip。",
   "popup.diag.error_status": "打包失败 — 请检查桌面应用是否在运行。",
   "popup.quit.hint": "结束后台进程和托盘",
   "popup.quit.btn": "退出桌面应用",

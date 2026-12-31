@@ -557,6 +557,28 @@ fn write_bgra_or_bgr_from_mapped(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HdrReadbackKey {
+    frame_seq: u64,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    nits_bits: u32,
+    bgra: bool,
+    dst_ptr: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowReadbackKey {
+    frame_seq: u64,
+    cw: u32,
+    ch: u32,
+    nits_bits: u32,
+    bgra: bool,
+    dst_ptr: usize,
+}
+
 /// Persistent free-threaded WGC `R16G16B16A16Float` capture session bound to one `HMONITOR`.
 // Field order drops WGC session/pool/item before D3D11 textures/context/device.
 pub struct WgcHdrMonitorSession {
@@ -574,6 +596,7 @@ pub struct WgcHdrMonitorSession {
     latest_gpu_seq: u64,
     full_staging_seq: Option<u64>,
     last_staged_key: Option<(u64, u32, u32, u32, u32)>,
+    last_readback: Option<HdrReadbackKey>,
     closed: bool,
 }
 
@@ -673,6 +696,7 @@ impl WgcHdrMonitorSession {
             latest_gpu_seq: 0,
             full_staging_seq: None,
             last_staged_key: None,
+            last_readback: None,
             closed: false,
         })
     }
@@ -819,18 +843,19 @@ impl WgcHdrMonitorSession {
         bgra: bool,
         dst: &mut FrameBuf,
     ) -> Option<()> {
+        // Clear cached readback key up front so any early `None` failure path can never leave
+        // a stale pointer key behind; restore/set only on verified hit or fresh tonemap.
+        let prev_readback = self.last_readback.take();
         if self.closed || rw == 0 || rh == 0 {
             return None;
         }
-        if self.drain_latest_frame_for_roi((rx, ry, rw, rh)).is_err() {
-            return None;
-        }
+        let mut got_new = self.drain_latest_frame_for_roi((rx, ry, rw, rh)).ok()?;
         if self.frame_seq == 0 {
             let deadline = Instant::now() + WGC_FIRST_FRAME_WAIT;
             while self.frame_seq == 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(4));
-                if self.drain_latest_frame_for_roi((rx, ry, rw, rh)).is_err() {
-                    return None;
+                if self.drain_latest_frame_for_roi((rx, ry, rw, rh)).ok()? {
+                    got_new = true;
                 }
             }
         }
@@ -840,6 +865,35 @@ impl WgcHdrMonitorSession {
         let (tex_w, tex_h) = self.latest_tex_dims;
         if rx.checked_add(rw)? > tex_w || ry.checked_add(rh)? > tex_h {
             return None;
+        }
+
+        let want_fmt = if bgra {
+            PixelFormat::Bgra8
+        } else {
+            PixelFormat::Bgr8
+        };
+        let want_stride = (rw as usize).checked_mul(want_fmt.channels())?;
+        let want_len = want_stride.checked_mul(rh as usize)?;
+        let readback_key = HdrReadbackKey {
+            frame_seq: self.frame_seq,
+            rx,
+            ry,
+            rw,
+            rh,
+            nits_bits: sdr_white_nits.to_bits(),
+            bgra,
+            dst_ptr: dst.data.as_ptr() as usize,
+        };
+        if !got_new
+            && prev_readback == Some(readback_key)
+            && dst.width == rw
+            && dst.height == rh
+            && dst.format == want_fmt
+            && dst.stride == want_stride
+            && dst.data.len() == want_len
+        {
+            self.last_readback = Some(readback_key);
+            return Some(());
         }
 
         let (staging_idx, crop_rx, crop_ry) = if self.full_staging_seq == Some(self.frame_seq)
@@ -925,6 +979,16 @@ impl WgcHdrMonitorSession {
             dst,
         )
         .ok()?;
+        self.last_readback = Some(HdrReadbackKey {
+            frame_seq: self.frame_seq,
+            rx,
+            ry,
+            rw,
+            rh,
+            nits_bits: sdr_white_nits.to_bits(),
+            bgra,
+            dst_ptr: dst.data.as_ptr() as usize,
+        });
         Some(())
     }
 
@@ -949,6 +1013,27 @@ impl WgcHdrMonitorSession {
         Some(out)
     }
 
+    pub fn invalidate_readback_cache(&mut self) {
+        self.last_readback = None;
+    }
+
+    fn release_large_staging(&mut self, min_pixels: usize) {
+        let before = self.staging_slots.len();
+        self.staging_slots.retain(|slot| {
+            (slot.width as usize).saturating_mul(slot.height as usize) <= min_pixels
+        });
+        if self.staging_slots.len() != before {
+            if self.full_staging_seq == Some(self.frame_seq)
+                && self.latest_gpu_seq != self.frame_seq
+            {
+                self.frame_seq = 0;
+            }
+            self.full_staging_seq = None;
+            self.last_staged_key = None;
+            self.last_readback = None;
+        }
+    }
+
     pub fn close(&mut self) {
         if self.closed {
             return;
@@ -958,6 +1043,7 @@ impl WgcHdrMonitorSession {
         self.latest_gpu_seq = 0;
         self.full_staging_seq = None;
         self.last_staged_key = None;
+        self.last_readback = None;
         self.staging_slots.clear();
         self.latest_gpu_tex = None;
         let _ = self.session.Close();
@@ -1000,6 +1086,35 @@ impl WgcHdrManager {
     pub fn close_if_active(&self) {
         if self.has_sessions.load(Ordering::Acquire) {
             self.close();
+        }
+    }
+
+    /// Evicts cached staging textures larger than `min_pixels` across active HDR monitor sessions.
+    pub fn release_large_staging(&self, min_pixels: usize) {
+        if !self.has_sessions.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut map) = self.entries.lock() {
+            for entry in map.values_mut() {
+                if let Some(ref mut sess) = entry.session {
+                    sess.release_large_staging(min_pixels);
+                }
+            }
+        }
+    }
+
+    /// Clears cached CPU readback keys across active HDR monitor sessions so reusing a caller
+    /// `FrameBuf` allocation across capture paths can never alias stale pixels.
+    pub fn invalidate_readback_cache(&self) {
+        if !self.has_sessions.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut map) = self.entries.lock() {
+            for entry in map.values_mut() {
+                if let Some(ref mut sess) = entry.session {
+                    sess.invalidate_readback_cache();
+                }
+            }
         }
     }
 
@@ -1066,6 +1181,15 @@ impl WgcHdrManager {
             .as_mut()
             .and_then(|s| s.capture_roi_into(rx, ry, rw, rh, info.sdr_white_nits, bgra, dst));
         if captured.is_some() {
+            if map.len() > 1 {
+                for (&other_hmon, other_entry) in map.iter_mut() {
+                    if other_hmon != info.hmonitor
+                        && let Some(ref mut other_sess) = other_entry.session
+                    {
+                        other_sess.invalidate_readback_cache();
+                    }
+                }
+            }
             return true;
         }
 
@@ -1167,9 +1291,12 @@ pub struct WgcWindowSession {
     is_hdr: bool,
     content_size: SizeInt32,
     opened_at: Instant,
+    resize_wait_since: Option<Instant>,
     first_frame_ms: Option<u64>,
     last_error: Option<String>,
     latest_tex_dims: (u32, u32),
+    frame_seq: u64,
+    last_readback: Option<WindowReadbackKey>,
     has_frame: bool,
     closed: bool,
 }
@@ -1300,9 +1427,12 @@ impl WgcWindowSession {
             is_hdr,
             content_size,
             opened_at: Instant::now(),
+            resize_wait_since: None,
             first_frame_ms: None,
             last_error: None,
             latest_tex_dims: (0, 0),
+            frame_seq: 0,
+            last_readback: None,
             has_frame: false,
             closed: false,
         })
@@ -1381,7 +1511,10 @@ impl WgcWindowSession {
                 self.context
                     .CopySubresourceRegion(dst_res, 0, 0, 0, 0, &src_res, 0, Some(&src_box));
             }
+            self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
             self.has_frame = true;
+            self.resize_wait_since = None;
+            self.last_readback = None;
             Ok(())
         })();
 
@@ -1415,28 +1548,57 @@ impl WgcWindowSession {
         dst: &mut FrameBuf,
     ) -> WgcWindowCaptureOutcome {
         if self.closed || client_w == 0 || client_h == 0 {
+            self.last_readback = None;
             self.last_error = Some("session_closed_or_zero_size".to_owned());
             return WgcWindowCaptureOutcome::Failed;
         }
-        if let Err(err_key) = self.drain_latest_frame_for_client(client_w, client_h) {
-            if self.last_error.is_none() {
-                self.last_error = Some(err_key.to_owned());
+        let mut got_new = match self.drain_latest_frame_for_client(client_w, client_h) {
+            Ok(v) => v,
+            Err("crop_mismatch") => {
+                self.last_readback = None;
+                let since = *self.resize_wait_since.get_or_insert_with(Instant::now);
+                if since.elapsed() < WGC_WINDOW_WARMUP_TIMEOUT {
+                    return WgcWindowCaptureOutcome::WarmingUp;
+                }
+                return WgcWindowCaptureOutcome::Failed;
             }
-            return WgcWindowCaptureOutcome::Failed;
-        }
+            Err(err_key) => {
+                self.last_readback = None;
+                if self.last_error.is_none() {
+                    self.last_error = Some(err_key.to_owned());
+                }
+                return WgcWindowCaptureOutcome::Failed;
+            }
+        };
         if !self.has_frame && wait_first_frame {
             let deadline = Instant::now() + WGC_WINDOW_BLOCKING_WAIT;
             while !self.has_frame && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(3));
-                if let Err(err_key) = self.drain_latest_frame_for_client(client_w, client_h) {
-                    if self.last_error.is_none() {
-                        self.last_error = Some(err_key.to_owned());
+                match self.drain_latest_frame_for_client(client_w, client_h) {
+                    Ok(v) => {
+                        if v {
+                            got_new = true;
+                        }
                     }
-                    return WgcWindowCaptureOutcome::Failed;
+                    Err("crop_mismatch") => {
+                        let since = *self.resize_wait_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= WGC_WINDOW_WARMUP_TIMEOUT {
+                            self.last_readback = None;
+                            return WgcWindowCaptureOutcome::Failed;
+                        }
+                    }
+                    Err(err_key) => {
+                        self.last_readback = None;
+                        if self.last_error.is_none() {
+                            self.last_error = Some(err_key.to_owned());
+                        }
+                        return WgcWindowCaptureOutcome::Failed;
+                    }
                 }
             }
         }
         if !self.has_frame {
+            self.last_readback = None;
             let elapsed = self.opened_at.elapsed();
             if elapsed < WGC_WINDOW_WARMUP_TIMEOUT {
                 return WgcWindowCaptureOutcome::WarmingUp;
@@ -1454,9 +1616,44 @@ impl WgcWindowSession {
             .filter(|s| s.width == client_w && s.height == client_h)
             .map(|s| s.res.clone())
         else {
+            self.last_readback = None;
+            let since = *self.resize_wait_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < WGC_WINDOW_WARMUP_TIMEOUT {
+                return WgcWindowCaptureOutcome::WarmingUp;
+            }
             self.last_error = Some("staging_size_mismatch".to_owned());
             return WgcWindowCaptureOutcome::Failed;
         };
+        self.resize_wait_since = None;
+
+        let want_fmt = if bgra {
+            PixelFormat::Bgra8
+        } else {
+            PixelFormat::Bgr8
+        };
+        let want_stride = (client_w as usize).saturating_mul(want_fmt.channels());
+        let want_len = want_stride.saturating_mul(client_h as usize);
+        let readback_key = WindowReadbackKey {
+            frame_seq: self.frame_seq,
+            cw: client_w,
+            ch: client_h,
+            nits_bits: sdr_white_nits.to_bits(),
+            bgra,
+            dst_ptr: dst.data.as_ptr() as usize,
+        };
+        if !got_new
+            && self.frame_seq != 0
+            && self.last_readback == Some(readback_key)
+            && dst.width == client_w
+            && dst.height == client_h
+            && dst.format == want_fmt
+            && dst.stride == want_stride
+            && dst.data.len() == want_len
+        {
+            let reused = std::mem::replace(dst, FrameBuf::new_zeroed(0, 0, want_fmt));
+            self.last_error = None;
+            return WgcWindowCaptureOutcome::Frame(reused);
+        }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: Mapping staging texture for synchronous CPU readback.
@@ -1464,6 +1661,7 @@ impl WgcWindowSession {
             self.context
                 .Map(&stage_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         } {
+            self.last_readback = None;
             self.last_error = Some(format!("Map({:#010X})", e.code().0 as u32));
             return WgcWindowCaptureOutcome::Failed;
         }
@@ -1473,16 +1671,19 @@ impl WgcWindowSession {
         };
 
         if mapped.pData.is_null() {
+            self.last_readback = None;
             self.last_error = Some("mapped_null_ptr".to_owned());
             return WgcWindowCaptureOutcome::Failed;
         }
         let row_pitch = mapped.RowPitch as usize;
         let bytes_per_px = if self.is_hdr { 8usize } else { 4usize };
         let Some(min_row_bytes) = (client_w as usize).checked_mul(bytes_per_px) else {
+            self.last_readback = None;
             self.last_error = Some("row_bytes_overflow".to_owned());
             return WgcWindowCaptureOutcome::Failed;
         };
         if row_pitch < min_row_bytes {
+            self.last_readback = None;
             self.last_error = Some("row_pitch_too_small".to_owned());
             return WgcWindowCaptureOutcome::Failed;
         }
@@ -1491,6 +1692,7 @@ impl WgcWindowSession {
             .checked_mul(row_pitch)
             .and_then(|v| v.checked_add(min_row_bytes))
         else {
+            self.last_readback = None;
             self.last_error = Some("src_bytes_overflow".to_owned());
             return WgcWindowCaptureOutcome::Failed;
         };
@@ -1502,11 +1704,7 @@ impl WgcWindowSession {
             width: 0,
             height: 0,
             stride: 0,
-            format: if bgra {
-                PixelFormat::Bgra8
-            } else {
-                PixelFormat::Bgr8
-            },
+            format: want_fmt,
             data: std::mem::take(&mut dst.data),
         };
         if let Err(err_msg) = write_bgra_or_bgr_from_mapped(
@@ -1520,9 +1718,18 @@ impl WgcWindowSession {
             &mut work,
         ) {
             dst.data = work.data;
+            self.last_readback = None;
             self.last_error = Some(err_msg.to_owned());
             return WgcWindowCaptureOutcome::Failed;
         }
+        self.last_readback = Some(WindowReadbackKey {
+            frame_seq: self.frame_seq,
+            cw: client_w,
+            ch: client_h,
+            nits_bits: sdr_white_nits.to_bits(),
+            bgra,
+            dst_ptr: work.data.as_ptr() as usize,
+        });
         self.last_error = None;
         WgcWindowCaptureOutcome::Frame(work)
     }
@@ -1570,12 +1777,31 @@ impl WgcWindowSession {
         }
     }
 
+    pub fn invalidate_readback_cache(&mut self) {
+        self.last_readback = None;
+    }
+
+    fn release_large_staging(&mut self, min_pixels: usize) {
+        if let Some(ref slot) = self.staging_slot
+            && (slot.width as usize).saturating_mul(slot.height as usize) > min_pixels
+        {
+            self.staging_slot = None;
+            self.has_frame = false;
+            self.frame_seq = 0;
+            self.resize_wait_since = None;
+            self.last_readback = None;
+        }
+    }
+
     pub fn close(&mut self) {
         if self.closed {
             return;
         }
         self.closed = true;
         self.has_frame = false;
+        self.resize_wait_since = None;
+        self.frame_seq = 0;
+        self.last_readback = None;
         self.staging_slot = None;
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
@@ -1588,17 +1814,28 @@ impl Drop for WgcWindowSession {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WgcWindowStatusKey {
+    Idle,
+    WarmingUp { is_hdr: bool },
+    Active { cw: u32, ch: u32, is_hdr: bool, first_ms: u64 },
+    OpenFailed(String),
+    CaptureFailed(String),
+}
+
 struct WgcWindowSlot {
     key: Option<(isize, bool)>,
     session: Option<WgcWindowSession>,
     retry_after: Option<Instant>,
     last_status: String,
+    last_status_key: WgcWindowStatusKey,
 }
 
 /// Manages a single on-demand borderless WGC window capture session (used for overlay-free M-Map
 /// capture when the user enables OBS/ShadowPlay `capture_visible` on the M-Map route overlay).
 pub struct WgcWindowManager {
     active: AtomicBool,
+    status_gen: AtomicU64,
     slot: Mutex<WgcWindowSlot>,
 }
 
@@ -1612,12 +1849,62 @@ impl WgcWindowManager {
     pub fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
+            status_gen: AtomicU64::new(1),
             slot: Mutex::new(WgcWindowSlot {
                 key: None,
                 session: None,
                 retry_after: None,
                 last_status: "idle".to_owned(),
+                last_status_key: WgcWindowStatusKey::Idle,
             }),
+        }
+    }
+
+    fn set_status_if_changed(
+        &self,
+        slot: &mut WgcWindowSlot,
+        key: WgcWindowStatusKey,
+        make_text: impl FnOnce(&WgcWindowStatusKey) -> String,
+    ) {
+        if slot.last_status_key != key {
+            slot.last_status = make_text(&key);
+            slot.last_status_key = key;
+            let prev = self.status_gen.fetch_add(1, Ordering::AcqRel);
+            if prev == u64::MAX {
+                let _ = self
+                    .status_gen
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+
+    /// Lock-free generation counter bumped whenever [`Self::status_summary`] changes.
+    pub fn status_gen(&self) -> u64 {
+        self.status_gen.load(Ordering::Acquire)
+    }
+
+    /// Evicts a large staging texture on the active window session while leaving it open.
+    pub fn release_large_staging(&self, min_pixels: usize) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut slot) = self.slot.lock()
+            && let Some(ref mut sess) = slot.session
+        {
+            sess.release_large_staging(min_pixels);
+        }
+    }
+
+    /// Clears the cached CPU readback key on the active window session so reusing a caller
+    /// `FrameBuf` allocation across capture paths can never alias stale pixels.
+    pub fn invalidate_readback_cache(&self) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut slot) = self.slot.lock()
+            && let Some(ref mut sess) = slot.session
+        {
+            sess.invalidate_readback_cache();
         }
     }
 
@@ -1674,11 +1961,22 @@ impl WgcWindowManager {
                 Ok(sess) => {
                     slot.session = Some(sess);
                     slot.retry_after = None;
-                    slot.last_status = format!("warming_up(hdr={is_hdr})");
+                    self.set_status_if_changed(
+                        &mut slot,
+                        WgcWindowStatusKey::WarmingUp { is_hdr },
+                        |_| format!("warming_up(hdr={is_hdr})"),
+                    );
                     self.active.store(true, Ordering::Release);
                 }
                 Err(reason) => {
-                    slot.last_status = format!("open_failed:{reason}");
+                    self.set_status_if_changed(
+                        &mut slot,
+                        WgcWindowStatusKey::OpenFailed(reason),
+                        |k| match k {
+                            WgcWindowStatusKey::OpenFailed(r) => format!("open_failed:{r}"),
+                            _ => unreachable!(),
+                        },
+                    );
                     slot.retry_after = Some(Instant::now() + WGC_RETRY_COOLDOWN);
                     return WgcWindowCaptureOutcome::Failed;
                 }
@@ -1696,12 +1994,25 @@ impl WgcWindowManager {
         match outcome {
             WgcWindowCaptureOutcome::Frame(frame) => {
                 let ff = first_ms.unwrap_or(0);
-                slot.last_status = format!("active({cw}x{ch},hdr={is_hdr},first_frame={ff}ms)");
+                self.set_status_if_changed(
+                    &mut slot,
+                    WgcWindowStatusKey::Active {
+                        cw,
+                        ch,
+                        is_hdr,
+                        first_ms: ff,
+                    },
+                    |_| format!("active({cw}x{ch},hdr={is_hdr},first_frame={ff}ms)"),
+                );
                 WgcWindowCaptureOutcome::Frame(frame)
             }
             WgcWindowCaptureOutcome::WarmingUp => {
                 // Keep `slot.session` open while DWM delivers frame 1 (~120-260 ms on Win11).
-                slot.last_status = format!("warming_up(hdr={is_hdr})");
+                self.set_status_if_changed(
+                    &mut slot,
+                    WgcWindowStatusKey::WarmingUp { is_hdr },
+                    |_| format!("warming_up(hdr={is_hdr})"),
+                );
                 WgcWindowCaptureOutcome::WarmingUp
             }
             WgcWindowCaptureOutcome::Failed => {
@@ -1710,9 +2021,14 @@ impl WgcWindowManager {
                 }
                 self.active.store(false, Ordering::Release);
                 slot.retry_after = Some(Instant::now() + WGC_RETRY_COOLDOWN);
-                slot.last_status = format!(
-                    "capture_failed:{}",
-                    err_opt.as_deref().unwrap_or("unknown")
+                let err_str = err_opt.unwrap_or_else(|| "unknown".to_owned());
+                self.set_status_if_changed(
+                    &mut slot,
+                    WgcWindowStatusKey::CaptureFailed(err_str),
+                    |k| match k {
+                        WgcWindowStatusKey::CaptureFailed(e) => format!("capture_failed:{e}"),
+                        _ => unreachable!(),
+                    },
                 );
                 WgcWindowCaptureOutcome::Failed
             }
@@ -1782,7 +2098,7 @@ impl WgcWindowManager {
             }
             slot.key = None;
             slot.retry_after = None;
-            slot.last_status = "idle".to_owned();
+            self.set_status_if_changed(&mut slot, WgcWindowStatusKey::Idle, |_| "idle".to_owned());
         }
     }
 }
@@ -1955,5 +2271,13 @@ mod tests {
             .join()
             .expect("second worker thread panicked");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn wgc_managers_invalidate_readback_cache_is_safe_when_idle() {
+        let hdr_mgr = WgcHdrManager::new();
+        hdr_mgr.invalidate_readback_cache();
+        let win_mgr = WgcWindowManager::new();
+        win_mgr.invalidate_readback_cache();
     }
 }

@@ -25,7 +25,7 @@ use crate::ops::ncc::{
 use crate::ops::orb::{OrbExtractor, OrbParams, bf_knn_match_hamming};
 use crate::ops::phase_correlate::create_hanning_window;
 use crate::ops::ransac_similarity::estimate_affine_partial_2d_ransac;
-use crate::ops::resize::{resize_f32, resize_u8, resize_u8_hwc};
+use crate::ops::resize::{resize_f32, resize_u8, resize_u8_hwc, resize_u8_hwc_area_to_bgr3};
 use crate::ops::sift::SiftExtractor;
 use crate::ops::sobel::sobel_magnitude_u8_f32;
 use crate::ops::warp::{get_rotation_matrix_2d, invert_affine_transform, warp_affine_u8};
@@ -184,6 +184,19 @@ type GateSobelScratch = (Vec<(usize, usize)>, Vec<f64>);
 thread_local! {
     static PHASE_CORR_SCRATCH: RefCell<PhaseCorrScratch> = RefCell::new(PhaseCorrScratch::default());
     static GATE_SOBEL_SCRATCH: RefCell<GateSobelScratch> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+pub(crate) fn release_thread_scratch() {
+    let _ = PHASE_CORR_SCRATCH.try_with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            *sc = PhaseCorrScratch::default();
+        }
+    });
+    let _ = GATE_SOBEL_SCRATCH.try_with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            *sc = (Vec::new(), Vec::new());
+        }
+    });
 }
 
 /// Zero-mean windowed 2D FFT phase correlation with peak sharpness metrics (PSR + 2x2
@@ -5446,8 +5459,13 @@ impl HybridMinimapTracker {
                     self.surface_only_since_s = None;
                 } else {
                     let since = *self.surface_only_since_s.get_or_insert(ts);
-                    if ts - since >= 60.0 && self.ug_overlay_cache.len() > 1 {
-                        self.trim_ug_overlay_cache(1);
+                    if ts - since >= 60.0 {
+                        if self.ug_overlay_cache.len() > 1 {
+                            self.trim_ug_overlay_cache(1);
+                        }
+                        if !self.ug_wp_patches.is_empty() {
+                            self.ug_wp_patches = HashMap::new();
+                        }
                     }
                 }
             }
@@ -5805,8 +5823,7 @@ impl HybridMinimapTracker {
                 let resized_opt = if bh == use_sz && bw == use_sz {
                     None
                 } else {
-                    resize_u8_hwc(bgr_view.slice(s![.., .., 0..3]), use_sz, use_sz, Interpolation::Area)
-                        .ok()
+                    resize_u8_hwc_area_to_bgr3(bgr_view, use_sz, use_sz).ok()
                 };
                 if bh == use_sz && bw == use_sz || resized_opt.is_some() {
                     let sq_bgr: ArrayView3<'_, u8> = match resized_opt.as_ref() {
@@ -9408,6 +9425,22 @@ impl HybridMinimapTracker {
                             fg.as_slice().is_some_and(|sl| std_f64_u8(sl) >= 3.0);
                         (opaque_cnt * UG_WP_MIN_COVER_DIV >= fa.len() && textured).then_some((fg, meta))
                     });
+                    const MAX_UG_WP_PATCHES: usize = 256;
+                    if !self.ug_wp_patches.contains_key(key)
+                        && self.ug_wp_patches.len() >= MAX_UG_WP_PATCHES
+                    {
+                        let evict_key = self
+                            .ug_wp_patches
+                            .keys()
+                            .copied()
+                            .find(|k| {
+                                !cand_keys.contains(k)
+                                    && !keys.iter().any(|ks| ks.contains(k))
+                            });
+                        if let Some(ek) = evict_key {
+                            self.ug_wp_patches.remove(&ek);
+                        }
+                    }
                     self.ug_wp_patches.insert(*key, usable);
                 }
                 keys.push(cand_keys);

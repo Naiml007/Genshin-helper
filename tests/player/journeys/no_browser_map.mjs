@@ -43,7 +43,39 @@ function localHttp(port, method, path, body) {
 
 export const id = 'no-browser-map';
 export const title = 'No Browser Map: Bản đồ hợp nhất kiểu HoYoLAB thuần Rust — Alt+M mở/đóng 3 trạng thái, lọc "than dong", thu gọn thanh bên, kéo/zoom/về NV, chuột phải ghim nhanh, ngăn ghim & Cài đặt 3 tab, 02_native_ui.png, đóng sạch 0 MB';
-export const covers = ['tray:on_open_world_map', 'hotkey:world_map_toggle'];
+export const covers = [
+  'tray:on_open_world_map',
+  'hotkey:world_map_toggle',
+  'overlay:GenshinHelperWorldMap_1',
+  'worldmap:FocusSearch',
+  'worldmap:ToggleLabel',
+  'worldmap:ToggleFocusLabel',
+  'worldmap:ClearFocusKeys',
+  'worldmap:ToggleSidebar',
+  'worldmap:ToggleWaypoints',
+  'worldmap:CenterPlayer',
+  'worldmap:ToggleRegionPicker',
+  'worldmap:SelectMap',
+  'worldmap:SavePreset',
+  'worldmap:DeletePreset',
+  'worldmap:PinHit',
+  'worldmap:DrawerToggleLock',
+  'worldmap:DrawerToggleMark',
+  'worldmap:UnlockTarget',
+  'worldmap:ToggleManualPick',
+  'worldmap:ToggleSettingsDrawer',
+  'worldmap:SettingsTab',
+  'worldmap:DrawerClose',
+  'worldmap:ToggleShowMarked',
+  'worldmap:ToggleRoutesDrawer',
+  'worldmap:RoutesTab',
+  'worldmap:BuildTspFromVisiblePins',
+  'worldmap:ToggleRouteSectionsDrawer',
+  'worldmap:FocusActiveRouteSection',
+  'worldmap:ToggleRouteAutoPass',
+  'worldmap:ToggleRouteAutoDetour',
+  'worldmap:DeleteSavedRoute',
+];
 export const world = {
   session: 'sess_20261127_011306',
   browser: false,
@@ -159,6 +191,15 @@ export async function run(w, t) {
     active_label_ids: [],
   });
   t.check('seeded baseline snapshot for map 2', seedRes.status === 200 && seedRes.body.ok === true, seedRes.body);
+  // Immediately release the synthetic snapshot's 10s poll lease so offline journal marks run without waiting.
+  const closeLeaseRes = await localHttp(w.app.port, 'POST', '/tab_visibility', {
+    tab_id: 'seed_tab',
+    provider: 'hoyolab',
+    visible: false,
+    closing: true,
+    no_tabs_remaining: true,
+  });
+  t.check('cleared synthetic poll lease via /tab_visibility', closeLeaseRes.status === 200, closeLeaseRes.body);
 
   await w.app.play(290, 315);
 

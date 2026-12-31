@@ -13,6 +13,7 @@
 //! Screenshots and QA videos live outside git (`scratch/`). Missing media, missing map datasets,
 //! or omitted `--ffmpeg` for video fixtures are reported as `skipped` (never `pass`).
 
+use crate::ocr_cache::{CachingOcrProvider, OcrCacheStore, default_ocr_cache_path};
 use crate::qa_cache::{
     CV_SRC_SHA256, RELOCATOR_CHECKSUMS_FILENAME, default_relocator_cache_dir,
     record_relocator_cache_checksums, relocator_cache_index_path,
@@ -51,8 +52,11 @@ use std::time::{Instant, UNIX_EPOCH};
 pub const FRAME_FIXTURE_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_FRAME_FIXTURES_DIR: &str = "tests/frame_fixtures";
 pub const DEFAULT_DATA_DIR: &str = "data";
+pub const FRAMES_CODE_SHA256: &str = env!("GH_FRAMES_CODE_SHA256");
 pub const FRAMES_CROP_CACHE_DIR_NAME: &str = "gh_sim_frames_crop_cache_v1";
+pub const FRAMES_RESULT_CACHE_DIR_NAME: &str = "gh_sim_frames_result_cache_v1";
 const CROP_CACHE_SCHEMA_VERSION: u32 = 1;
+const RESULT_CACHE_SCHEMA_VERSION: u32 = 1;
 const CROP_CACHE_MAGIC: &[u8; 8] = b"GHFRMC01";
 const CROP_CACHE_HEADER_LEN: usize = 92;
 const FULL_VIDEO_HASH_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -61,6 +65,10 @@ const FFMPEG_VERSION_CACHE_FILENAME: &str = "ffmpeg_version.json";
 
 pub fn default_frames_crop_cache_dir() -> PathBuf {
     std::env::temp_dir().join(FRAMES_CROP_CACHE_DIR_NAME)
+}
+
+pub fn default_frames_result_cache_dir() -> PathBuf {
+    std::env::temp_dir().join(FRAMES_RESULT_CACHE_DIR_NAME)
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -576,6 +584,7 @@ pub struct FramesOptions {
     pub no_cache: bool,
     pub crop_cache_dir: Option<PathBuf>,
     pub relocator_cache_dir: Option<PathBuf>,
+    pub result_cache_dir: Option<PathBuf>,
     pub json_out: Option<PathBuf>,
 }
 
@@ -591,6 +600,7 @@ impl Default for FramesOptions {
             no_cache: false,
             crop_cache_dir: None,
             relocator_cache_dir: None,
+            result_cache_dir: None,
             json_out: None,
         }
     }
@@ -1241,9 +1251,136 @@ fn build_frame_locator_template(data_dir: &Path) -> MapLocator {
     )
 }
 
-fn try_create_timing_ocr(counters: &Arc<OcrTimingCounters>) -> Option<Arc<dyn OcrProvider>> {
+#[derive(Serialize)]
+struct FrameResultCacheKeyPayload<'a> {
+    schema_version: u32,
+    frames_code_sha256: &'a str,
+    ocr_lang: &'a str,
+    dataset_sha256: Option<&'a str>,
+    fixture_json_sha256: &'a str,
+    media_or_png_sha256: &'a str,
+    prime_png_sha256: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SessionMediaKeyPayload<'a> {
+    video: &'a VideoContentKey,
+    frame: usize,
+    crop_minimap: bool,
+    ffmpeg_version: &'a str,
+    ffmpeg_len: u64,
+    ffmpeg_mtime_ns: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedFrameResultRecord {
+    schema_version: u32,
+    cache_key: String,
+    result: FrameCheckResult,
+}
+
+fn is_cacheable_frame_outcome(outcome: FrameOutcome) -> bool {
+    matches!(outcome, FrameOutcome::Pass | FrameOutcome::KnownFail)
+}
+
+fn result_cache_file_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
+    cache_dir.join(format!("frame_{cache_key}.json"))
+}
+
+fn compute_frame_result_cache_key(
+    ocr_lang: &str,
+    dataset_sha256: Option<&str>,
+    fixture_json_sha256: &str,
+    media_or_png_sha256: &str,
+    prime_png_sha256: Option<&str>,
+) -> String {
+    let payload = FrameResultCacheKeyPayload {
+        schema_version: RESULT_CACHE_SCHEMA_VERSION,
+        frames_code_sha256: FRAMES_CODE_SHA256,
+        ocr_lang,
+        dataset_sha256,
+        fixture_json_sha256,
+        media_or_png_sha256,
+        prime_png_sha256,
+    };
+    let bytes = serde_json::to_vec(&payload).expect("serialize frame result cache key");
+    sha256_hex(&bytes)
+}
+
+fn load_cached_frame_result(
+    cache_dir: &Path,
+    cache_key: &str,
+    fixture_path: &Path,
+    resolved_image: Option<String>,
+) -> Option<FrameCheckResult> {
+    let path = result_cache_file_path(cache_dir, cache_key);
+    if !path.is_file() {
+        return None;
+    }
+    let parsed = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<CachedFrameResultRecord>(&raw).ok());
+    if let Some(mut rec) = parsed
+        && rec.schema_version == RESULT_CACHE_SCHEMA_VERSION
+        && rec.cache_key == cache_key
+        && is_cacheable_frame_outcome(rec.result.outcome)
+    {
+        rec.result.fixture_path = fixture_path.display().to_string();
+        rec.result.resolved_image = resolved_image;
+        return Some(rec.result);
+    }
+    let _ = std::fs::remove_file(&path);
+    None
+}
+
+fn store_cached_frame_result(cache_dir: &Path, cache_key: &str, result: &FrameCheckResult) {
+    if !is_cacheable_frame_outcome(result.outcome) {
+        return;
+    }
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let rec = CachedFrameResultRecord {
+        schema_version: RESULT_CACHE_SCHEMA_VERSION,
+        cache_key: cache_key.to_owned(),
+        result: result.clone(),
+    };
+    let _ = write_json_atomic(&result_cache_file_path(cache_dir, cache_key), &rec);
+}
+
+fn fingerprint_locator_datasets(data_dir: &Path) -> Option<String> {
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for name in gh_core::assets::REQUIRED_ASSETS {
+        let p = data_dir.join(name);
+        let digest = sha256_file(&p).ok()?;
+        parts.push((name.to_owned(), digest));
+    }
+    for name in gh_core::assets::OPTIONAL_ASSETS {
+        let p = data_dir.join(name);
+        let digest = if p.is_file() {
+            sha256_file(&p).ok()?
+        } else {
+            "missing".to_owned()
+        };
+        parts.push((name.to_owned(), digest));
+    }
+    let bytes = serde_json::to_vec(&parts).expect("serialize locator dataset fingerprint");
+    Some(sha256_hex(&bytes))
+}
+
+fn try_create_timing_ocr(
+    counters: &Arc<OcrTimingCounters>,
+    ocr_cache: Option<&Arc<OcrCacheStore>>,
+) -> Option<Arc<dyn OcrProvider>> {
     WindowsOcrService::try_new().ok().map(|s| {
-        Arc::new(TimingOcrProvider::new(Arc::new(s), Arc::clone(counters))) as Arc<dyn OcrProvider>
+        let inner: Arc<dyn OcrProvider> = match ocr_cache {
+            Some(store) => {
+                let lang_tag = s.recognizer_language_tag().to_owned();
+                Arc::new(CachingOcrProvider::new(s, lang_tag, Arc::clone(store)))
+            }
+            None => Arc::new(s),
+        };
+        Arc::new(TimingOcrProvider::new(inner, Arc::clone(counters))) as Arc<dyn OcrProvider>
     })
 }
 
@@ -2579,7 +2716,7 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
     let main_checkout = resolve_main_checkout(&repo_root);
     let load_fixtures_s = load_t0.elapsed().as_secs_f64();
 
-    let needs_locator = fixtures.iter().any(|(_, f)| f.mmap_locate.is_some());
+    let any_mmap_locate = fixtures.iter().any(|(_, f)| f.mmap_locate.is_some());
     let has_session_fixtures = fixtures.iter().any(|(_, f)| f.session_frame.is_some());
     let sessions_dir = if has_session_fixtures {
         resolve_sessions_dir(&repo_root, main_checkout.as_deref(), opts.sessions_dir.as_deref())
@@ -2597,12 +2734,219 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
         ));
     }
 
-    // Batch-decode plan grouped by (video_path, crop_rect).
+    let crop_cache_dir = opts
+        .crop_cache_dir
+        .clone()
+        .unwrap_or_else(default_frames_crop_cache_dir);
+    let relocator_cache_root = opts
+        .relocator_cache_dir
+        .clone()
+        .unwrap_or_else(default_relocator_cache_dir);
+    let result_cache_dir = opts
+        .result_cache_dir
+        .clone()
+        .unwrap_or_else(default_frames_result_cache_dir);
+
+    let resolved_locator_data_dir = if any_mmap_locate {
+        resolve_data_dir(&repo_root, main_checkout.as_deref(), &opts.data_dir)
+    } else {
+        None
+    };
+    let fallback_terrain_dir = resolve_data_dir_with_check(
+        &repo_root,
+        main_checkout.as_deref(),
+        &opts.data_dir,
+        has_terrain_n2_dataset,
+    );
+
+    // Per-fixture passing-result cache lookup (before locator init, ffmpeg crop decode,
+    // relocator index load, or PNG predecode so warm runs skip all setup work).
+    let mut dir_sha_cache: HashMap<PathBuf, Result<String, String>> = HashMap::new();
+    let mut cached_results: Vec<Option<FrameCheckResult>> = vec![None; fixtures.len()];
+    let mut fixture_result_keys: Vec<Option<String>> = vec![None; fixtures.len()];
+    let mut result_cache_hits = 0usize;
+
+    if !opts.no_cache {
+        let ocr_lang = if any_mmap_locate {
+            WindowsOcrService::try_new()
+                .map(|s| s.recognizer_language_tag().to_owned())
+                .unwrap_or_else(|_| "none".to_owned())
+        } else {
+            "unused".to_owned()
+        };
+        let locator_ds_sha = resolved_locator_data_dir
+            .as_deref()
+            .and_then(fingerprint_locator_datasets);
+        let mut file_sha_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut video_key_cache: HashMap<PathBuf, Option<VideoContentKey>> = HashMap::new();
+        let ffmpeg_info_opt = opts
+            .ffmpeg_path
+            .as_deref()
+            .filter(|_| has_session_fixtures)
+            .and_then(|ff| resolve_ffmpeg_version(ff, Some(&crop_cache_dir)).ok());
+
+        for (idx, (fixture_path, fixture)) in fixtures.iter().enumerate() {
+            let Some(fixture_json_sha) = file_sha_cache
+                .entry(fixture_path.clone())
+                .or_insert_with(|| sha256_file(fixture_path).ok())
+                .clone()
+            else {
+                continue;
+            };
+
+            let (media_or_png_sha, expected_resolved_image) = if let Some(ref img_rel) = fixture.image
+            {
+                let Some(img_path) =
+                    resolve_fixture_image(&repo_root, main_checkout.as_deref(), img_rel)
+                else {
+                    continue;
+                };
+                let Some(sha) = file_sha_cache
+                    .entry(img_path.clone())
+                    .or_insert_with(|| sha256_file(&img_path).ok())
+                    .clone()
+                else {
+                    continue;
+                };
+                (sha, Some(img_path.display().to_string()))
+            } else if let Some(ref sf) = fixture.session_frame {
+                let (Some(ff_info), Some(sdir)) = (&ffmpeg_info_opt, &sessions_dir) else {
+                    continue;
+                };
+                let video_path = sdir.join(&sf.session).join("video.mkv");
+                if !video_path.is_file() {
+                    continue;
+                }
+                let Some(vk) = video_key_cache
+                    .entry(video_path.clone())
+                    .or_insert_with(|| fingerprint_video_content(&video_path).ok())
+                    .clone()
+                else {
+                    continue;
+                };
+                let payload = SessionMediaKeyPayload {
+                    video: &vk,
+                    frame: sf.frame,
+                    crop_minimap: sf.crop_minimap,
+                    ffmpeg_version: &ff_info.version,
+                    ffmpeg_len: ff_info.len,
+                    ffmpeg_mtime_ns: ff_info.mtime_ns,
+                };
+                let bytes = serde_json::to_vec(&payload).expect("serialize session media key");
+                (
+                    sha256_hex(&bytes),
+                    Some(format!("{}#f{}", video_path.display(), sf.frame)),
+                )
+            } else {
+                continue;
+            };
+
+            let prime_png_sha = if let Some(hint) = fixture
+                .mmap_locate
+                .as_ref()
+                .and_then(|m| m.prev_hint.as_ref())
+            {
+                let Some(prime_path) =
+                    resolve_fixture_image(&repo_root, main_checkout.as_deref(), &hint.prime_image)
+                else {
+                    continue;
+                };
+                let Some(sha) = file_sha_cache
+                    .entry(prime_path.clone())
+                    .or_insert_with(|| sha256_file(&prime_path).ok())
+                    .clone()
+                else {
+                    continue;
+                };
+                Some(sha)
+            } else {
+                None
+            };
+
+            let loc_sha = if fixture.mmap_locate.is_some() {
+                let Some(ref sha) = locator_ds_sha else {
+                    continue;
+                };
+                Some(sha.as_str())
+            } else {
+                None
+            };
+            let reloc_sha = if fixture.global_relocate.is_some() {
+                let mut candidate_dir: Option<PathBuf> = None;
+                if let (Some(sf), Some(sdir)) = (&fixture.session_frame, &sessions_dir) {
+                    let sess_data = sdir.join(&sf.session).join("assets_cache").join("data");
+                    if has_terrain_n2_dataset(&sess_data) {
+                        candidate_dir = Some(sess_data);
+                    }
+                }
+                let Some(data_dir) = candidate_dir.or_else(|| fallback_terrain_dir.clone()) else {
+                    continue;
+                };
+                let npz_path = data_dir.join("terrain_n2_v4.npz");
+                let Ok(sha) = dir_sha_cache
+                    .entry(data_dir)
+                    .or_insert_with(|| {
+                        sha256_file(&npz_path).map_err(|e| {
+                            format!(
+                                "failed to hash terrain dataset '{}': {e}",
+                                npz_path.display()
+                            )
+                        })
+                    })
+                    .clone()
+                else {
+                    continue;
+                };
+                Some(sha)
+            } else {
+                None
+            };
+            let dataset_sha: Option<String> = match (loc_sha, reloc_sha) {
+                (Some(l), Some(r)) => Some(sha256_hex(format!("loc:{l}|ter:{r}").as_bytes())),
+                (Some(l), None) => Some(l.to_owned()),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
+            };
+
+            let fixture_ocr_lang = if fixture.mmap_locate.is_some() {
+                ocr_lang.as_str()
+            } else {
+                "unused"
+            };
+            let cache_key = compute_frame_result_cache_key(
+                fixture_ocr_lang,
+                dataset_sha.as_deref(),
+                &fixture_json_sha,
+                &media_or_png_sha,
+                prime_png_sha.as_deref(),
+            );
+            if let Some(hit) = load_cached_frame_result(
+                &result_cache_dir,
+                &cache_key,
+                fixture_path,
+                expected_resolved_image,
+            ) {
+                cached_results[idx] = Some(hit);
+                result_cache_hits += 1;
+            }
+            fixture_result_keys[idx] = Some(cache_key);
+        }
+    }
+
+    let needs_locator = fixtures
+        .iter()
+        .enumerate()
+        .any(|(idx, (_, f))| cached_results[idx].is_none() && f.mmap_locate.is_some());
+
+    // Batch-decode plan grouped by (video_path, crop_rect) for uncached fixtures only.
     let mut batch_requests: BTreeMap<BatchCropKey, BTreeSet<usize>> = BTreeMap::new();
     let mut fixture_session_keys: Vec<Option<DecodedFrameKey>> = vec![None; fixtures.len()];
     let mut fixture_session_skips: Vec<Option<String>> = vec![None; fixtures.len()];
 
     for (idx, (_, fixture)) in fixtures.iter().enumerate() {
+        if cached_results[idx].is_some() {
+            continue;
+        }
         let Some(sf) = &fixture.session_frame else {
             continue;
         };
@@ -2655,21 +2999,17 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
         });
     }
 
-    // Relocator build plan deduplicated by terrain_n2_v4.npz content hash.
-    let fallback_terrain_dir = resolve_data_dir_with_check(
-        &repo_root,
-        main_checkout.as_deref(),
-        &opts.data_dir,
-        has_terrain_n2_dataset,
-    );
+    // Relocator build plan deduplicated by terrain_n2_v4.npz content hash (uncached only).
     let mut fixture_relocator_skips: Vec<Option<String>> = vec![None; fixtures.len()];
     let mut fixture_reloc_target_idx: Vec<Option<usize>> = vec![None; fixtures.len()];
-    let mut dir_sha_cache: HashMap<PathBuf, Result<String, String>> = HashMap::new();
     let mut target_idx_by_sha: HashMap<String, usize> = HashMap::new();
     let mut reloc_targets: Vec<RelocatorBuildTarget> = Vec::new();
 
     for (idx, (_, fixture)) in fixtures.iter().enumerate() {
-        if fixture.global_relocate.is_none() || fixture_session_skips[idx].is_some() {
+        if cached_results[idx].is_some()
+            || fixture.global_relocate.is_none()
+            || fixture_session_skips[idx].is_some()
+        {
             continue;
         }
         let mut candidate_dir: Option<PathBuf> = None;
@@ -2731,10 +3071,10 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
         }
     }
 
-    // Collect unique PNG paths needed for pixel-level checks.
+    // Collect unique PNG paths needed for uncached pixel-level checks.
     let mut unique_png_set: BTreeSet<PathBuf> = BTreeSet::new();
     for (idx, (_, fixture)) in fixtures.iter().enumerate() {
-        if fixture_session_skips[idx].is_some() {
+        if cached_results[idx].is_some() || fixture_session_skips[idx].is_some() {
             continue;
         }
         let needs_pixels = fixture.mmap_locate.is_some()
@@ -2760,15 +3100,6 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
     }
     let unique_png_paths: Vec<PathBuf> = unique_png_set.into_iter().collect();
 
-    let crop_cache_dir = opts
-        .crop_cache_dir
-        .clone()
-        .unwrap_or_else(default_frames_crop_cache_dir);
-    let relocator_cache_root = opts
-        .relocator_cache_dir
-        .clone()
-        .unwrap_or_else(default_relocator_cache_dir);
-
     // Overlapped setup: locator init + ffmpeg crop cache/decode + relocator index + PNG decode.
     let setup_t0 = Instant::now();
     let (locator_res, crops_res, reloc_res, png_res) = if effective_jobs > 1 {
@@ -2778,9 +3109,9 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
                 if !needs_locator {
                     return (None, None, 0.0);
                 }
-                match resolve_data_dir(&repo_root, main_checkout.as_deref(), &opts.data_dir) {
+                match resolved_locator_data_dir.as_deref() {
                     Some(resolved_data) => (
-                        Some(build_frame_locator_template(&resolved_data)),
+                        Some(build_frame_locator_template(resolved_data)),
                         None,
                         t0.elapsed().as_secs_f64(),
                     ),
@@ -2829,9 +3160,9 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
             if !needs_locator {
                 (None, None, 0.0)
             } else {
-                match resolve_data_dir(&repo_root, main_checkout.as_deref(), &opts.data_dir) {
+                match resolved_locator_data_dir.as_deref() {
                     Some(resolved_data) => (
-                        Some(build_frame_locator_template(&resolved_data)),
+                        Some(build_frame_locator_template(resolved_data)),
                         None,
                         t0.elapsed().as_secs_f64(),
                     ),
@@ -2878,20 +3209,34 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
         }
     }
 
+    let ocr_cache_path = default_ocr_cache_path();
+    let ocr_cache = (!opts.no_cache && needs_locator)
+        .then(|| OcrCacheStore::load_or_empty(&ocr_cache_path));
     let ocr_counters = Arc::new(OcrTimingCounters::default());
     let png_decode_ns = AtomicU64::new(0);
     let eval_t0 = Instant::now();
 
-    let eval_slots: Vec<(FrameCheckResult, FixtureTimingEntry)> = if effective_jobs == 1
-        || fixtures.len() <= 1
-    {
-        let serial_loc = locator_template
-            .as_ref()
-            .map(|tpl| tpl.clone_for_session(try_create_timing_ocr(&ocr_counters)));
-        fixtures
-            .iter()
-            .enumerate()
-            .map(|(idx, (path, fixture))| {
+    let uncached_indices: Vec<usize> = (0..fixtures.len())
+        .filter(|&idx| cached_results[idx].is_none())
+        .collect();
+    let eval_mode = if uncached_indices.is_empty() {
+        "cached"
+    } else if effective_jobs == 1 || uncached_indices.len() <= 1 {
+        "serial"
+    } else {
+        "per-thread"
+    };
+
+    let mut evaluated_slots: Vec<Option<(FrameCheckResult, FixtureTimingEntry)>> =
+        (0..fixtures.len()).map(|_| None).collect();
+
+    if !uncached_indices.is_empty() {
+        if effective_jobs == 1 || uncached_indices.len() <= 1 {
+            let serial_loc = locator_template.as_ref().map(|tpl| {
+                tpl.clone_for_session(try_create_timing_ocr(&ocr_counters, ocr_cache.as_ref()))
+            });
+            for idx in uncached_indices {
+                let (ref path, ref fixture) = fixtures[idx];
                 let predecoded = fixture_session_keys[idx].as_ref().and_then(|k| {
                     prepared_crops
                         .decoded
@@ -2923,99 +3268,96 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
                     ocr_s: (ocr_ns1 - ocr_ns0) as f64 / 1e9,
                     ocr_calls: ocr_c1 - ocr_c0,
                 };
-                (res, timing)
-            })
-            .collect()
-    } else {
-        let mut work_order: Vec<usize> = (0..fixtures.len()).collect();
-        work_order.sort_by(|&a, &b| {
-            fixture_eval_weight(&fixtures[b].1)
-                .cmp(&fixture_eval_weight(&fixtures[a].1))
-                .then_with(|| a.cmp(&b))
-        });
-        let eval_workers = effective_jobs.min(fixtures.len());
-        let worker_cv_threads = (cpus / eval_workers).max(1);
-        let cursor = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<(FrameCheckResult, FixtureTimingEntry)>>> =
-            (0..fixtures.len()).map(|_| Mutex::new(None)).collect();
-
-        std::thread::scope(|scope| {
-            for _ in 0..eval_workers {
-                scope.spawn(|| {
-                    let pool = rayon::ThreadPoolBuilder::new()
-                        .num_threads(worker_cv_threads)
-                        .build()
-                        .ok();
-                    let run_worker = || {
-                        let worker_loc = locator_template.as_ref().map(|tpl| {
-                            tpl.clone_for_session(try_create_timing_ocr(&ocr_counters))
-                        });
-                        loop {
-                            let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                            if pos >= work_order.len() {
-                                break;
-                            }
-                            let idx = work_order[pos];
-                            let (ref path, ref fixture) = fixtures[idx];
-                            let predecoded = fixture_session_keys[idx].as_ref().and_then(|k| {
-                                prepared_crops
-                                    .decoded
-                                    .get(k)
-                                    .map(|buf| (k.batch.video_path.as_path(), buf))
-                            });
-                            let (ocr_c0, ocr_ns0) = THREAD_OCR_TIMING.with(|c| c.get());
-                            let fx_t0 = Instant::now();
-                            let res = evaluate_fixture_with_sources(
-                                fixture,
-                                path,
-                                &repo_root,
-                                main_checkout.as_deref(),
-                                worker_loc.as_ref(),
-                                missing_data_reason.as_deref(),
-                                predecoded,
-                                fixture_session_skips[idx].as_deref(),
-                                fixture_relocators[idx].as_deref(),
-                                fixture_relocator_skips[idx].as_deref(),
-                                Some(&predecoded_pngs),
-                                &png_decode_ns,
-                            );
-                            let fx_s = fx_t0.elapsed().as_secs_f64();
-                            let (ocr_c1, ocr_ns1) = THREAD_OCR_TIMING.with(|c| c.get());
-                            let timing = FixtureTimingEntry {
-                                name: res.name.clone(),
-                                kind: fixture_kind_label(fixture),
-                                wall_s: fx_s,
-                                ocr_s: (ocr_ns1 - ocr_ns0) as f64 / 1e9,
-                                ocr_calls: ocr_c1 - ocr_c0,
-                            };
-                            *slots[idx].lock().expect("eval slot lock") = Some((res, timing));
-                        }
-                    };
-                    if let Some(ref p) = pool {
-                        p.install(run_worker);
-                    } else {
-                        run_worker();
-                    }
-                });
+                evaluated_slots[idx] = Some((res, timing));
             }
-        });
+        } else {
+            let mut work_order = uncached_indices;
+            work_order.sort_by(|&a, &b| {
+                fixture_eval_weight(&fixtures[b].1)
+                    .cmp(&fixture_eval_weight(&fixtures[a].1))
+                    .then_with(|| a.cmp(&b))
+            });
+            let eval_workers = effective_jobs.min(work_order.len());
+            let worker_cv_threads = (cpus / eval_workers).max(1);
+            let cursor = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<(FrameCheckResult, FixtureTimingEntry)>>> =
+                (0..fixtures.len()).map(|_| Mutex::new(None)).collect();
 
-        slots
-            .into_iter()
-            .map(|s| {
-                s.into_inner()
-                    .expect("eval slot unwrap")
-                    .expect("fixture evaluated")
-            })
-            .collect()
-    };
+            std::thread::scope(|scope| {
+                for _ in 0..eval_workers {
+                    scope.spawn(|| {
+                        let pool = rayon::ThreadPoolBuilder::new()
+                            .num_threads(worker_cv_threads)
+                            .build()
+                            .ok();
+                        let run_worker = || {
+                            let worker_loc = locator_template.as_ref().map(|tpl| {
+                                tpl.clone_for_session(try_create_timing_ocr(
+                                    &ocr_counters,
+                                    ocr_cache.as_ref(),
+                                ))
+                            });
+                            loop {
+                                let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                                if pos >= work_order.len() {
+                                    break;
+                                }
+                                let idx = work_order[pos];
+                                let (ref path, ref fixture) = fixtures[idx];
+                                let predecoded = fixture_session_keys[idx].as_ref().and_then(|k| {
+                                    prepared_crops
+                                        .decoded
+                                        .get(k)
+                                        .map(|buf| (k.batch.video_path.as_path(), buf))
+                                });
+                                let (ocr_c0, ocr_ns0) = THREAD_OCR_TIMING.with(|c| c.get());
+                                let fx_t0 = Instant::now();
+                                let res = evaluate_fixture_with_sources(
+                                    fixture,
+                                    path,
+                                    &repo_root,
+                                    main_checkout.as_deref(),
+                                    worker_loc.as_ref(),
+                                    missing_data_reason.as_deref(),
+                                    predecoded,
+                                    fixture_session_skips[idx].as_deref(),
+                                    fixture_relocators[idx].as_deref(),
+                                    fixture_relocator_skips[idx].as_deref(),
+                                    Some(&predecoded_pngs),
+                                    &png_decode_ns,
+                                );
+                                let fx_s = fx_t0.elapsed().as_secs_f64();
+                                let (ocr_c1, ocr_ns1) = THREAD_OCR_TIMING.with(|c| c.get());
+                                let timing = FixtureTimingEntry {
+                                    name: res.name.clone(),
+                                    kind: fixture_kind_label(fixture),
+                                    wall_s: fx_s,
+                                    ocr_s: (ocr_ns1 - ocr_ns0) as f64 / 1e9,
+                                    ocr_calls: ocr_c1 - ocr_c0,
+                                };
+                                *slots[idx].lock().expect("eval slot lock") = Some((res, timing));
+                            }
+                        };
+                        if let Some(ref p) = pool {
+                            p.install(run_worker);
+                        } else {
+                            run_worker();
+                        }
+                    });
+                }
+            });
+
+            for (idx, slot) in slots.into_iter().enumerate() {
+                evaluated_slots[idx] = slot.into_inner().expect("eval slot unwrap");
+            }
+        }
+    }
+
+    if let Some(ref store) = ocr_cache {
+        store.save_if_dirty(&ocr_cache_path);
+    }
 
     let eval_wall_s = eval_t0.elapsed().as_secs_f64();
-    let eval_mode = if effective_jobs == 1 || fixtures.len() <= 1 {
-        "serial"
-    } else {
-        "per-thread"
-    };
 
     let mut report = FramesReport {
         pass: 0,
@@ -3026,7 +3368,27 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
         results: Vec::with_capacity(fixtures.len()),
     };
     let mut fixture_timings: Vec<FixtureTimingEntry> = Vec::with_capacity(fixtures.len());
-    for ((res, timing), (_, fixture)) in eval_slots.into_iter().zip(fixtures.iter()) {
+    for (idx, (_, fixture)) in fixtures.iter().enumerate() {
+        let (res, timing) = if let Some(hit) = cached_results[idx].take() {
+            let timing = FixtureTimingEntry {
+                name: hit.name.clone(),
+                kind: fixture_kind_label(fixture),
+                wall_s: 0.0,
+                ocr_s: 0.0,
+                ocr_calls: 0,
+            };
+            (hit, timing)
+        } else {
+            let (res, timing) = evaluated_slots[idx]
+                .take()
+                .expect("uncached fixture evaluated");
+            if !opts.no_cache
+                && let Some(ref cache_key) = fixture_result_keys[idx]
+            {
+                store_cached_frame_result(&result_cache_dir, cache_key, &res);
+            }
+            (res, timing)
+        };
         record_and_print_result(&mut report, res, fixture);
         fixture_timings.push(timing);
     }
@@ -3045,7 +3407,8 @@ pub fn run_frames(opts: &FramesOptions) -> Result<FramesReport, String> {
     println!("{}", report.summary_line());
     println!("=== Frames Timing Breakdown ===");
     println!(
-        "Phases: total={total_s:.2}s | load_fixtures={load_fixtures_s:.2}s | setup_wall={setup_wall_s:.2}s | locator_init={locator_init_s:.2}s | ffmpeg_crops={:.2}s (batches={}, frames={}, hit={}/{}) | relocator_index={:.2}s (hit={}/{}) | png_decode={png_decode_s:.2}s (sum={png_sum_s:.2}s, unique={}) | eval_wall={eval_wall_s:.2}s (sum={eval_sum_s:.2}s, jobs={effective_jobs}) | ocr={ocr_s:.2}s (calls={ocr_calls}, mode={eval_mode})",
+        "Phases: total={total_s:.2}s | load_fixtures={load_fixtures_s:.2}s | result_cache={result_cache_hits}/{} | setup_wall={setup_wall_s:.2}s | locator_init={locator_init_s:.2}s | ffmpeg_crops={:.2}s (batches={}, frames={}, hit={}/{}) | relocator_index={:.2}s (hit={}/{}) | png_decode={png_decode_s:.2}s (sum={png_sum_s:.2}s, unique={}) | eval_wall={eval_wall_s:.2}s (sum={eval_sum_s:.2}s, jobs={effective_jobs}) | ocr={ocr_s:.2}s (calls={ocr_calls}, mode={eval_mode})",
+        fixtures.len(),
         prepared_crops.wall_s,
         prepared_crops.batches,
         prepared_crops.total_frames,
@@ -4060,11 +4423,13 @@ mod tests {
             relocator_cache_index_path(&cache_root, &terrain_sha, INDEX_VERSION, CV_SRC_SHA256);
         let cache_dir = idx_path.parent().unwrap().to_path_buf();
 
+        let result_cache_dir = tmp.path.join("result_cache");
         let opts = FramesOptions {
             dir: fixtures_dir,
             repo_root: Some(tmp.path.clone()),
             data_dir,
             relocator_cache_dir: Some(cache_root),
+            result_cache_dir: Some(result_cache_dir.clone()),
             ..FramesOptions::default()
         };
 
@@ -4076,6 +4441,7 @@ mod tests {
             "checksums.json must be recorded"
         );
 
+        let _ = std::fs::remove_dir_all(&result_cache_dir);
         let rep_warm = run_frames(&opts).expect("warm run_frames");
         assert_eq!(rep_warm.pass, 1);
         assert_eq!(rep_warm.results[0].detail, rep_cold.results[0].detail);
@@ -4094,6 +4460,7 @@ mod tests {
         bytes[mid] ^= 0x01;
         std::fs::write(&idx_path, &bytes).expect("corrupt cached index");
 
+        let _ = std::fs::remove_dir_all(&result_cache_dir);
         let rep_rebuilt = run_frames(&opts).expect("rebuilt run_frames");
         assert_eq!(rep_rebuilt.pass, 1);
         assert_eq!(rep_rebuilt.results[0].detail, rep_cold.results[0].detail);
@@ -4143,6 +4510,7 @@ mod tests {
             repo_root: Some(tmp.path.clone()),
             data_dir: tmp.path.join("no_data_needed"),
             jobs: Some(1),
+            no_cache: true,
             ..FramesOptions::default()
         })
         .expect("serial run_frames");
@@ -4151,6 +4519,7 @@ mod tests {
             repo_root: Some(tmp.path.clone()),
             data_dir: tmp.path.join("no_data_needed"),
             jobs: Some(4),
+            no_cache: true,
             ..FramesOptions::default()
         })
         .expect("parallel run_frames");
@@ -4213,5 +4582,82 @@ mod tests {
                 h.join().expect("OCR concurrency worker panicked");
             }
         });
+    }
+
+    #[test]
+    fn result_cache_persists_pass_and_known_fail_only_and_invalidates_on_input_change() {
+        let tmp = TempDirGuard::new("result_cache");
+        let cache_dir = tmp.path.join("result_cache");
+        let img_rel = "scratch/test_rc.png";
+        write_solid_png(&tmp.path.join(img_rel), 1920, 1080);
+        let fixtures_dir = tmp.path.join("tests/frame_fixtures");
+
+        let pass_fx = base_1080p_fixture("01_pass", img_rel);
+        let mut known_fail_fx = base_1080p_fixture("02_known_fail", img_rel);
+        known_fail_fx.known_bug = Some("tracked bug".to_owned());
+        known_fail_fx.expected_minimap_rect.as_mut().unwrap().x = 200;
+        let mut fail_fx = base_1080p_fixture("03_fail", img_rel);
+        fail_fx.expected_paimon_rect.as_mut().unwrap().x = 97;
+        let mut xpass_fx = base_1080p_fixture("04_xpass", img_rel);
+        xpass_fx.known_bug = Some("already fixed".to_owned());
+        let skip_fx = base_1080p_fixture("05_skip", "scratch/missing.png");
+
+        write_fixture_json(&fixtures_dir, "01_pass.json", &pass_fx);
+        write_fixture_json(&fixtures_dir, "02_known_fail.json", &known_fail_fx);
+        write_fixture_json(&fixtures_dir, "03_fail.json", &fail_fx);
+        write_fixture_json(&fixtures_dir, "04_xpass.json", &xpass_fx);
+        write_fixture_json(&fixtures_dir, "05_skip.json", &skip_fx);
+
+        let opts = FramesOptions {
+            dir: fixtures_dir.clone(),
+            repo_root: Some(tmp.path.clone()),
+            data_dir: tmp.path.join("no_data_needed"),
+            result_cache_dir: Some(cache_dir.clone()),
+            ..FramesOptions::default()
+        };
+        let rep1 = run_frames(&opts).expect("cold run");
+        assert_eq!(rep1.pass, 1);
+        assert_eq!(rep1.known_fail, 1);
+        assert_eq!(rep1.fail, 1);
+        assert_eq!(rep1.xpass, 1);
+        assert_eq!(rep1.skipped, 1);
+
+        let cached_files: Vec<PathBuf> = std::fs::read_dir(&cache_dir)
+            .expect("read result_cache dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(
+            cached_files.len(),
+            2,
+            "only Pass and KnownFail may be cached (got {cached_files:?})"
+        );
+
+        // Warm run produces identical results.
+        let rep2 = run_frames(&opts).expect("warm run");
+        assert_eq!(rep2.pass, 1);
+        assert_eq!(rep2.known_fail, 1);
+        assert_eq!(rep2.fail, 1);
+        assert_eq!(rep2.xpass, 1);
+        assert_eq!(rep2.skipped, 1);
+
+        // Mutating fixture JSON invalidates the Pass entry immediately.
+        let mut mutated_pass = pass_fx;
+        mutated_pass.expected_paimon_rect.as_mut().unwrap().x = 97;
+        write_fixture_json(&fixtures_dir, "01_pass.json", &mutated_pass);
+        let rep3 = run_frames(&opts).expect("mutated fixture run");
+        assert_eq!(rep3.pass, 0);
+        assert_eq!(rep3.fail, 2);
+
+        // no_cache bypasses result cache even if a corrupt entry is present.
+        for p in &cached_files {
+            std::fs::write(p, b"{corrupt").expect("corrupt cache file");
+        }
+        let rep_nc = run_frames(&FramesOptions {
+            no_cache: true,
+            ..opts
+        })
+        .expect("no_cache run");
+        assert_eq!(rep_nc.known_fail, 1);
     }
 }

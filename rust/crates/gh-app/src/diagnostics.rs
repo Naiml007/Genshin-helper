@@ -7,7 +7,8 @@ use crate::log_buffer::LogRingBuffer;
 use gh_core::atomic_io::{
     AtomicTempFile, DEFAULT_REPLACE_RETRIES, DEFAULT_REPLACE_RETRY_DELAY,
     create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
-    open_file_no_follow_read, write_bytes_atomic, write_json_atomic, write_str_atomic,
+    open_file_no_follow_read, read_to_string_no_follow_bounded, write_bytes_atomic,
+    write_json_atomic, write_str_atomic,
 };
 use gh_core::config::AppConfig;
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
@@ -164,7 +165,7 @@ pub fn record_session_start(cache_dir: &Path) -> Option<Value> {
         return None;
     }
     let now_epoch = epoch_secs_now();
-    let prev = std::fs::read_to_string(&path)
+    let prev = read_to_string_no_follow_bounded(&path, 64 * 1024)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| {
@@ -600,37 +601,41 @@ fn redact_drive_user_homes(input: &str) -> String {
 
 fn redact_secret_kv(input: &str) -> String {
     // Ordered longest-first so prefixes like `cookie_token_v2` match before `cookie` / `token`.
-    const SECRET_KEYS: [&str; 32] = [
+    const SECRET_KEYS: [&str; 36] = [
+        "x-gh-firefox-token",
         "cookie_token_v2",
         "x-rpc-device_id",
         "account_id_v2",
         "authorization",
         "client_secret",
         "refresh_token",
+        "firefox_token",
         "cookie_token",
         "access_token",
         "account_id",
         "session_id",
         "set-cookie",
+        "diag_token",
         "ltoken_v2",
         "sessionid",
-        "ltuid_v2",
-        "ltmid_v2",
         "stoken_v2",
         "device_id",
+        "lan_token",
+        "ltuid_v2",
+        "ltmid_v2",
         "password",
         "id_token",
-        "lan_token",
         "gh_token",
         "lan_pin",
         "api_key",
+        "authkey",
         "ltoken",
-        "ltuid",
         "stoken",
         "apikey",
         "cookie",
         "passwd",
         "secret",
+        "ltuid",
         "token",
         "pin",
     ];
@@ -1169,6 +1174,10 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "lan_pin"
             | "lan_token"
             | "gh_token"
+            | "x-gh-firefox-token"
+            | "firefox_token"
+            | "diag_token"
+            | "authkey"
             | "device_id"
             | "x-rpc-device_id"
             | "bearer"
@@ -2412,7 +2421,7 @@ impl DiagnosticManager {
         let report_path = bundle_dir.join("03_report.json");
         if !is_symlink_path(&report_path)
             && report_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&report_path)
+            && let Ok(raw) = read_to_string_no_follow_bounded(&report_path, MAX_ZIP_ENTRY_BYTES)
             && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw)
         {
             let (_, iso_ts) = local_timestamp_compact_and_iso();
@@ -2465,7 +2474,7 @@ impl DiagnosticManager {
         let report_path = bundle_dir.join("03_report.json");
         if !is_symlink_path(&report_path)
             && report_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&report_path)
+            && let Ok(raw) = read_to_string_no_follow_bounded(&report_path, MAX_ZIP_ENTRY_BYTES)
             && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw)
         {
             obj.insert(
@@ -3481,5 +3490,29 @@ mod tests {
         assert!(has_gold_overlay, "expected gold target circle/crosshair overlay");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_pii_and_json_redact_authkey_and_firefox_diag_tokens() {
+        let raw_line = "GET /status?authkey=SuperSecretAuthKey999&firefox_token=ff_tok_abc123&diag_token=dt_xyz789 x-gh-firefox-token: header_secret_42";
+        let scrubbed = sanitize_pii(raw_line);
+        assert!(!scrubbed.contains("SuperSecretAuthKey999"), "authkey leaked: {scrubbed}");
+        assert!(!scrubbed.contains("ff_tok_abc123"), "firefox_token leaked: {scrubbed}");
+        assert!(!scrubbed.contains("dt_xyz789"), "diag_token leaked: {scrubbed}");
+        assert!(!scrubbed.contains("header_secret_42"), "x-gh-firefox-token leaked: {scrubbed}");
+
+        let mut obj = json!({
+            "authkey": "secret-authkey-val",
+            "firefox_token": "secret-ff-val",
+            "X-GH-Firefox-Token": "secret-hdr-val",
+            "diag_token": "secret-diag-val",
+            "safe_field": "ok"
+        });
+        sanitize_json_value(&mut obj);
+        assert_eq!(obj["authkey"], json!("<REDACTED>"));
+        assert_eq!(obj["firefox_token"], json!("<REDACTED>"));
+        assert_eq!(obj["X-GH-Firefox-Token"], json!("<REDACTED>"));
+        assert_eq!(obj["diag_token"], json!("<REDACTED>"));
+        assert_eq!(obj["safe_field"], json!("ok"));
     }
 }

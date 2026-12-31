@@ -59,7 +59,9 @@ const MAP_TAB_ALLOWED_ROUTE_ACTIONS = new Set([
 const MAP_TAB_ALLOWED_LOCAL_SYNC_ACTIONS = new Set([
   'ingest_snapshot',
   'claim_flush_batch',
-  'ack_flush_batch'
+  'ack_flush_batch',
+  'adopt_offline_ops',
+  'discard_offline_ops'
 ]);
 
 const MAP_TAB_FORWARDED_EVENTS = new Set([
@@ -1466,6 +1468,8 @@ async function handleSetEnginePower(active) {
     };
   }
 
+  clearShutdownGuard();
+
   // Wait briefly for HTTP server on 127.0.0.1:8765 to accept connections
   let statusRes = null;
   for (let attempt = 0; attempt < 6; attempt++) {
@@ -1477,7 +1481,7 @@ async function handleSetEnginePower(active) {
   }
 
   if (statusRes && statusRes.ok) {
-    clearShutdownGuard();
+    setConnectionState(true, { fromStatus: true });
     if (statusRes.data && statusRes.data.engine_active === false) {
       await fetchApi('/set_engine_state', 'POST', { active: true }, 2500);
     } else {
@@ -2170,24 +2174,28 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
 
     try {
       chrome.tabs.query({ url: GHMapProviders.ALL_TAB_QUERY_URLS }, (tabs) => {
-        void chrome.runtime.lastError;
-        const filtered = Array.isArray(tabs)
-          ? tabs.filter((t) => {
-              if (!t || typeof t.url !== 'string') return false;
-              const p = GHMapProviders.detectProviderFromUrl(t.url);
-              if (!p) return false;
-              return !requiredProvider || p === requiredProvider;
-            })
-          : [];
-        const activeMapTab =
-          (preferredProvider && filtered.find((t) => t.active && GHMapProviders.detectProviderFromUrl(t.url) === preferredProvider)) ||
-          (preferredProvider && filtered.find((t) => t.id === primaryMapTabId && GHMapProviders.detectProviderFromUrl(t.url) === preferredProvider)) ||
-          (preferredProvider && filtered.find((t) => GHMapProviders.detectProviderFromUrl(t.url) === preferredProvider)) ||
-          filtered.find((t) => t.active) ||
-          filtered.find((t) => typeof t.id === 'number' && t.id === primaryMapTabId) ||
-          filtered[0] ||
-          null;
-        pickAndSend(activeMapTab && typeof activeMapTab.id === 'number' ? activeMapTab.id : null);
+        try {
+          void chrome.runtime.lastError;
+          const filtered = Array.isArray(tabs)
+            ? tabs.filter((t) => {
+                if (!t || typeof t.url !== 'string') return false;
+                const p = GHMapProviders.detectProviderFromUrl(t.url);
+                if (!p) return false;
+                return !requiredProviders || requiredProviders.includes(p);
+              })
+            : [];
+          const activeMapTab =
+            (preferredProvider && filtered.find((t) => t.active && GHMapProviders.detectProviderFromUrl(t.url) === preferredProvider)) ||
+            (preferredProvider && filtered.find((t) => t.id === primaryMapTabId && GHMapProviders.detectProviderFromUrl(t.url) === preferredProvider)) ||
+            (preferredProvider && filtered.find((t) => GHMapProviders.detectProviderFromUrl(t.url) === preferredProvider)) ||
+            filtered.find((t) => t.active) ||
+            filtered.find((t) => typeof t.id === 'number' && t.id === primaryMapTabId) ||
+            filtered[0] ||
+            null;
+          pickAndSend(activeMapTab && typeof activeMapTab.id === 'number' ? activeMapTab.id : null);
+        } catch (e) {
+          pickAndSend(null);
+        }
       });
     } catch (e) {
       pickAndSend(null);
@@ -2196,7 +2204,7 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
 }
 
 function getSanitizedExtensionInfo(extra = {}) {
-  let extVersion = '5.16.0';
+  let extVersion = '5.16.1';
   try {
     const manifest = chrome.runtime && typeof chrome.runtime.getManifest === 'function'
       ? chrome.runtime.getManifest()
@@ -2212,10 +2220,16 @@ function getSanitizedExtensionInfo(extra = {}) {
     const ff = ua.match(/Firefox\/(\d+)/);
     const edg = ua.match(/Edg\/(\d+)/);
     const opr = ua.match(/OPR\/(\d+)/);
+    const coc = ua.match(/coc_coc_browser\/(\d+)/i);
+    const viv = ua.match(/Vivaldi\/(\d+)/);
+    const hasBrave = typeof navigator !== 'undefined' && Boolean(navigator.brave);
     const chr = ua.match(/Chrome\/(\d+)/);
     if (ff) browserFamily = `Firefox ${ff[1]}`;
     else if (edg) browserFamily = `Edge ${edg[1]}`;
     else if (opr) browserFamily = `Opera ${opr[1]}`;
+    else if (coc) browserFamily = `CocCoc ${coc[1]}`;
+    else if (viv) browserFamily = `Vivaldi ${viv[1]}`;
+    else if (hasBrave) browserFamily = chr ? `Brave ${chr[1]}` : 'Brave';
     else if (chr) browserFamily = `Chrome/Chromium ${chr[1]}`;
   } catch (e) {}
 
@@ -2511,11 +2525,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, status: 403, data: null, error: 'Secondary inactive map tab cannot execute this action' });
           return false;
         }
+        const isLocalSyncAck =
+          path === '/local_sync' &&
+          method === 'POST' &&
+          requestBody &&
+          typeof requestBody === 'object' &&
+          requestBody.action === 'ack_flush_batch';
         if (path === '/nav_command' && (senderActive || primaryId === null || senderTabId === primaryId)) {
           setPrimaryMapTab(senderTabId, false);
         } else if (
           ports.size > 1 &&
-          (path === '/nearby_pins' || path === '/lan_pins' || path === '/report_state' || (path === '/local_sync' && method === 'POST')) &&
+          (
+            path === '/nearby_pins' ||
+            path === '/lan_pins' ||
+            path === '/report_state' ||
+            (path === '/local_sync' && method === 'POST' && !isLocalSyncAck)
+          ) &&
           primaryId !== null &&
           senderTabId !== primaryId
         ) {
@@ -3617,29 +3642,57 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         func: async (ids, base, provider) => {
           const apiLang = provider === 'miyoushe' ? 'zh-cn' : 'en-us';
           const markedByMap = {};
-          for (const mid of ids) {
-            const url = `${base}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${apiLang}`;
-            const resp = await fetch(url, {
-              method: 'GET',
-              credentials: 'include',
-              headers: { 'x-rpc-map_version': '4.5' }
-            });
-            const json = await resp.json().catch(() => null);
-            if (!json || json.retcode !== 0) {
-              return {
-                ok: false,
-                loggedIn: false,
-                retcode: json ? json.retcode : resp.status,
-                message: (json && json.message) || `HTTP ${resp.status}`
-              };
+          let abortErr = null;
+          const ac = typeof AbortController === 'function' ? new AbortController() : null;
+          const concurrency = Math.max(1, Math.min(4, ids.length));
+          let cursor = 0;
+          const worker = async () => {
+            while (!abortErr) {
+              const idx = cursor++;
+              if (idx >= ids.length) return;
+              const mid = ids[idx];
+              const url = `${base}/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${apiLang}`;
+              let resp;
+              try {
+                resp = await fetch(url, {
+                  method: 'GET',
+                  credentials: 'include',
+                  cache: 'no-store',
+                  signal: ac ? ac.signal : undefined,
+                  headers: { 'x-rpc-map_version': '4.5' }
+                });
+              } catch (err) {
+                if (abortErr) return;
+                throw err;
+              }
+              if (abortErr) return;
+              const json = await resp.json().catch(() => null);
+              if (!json || json.retcode !== 0) {
+                if (!abortErr) {
+                  abortErr = {
+                    ok: false,
+                    loggedIn: false,
+                    retcode: json ? json.retcode : resp.status,
+                    message: (json && json.message) || `HTTP ${resp.status}`
+                  };
+                  if (ac) {
+                    try { ac.abort(); } catch (_) {}
+                  }
+                }
+                return;
+              }
+              const rawList = (json.data && (json.data.list || json.data.point_list)) || [];
+              const clean = [];
+              for (const item of rawList) {
+                const pid = Number(typeof item === 'object' && item !== null ? (item.point_id ?? item.id) : item);
+                if (Number.isInteger(pid) && pid > 0) clean.push(pid);
+              }
+              markedByMap[String(mid)] = clean;
             }
-            const rawList = (json.data && (json.data.list || json.data.point_list)) || [];
-            const clean = [];
-            for (const item of rawList) {
-              const pid = Number(typeof item === 'object' && item !== null ? (item.point_id ?? item.id) : item);
-              if (Number.isInteger(pid) && pid > 0) clean.push(pid);
-            }
-            markedByMap[String(mid)] = clean;
+          };
+          await Promise.all(Array.from({ length: concurrency }, () => worker()));
+          if (abortErr) {
+            return abortErr;
           }
           let accountId = null;
           try {
@@ -3987,7 +4040,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const reqProvider = typeof msg.providerId === 'string' && msg.providerId.trim()
       ? GHMapProviders.getProvider(msg.providerId)
       : null;
-    const queryUrls = reqProvider ? [reqProvider.tabQueryUrl] : GHMapProviders.ALL_TAB_QUERY_URLS;
+    const queryUrls = reqProvider
+      ? (Array.isArray(reqProvider.tabQueryUrls) ? reqProvider.tabQueryUrls : [reqProvider.tabQueryUrl])
+      : GHMapProviders.ALL_TAB_QUERY_URLS;
     const defaultUrl = reqProvider ? reqProvider.defaultUrl : MAP_DEFAULT_URL;
     chrome.tabs.query({ url: queryUrls }, (tabs) => {
       if (chrome.runtime.lastError) {

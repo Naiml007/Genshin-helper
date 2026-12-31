@@ -156,7 +156,7 @@
   "popup.diag.discord_footer": "{zip} を添付 (UID・個人情報マスク済)",
   "popup.diag.footer_title": "診断データを取得してDiscordに報告",
   "popup.diag.footer_btn": "不具合報告",
-  "popup.diag.offline_error": "デスクトップアプリがオフラインです — ON を押すかアプリを起動してください。",
+  "popup.diag.offline_error": "デスクトップアプリに接続できません — ON を押すか、トレイで起動中なら Alt + F12 または App Map (Alt + M) → 設定 から .zip を直接作成してください。",
   "popup.diag.error_status": "作成失敗 — デスクトップアプリが起動中か確認してください。",
   "popup.quit.hint": "常駐プロセスとトレイを終了",
   "popup.quit.btn": "アプリを終了",

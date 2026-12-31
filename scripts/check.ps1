@@ -16,14 +16,15 @@ scratch\web_scenario_all.json) are absent from the current worktree, they are
 resolved automatically from the main checkout reported by `git worktree list`.
 
 Canonical check order & default parallel schedule:
-  Stage 1 (parallel): guards, audit, ext-i18n, multimap-unit
-  Stage 2 (serial):   clippy
-  Stage 3 (alone):    nextest (isolated for real WH_KEYBOARD_LL/WH_MOUSE_LL hooks)
-  Stage 4 (parallel): Track A [frames -> blackbox -> qa] || Track B [provider-fixtures -> ext-smoke]
-  Stage 5 (alone):    player
-  Stage 6 (alone):    web-bench
-  Stage 7 (alone):    provider-live
-  Stage 8 (alone):    player-long (opt-in pre-release soak via -LongSession or -Checks player-long)
+  Stage 1 (parallel):  guards, audit, ext-i18n, multimap-unit
+  Stage 2 (serial):    clippy
+  Stage 3 (alone):     nextest (isolated for real WH_KEYBOARD_LL/WH_MOUSE_LL hooks)
+  Stage 4a (parallel): Track A [frames] || Track B [provider-fixtures -> ext-smoke -> blackbox]
+  Stage 4b (alone):    qa (full CPU mask)
+  Stage 5 (alone):     player
+  Stage 6 (alone):     web-bench
+  Stage 7 (alone):     provider-live
+  Stage 8 (alone):     player-long (opt-in pre-release soak via -LongSession or -Checks player-long)
 
 `player` runs tests/player: the whole app and the real extension, played against recorded games in
 real time. After the summary the script lists what this change still needs a person in the game for.
@@ -381,9 +382,18 @@ function Select-CheckPlan {
     # assets/** files are compiled into the crates (include_str!/include_bytes!: locales,
     # category aliases, tray icons, zoom thumb template), so they need the Rust checks too.
     $rustMatches = @($paths | Where-Object { $_ -like 'rust/*' -or $_ -like 'assets/*' })
+    $framesSimPaths = @(
+        'rust/crates/gh-sim/src/frames.rs'
+        'rust/crates/gh-sim/src/qa_cache.rs'
+        'rust/crates/gh-sim/src/ocr_cache.rs'
+        'rust/crates/gh-sim/src/lib.rs'
+        'rust/crates/gh-sim/src/main.rs'
+        'rust/crates/gh-sim/build.rs'
+        'rust/crates/gh-sim/Cargo.toml'
+    )
     $framesMatches = @(
         $paths | Where-Object {
-            $_ -like 'rust/crates/gh-sim/*' -or
+            ($_ -in $framesSimPaths) -or
             $_ -eq 'rust/crates/gh-core/src/ui_layout.rs' -or
             $_ -like 'rust/crates/gh-cv/*' -or
             $_ -eq 'assets/zoom_thumb_template.png' -or
@@ -398,11 +408,10 @@ function Select-CheckPlan {
             $_ -like 'tests/blackbox_contracts/*'
         }
     )
-    # Files replay never executes: the binary entry point, app start-up and the config watcher,
-    # the minimap recorder (replay leaves AppState::minimap_recorder None), the M-Map overlay
-    # guide scene builder (only tracking_loop calls build_mmap_guide_scene), the cross-map
-    # importer, the translator (toast text only; nextest covers it), and offline CLI tools/video
-    # renderers never run by `gh-sim qa` (`render_out` and `video` are always `None` in QA).
+    # Files replay never executes (synced with `rust/crates/gh-sim/build.rs` `hash_qa_sources()`):
+    # entry points, app start-up, config watcher, minimap recorder, M-Map guide builder,
+    # cross-map import, gamepad, i18n, No-Browser local_pins/sync_journal, and offline `gh-sim`
+    # subcommands (`frames`, `web_bench`, `compact`, `compositor`, `import_diag`, `play`, `video`).
     # diagnostics.rs, log_buffer.rs and updater.rs stay in: replay builds a DiagnosticManager,
     # reads diagnostic bundles, replays Alt+F12 and constructs AppUpdater. Keep every other file enabled.
     $qaExcludedPaths = @(
@@ -414,11 +423,15 @@ function Select-CheckPlan {
         'rust/crates/gh-core/src/cross_map_import.rs'
         'rust/crates/gh-core/src/gamepad.rs'
         'rust/crates/gh-core/src/i18n.rs'
+        'rust/crates/gh-core/src/local_pins.rs'
+        'rust/crates/gh-core/src/sync_journal.rs'
         'rust/crates/gh-sim/src/compact.rs'
         'rust/crates/gh-sim/src/compositor.rs'
+        'rust/crates/gh-sim/src/frames.rs'
         'rust/crates/gh-sim/src/import_diag.rs'
         'rust/crates/gh-sim/src/play.rs'
         'rust/crates/gh-sim/src/video.rs'
+        'rust/crates/gh-sim/src/web_bench.rs'
     )
     # Pure nav/route/state/callback edits without CV/tracking/locator/sim/dataset changes run the
     # 9 scripted nav/radar scenarios on sess_20261127_011805 in `-Tier auto`; `-Tier full` and any
@@ -439,6 +452,7 @@ function Select-CheckPlan {
                 $_ -like 'rust/crates/gh-sim/*' -or
                 $_ -like 'rust/crates/gh-net/src/hd_assets*' -or
                 $_ -eq 'rust/crates/gh-win32/src/win_ocr.rs' -or
+                $_ -eq 'rust/crates/gh-win32/src/sys_info.rs' -or
                 $_ -eq 'assets/zoom_thumb_template.png' -or
                 $_ -eq 'tests/qa_baseline.json' -or
                 $_ -eq 'tests/verified_gt.json' -or
@@ -455,6 +469,62 @@ function Select-CheckPlan {
             ($_ -like 'rust/*' -and $_ -notlike 'rust/crates/gh-linux/*' -and $_ -notlike 'rust/crates/gh-host/*' -and $_ -ne 'rust/crates/gh-sim/src/qa.rs')
         }
     )
+    # Conservative allowlist scoping `player` to a narrow `--only` subset in `-Tier auto`.
+    # Any shared/core file (or `tests/player/journeys/popup_opens.mjs`, imported by other journeys
+    # and `tests/player/lib/routes.mjs`) falls back to `@()` (run ALL journeys); `-Tier full` and
+    # explicit `-Checks` unconditionally run ALL journeys.
+    $playerOnly = @()
+    if ($Tier -eq 'auto' -and $ExplicitChecks.Count -eq 0 -and $playerMatches.Count -gt 0) {
+        $scopedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        $scopedList = New-Object System.Collections.Generic.List[string]
+        $allScoped = $true
+        foreach ($pm in $playerMatches) {
+            $mapped = $null
+            if ($pm -match '^tests/player/journeys/([^/]+)\.mjs$' -and $pm -ne 'tests/player/journeys/popup_opens.mjs') {
+                $mapped = @($Matches[1].Replace('_', '-'))
+            } elseif ($pm -like 'rust/crates/gh-hud/src/world_map/*') {
+                $mapped = @('no-browser-map')
+            } elseif ($pm -in @('rust/crates/gh-core/src/local_pins.rs', 'rust/crates/gh-core/src/sync_journal.rs')) {
+                $mapped = @('no-browser-cloud-sync', 'no-browser-map', 'no-browser-play')
+            } elseif ($pm -in @('rust/crates/gh-net/src/lan_companion.rs', 'rust/crates/gh-net/src/lan_companion_ui.html')) {
+                $mapped = @('lan-controls', 'lan-phone')
+            } elseif ($pm -in @('rust/crates/gh-net/src/wish_validator.rs', 'extension/wish.js', 'extension/wish.html', 'extension/wish.css')) {
+                $mapped = @('wish-paimon')
+            } elseif ($pm -in @('rust/crates/gh-core/src/cross_map_import.rs', 'rust/crates/gh-net/src/cross_map_service.rs', 'extension/importer.html', 'extension/importer.js', 'extension/importer.css')) {
+                $mapped = @('import-from-tabs', 'import-progress', 'export-pins')
+            } elseif ($pm -in @('rust/crates/gh-core/src/gamepad.rs', 'rust/crates/gh-win32/src/gamepad.rs')) {
+                $mapped = @('gamepad-play', 'gamepad-safety-glyphs', 'popup-gamepad')
+            } elseif ($pm -eq 'rust/crates/gh-hud/src/radar_map.rs') {
+                $mapped = @('radar', 'note-and-radar-buttons', 'all-hotkeys')
+            } elseif ($pm -in @('rust/crates/gh-net/src/update_check.rs', 'rust/crates/gh-app/src/updater.rs')) {
+                $mapped = @('popup-update')
+            } elseif ($pm -eq 'rust/crates/gh-app/src/diagnostics.rs') {
+                $mapped = @('popup-diagnostics', 'note-and-radar-buttons', 'no-browser-map', 'all-hotkeys')
+            } elseif ($pm -eq 'rust/crates/gh-net/src/community_guide.rs') {
+                $mapped = @('community-routes', 'no-browser-map')
+            } elseif ($pm -eq 'rust/crates/gh-win32/src/audio.rs') {
+                $mapped = @('popup-sound-language')
+            } elseif ($pm -eq 'extension/guide_video.js') {
+                $mapped = @('guide-video', 'pin-guide')
+            } elseif ($pm -eq 'extension/provider_appsample.js') {
+                $mapped = @('other-maps-appsample', 'import-from-tabs')
+            } elseif ($pm -eq 'extension/provider_kongying.js') {
+                $mapped = @('other-maps-kongying', 'import-progress')
+            }
+            if ($null -eq $mapped -or $mapped.Count -eq 0) {
+                $allScoped = $false
+                break
+            }
+            foreach ($jid in $mapped) {
+                if ($scopedSet.Add($jid)) {
+                    $scopedList.Add($jid)
+                }
+            }
+        }
+        if ($allScoped -and $scopedList.Count -gt 0) {
+            $playerOnly = @($scopedList.ToArray())
+        }
+    }
     $webBenchRecommendMatches = @(
         $paths | Where-Object {
             $_ -like 'extension/*' -or
@@ -569,7 +639,11 @@ function Select-CheckPlan {
                 'player' {
                     if ($playerMatches.Count -gt 0) {
                         $selected = $true
-                        $reason = Format-MatchReason -MatchedPaths $playerMatches
+                        if ($playerOnly.Count -gt 0) {
+                            $reason = "only $($playerOnly -join ','): $(Format-MatchReason -MatchedPaths $playerMatches)"
+                        } else {
+                            $reason = Format-MatchReason -MatchedPaths $playerMatches
+                        }
                     }
                 }
                 'web-bench' {
@@ -609,6 +683,7 @@ function Select-CheckPlan {
         RecommendWebBench = $recommendWebBench
         WebBenchMatches   = $webBenchRecommendMatches
         QaScope           = $qaScope
+        PlayerOnly        = @($playerOnly)
     }
 }
 
@@ -1609,10 +1684,11 @@ function Get-CheckSchedule {
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('nextest') }) }
         [PSCustomObject]@{
             Tracks = @(
-                [PSCustomObject]@{ Names = @('frames', 'blackbox', 'qa') }
-                [PSCustomObject]@{ Names = @('provider-fixtures', 'ext-smoke') }
+                [PSCustomObject]@{ Names = @('frames') }
+                [PSCustomObject]@{ Names = @('provider-fixtures', 'ext-smoke', 'blackbox') }
             )
         }
+        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('qa') }) }
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('player') }) }
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('web-bench') }) }
         [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('provider-live') }) }
@@ -2499,6 +2575,7 @@ function Build-RealExecutors {
         [int]$QaJobs = 0,
         [switch]$QaNoCache,
         [switch]$QaScenariosOnly,
+        [string[]]$PlayerOnly = @(),
         [switch]$AllowBaselineChange,
         [hashtable]$SimState = $null
     )
@@ -2791,9 +2868,15 @@ function Build-RealExecutors {
                 $outcome.ExitCode = $bin.ExitCode
                 return
             }
+            $playerArgs = New-Object System.Collections.Generic.List[string]
+            $playerArgs.Add($playerScript)
+            if ($PlayerOnly.Count -gt 0) {
+                $playerArgs.Add('--only')
+                $playerArgs.Add(($PlayerOnly -join ','))
+            }
             $env:GH_PLAYER_SIM = $bin.Exes[0]
             try {
-                $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @($playerScript)
+                $outcome.ExitCode = Invoke-NativeStream -FilePath 'node' -ArgumentList @($playerArgs.ToArray())
             } finally {
                 Remove-Item Env:\GH_PLAYER_SIM -ErrorAction SilentlyContinue
             }
@@ -3065,9 +3148,39 @@ function Invoke-SelfTest {
             RecWb    = $false
         }
         @{
-            Name     = 'rust/crates/gh-sim/src/video.rs (qa-excluded) -> clippy, nextest, frames (no qa)'
+            Name     = 'rust/crates/gh-sim/src/video.rs (qa-excluded, non-frames sim) -> clippy, nextest, player'
             Paths    = @('rust/crates/gh-sim/src/video.rs')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            RecWb    = $false
+        }
+        @{
+            Name     = 'rust/crates/gh-sim/src/frames.rs (qa-excluded, frames sim) -> clippy, nextest, frames, player'
+            Paths    = @('rust/crates/gh-sim/src/frames.rs')
             Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'player')
+            RecWb    = $false
+        }
+        @{
+            Name     = 'rust/crates/gh-sim/src/web_bench.rs (qa-excluded, non-frames sim) -> clippy, nextest, player'
+            Paths    = @('rust/crates/gh-sim/src/web_bench.rs')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            RecWb    = $false
+        }
+        @{
+            Name     = 'rust/crates/gh-core/src/local_pins.rs (qa-excluded) -> clippy, nextest, player'
+            Paths    = @('rust/crates/gh-core/src/local_pins.rs')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            RecWb    = $false
+        }
+        @{
+            Name     = 'rust/crates/gh-core/src/sync_journal.rs (qa-excluded) -> clippy, nextest, player'
+            Paths    = @('rust/crates/gh-core/src/sync_journal.rs')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'player')
+            RecWb    = $false
+        }
+        @{
+            Name     = 'rust/crates/gh-win32/src/sys_info.rs (kept in qa) -> clippy, nextest, qa, player'
+            Paths    = @('rust/crates/gh-win32/src/sys_info.rs')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa', 'player')
             RecWb    = $false
         }
         @{
@@ -3143,9 +3256,9 @@ function Invoke-SelfTest {
             RecWb    = $false
         }
         @{
-            Name     = 'rust/crates/gh-sim/** -> clippy, nextest, frames, qa'
+            Name     = 'rust/crates/gh-sim/src/qa.rs -> clippy, nextest, qa (no frames, no player)'
             Paths    = @('rust/crates/gh-sim/src/qa.rs')
-            Expected = @('guards', 'audit', 'clippy', 'nextest', 'frames', 'qa')
+            Expected = @('guards', 'audit', 'clippy', 'nextest', 'qa')
             RecWb    = $false
         }
         @{
@@ -3260,6 +3373,20 @@ function Invoke-SelfTest {
     }
     $tierFullState = Select-CheckPlan -ChangedPaths @('rust/crates/gh-app/src/state.rs') -Tier 'full'
     Assert-True ($tierFullState.QaScope -eq 'full') "tier full on state.rs keeps QaScope=full (got=$($tierFullState.QaScope))"
+
+    # Conservative PlayerOnly scoping in -Tier auto (and unconditional full fallback on shared files / -Tier full)
+    $poWorldMap = Select-CheckPlan -ChangedPaths @('rust/crates/gh-hud/src/world_map/layout.rs') -Tier 'auto'
+    Assert-True (($poWorldMap.PlayerOnly -join ',') -eq 'no-browser-map') "PlayerOnly world_map -> no-browser-map (got=[$($poWorldMap.PlayerOnly -join ',')])"
+    $poLan = Select-CheckPlan -ChangedPaths @('rust/crates/gh-net/src/lan_companion.rs') -Tier 'auto'
+    Assert-True (($poLan.PlayerOnly -join ',') -eq 'lan-controls,lan-phone') "PlayerOnly lan_companion -> lan-controls,lan-phone (got=[$($poLan.PlayerOnly -join ',')])"
+    $poSingleJourney = Select-CheckPlan -ChangedPaths @('tests/player/journeys/radar.mjs') -Tier 'auto'
+    Assert-True (($poSingleJourney.PlayerOnly -join ',') -eq 'radar') "PlayerOnly single journey radar.mjs -> radar (got=[$($poSingleJourney.PlayerOnly -join ',')])"
+    $poPopupOpens = Select-CheckPlan -ChangedPaths @('tests/player/journeys/popup_opens.mjs') -Tier 'auto'
+    Assert-True ($poPopupOpens.PlayerOnly.Count -eq 0) "PlayerOnly shared journey popup_opens.mjs falls back to all journeys (got=[$($poPopupOpens.PlayerOnly -join ',')])"
+    $poMixedShared = Select-CheckPlan -ChangedPaths @('rust/crates/gh-hud/src/world_map/layout.rs', 'extension/background.js') -Tier 'auto'
+    Assert-True ($poMixedShared.PlayerOnly.Count -eq 0) "PlayerOnly mixed isolated+shared falls back to all journeys (got=[$($poMixedShared.PlayerOnly -join ',')])"
+    $poTierFull = Select-CheckPlan -ChangedPaths @('rust/crates/gh-hud/src/world_map/layout.rs') -Tier 'full'
+    Assert-True ($poTierFull.PlayerOnly.Count -eq 0) "PlayerOnly in -Tier full is always empty (got=[$($poTierFull.PlayerOnly -join ',')])"
 
     # Extra args parser for repeatable -QaOnly, -QaJobs, -QaNoCache
     $parsedExtra = Parse-ExtraArgs -RawArgs @('-QaOnly', 'sess_A', '-QaOnly', 'sess_B,sess_C', '-QaOnly:sess_D', '-QaJobs', '4', '-QaNoCache')
@@ -3423,8 +3550,8 @@ function Invoke-SelfTest {
     $parSleeps = @{
         'guards' = 70; 'audit' = 70; 'ext-i18n' = 70; 'multimap-unit' = 70
         'clippy' = 40; 'nextest' = 50
-        'frames' = 50; 'blackbox' = 50; 'qa' = 50
-        'provider-fixtures' = 75; 'ext-smoke' = 75
+        'frames' = 120; 'blackbox' = 50; 'qa' = 50
+        'provider-fixtures' = 60; 'ext-smoke' = 60
         'player' = 35; 'web-bench' = 35; 'provider-live' = 35; 'player-long' = 35
     }
     $parExecs = @{}
@@ -3464,12 +3591,18 @@ function Invoke-SelfTest {
         if (& $overlaps $parTimings['nextest'] $parTimings[$otherName]) { $nextestOverlapped = $true }
     }
     Assert-True (-not $nextestOverlapped) 'parallel Stage 3: nextest never overlapped any other check'
-    Assert-True ($parTimings['nextest'].End -le $parTimings['frames'].Start -and $parTimings['nextest'].End -le $parTimings['provider-fixtures'].Start) 'parallel Stage 3->4: nextest ended before Stage 4 tracks'
-    Assert-True ($parTimings['frames'].End -le $parTimings['blackbox'].Start -and $parTimings['blackbox'].End -le $parTimings['qa'].Start) 'parallel Stage 4 Rust track order: frames -> blackbox -> qa'
-    Assert-True ($parTimings['provider-fixtures'].End -le $parTimings['ext-smoke'].Start) 'parallel Stage 4 Browser track order: provider-fixtures -> ext-smoke'
-    $stage4CrossOverlap = (& $overlaps $parTimings['frames'] $parTimings['provider-fixtures']) -or (& $overlaps $parTimings['blackbox'] $parTimings['ext-smoke']) -or (& $overlaps $parTimings['frames'] $parTimings['ext-smoke']) -or (& $overlaps $parTimings['blackbox'] $parTimings['provider-fixtures'])
-    Assert-True $stage4CrossOverlap 'parallel Stage 4: Rust track overlapped Browser track'
-    Assert-True ($parTimings['qa'].End -le $parTimings['player'].Start -and $parTimings['ext-smoke'].End -le $parTimings['player'].Start) 'parallel Stage 4->5: Stage 4 completed before player'
+    Assert-True ($parTimings['nextest'].End -le $parTimings['frames'].Start -and $parTimings['nextest'].End -le $parTimings['provider-fixtures'].Start) 'parallel Stage 3->4a: nextest ended before Stage 4a tracks'
+    Assert-True ($parTimings['provider-fixtures'].End -le $parTimings['ext-smoke'].Start -and $parTimings['ext-smoke'].End -le $parTimings['blackbox'].Start) 'parallel Stage 4a Track B order: provider-fixtures -> ext-smoke -> blackbox'
+    $stage4aCrossOverlap = (& $overlaps $parTimings['frames'] $parTimings['provider-fixtures']) -or (& $overlaps $parTimings['frames'] $parTimings['ext-smoke']) -or (& $overlaps $parTimings['frames'] $parTimings['blackbox'])
+    Assert-True $stage4aCrossOverlap 'parallel Stage 4a: frames overlapped Track B (provider-fixtures -> ext-smoke -> blackbox)'
+    Assert-True ($parTimings['frames'].End -le $parTimings['qa'].Start -and $parTimings['blackbox'].End -le $parTimings['qa'].Start) 'parallel Stage 4a->4b: frames and blackbox finished before qa started'
+    $qaOverlapped = $false
+    foreach ($otherName in $script:CheckOrder) {
+        if ($otherName -eq 'qa') { continue }
+        if (& $overlaps $parTimings['qa'] $parTimings[$otherName]) { $qaOverlapped = $true }
+    }
+    Assert-True (-not $qaOverlapped) 'parallel Stage 4b: qa ran alone at full CPU mask without overlapping any other check'
+    Assert-True ($parTimings['qa'].End -le $parTimings['player'].Start) 'parallel Stage 4b->5: qa completed before player'
     Assert-True ($parTimings['player'].End -le $parTimings['web-bench'].Start) 'parallel Stage 5->6: player completed before web-bench'
     Assert-True ($parTimings['provider-live'].End -le $parTimings['player-long'].Start) 'parallel Stage 7->8: provider-live completed before player-long'
     Assert-True ($parTimings['web-bench'].End -le $parTimings['provider-live'].Start) 'parallel Stage 6->7: web-bench completed before provider-live'
@@ -4013,6 +4146,7 @@ try {
         -QaJobs $qaJobs `
         -QaNoCache:$qaNoCache `
         -QaScenariosOnly:$qaAutoScenariosOnly `
+        -PlayerOnly $selection.PlayerOnly `
         -AllowBaselineChange:$AllowBaselineChange `
         -SimState $simState
 

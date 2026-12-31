@@ -156,7 +156,7 @@
   "popup.diag.discord_footer": "Attach {zip} (UID & personal info scrubbed)",
   "popup.diag.footer_title": "Capture diagnostics & report bug to Discord",
   "popup.diag.footer_btn": "Report Bug",
-  "popup.diag.offline_error": "Desktop App is offline — click ON or launch GenshinHelper first.",
+  "popup.diag.offline_error": "Cannot reach Desktop App — click ON, or if it is running in the tray, press Alt + F12 or open App Map (Alt + M) → Settings to create the .zip directly.",
   "popup.diag.error_status": "Package failed — check if Desktop App is running.",
   "popup.quit.hint": "Terminate background process & tray",
   "popup.quit.btn": "Quit Desktop App",

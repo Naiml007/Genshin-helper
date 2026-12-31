@@ -282,6 +282,9 @@
       "page.nav.unlock_title": "Hủy khóa dẫn đường cho ghim này",
       "page.nav.unlocked": "Đã hủy khóa dẫn đường.",
       "page.nav.unmarked": "Đã bỏ ghim từ trong game: {name}",
+      "page.local_sync.adopt_offline_btn": "Đồng bộ {count} ghim",
+      "page.local_sync.adopt_offline_discard_btn": "Bỏ qua",
+      "page.local_sync.adopt_offline_prompt": "Có {count} ghim đã đánh dấu cục bộ khi chưa mở trình duyệt. Bạn có muốn đồng bộ lên tài khoản {provider} này?",
       "page.local_sync.confirm_btn": "Đồng bộ {count} ghim",
       "page.local_sync.confirm_large": "Có {count} thay đổi chờ đồng bộ lên {provider}. Bấm xác nhận để tiếp tục.",
       "page.local_sync.dismiss_btn": "Để sau",
@@ -440,6 +443,9 @@
       "page.nav.unlock_title": "Clear the locked navigation target",
       "page.nav.unlocked": "Navigation target lock cleared.",
       "page.nav.unmarked": "Unmarked from in-game: {name}",
+      "page.local_sync.adopt_offline_btn": "Sync {count} pin(s)",
+      "page.local_sync.adopt_offline_discard_btn": "Discard",
+      "page.local_sync.adopt_offline_prompt": "Found {count} pin(s) marked locally before opening the browser. Sync them to this {provider} account?",
       "page.local_sync.confirm_btn": "Sync {count} pins",
       "page.local_sync.confirm_large": "{count} pending offline changes are ready for {provider}. Confirm to sync them now.",
       "page.local_sync.dismiss_btn": "Later",
@@ -598,6 +604,9 @@
       "page.nav.unlock_title": "固定中の誘導ターゲットを解除",
       "page.nav.unlocked": "誘導ターゲットの固定を解除しました。",
       "page.nav.unmarked": "ゲーム内操作で標記解除: {name}",
+      "page.local_sync.adopt_offline_btn": "{count} 件を同期",
+      "page.local_sync.adopt_offline_discard_btn": "破棄",
+      "page.local_sync.adopt_offline_prompt": "ブラウザ未接続時にローカルで記録したピンが {count} 件あります。この {provider} アカウントに同期しますか？",
       "page.local_sync.confirm_btn": "{count}件を同期",
       "page.local_sync.confirm_large": "{provider} へ同期待ちのオフライン変更が {count} 件あります。確認して同期してください。",
       "page.local_sync.dismiss_btn": "後で",
@@ -756,6 +765,9 @@
       "page.nav.unlock_title": "Снять фиксацию текущей цели навигации",
       "page.nav.unlocked": "Фиксация цели навигации снята.",
       "page.nav.unmarked": "Снята отметка из игры: {name}",
+      "page.local_sync.adopt_offline_btn": "Синхр. {count}",
+      "page.local_sync.adopt_offline_discard_btn": "Пропустить",
+      "page.local_sync.adopt_offline_prompt": "Найдено {count} локальных отметок, сделанных без браузера. Синхронизировать их с аккаунтом {provider}?",
       "page.local_sync.confirm_btn": "Синхр. {count} меток",
       "page.local_sync.confirm_large": "Накопилось {count} офлайн-изменений для {provider}. Подтвердите синхронизацию.",
       "page.local_sync.dismiss_btn": "Позже",
@@ -914,6 +926,9 @@
       "page.nav.unlock_title": "清除已锁定的导航目标",
       "page.nav.unlocked": "已取消导航目标锁定。",
       "page.nav.unmarked": "已从游戏内取消标记：{name}",
+      "page.local_sync.adopt_offline_btn": "同步 {count} 个",
+      "page.local_sync.adopt_offline_discard_btn": "忽略",
+      "page.local_sync.adopt_offline_prompt": "检测到 {count} 个在未打开浏览器时本地标记的标点，是否同步到此 {provider} 账号？",
       "page.local_sync.confirm_btn": "同步 {count} 个标点",
       "page.local_sync.confirm_large": "有 {count} 条离线更改待同步至 {provider}，请点击确认继续。",
       "page.local_sync.dismiss_btn": "稍后",
@@ -1025,7 +1040,7 @@
   const isExtensionPage = window.location.protocol === 'chrome-extension:' ||
     window.location.protocol === 'moz-extension:';
   const hostLower = String(window.location.hostname || '').toLowerCase();
-  const isHoyolabMap = (hostLower.includes('hoyolab.com') &&
+  const isHoyolabMap = ((hostLower === 'hoyolab.com' || hostLower.endsWith('.hoyolab.com')) &&
     window.location.pathname.includes('/interactive-map/')) ||
     (hostLower === 'act.mihoyo.com' && window.location.pathname.startsWith('/ys/app/interactive-map/')) ||
     hostLower === 'v3.yuanshen.site' ||
@@ -1220,16 +1235,37 @@
 
   // Receive pushed bundles & live language switches from isolated bridge in MAIN world
   if (!isExtensionPage && isHoyolabMap) {
+    let lastAppliedBundlesSig = null;
+    let lastAppliedSyncLang = undefined;
+    const computeBundlesSig = (bundleMap) => {
+      if (!bundleMap || typeof bundleMap !== 'object') return '';
+      try {
+        return JSON.stringify(bundleMap);
+      } catch (e) {
+        return '';
+      }
+    };
     const applyIncomingSync = (data) => {
       if (!data || data.kind !== 'I18N_SYNC') return;
       const merged = data.bundles ? mergeWithEmbeddedPageBundles(data.bundles) : null;
+      const nextSig = merged ? computeBundlesSig(merged) : null;
+      const incomingLang = data.lang ? normalizeLang(data.lang) : null;
       try {
         window.__gh_i18n_last_sync = {
           bundles: merged || (window.__gh_i18n_last_sync && window.__gh_i18n_last_sync.bundles) || null,
           lang: data.lang || (window.__gh_i18n_last_sync && window.__gh_i18n_last_sync.lang) || null
         };
       } catch (err) {}
-      if (merged) {
+      if (
+        nextSig !== null &&
+        nextSig === lastAppliedBundlesSig &&
+        incomingLang === lastAppliedSyncLang &&
+        (!incomingLang || core.getLang() === incomingLang)
+      ) {
+        return;
+      }
+      if (merged && (nextSig === '' || nextSig !== lastAppliedBundlesSig)) {
+        lastAppliedBundlesSig = nextSig;
         core.setBundles(merged);
       }
       if (data.lang) {
@@ -1238,6 +1274,7 @@
         hasExplicitStoredLang = true;
         cacheLang(resolved);
       }
+      lastAppliedSyncLang = incomingLang;
     };
     window.__gh_i18n_main_sync_handler = applyIncomingSync;
     if (window.__gh_i18n_last_sync) {

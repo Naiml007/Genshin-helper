@@ -526,6 +526,9 @@ fn write_guide_disk_cache(
 }
 
 fn prune_guide_disk_cache(cache_dir: &Path) {
+    if atomic_io::ensure_no_reparse_in_path(cache_dir).is_err() {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(cache_dir) else {
         return;
     };
@@ -536,10 +539,10 @@ fn prune_guide_disk_cache(cache_dir: &Path) {
         if p.extension().and_then(|s| s.to_str()) != Some("bin") {
             continue;
         }
-        let Ok(meta) = ent.metadata() else {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        if !meta.is_file() {
+        if atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() {
             continue;
         }
         let sz = meta.len();
@@ -2070,7 +2073,10 @@ impl LabelCatalogInner {
         }
         let parsed = self
             .disk_cache_path(short)
-            .and_then(|path| std::fs::read_to_string(&path).ok())
+            .and_then(|path| {
+                atomic_io::read_to_string_no_follow_bounded(&path, MAX_LABEL_TREE_JSON_BYTES * 4)
+                    .ok()
+            })
             .and_then(|raw| serde_json::from_str::<DiskMapLocaleCache>(&raw).ok());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.disk_loaded_langs.insert(short.to_owned()) {
@@ -3061,7 +3067,7 @@ impl PinIconCache {
             return None;
         }
         let path = self.icon_path(map_id, label_id);
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = atomic_io::read_bytes_no_follow_bounded(&path, MAX_PIN_ICON_BYTES).ok()?;
         if is_valid_icon_bytes(&bytes) {
             Some(bytes)
         } else {
@@ -3076,7 +3082,7 @@ impl PinIconCache {
             return None;
         }
         let path = self.icon_url_path(trimmed);
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = atomic_io::read_bytes_no_follow_bounded(&path, MAX_PIN_ICON_BYTES).ok()?;
         if is_valid_icon_bytes(&bytes) {
             Some(bytes)
         } else {
@@ -3087,7 +3093,7 @@ impl PinIconCache {
     /// Reads cached official HoYoLAB marker UI sprite bytes from disk. Never blocks on network.
     pub fn get_ui_asset_bytes(&self, asset: MarkerUiAsset) -> Option<Vec<u8>> {
         let path = self.ui_asset_path(asset);
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = atomic_io::read_bytes_no_follow_bounded(&path, MAX_PIN_ICON_BYTES).ok()?;
         if is_valid_icon_bytes(&bytes) {
             Some(bytes)
         } else {
@@ -3399,6 +3405,9 @@ impl PinIconCache {
 }
 
 fn prune_url_icon_disk_cache(disk_dir: &Path) {
+    if atomic_io::ensure_no_reparse_in_path(disk_dir).is_err() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(disk_dir) else {
         return;
     };
@@ -3415,7 +3424,7 @@ fn prune_url_icon_disk_cache(disk_dir: &Path) {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() {
             continue;
         }
         let len = meta.len();
@@ -3559,7 +3568,8 @@ impl PinIconInner {
             if st.closed || st.missing.contains(&key) {
                 return None;
             }
-            if let Ok(existing) = std::fs::read(&disk_path)
+            if let Ok(existing) =
+                atomic_io::read_bytes_no_follow_bounded(&disk_path, MAX_PIN_ICON_BYTES)
                 && is_valid_icon_bytes(&existing)
             {
                 return Some(existing);
@@ -3651,7 +3661,8 @@ impl PinIconInner {
             if st.closed || st.url_missing.contains(trimmed) {
                 return None;
             }
-            if let Ok(existing) = std::fs::read(&disk_path)
+            if let Ok(existing) =
+                atomic_io::read_bytes_no_follow_bounded(&disk_path, MAX_PIN_ICON_BYTES)
                 && is_valid_icon_bytes(&existing)
             {
                 return Some(existing);
@@ -3755,7 +3766,8 @@ impl PinIconInner {
             if st.closed {
                 return None;
             }
-            if let Ok(existing) = std::fs::read(&disk_path)
+            if let Ok(existing) =
+                atomic_io::read_bytes_no_follow_bounded(&disk_path, MAX_PIN_ICON_BYTES)
                 && is_valid_icon_bytes(&existing)
             {
                 return Some(existing);

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Registers (or unregisters) the Genshin Helper Native Messaging Host (com.genshinhelper.host)
     for local dev / Cargo target testing (directly targeting GenshinHelperHost.exe and GenshinHelper.exe).
@@ -11,7 +11,7 @@
     - Derives the pinned Extension ID from extension/manifest.json via .NET SHA256.
     - Removes any legacy native_host_dev.cmd wrapper and writes com.genshinhelper.host.json
       pointing directly to GenshinHelperHost.exe in %LOCALAPPDATA%\GenshinHelper\dev_native_host\.
-    - Registers HKCU NativeMessagingHosts keys for Chrome, Microsoft Edge, and Brave (no Admin needed).
+    - Registers HKCU NativeMessagingHosts keys for Chrome, Microsoft Edge, Brave, Cốc Cốc, Chromium, Vivaldi, and Firefox (no Admin needed).
     - Optional -WithElevatedTask (requires Administrator): creates the GenshinHelper_Elevated
       Scheduled Task pointing to GenshinHelper.exe --minimized with -WorkingDirectory $RootDir.
     - Runs a pure-.NET 4-byte LE stdio {"cmd":"ping"} smoke check against GenshinHelperHost.exe.
@@ -52,7 +52,10 @@ $FirefoxManifestJsonPath = Join-Path $DevHostDir "$HostName.firefox.json"
 $ChromiumRegPaths = @(
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
     "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
-    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName"
+    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName",
+    "HKCU:\Software\CocCoc\Browser\NativeMessagingHosts\$HostName",
+    "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName",
+    "HKCU:\Software\Vivaldi\NativeMessagingHosts\$HostName"
 )
 $FirefoxRegPaths = @(
     "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"

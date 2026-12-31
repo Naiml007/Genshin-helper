@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "5.16.0"
+version = "5.16.1"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -24,7 +24,7 @@ serde_json = "1"
 thiserror = "2"
 
 # gh-core (pure-Rust)
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 md-5 = "0.10"
 
 # gh-win32
@@ -34,7 +34,6 @@ windows = "0.62"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "signal"] }
 axum = { version = "0.8", features = ["ws"] }
-tower-http = { version = "0.6", features = ["cors", "limit"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 subtle = "2.6"
 rand = "0.9"
@@ -50,9 +49,9 @@ ndarray = "0.17"
 rustfft = "6"
 
 # gh-app
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 winresource = "0.1"
 
 # Internal acyclic DAG crates
@@ -77,12 +76,16 @@ debug = 0
 [profile.test.package.gh-cv]
 opt-level = 2
 
+[profile.test.package.gh-hud]
+opt-level = 2
+
 # Fast optimized profile for heavy scratch/ CV fixture benchmarks (no LTO link delay).
 # Also builds gh-sim for check.ps1 `frames`/`qa`, so it is rebuilt after every engine edit:
 # incremental + line tables cut a one-line gh-cv edit rebuild from ~27 s to ~8 s with the same
 # `gh-sim frames` runtime (measured 2026-12-02); backtraces and sampling profilers keep line info.
 [profile.cv-bench]
 inherits = "release"
+opt-level = 3
 lto = false
 codegen-units = 16
 incremental = true
@@ -91,9 +94,34 @@ debug = "line-tables-only"
 panic = "unwind"
 
 [profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 16
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
 debug = false
 panic = "abort"
+
+# Keep hot CV/HUD math and raster crates at opt-level = 3 under size-optimized release builds.
+[profile.release.package.gh-cv]
+opt-level = 3
+
+[profile.release.package.gh-hud]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.rustfft]
+opt-level = 3
+
+[profile.release.package.ndarray]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3

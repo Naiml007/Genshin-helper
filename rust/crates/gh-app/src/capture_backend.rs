@@ -91,7 +91,13 @@ pub trait FrameCapturer: Send + Sync {
 
     fn window_capture_status(&self) -> String;
 
+    fn wgc_window_status_gen(&self) -> u64 {
+        0
+    }
+
     fn release_window_capture(&self);
+
+    fn release_large_buffers(&self, _min_pixels: usize) {}
 
     fn release_idle_captures(&self) {}
 
@@ -194,8 +200,16 @@ impl FrameCapturer for ScreenCapturer {
         ScreenCapturer::window_capture_status(self)
     }
 
+    fn wgc_window_status_gen(&self) -> u64 {
+        ScreenCapturer::wgc_window_status_gen(self)
+    }
+
     fn release_window_capture(&self) {
         ScreenCapturer::release_window_capture(self)
+    }
+
+    fn release_large_buffers(&self, min_pixels: usize) {
+        ScreenCapturer::release_large_buffers(self, min_pixels)
     }
 
     fn release_idle_captures(&self) {

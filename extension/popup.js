@@ -994,7 +994,7 @@ document.addEventListener('DOMContentLoaded', () => {
       mapTabStatus.textContent = baseTabText;
     }
 
-    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.16.0';
+    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.16.1';
     const curVerText = verRaw.startsWith('v') ? verRaw : `v${verRaw}`;
     const updSummary = (currentUpdateState && typeof currentUpdateState === 'object')
       ? currentUpdateState
@@ -4182,10 +4182,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function formatDiscordReportTemplate(bundle) {
     const zipName = (bundle && (bundle.zip_name || (bundle.folder_name ? `${bundle.folder_name}.zip` : ''))) || 'diag_bundle.zip';
     const summary = (bundle && bundle.summary && typeof bundle.summary === 'object') ? bundle.summary : {};
-    const appVer = summary.app_version || '5.16.0';
-    let extVer = '5.16.0';
+    const appVer = summary.app_version || '5.16.1';
+    let extVer = '5.16.1';
     try {
-      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.16.0';
+      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.16.1';
     } catch (e) {}
     const catLabel = getSelectedDiagCategoryLabel() || t('popup.diag.cat_other');
     const noteText = (bundle && bundle.user_note) || (diagNoteInput ? diagNoteInput.value.trim() : '') || '-';
@@ -4313,7 +4313,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const curVer = String(
       st.current_version ||
       (currentLastStatus && currentLastStatus.version) ||
-      '5.16.0'
+      '5.16.1'
     ).replace(/^v/i, '');
     const latestVer = String(st.latest_version || summary.latest_version || '').replace(/^v/i, '');
     const phase = String(st.phase || summary.phase || 'idle');
@@ -4714,9 +4714,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } else {
         diagStatus.classList.add('is-error');
-        diagStatus.textContent = (res && res.status === 0)
-          ? t('popup.diag.offline_error')
-          : t('popup.diag.error_status');
+        if (res && (res.status === 0 || res.status === 403)) {
+          diagStatus.textContent = res.status === 403
+            ? `${t('popup.diag.offline_error')} (HTTP 403)`
+            : t('popup.diag.offline_error');
+        } else {
+          diagStatus.textContent = t('popup.diag.error_status');
+        }
       }
     });
   }

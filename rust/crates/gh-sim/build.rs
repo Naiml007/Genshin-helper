@@ -1,4 +1,5 @@
-//! Computes a build-time source/asset fingerprint (`GH_QA_CODE_SHA256`) for `gh-sim qa` caching.
+//! Computes build-time source/asset fingerprints (`GH_QA_CODE_SHA256`, `GH_CV_SRC_SHA256`,
+//! `GH_FRAMES_CODE_SHA256`) for `gh-sim qa` and `gh-sim frames` caching.
 //!
 //! Normalizes ONLY crate version literals (`[workspace.package]` in `Cargo.toml`, `gh-*` crate
 //! versions in `Cargo.lock`, and `APP_VERSION`/`SCRIPT_VERSION`/`HOST_VERSION` in `gh-core`) plus
@@ -184,16 +185,28 @@ fn hash_qa_sources(manifest_dir: &Path) -> String {
                 files.push((rel, fp));
             }
         }
-        collect_dir_files(&kdir.join("src"), repo_root, &mut files, &mut dirs_seen);
+        if krate != "gh-hud" {
+            collect_dir_files(&kdir.join("src"), repo_root, &mut files, &mut dirs_seen);
+        }
     }
 
     // Exclude assets and modules provably unreachable or non-functional in offline `gh-sim qa`
     // (mirrors `scripts/check.ps1`'s `$qaExcludedPaths` plus offline-disabled sync/update/locale files;
     // dataset changes produced by `hoyolab_sync` are tracked by `DatasetCacheFingerprint` SHA-256).
     files.retain(|(rel, _)| {
+        let excluded_win32 = rel.starts_with("rust/crates/gh-win32/src/")
+            && !matches!(
+                rel.as_str(),
+                "rust/crates/gh-win32/src/win_ocr.rs" | "rust/crates/gh-win32/src/sys_info.rs"
+            );
+        let excluded_net = rel.starts_with("rust/crates/gh-net/src/")
+            && !rel.starts_with("rust/crates/gh-net/src/hd_assets");
         !rel.starts_with("assets/icons/")
             && !rel.starts_with("assets/locales/")
             && rel.as_str() != "assets/data/category_aliases.json"
+            && !rel.starts_with("rust/crates/gh-hud/src/")
+            && !excluded_win32
+            && !excluded_net
             && !matches!(
                 rel.as_str(),
                 "rust/crates/gh-sim/src/frames.rs"
@@ -211,13 +224,8 @@ fn hash_qa_sources(manifest_dir: &Path) -> String {
                     | "rust/crates/gh-core/src/cross_map_import.rs"
                     | "rust/crates/gh-core/src/gamepad.rs"
                     | "rust/crates/gh-core/src/i18n.rs"
-                    | "rust/crates/gh-net/src/community_guide.rs"
-                    | "rust/crates/gh-net/src/cross_map_service.rs"
-                    | "rust/crates/gh-net/src/hoyolab_sync.rs"
-                    | "rust/crates/gh-net/src/lan_companion.rs"
-                    | "rust/crates/gh-net/src/lan_companion_ui.html"
-                    | "rust/crates/gh-net/src/update_check.rs"
-                    | "rust/crates/gh-net/src/wish_validator.rs"
+                    | "rust/crates/gh-core/src/local_pins.rs"
+                    | "rust/crates/gh-core/src/sync_journal.rs"
             )
     });
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -251,20 +259,80 @@ fn hash_qa_sources(manifest_dir: &Path) -> String {
 }
 
 fn hash_cv_src_tree(manifest_dir: &Path) -> String {
+    const RELOCATOR_CV_FILES: &[&str] = &[
+        "rust/crates/gh-cv/src/global_relocator.rs",
+        "rust/crates/gh-cv/src/locator.rs",
+        "rust/crates/gh-cv/src/ops/color.rs",
+        "rust/crates/gh-cv/src/ops/flann.rs",
+        "rust/crates/gh-cv/src/ops/mod.rs",
+        "rust/crates/gh-cv/src/ops/resize.rs",
+        "rust/crates/gh-cv/src/ops/sift.rs",
+        "rust/crates/gh-cv/src/region_classifier.rs",
+        "rust/crates/gh-cv/src/ug_layered_sift.rs",
+    ];
     let rust_dir = manifest_dir
         .parent()
         .and_then(|p| p.parent())
         .unwrap_or(manifest_dir);
     let repo_root = rust_dir.parent().unwrap_or(rust_dir);
-    let cv_src_dir = rust_dir.join("crates").join("gh-cv").join("src");
+
+    let mut hasher = Sha256::new();
+    for rel in RELOCATOR_CV_FILES {
+        let path = repo_root.join(rel);
+        emit_rerun_path(&path);
+        hasher.update(b"FILE:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let bytes = fs::read(&path).unwrap_or_default();
+        hasher.update(&bytes);
+        hasher.update(b"\n");
+    }
+    hasher.finalize_hex()
+}
+
+fn hash_frames_sources(manifest_dir: &Path) -> String {
+    const FRAMES_EXPLICIT_FILES: &[&str] = &[
+        "rust/crates/gh-core/src/ui_layout.rs",
+        "rust/crates/gh-core/src/multimap.rs",
+        "rust/crates/gh-core/src/frame.rs",
+        "rust/crates/gh-core/src/npz.rs",
+        "rust/crates/gh-core/src/assets.rs",
+        "rust/crates/gh-win32/src/win_ocr.rs",
+        "rust/crates/gh-sim/src/frames.rs",
+        "rust/crates/gh-sim/src/ocr_cache.rs",
+        "rust/crates/gh-sim/src/qa_cache.rs",
+        "assets/zoom_thumb_template.png",
+    ];
+    let rust_dir = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(manifest_dir);
+    let repo_root = rust_dir.parent().unwrap_or(rust_dir);
+
+    let mut hasher = Sha256::new();
+    for key in ["PROFILE", "OPT_LEVEL", "DEBUG", "TARGET"] {
+        let val = std::env::var(key).unwrap_or_default();
+        hasher.update(key.as_bytes());
+        hasher.update(b"=");
+        hasher.update(val.as_bytes());
+        hasher.update(b"\n");
+    }
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut dirs_seen = BTreeSet::new();
+    let cv_src_dir = rust_dir.join("crates").join("gh-cv").join("src");
     collect_dir_files(&cv_src_dir, repo_root, &mut files, &mut dirs_seen);
+
+    for rel in FRAMES_EXPLICIT_FILES {
+        let path = repo_root.join(rel);
+        if path.is_file() {
+            files.push(((*rel).to_owned(), path));
+        }
+    }
+
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
 
-    let mut hasher = Sha256::new();
     for (rel, path) in &files {
         emit_rerun_path(path);
         hasher.update(b"FILE:");
@@ -290,4 +358,6 @@ fn main() {
     println!("cargo:rustc-env=GH_QA_CODE_SHA256={digest}");
     let cv_digest = hash_cv_src_tree(&manifest_dir);
     println!("cargo:rustc-env=GH_CV_SRC_SHA256={cv_digest}");
+    let frames_digest = hash_frames_sources(&manifest_dir);
+    println!("cargo:rustc-env=GH_FRAMES_CODE_SHA256={frames_digest}");
 }

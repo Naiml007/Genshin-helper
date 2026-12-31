@@ -159,7 +159,7 @@ export async function run(w, t) {
   await click(page, '.hub-tab[data-tab="import"]');
   await type(page, '#import-share-url', 'https://example.com/not-hoyolab');
   await click(page, '#btn-import-open-url');
-  t.check('Route page rejects an invalid route URL', Boolean(await banner(page, /HoYoLAB Interactive Map|hợp lệ|valid/i, 4000)));
+  t.check('Route page rejects an invalid route URL', Boolean(await banner(page, /HoYoLAB(?:\s*\/\s*Miyoushe)? Interactive Map|hợp lệ|valid/i, 4000)));
 
   if (!shareUrl) {
     t.note('SKIP_SHARE_URL', 'HoYoLAB recommend catalogue returned no share_url (service down)');
@@ -188,7 +188,7 @@ export async function run(w, t) {
   await untilPage(popup, '!document.querySelector("#route-import-tray").hidden', 3000, 'route import tray open');
   await type(popup, '#input-route-url', 'https://example.com/bad');
   await click(popup, '#btn-route-open-url');
-  t.check('popup URL box rejects an invalid route URL', Boolean(await popupSays(popup, /HoYoLAB Interactive Map|hợp lệ|valid/i, 4000)));
+  t.check('popup URL box rejects an invalid route URL', Boolean(await popupSays(popup, /HoYoLAB(?:\s*\/\s*Miyoushe)? Interactive Map|hợp lệ|valid/i, 4000)));
 
   await type(popup, '#input-route-url', urlWithLang);
   await click(popup, '#btn-route-open-url');

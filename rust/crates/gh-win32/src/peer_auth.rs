@@ -5,13 +5,16 @@
 //! privileged routes when the desktop server is elevated or bound locally.
 
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::Security::{
     EqualSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
     IsValidSid, PSID, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     TokenElevation, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW,
@@ -32,6 +35,9 @@ pub struct LoopbackPeerInfo {
     pub same_user_sid: bool,
     pub is_app_container: bool,
     pub is_low_integrity: bool,
+    /// True when this process is a Chromium `NetworkServiceSandbox` LPAC child spawned from a
+    /// non-sandboxed same-user parent running the exact same executable on disk.
+    pub is_browser_network_service: bool,
     pub is_elevated: bool,
     pub exe_path: Option<PathBuf>,
     pub creation_time_100ns: Option<u64>,
@@ -157,8 +163,114 @@ fn query_process_exe_path(proc_handle: HANDLE) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..actual])))
 }
 
+fn same_canonical_exe(a: &Path, b: &Path) -> bool {
+    if !a.is_file() || !b.is_file() {
+        return false;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => {
+            ca == cb
+                || ca
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&cb.to_string_lossy())
+        }
+        _ => false,
+    }
+}
+
+fn query_parent_pid(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Snapshot of current system processes; closed on drop by `HandleGuard`.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    if snap.is_invalid() {
+        return None;
+    }
+    let _snap_guard = HandleGuard(snap);
+
+    let mut pe = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `pe.dwSize` initialized to `size_of::<PROCESSENTRY32W>()`.
+    if unsafe { Process32FirstW(snap, &mut pe) }.is_err() {
+        return None;
+    }
+    loop {
+        if pe.th32ProcessID == pid {
+            let ppid = pe.th32ParentProcessID;
+            return (ppid != 0 && ppid != pid).then_some(ppid);
+        }
+        // SAFETY: Advancing valid Toolhelp32 process snapshot.
+        if unsafe { Process32NextW(snap, &mut pe) }.is_err() {
+            return None;
+        }
+    }
+}
+
+fn parent_matches_browser_network_service(
+    child_same_user_sid: bool,
+    child_is_app_container: bool,
+    child_ct: Option<u64>,
+    child_exe: &Path,
+    parent: &LoopbackPeerInfo,
+) -> bool {
+    if !child_same_user_sid || !child_is_app_container {
+        return false;
+    }
+    if !parent.same_user_sid || parent.is_app_container || parent.is_low_integrity {
+        return false;
+    }
+    // Guard against parent PID reuse: the parent must not have been created after its child.
+    if let (Some(p_ct), Some(c_ct)) = (parent.creation_time_100ns, child_ct)
+        && p_ct > c_ct
+    {
+        return false;
+    }
+    parent
+        .exe_path
+        .as_deref()
+        .is_some_and(|p_exe| same_canonical_exe(child_exe, p_exe))
+}
+
+fn detect_browser_network_service(
+    pid: u32,
+    same_user_sid: bool,
+    is_app_container: bool,
+    creation_time_100ns: Option<u64>,
+    exe_path: Option<&Path>,
+) -> bool {
+    if !same_user_sid || !is_app_container {
+        return false;
+    }
+    let Some(child_exe) = exe_path else {
+        return false;
+    };
+    if !child_exe.is_file() {
+        return false;
+    }
+    let Some(parent_pid) = query_parent_pid(pid) else {
+        return false;
+    };
+    let Some(parent_info) = inspect_process_identity_inner(parent_pid, false) else {
+        return false;
+    };
+    parent_matches_browser_network_service(
+        same_user_sid,
+        is_app_container,
+        creation_time_100ns,
+        child_exe,
+        &parent_info,
+    )
+}
+
 /// Inspects a live Windows process's user SID, AppContainer flag, integrity level, elevation, and executable path.
 pub fn inspect_process_identity(pid: u32) -> Option<LoopbackPeerInfo> {
+    inspect_process_identity_inner(pid, true)
+}
+
+fn inspect_process_identity_inner(pid: u32, check_browser_ns: bool) -> Option<LoopbackPeerInfo> {
     if pid == 0 {
         return None;
     }
@@ -245,11 +357,21 @@ pub fn inspect_process_identity(pid: u32) -> Option<LoopbackPeerInfo> {
     .is_ok()
         && elev.TokenIsElevated != 0;
 
+    let is_browser_network_service = check_browser_ns
+        && detect_browser_network_service(
+            pid,
+            same_user_sid,
+            is_app_container,
+            creation_time_100ns,
+            exe_path.as_deref(),
+        );
+
     Some(LoopbackPeerInfo {
         pid,
         same_user_sid,
         is_app_container,
         is_low_integrity,
+        is_browser_network_service,
         is_elevated,
         exe_path,
         creation_time_100ns,
@@ -380,11 +502,109 @@ mod tests {
         assert!(info.same_user_sid);
         assert!(!info.is_app_container);
         assert!(!info.is_low_integrity);
+        assert!(!info.is_browser_network_service);
         assert_eq!(
             info.is_elevated,
             crate::game_settings::is_process_elevated()
         );
         assert!(info.exe_path.is_some());
+    }
+
+    #[test]
+    fn browser_network_service_parent_verification_rules() {
+        let self_pid = std::process::id();
+        let ppid = query_parent_pid(self_pid).expect("current test process has a parent PID");
+        assert!(ppid != 0 && ppid != self_pid);
+        assert_eq!(query_parent_pid(0), None);
+
+        let self_exe = std::env::current_exe().expect("current exe");
+        let other_exe = PathBuf::from(r"C:\Windows\System32\notepad.exe");
+        let normal_parent = LoopbackPeerInfo {
+            pid: 100,
+            same_user_sid: true,
+            is_app_container: false,
+            is_low_integrity: false,
+            is_browser_network_service: false,
+            is_elevated: false,
+            exe_path: Some(self_exe.clone()),
+            creation_time_100ns: Some(1_000),
+        };
+
+        // Genuine LPAC NetworkService child (AppContainer + same user SID + matching Medium-IL parent)
+        assert!(parent_matches_browser_network_service(
+            true,
+            true,
+            Some(2_000),
+            &self_exe,
+            &normal_parent
+        ));
+        // Must never trust cross-user or non-AppContainer children
+        assert!(!parent_matches_browser_network_service(
+            false,
+            true,
+            Some(2_000),
+            &self_exe,
+            &normal_parent
+        ));
+        assert!(!parent_matches_browser_network_service(
+            true,
+            false,
+            Some(2_000),
+            &self_exe,
+            &normal_parent
+        ));
+        // Sandboxed or cross-user parent must be rejected
+        assert!(!parent_matches_browser_network_service(
+            true,
+            true,
+            Some(2_000),
+            &self_exe,
+            &LoopbackPeerInfo {
+                is_app_container: true,
+                ..normal_parent.clone()
+            }
+        ));
+        assert!(!parent_matches_browser_network_service(
+            true,
+            true,
+            Some(2_000),
+            &self_exe,
+            &LoopbackPeerInfo {
+                is_low_integrity: true,
+                ..normal_parent.clone()
+            }
+        ));
+        assert!(!parent_matches_browser_network_service(
+            true,
+            true,
+            Some(2_000),
+            &self_exe,
+            &LoopbackPeerInfo {
+                same_user_sid: false,
+                ..normal_parent.clone()
+            }
+        ));
+        // Parent created after child (PID reuse) must be rejected
+        assert!(!parent_matches_browser_network_service(
+            true,
+            true,
+            Some(500),
+            &self_exe,
+            &normal_parent
+        ));
+        // Different executable (e.g. UWP launched by svchost/explorer) must be rejected
+        if other_exe.is_file() {
+            assert!(!parent_matches_browser_network_service(
+                true,
+                true,
+                Some(2_000),
+                &self_exe,
+                &LoopbackPeerInfo {
+                    exe_path: Some(other_exe),
+                    ..normal_parent
+                }
+            ));
+        }
     }
 
     #[test]

@@ -857,13 +857,19 @@ impl UpdateCheckClient {
 /// Removes stale `GenshinHelper-Setup-*.exe` and leftover `*.part.*` files under `dest_dir`,
 /// optionally keeping `keep_filename`. Returns the number of files deleted.
 pub fn cleanup_stale_update_files(dest_dir: &Path, keep_filename: Option<&str>) -> usize {
+    if ensure_no_reparse_in_path(dest_dir).is_err() {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dest_dir) else {
         return 0;
     };
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) || !meta.is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -874,7 +880,7 @@ pub fn cleanup_stale_update_files(dest_dir: &Path, keep_filename: Option<&str>) 
         }
         let is_part = name.starts_with('.') && name.contains(".part.");
         let is_old_setup = is_safe_installer_filename(name);
-        if (is_part || is_old_setup) && std::fs::remove_file(&path).is_ok() {
+        if (is_part || is_old_setup) && gh_core::atomic_io::remove_file_no_follow(&path).is_ok() {
             removed += 1;
         }
     }

@@ -1,20 +1,24 @@
 import { EXT_ID, waitUntil } from '../lib/cdp.mjs';
+import { installFakeMiyoushe } from '../lib/fake_hoyolab.mjs';
 import { click, untilPage } from '../lib/pages.mjs';
 import { photographPopup } from '../lib/popup.mjs';
 import { openTools } from '../lib/routes.mjs';
 import { closePopup, popupIsOpen } from './popup_opens.mjs';
 
 export const id = 'import-from-tabs';
-export const title = 'Trình nhập đọc tiến độ trực tiếp từ tab HoYoLAB (tài khoản giả) và tab AppSample (khách) đang mở mà không dùng file, cùng nút Mở nguồn / Mở HoYoLAB và Đảo chiều';
+export const title = 'Trình nhập đọc tiến độ trực tiếp từ tab HoYoLAB, Miyoushe (tài khoản giả) và AppSample (khách) đang mở mà không dùng file, cùng nút Mở nguồn / Mở HoYoLAB và Đảo chiều';
 export const covers = [
   'importer:btn-read-hoyolab', 'importer:btn-read-appsample',
   'importer:btn-open-source', 'importer:btn-open-hoyolab',
   'importer:btn-swap-direction', 'importer:btn-start-sync',
+  'importer:src-tab-miyoushe', 'importer:tgt-tab-miyoushe',
   'route:POST /cross_map_import_preview', 'route:POST /cross_map_import_history',
 ];
 
 // 8 real Map 2 common chests pre-marked on the fake HoYoLAB account (zero files involved).
 const HOYO_MARKED = [106870, 106902, 96051, 96050, 96049, 96048, 96047, 96046];
+// Subset pre-marked on the offline fake Miyoushe account so HoYoLAB -> Miyoushe syncs the remaining pins.
+const MIYOUSHE_MARKED = [106870, 106902];
 // Enkanomiya chests 22852 and 22745 correspond to AppSample 25579 and 25496.
 const ENKANOMIYA = [22852, 22745];
 export const world = { session: 'sess_20261127_011306', account: { marked: { 2: HOYO_MARKED, 7: ENKANOMIYA } } };
@@ -53,6 +57,7 @@ async function openImporterPage(w) {
 export async function run(w, t) {
   const page = await openImporterPage(w);
   let asTab = null;
+  let miyousheTab = null;
   try {
     // 1. "Open HoYoLAB" button (#btn-open-hoyolab): focuses the existing HoYoLAB tab (no duplicate tab).
     const tabsBeforeHoyo = (await w.chrome.browser.send('Target.getTargets')).targetInfos.filter((x) => x.type === 'page' && /act\.hoyolab\.com/i.test(x.url)).length;
@@ -162,7 +167,78 @@ export async function run(w, t) {
     await untilPage(page, `document.querySelector('#history-list .badge-reverted')`, 10000, 'AppSample undo');
     const kept = await asTab.eval(`[...window.__testMarks]`);
     t.check('AppSample Undo preserves the pin added after preview', kept.length === 1 && kept[0] === '25496', kept);
+
+    // 6. Offline fake-account Miyoushe tab: exercise #src-tab-miyoushe (Miyoushe -> HoYoLAB read & preview).
+    miyousheTab = await w.chrome.newPage();
+    const miyoushe = await installFakeMiyoushe(miyousheTab, { marked: { 2: MIYOUSHE_MARKED } });
+    await miyousheTab.send('Page.navigate', { url: 'https://act.mihoyo.com/ys/app/interactive-map/index.html#/map/2' });
+    await untilPage(miyousheTab, `document.readyState === 'complete' && document.cookie.includes('ltuid_v2=')`, 10000, 'offline Miyoushe tab ready');
+
+    await page.send('Page.bringToFront');
+    await click(page, '#tgt-tab-hoyolab');
+    await click(page, '#src-tab-miyoushe');
+    const miyousheSrcReady = await untilPage(
+      page,
+      `document.querySelector('#src-tab-miyoushe').classList.contains('is-active') && document.querySelector('#tgt-tab-hoyolab').classList.contains('is-active') && document.querySelector('#dot-source.is-ok') && document.querySelector('#dot-hoyolab.is-ok')`,
+      10000,
+      'Miyoushe -> HoYoLAB ready',
+    );
+    t.check('#src-tab-miyoushe selects Miyoushe source and detects the offline Miyoushe tab', Boolean(miyousheSrcReady));
+
+    const miyousheReadBefore = miyoushe.requests.length;
+    await click(page, '#btn-read-hoyolab');
+    await untilPage(
+      page,
+      `!document.querySelector('#preview-body').hidden && Number(document.querySelector('#kpi-source').textContent.trim()) === ${MIYOUSHE_MARKED.length}`,
+      25000,
+      'Miyoushe source preview',
+    );
+    const miyousheReadReqs = miyoushe.requests.slice(miyousheReadBefore).filter((r) => r.endpoint === 'mark_map_point_list');
+    t.check('#src-tab-miyoushe reads marked pins from api-takumi.mihoyo.com with lang=zh-cn',
+      miyousheReadReqs.length > 0
+        && miyousheReadReqs.every((r) => r.host === 'api-takumi.mihoyo.com' && r.lang === 'zh-cn'),
+      miyousheReadReqs.slice(0, 3));
+
+    // 7. Exercise #tgt-tab-miyoushe (HoYoLAB -> Miyoushe preview, batch write, and 1-click Undo).
+    await click(page, '#tgt-tab-miyoushe');
+    const miyousheTgtReady = await untilPage(
+      page,
+      `document.querySelector('#src-tab-hoyolab').classList.contains('is-active') && document.querySelector('#tgt-tab-miyoushe').classList.contains('is-active') && document.querySelector('#dot-source.is-ok') && document.querySelector('#dot-hoyolab.is-ok')`,
+      10000,
+      'HoYoLAB -> Miyoushe ready',
+    );
+    t.check('#tgt-tab-miyoushe selects Miyoushe target with HoYoLAB source', Boolean(miyousheTgtReady));
+
+    await click(page, '#btn-read-hoyolab');
+    await untilPage(
+      page,
+      `!document.querySelector('#preview-body').hidden && Number(document.querySelector('#kpi-source').textContent.trim()) === ${expected} && !document.querySelector('#btn-start-sync').disabled`,
+      25000,
+      'HoYoLAB -> Miyoushe preview ready',
+    );
+    const miyousheBatchBefore = miyoushe.requests.length;
+    await click(page, '#btn-start-sync');
+    await click(page, '#btn-start-sync');
+    await untilPage(page, `document.querySelector('#sync-banner.is-success') && document.querySelector('#history-list .history-row button')`, 10000, 'Miyoushe sync');
+    const miyousheWriteReqs = miyoushe.requests.slice(miyousheBatchBefore).filter((r) => r.endpoint === 'batch_mark_map_point');
+    const miyousheMap2After = miyoushe.markedIds(2).sort((a, b) => a - b);
+    const miyousheMap7After = miyoushe.markedIds(7).sort((a, b) => a - b);
+    t.check('#tgt-tab-miyoushe writes pins via api-takumi.mihoyo.com with lang=zh-cn',
+      miyousheWriteReqs.length > 0
+        && miyousheWriteReqs.every((r) => r.host === 'api-takumi.mihoyo.com' && r.lang === 'zh-cn' && r.bodyLang === 'zh-cn')
+        && HOYO_MARKED.every((id) => miyousheMap2After.includes(id))
+        && ENKANOMIYA.every((id) => miyousheMap7After.includes(id)),
+      { writeReqs: miyousheWriteReqs, map2: miyousheMap2After, map7: miyousheMap7After });
+
+    await click(page, '#history-list .history-row button');
+    await click(page, '#history-list .history-row button');
+    await untilPage(page, `document.querySelector('#history-list .history-row:first-child .badge-reverted')`, 10000, 'Miyoushe undo');
+    t.check('Miyoushe Undo reverts synced pins while keeping pre-existing marks',
+      miyoushe.markedIds(2).sort((a, b) => a - b).join() === [...MIYOUSHE_MARKED].sort((a, b) => a - b).join()
+        && miyoushe.markedIds(7).length === 0,
+      { map2: miyoushe.markedIds(2), map7: miyoushe.markedIds(7) });
   } finally {
+    if (miyousheTab) await miyousheTab.send('Page.close').catch((err) => void err);
     if (asTab) await asTab.send('Page.close').catch((err) => void err);
     await page.send('Page.close').catch((err) => void err);
   }

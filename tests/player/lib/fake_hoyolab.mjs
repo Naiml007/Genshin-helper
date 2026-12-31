@@ -30,7 +30,7 @@ const SEEN_BEFORE = {
 // of that session. `marked` seeds the store: { 2: [pinId, ...] }. Pass `shared` from another tab's
 // returned handle to share one in-memory account store across multiple map tabs.
 export async function installFakeAccount(page, { marked = {}, shared = null, uid = UID } = {}) {
-  const accountUid = String(uid || UID);
+  let accountUid = String(uid || UID);
   const seenBefore = {
     ...SEEN_BEFORE,
     [`${accountUid}:role-modal-shown_cache_by_act.hoyolab/ys/app/interactive-map/index.html`]: '{"data":true}',
@@ -158,8 +158,8 @@ export async function installFakeAccount(page, { marked = {}, shared = null, uid
   // The importer names the account after this cookie (readable by scripts on the real site too).
   await page.send('Network.setCookie', { name: 'ltuid_v2', value: accountUid, domain: '.hoyolab.com', path: '/', secure: true });
 
-  return {
-    uid: accountUid,
+  const handle = {
+    get uid() { return accountUid; },
     shared: state,
     markedIds: (mapId) => [...marksOf(mapId).keys()],
     calls,
@@ -184,7 +184,126 @@ export async function installFakeAccount(page, { marked = {}, shared = null, uid
         reqWaiters.push({ match, resolve, timer });
       });
     },
-    setAccountCookie: (uid) => page.send('Network.setCookie', { name: 'ltuid_v2', value: String(uid), domain: '.hoyolab.com', path: '/', secure: true }),
+    setAccountCookie: (newUid) => page.send('Network.setCookie', { name: 'ltuid_v2', value: String(newUid), domain: '.hoyolab.com', path: '/', secure: true }),
+    async setAccount(newUid, { marked: nextMarked = null } = {}) {
+      accountUid = String(newUid || UID);
+      if (nextMarked !== null) {
+        store.clear();
+        for (const [mapId, ids] of Object.entries(nextMarked)) for (const id of ids) setMark(mapId, id, true);
+      }
+      await page.send('Network.setCookie', { name: 'ltuid_v2', value: accountUid, domain: '.hoyolab.com', path: '/', secure: true });
+      await page.eval(`try { localStorage.setItem(${JSON.stringify(`${accountUid}:role-modal-shown_cache_by_act.hoyolab/ys/app/interactive-map/index.html`)}, '{"data":true}'); } catch (_) {}`).catch(() => {});
+    },
     detach: () => { pages.delete(page); },
+  };
+  return handle;
+}
+
+const MIYOUSHE_MAP_USER = 'https://api-takumi.mihoyo.com/common/map_user/ys_obc';
+const MIYOUSHE_PAGE_URL = 'https://act.mihoyo.com/ys/app/interactive-map/';
+const MIYOUSHE_HTML = '<!doctype html><html><head><meta charset="utf-8"><title>Miyoushe Interactive Map Fixture</title></head><body><div id="root"></div></body></html>';
+
+// Offline fake-account Miyoushe tab: serves a minimal interactive-map document on act.mihoyo.com
+// and answers api-takumi.mihoyo.com/common/map_user/ys_obc/* from an in-memory mark store.
+export async function installFakeMiyoushe(page, { marked = {}, uid = 'gh-fake-miyoushe' } = {}) {
+  const accountUid = String(uid || 'gh-fake-miyoushe');
+  const store = new Map();
+  const calls = [];
+  const requests = [];
+  let nextRecordId = 1;
+
+  const marksOf = (mapId) => {
+    if (!store.has(Number(mapId))) store.set(Number(mapId), new Map());
+    return store.get(Number(mapId));
+  };
+  const setMark = (mapId, pointId, on) => {
+    const marks = marksOf(mapId);
+    if (!on) marks.delete(Number(pointId));
+    else if (!marks.has(Number(pointId))) marks.set(Number(pointId), nextRecordId++);
+    return marks.get(Number(pointId));
+  };
+  for (const [mapId, ids] of Object.entries(marked)) for (const id of ids) setMark(mapId, id, true);
+
+  const answer = async ({ requestId, request, resourceType }) => {
+    const url = new URL(request.url);
+    if (request.url.startsWith(MIYOUSHE_PAGE_URL)) {
+      const isDoc = resourceType === 'Document' || url.pathname.endsWith('.html') || url.pathname.endsWith('/');
+      return page.send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: isDoc ? 200 : 204,
+        responseHeaders: isDoc ? [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }] : [],
+        body: isDoc ? Buffer.from(MIYOUSHE_HTML, 'utf8').toString('base64') : '',
+      }).catch(() => {});
+    }
+    if (request.url.startsWith(MIYOUSHE_MAP_USER)) {
+      const header = (name) => (Object.entries(request.headers || {}).find(([k]) => k.toLowerCase() === name) || [])[1];
+      const cors = {
+        'Access-Control-Allow-Origin': header('origin') || 'https://act.mihoyo.com',
+        'Access-Control-Allow-Credentials': 'true',
+      };
+      if (request.method === 'OPTIONS') {
+        return fulfillJson(page, requestId, undefined, {
+          status: 204,
+          headers: {
+            ...cors,
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': header('access-control-request-headers') || '*',
+          },
+        });
+      }
+      const endpoint = url.pathname.slice(url.pathname.lastIndexOf('/') + 1);
+      const body = request.postData ? JSON.parse(request.postData) : {};
+      requests.push({
+        url: request.url,
+        host: url.host,
+        pathname: url.pathname,
+        endpoint,
+        method: request.method,
+        lang: url.searchParams.get('lang'),
+        bodyLang: body.lang ?? null,
+        appSn: url.searchParams.get('app_sn') || body.app_sn || null,
+      });
+      if (endpoint === 'mark_map_point_list') {
+        const list = [...marksOf(url.searchParams.get('map_id'))].map(([point_id, id]) => ({ id, point_id, label_id: 0 }));
+        return fulfillJson(page, requestId, { retcode: 0, message: 'OK', data: { list } }, { headers: cors });
+      }
+      if (endpoint === 'batch_mark_map_point') {
+        const changes = Array.isArray(body.list) ? body.list : [];
+        const ok = changes.length <= MAX_BATCH;
+        if (ok) {
+          for (const c of changes) setMark(body.map_id, c.point_id, !c.is_delete);
+        }
+        const deletes = new Set(changes.map((c) => Boolean(c.is_delete)));
+        calls.push({
+          endpoint,
+          map_id: Number(body.map_id),
+          ids: changes.map((c) => Number(c.point_id)),
+          is_delete: deletes.size === 1 ? [...deletes][0] : changes.map((c) => Boolean(c.is_delete)),
+          ok,
+        });
+        const reply = ok
+          ? { retcode: 0, message: 'OK', data: {} }
+          : { retcode: -1, message: `more than ${MAX_BATCH} points`, data: null };
+        return fulfillJson(page, requestId, reply, { headers: cors });
+      }
+      return fulfillJson(page, requestId, { retcode: 0, message: 'OK', data: {} }, { headers: cors });
+    }
+    return page.send('Fetch.continueRequest', { requestId }).catch(() => {});
+  };
+
+  page.on((method, params) => { if (method === 'Fetch.requestPaused') answer(params); });
+  await page.send('Fetch.enable', {
+    patterns: [
+      { urlPattern: `${MIYOUSHE_PAGE_URL}*` },
+      { urlPattern: `${MIYOUSHE_MAP_USER}*` },
+    ],
+  });
+  await page.send('Network.setCookie', { name: 'ltuid_v2', value: accountUid, domain: '.mihoyo.com', path: '/', secure: true });
+
+  return {
+    uid: accountUid,
+    markedIds: (mapId) => [...marksOf(mapId).keys()],
+    calls,
+    requests,
   };
 }

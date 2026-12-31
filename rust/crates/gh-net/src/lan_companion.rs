@@ -1179,6 +1179,16 @@ impl LanCompanionServer {
             .clone()
     }
 
+    /// Clears the cached `/lan_pins` snapshot so stale provider pins are not replayed after
+    /// provider switch or browser disconnect.
+    pub fn clear_pins_snapshot(&self) {
+        *self
+            .inner
+            .pins_snapshot
+            .write()
+            .expect("pins_snapshot lock poisoned") = None;
+    }
+
     pub fn update_route_snapshot(&self, payload: Value) {
         let mut obj = match payload {
             Value::Object(map) => map,
@@ -2484,6 +2494,11 @@ async fn handle_api_tile(
     if tokio::fs::try_exists(&miss_path).await.unwrap_or(false) {
         return text_response(StatusCode::NOT_FOUND, "Tile missing");
     }
+
+    let _permit = match acquire_upstream_permit(&inner).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
 
     let tile_base = resolve_tile_base(&inner);
     let url = d2.tile_url(&tile_base, map_id, z, tx, ty);
@@ -4448,5 +4463,16 @@ mod tests {
         );
 
         srv.stop().await;
+    }
+
+    #[test]
+    fn clear_pins_snapshot_resets_cached_snapshot() {
+        let srv = LanCompanionServer::new(LanCompanionConfig::default());
+        assert!(srv.latest_pins_snapshot_json().is_none());
+        let rev = srv.update_pins_snapshot(json!({ "map_id": 2, "pins": [] }));
+        assert_eq!(rev, 1);
+        assert!(srv.latest_pins_snapshot_json().is_some());
+        srv.clear_pins_snapshot();
+        assert!(srv.latest_pins_snapshot_json().is_none());
     }
 }

@@ -72,6 +72,8 @@ pub struct AssetManifest {
     pub generated_at: String,
     pub source: String,
     pub files: BTreeMap<String, ManifestEntry>,
+    #[serde(default)]
+    pub semantic_verified: bool,
 }
 
 /// Convenience adapter allowing closures/functions to act as a `DatasetSyncRunner`.
@@ -164,6 +166,23 @@ pub fn compute_md5(path: &Path) -> CoreResult<String> {
     Ok(format!("{digest:x}"))
 }
 
+fn validate_json_asset_parsed(path: &Path) -> Option<Value> {
+    if atomic_io::ensure_no_reparse_in_path(path).is_err() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let bytes = atomic_io::read_bytes_no_follow_bounded(path, MAX_ASSET_JSON_BYTES).ok()?;
+    let val = serde_json::from_slice::<Value>(&bytes).ok()?;
+    match &val {
+        Value::Object(map) if !map.is_empty() => Some(val),
+        Value::Array(arr) if !arr.is_empty() => Some(val),
+        _ => None,
+    }
+}
+
 pub fn validate_asset_file(path: &Path) -> bool {
     if atomic_io::ensure_no_reparse_in_path(path).is_err() {
         return false;
@@ -182,20 +201,7 @@ pub fn validate_asset_file(path: &Path) -> bool {
         .unwrap_or_default();
 
     match ext.as_str() {
-        "json" => {
-            let Ok(bytes) = atomic_io::read_bytes_no_follow_bounded(path, MAX_ASSET_JSON_BYTES)
-            else {
-                return false;
-            };
-            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-                return false;
-            };
-            match val {
-                Value::Object(map) => !map.is_empty(),
-                Value::Array(arr) => !arr.is_empty(),
-                _ => false,
-            }
-        }
+        "json" => validate_json_asset_parsed(path).is_some(),
         "npz" => NpzArchive::validate_npz_file(path),
         _ => true,
     }
@@ -236,6 +242,7 @@ pub fn build_manifest(
         generated_at: utc_now_iso8601(),
         source: source.to_owned(),
         files,
+        semantic_verified: false,
     })
 }
 
@@ -260,41 +267,97 @@ pub fn verify_data_dir(
         None
     };
     let manifest_present = manifest.is_some();
+    let manifest_trusted_fast = manifest.as_ref().is_some_and(|m| m.semantic_verified);
 
     let mut missing = Vec::new();
     let mut corrupted = Vec::new();
     let mut mismatched = Vec::new();
+    let mut manifest_fast_verified = 0usize;
+    let mut parsed_multimap: Option<Value> = None;
 
     for &name in required_assets {
         let asset_path = data_dir.join(name);
-        if !asset_path.is_file() {
-            missing.push(name.to_owned());
-            continue;
-        }
-        if !validate_asset_file(&asset_path) {
+        let meta = match std::fs::symlink_metadata(&asset_path) {
+            Ok(m) => m,
+            Err(_) => {
+                missing.push(name.to_owned());
+                continue;
+            }
+        };
+        if atomic_io::ensure_no_reparse_in_path(&asset_path).is_err()
+            || atomic_io::is_reparse_or_symlink(&meta)
+        {
             corrupted.push(name.to_owned());
             continue;
         }
+        if !meta.is_file() {
+            missing.push(name.to_owned());
+            continue;
+        }
+
+        // Fast path: when a semantically verified manifest covers this asset and both file size
+        // and MD5 digest match exactly, skip redundant JSON/NPZ parsing & semantic checks.
+        if manifest_trusted_fast
+            && let Some(m) = &manifest
+            && let Some(entry) = m.files.get(name)
+        {
+            let expected = entry.md5.trim();
+            if !expected.is_empty() {
+                if meta.len() == entry.size
+                    && compute_md5(&asset_path)
+                        .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+                {
+                    manifest_fast_verified += 1;
+                    continue;
+                }
+                if !validate_asset_file(&asset_path) {
+                    corrupted.push(name.to_owned());
+                } else {
+                    mismatched.push(name.to_owned());
+                }
+                continue;
+            }
+        }
+
+        if name == "multimap_v4.json" {
+            let Some(val) = validate_json_asset_parsed(&asset_path) else {
+                corrupted.push(name.to_owned());
+                continue;
+            };
+            parsed_multimap = Some(val);
+        } else if !validate_asset_file(&asset_path) {
+            corrupted.push(name.to_owned());
+            continue;
+        }
+
         if let Some(m) = &manifest
             && let Some(entry) = m.files.get(name)
         {
-            let expected = entry.md5.trim().to_ascii_lowercase();
+            let expected = entry.md5.trim();
             if !expected.is_empty() {
                 match compute_md5(&asset_path) {
-                    Ok(actual) if actual.eq_ignore_ascii_case(&expected) => {}
+                    Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
                     _ => mismatched.push(name.to_owned()),
                 }
             }
         }
     }
 
-    verify_semantic_completeness(
-        data_dir,
-        required_assets,
-        &missing,
-        &mut corrupted,
-        &mismatched,
-    );
+    let all_manifest_fast_ok = manifest_trusted_fast
+        && manifest_fast_verified == required_assets.len()
+        && missing.is_empty()
+        && corrupted.is_empty()
+        && mismatched.is_empty();
+    if !all_manifest_fast_ok {
+        verify_semantic_completeness(
+            data_dir,
+            required_assets,
+            &missing,
+            &mut corrupted,
+            &mismatched,
+            parsed_multimap.as_ref(),
+        );
+    }
 
     let ready = missing.is_empty() && corrupted.is_empty() && mismatched.is_empty();
     DataStatus {
@@ -334,6 +397,7 @@ fn verify_semantic_completeness(
     missing: &[String],
     corrupted: &mut Vec<String>,
     mismatched: &[String],
+    preparsed_multimap: Option<&Value>,
 ) {
     let is_ok = |name: &str, corrupted: &[String]| {
         required_assets.contains(&name)
@@ -346,14 +410,22 @@ fn verify_semantic_completeness(
         return;
     }
 
-    let mm_path = data_dir.join("multimap_v4.json");
-    let Ok(bytes) = atomic_io::read_bytes_no_follow_bounded(&mm_path, MAX_ASSET_JSON_BYTES) else {
-        push_unique(corrupted, "multimap_v4.json");
-        return;
-    };
-    let Ok(root) = serde_json::from_slice::<Value>(&bytes) else {
-        push_unique(corrupted, "multimap_v4.json");
-        return;
+    let owned_root: Value;
+    let root = if let Some(val) = preparsed_multimap {
+        val
+    } else {
+        let mm_path = data_dir.join("multimap_v4.json");
+        let Ok(bytes) = atomic_io::read_bytes_no_follow_bounded(&mm_path, MAX_ASSET_JSON_BYTES)
+        else {
+            push_unique(corrupted, "multimap_v4.json");
+            return;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            push_unique(corrupted, "multimap_v4.json");
+            return;
+        };
+        owned_root = val;
+        &owned_root
     };
     let Some(maps_obj) = root.get("maps").and_then(Value::as_object) else {
         return;
@@ -703,12 +775,13 @@ pub fn ensure_data_ready(
         )));
     }
 
-    let manifest = build_manifest(
+    let mut manifest = build_manifest(
         stage.path(),
         opts.required_assets,
         &OPTIONAL_ASSETS,
         "sync_hoyolab_data",
     )?;
+    manifest.semantic_verified = true;
     let staged_manifest = write_manifest(stage.path(), &manifest)?;
 
     atomic_io::create_dir_all_no_reparse(&target_cache)?;

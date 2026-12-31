@@ -45,7 +45,7 @@ COVERAGE_FILE = "tests/feature_coverage.json"
 JOURNEY_DIR = "tests/player/journeys"
 LEVELS = ("e2e", "part", "none")
 TYPES = ("hotkey", "callback", "route", "lan", "tray", "popup", "routes", "importer", "web", "phone",
-         "extcmd", "event", "overlay", "play")
+         "extcmd", "event", "overlay", "worldmap", "play")
 HTML_PAGES = ("popup", "routes", "importer")
 UNREACHABLE_TYPES = {
     "no_sender": {"extcmd", "event"},
@@ -68,6 +68,8 @@ BACKGROUND = "extension/background.js"
 PAGE_MAIN = "extension/page_main.js"
 PROVIDER_RUNTIME = "extension/provider_runtime.js"
 HUD_DIR = "rust/crates/gh-hud/src"
+WORLD_MAP_LAYOUT = "rust/crates/gh-hud/src/world_map/layout.rs"
+WORLD_MAP_DECORATION_TARGETS = {"CanvasEmpty", "PanelBlocker"}
 
 
 class ExtractError(Exception):
@@ -254,19 +256,38 @@ def server_events(root: Path) -> list[str]:
 
 
 def overlays(root: Path) -> list[str]:
-    names = []
-    for path in sorted((root / HUD_DIR).glob("*.rs")):
+    names: list[str] = []
+    for path in sorted((root / HUD_DIR).rglob("*.rs")):
         if path.stem in ("layered", "layered_linux"):  # the shared window host and its own tests
             continue
-        names += re.findall(r'class_prefix: "(\w+)"', path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8", errors="replace")
+        names += re.findall(r'class_prefix: "(\w+)"', text)
+        names += re.findall(r'const VIRTUAL_WM_NAME:\s*&str\s*=\s*"(\w+)"', text)
     return [f"overlay:{n}" for n in found(names, "overlay windows", HUD_DIR)]
+
+
+def worldmap_controls(root: Path) -> list[str]:
+    body = block(read(root, WORLD_MAP_LAYOUT), r"pub enum WorldMapHitTarget\s*\{", WORLD_MAP_LAYOUT)
+    names: list[str] = []
+    depth = 0
+    for raw_line in body.splitlines():
+        line = re.sub(r"//.*", "", raw_line).strip()
+        if not line:
+            continue
+        if depth == 0:
+            m = re.match(r"^([A-Z][A-Za-z0-9_]*)\b", line)
+            if m and m.group(1) not in WORLD_MAP_DECORATION_TARGETS:
+                names.append(m.group(1))
+        depth += line.count("{") + line.count("(") - line.count("}") - line.count(")")
+    return [f"worldmap:{n}" for n in found(names, "WorldMapHitTarget variants", WORLD_MAP_LAYOUT)]
 
 
 def extract_surfaces(root: Path) -> list[str]:
     out = hotkeys(root) + callbacks(root) + routes(root) + lan_routes(root) + tray(root)
     for page in HTML_PAGES:
         out += controls(root, page)
-    return out + web_controls(root) + phone_controls(root) + extension_commands(root) + server_events(root) + overlays(root) + PLAY
+    return (out + web_controls(root) + phone_controls(root) + extension_commands(root)
+            + server_events(root) + overlays(root) + worldmap_controls(root) + PLAY)
 
 
 # --- tests in the tree -----------------------------------------------------------------------
@@ -819,6 +840,33 @@ def self_test() -> int:
         raises("missing tray struct fails loudly", "no longer matches", lambda: tray(root))
         write(f"{HUD_DIR}/nav_hud.rs", "struct Hud;")
         raises("HUD crate without windows fails loudly", "no overlay windows", lambda: overlays(root))
+        write(f"{HUD_DIR}/nav_hud.rs", 'let _ = class_prefix: "NavHud";')
+        write(f"{HUD_DIR}/world_map/win32_host.rs", 'const VIRTUAL_WM_NAME: &str = "GenshinHelperWorldMap_1";\n')
+        expect("overlays recurses subdirs and reads VIRTUAL_WM_NAME",
+               overlays(root) == ["overlay:NavHud", "overlay:GenshinHelperWorldMap_1"],
+               overlays(root))
+        write(WORLD_MAP_LAYOUT, "pub enum Other { A }\n")
+        raises("missing WorldMapHitTarget fails loudly", "no longer matches", lambda: worldmap_controls(root))
+        write(WORLD_MAP_LAYOUT, "pub enum WorldMapHitTarget {\n    CanvasEmpty,\n    PanelBlocker,\n}\n")
+        raises("decoration-only WorldMapHitTarget fails loudly", "no WorldMapHitTarget variants",
+               lambda: worldmap_controls(root))
+        write(WORLD_MAP_LAYOUT, (
+            "pub enum WorldMapHitTarget {\n"
+            "    // comment\n"
+            "    ToggleSidebar,\n"
+            "    SelectMap(i32),\n"
+            "    CtxSetManual { lock_floor: bool },\n"
+            "    CanvasEmpty,\n"
+            "    PanelBlocker,\n"
+            "}\n"
+        ))
+        expect("worldmap controls extracts variants and skips decorations",
+               worldmap_controls(root) == [
+                   "worldmap:ToggleSidebar",
+                   "worldmap:SelectMap",
+                   "worldmap:CtxSetManual",
+               ],
+               worldmap_controls(root))
         write("extension/popup.html", "<div id='x'></div>")
         raises("page without controls fails loudly", "no controls", lambda: controls(root, "popup"))
         write(LAN_UI, "<div id='x'></div>")

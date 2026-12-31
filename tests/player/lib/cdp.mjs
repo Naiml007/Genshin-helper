@@ -329,8 +329,9 @@ export async function launchChromium({ extDir, lang = 'en-US', windowSize = [192
     };
     const t0 = Date.now();
     let nudges = 0;
+    const nextNudgeAt = (n) => (n === 0 ? 0 : n === 1 ? 150 : n === 2 ? 400 : (n - 2) * 1000);
     await waitUntil(async () => {
-      if (!worker && Date.now() - t0 >= nudges * 1000) { nudges += 1; await nudge(); }
+      if (!worker && Date.now() - t0 >= nextNudgeAt(nudges)) { nudges += 1; await nudge(); }
       return worker;
     }, 40000, 50);
     await browser.send('Target.closeTarget', { targetId });

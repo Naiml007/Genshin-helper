@@ -11,6 +11,7 @@ pub struct LoopbackPeerInfo {
     pub same_user_sid: bool,
     pub is_app_container: bool,
     pub is_low_integrity: bool,
+    pub is_browser_network_service: bool,
     pub is_elevated: bool,
     pub exe_path: Option<PathBuf>,
     pub creation_time_100ns: Option<u64>,
@@ -39,6 +40,7 @@ pub fn inspect_process_identity(pid: u32) -> Option<LoopbackPeerInfo> {
         same_user_sid: peer_uid == self_uid,
         is_app_container: false,
         is_low_integrity: false,
+        is_browser_network_service: false,
         is_elevated: peer_uid == 0,
         exe_path: std::fs::read_link(format!("/proc/{pid}/exe")).ok(),
         creation_time_100ns: query_process_creation_time(pid),
@@ -59,6 +61,7 @@ mod tests {
         let pid = std::process::id();
         let info = inspect_process_identity(pid).expect("own /proc entry");
         assert!(info.same_user_sid);
+        assert!(!info.is_browser_network_service);
         assert_eq!(info.exe_path, std::env::current_exe().ok());
         assert_eq!(info.creation_time_100ns, query_process_creation_time(pid));
         assert!(info.creation_time_100ns.is_some());

@@ -126,9 +126,9 @@ impl ksni::Tray for GhTray {
         ksni::ToolTip { title: self.t(self.state.tooltip_key()), ..Default::default() }
     }
 
-    /// Left click opens the built-in World Map (Windows: double-click).
+    /// Left click toggles pause/resume (the built-in World Map is not supported on Linux).
     fn activate(&mut self, _x: i32, _y: i32) {
-        dispatch(self.callbacks.on_open_world_map.as_ref());
+        dispatch(self.callbacks.on_toggle_engine.as_ref());
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -148,7 +148,6 @@ impl ksni::Tray for GhTray {
             }
             .into(),
             Separator,
-            self.item("tray.menu.open_world_map", |c| c.on_open_world_map.as_ref()),
             self.item(toggle, |c| c.on_toggle_engine.as_ref()),
             Separator,
             self.item("tray.menu.quit", |c| c.on_quit.as_ref()),
@@ -304,11 +303,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels.len(), 5, "expected stop_rec + header + world_map + resume + quit: {labels:?}");
+        assert_eq!(labels.len(), 4, "expected stop_rec + header + resume + quit: {labels:?}");
         assert!(labels[0].contains("Stop Session Recording"));
         assert!(labels[1].contains("Standby"), "status header: {labels:?}");
-        assert_eq!(labels[2], "World Map (No Browser)");
-        assert_eq!(labels[3], "Resume Sync (Active)");
-        assert_eq!(labels[4], "Quit Genshin Helper");
+        assert_eq!(labels[2], "Resume Sync (Active)");
+        assert_eq!(labels[3], "Quit Genshin Helper");
     }
 }
