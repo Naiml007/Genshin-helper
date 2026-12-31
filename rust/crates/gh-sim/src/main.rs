@@ -50,6 +50,13 @@ enum Cmd {
         standby: bool,
     },
 
+    /// Measure the FPS of the real game in this Windows session (driven by tests/realgame).
+    #[cfg(windows)]
+    GameFps {
+        #[arg(long, default_value_t = 20.0)]
+        seconds: f64,
+    },
+
     /// Replay a recorded session or diagnostic bundle synchronously through production run_tick_worker.
     Replay {
         /// Path to session directory (minimap_rec, lossless video session, or diag_* bundle).
@@ -466,6 +473,17 @@ fn main() {
         }
         return;
     }
+    #[cfg(windows)]
+    if let Cmd::GameFps { seconds } = cli.cmd {
+        match gh_sim::game_fps::run_game_fps(seconds) {
+            Ok(v) => println!("{v}"),
+            Err(err) => {
+                eprintln!("[gh-sim game-fps] ERROR: {err}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let targets = std::env::var("RUST_LOG")
         .ok()
         .filter(|raw| !raw.trim().is_empty())
@@ -487,7 +505,7 @@ fn main() {
 
     match cli.cmd {
         #[cfg(windows)]
-        Cmd::PlayHost { .. } => unreachable!("handled above"),
+        Cmd::PlayHost { .. } | Cmd::GameFps { .. } => unreachable!("handled above"),
         Cmd::Replay {
             source,
             data_dir,
