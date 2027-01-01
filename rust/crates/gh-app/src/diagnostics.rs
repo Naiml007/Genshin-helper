@@ -2206,6 +2206,14 @@ impl DiagnosticManager {
                 "nav_hud_guide_video_enabled".to_owned(),
                 Value::Bool(cfg_snap.nav_hud_guide_video_enabled),
             );
+            m.insert(
+                "combat_auto_fade".to_owned(),
+                Value::Bool(cfg_snap.combat_auto_fade),
+            );
+            m.insert(
+                "video_follow_enabled".to_owned(),
+                Value::Bool(cfg_snap.video_follow_enabled),
+            );
         }
 
         let system_report = json!({

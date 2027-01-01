@@ -503,7 +503,7 @@ a:focus-visible,
 .tab-panel {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 /* Teyvat Craft Cards & Headings */
@@ -1004,7 +1004,7 @@ a:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 8px 10px;
+  padding: 6px 10px;
   cursor: pointer;
   min-width: 0;
   transition: background-color 140ms ease;
@@ -1083,6 +1083,35 @@ a:focus-visible,
   cursor: not-allowed;
 }
 
+.hud-cap-left--click {
+  cursor: pointer;
+}
+
+.vf-row-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.vf-pin-ico-btn,
+.vf-overlay-ico-btn {
+  width: 18px;
+  height: 18px;
+}
+
+.vf-overlay-ico-btn.is-active {
+  border-color: rgba(245, 214, 136, 0.85);
+  background: rgba(245, 214, 136, 0.18);
+  color: #f5d688;
+}
+
+.vf-pin-ico-btn.is-pinned {
+  border-color: rgba(244, 114, 182, 0.78);
+  background: rgba(244, 114, 182, 0.16);
+  color: #f9a8d4;
+}
+
 .t3-cell-txt {
   display: flex;
   flex-direction: column;
@@ -1110,7 +1139,7 @@ a:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 11px;
+  padding: 6px 11px;
   border-bottom: 1px solid var(--obs-border);
   cursor: pointer;
 }
@@ -1135,12 +1164,12 @@ a:focus-visible,
 }
 
 .t3-hud-tray {
-  padding: 7px 11px;
+  padding: 5px 11px;
   background: var(--obs-surface-inset);
   border-bottom: 1px solid var(--obs-border);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   transition: opacity 150ms ease;
 }
@@ -1363,10 +1392,10 @@ a:focus-visible,
 
 /* Audio Sheet & Concentric SVG Volume Slider */
 .t3-audio-sheet {
-  padding: 8px 11px;
+  padding: 6px 11px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .t3-audio-top {

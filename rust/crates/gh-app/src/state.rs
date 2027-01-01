@@ -51,7 +51,8 @@ use gh_hud::nav_hud::{
 };
 use gh_hud::radar_map::{
     DEFAULT_RADAR_ROUTE_COLOR, RadarAssetSource, RadarEditPlaceholder, RadarMapController,
-    RadarPin, RadarRouteLeg, RadarScene, RadarTargetHint, parse_radar_pins_payload,
+    RadarPin, RadarRouteLeg, RadarScene, RadarStreamerMarker, RadarTargetHint,
+    parse_radar_pins_payload,
 };
 use gh_hud::toast::{HudToastOverlay, ToastKind};
 use gh_net::community_guide::{CommunitySource, text_for_hud_lang};
@@ -64,7 +65,7 @@ use gh_net::community_routes::{
 };
 use gh_net::guide_video::{
     GuideVideoFrameMeta, KongyingVideoIndex, VerifiedVideoUrl, decode_guide_video_jpeg,
-    parse_verified_video_url,
+    decode_video_follow_jpeg_bgr, parse_verified_video_url,
 };
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
@@ -193,7 +194,56 @@ pub struct GameState {
     pub hwnd: Option<isize>,
     pub rect: Option<RectI32>,
     pub last_pos: Option<Value>,
+    pub last_pos_at: Option<Instant>,
     pub uipi_status: Option<UipiStatus>,
+}
+
+/// Where `cmd_seq` starts in this run. The extension drops a command whose `cmd_seq` is not above the
+/// last one it saw, and it keeps running while the app restarts, so every run must start higher.
+pub fn initial_video_follow_cmd_seq() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+/// Lazy opt-in runtime for Video Follow-Play (strict zero-overhead when `video_follow_enabled == false`).
+pub struct VideoFollowRuntime {
+    pub engine: gh_core::follow_play::FollowPlayEngine,
+    pub tracker: Option<HybridMinimapTracker>,
+    pub active_tab_id: u64,
+    pub active_map_id: i32,
+    pub owner_browser_id: Option<String>,
+    pub owner_last_seen_s: f64,
+    pub owner_verified: bool,
+    pub lost_streak: u32,
+    pub last_cooldown_s: u8,
+    pub last_span_world: f64,
+    pub last_tp_hint: Option<String>,
+    pub last_web_broadcast_s: f64,
+    pub last_broadcast_active: bool,
+    pub last_video_telemetry: Option<gh_core::follow_play::FollowPlayVideoTelemetry>,
+}
+
+impl Default for VideoFollowRuntime {
+    fn default() -> Self {
+        Self {
+            engine: gh_core::follow_play::FollowPlayEngine::default(),
+            tracker: None,
+            active_tab_id: 0,
+            active_map_id: 2,
+            owner_browser_id: None,
+            owner_last_seen_s: 0.0,
+            owner_verified: false,
+            lost_streak: 0,
+            last_cooldown_s: 0,
+            last_span_world: 315.0,
+            last_tp_hint: None,
+            last_web_broadcast_s: -10.0,
+            last_broadcast_active: false,
+            last_video_telemetry: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1751,6 +1801,10 @@ pub struct AppState {
     pub conflict_advisor: Arc<HotkeyConflictAdvisor>,
     pub guide_fetcher: PinGuideFetcher,
     pub guide_video_state: Mutex<GuideVideoRuntimeState>,
+    pub video_follow: Mutex<VideoFollowRuntime>,
+    pub video_overlay: Mutex<Option<gh_hud::VideoOverlayController>>,
+    pub video_overlay_active: AtomicBool,
+    pub video_follow_cmd_seq: AtomicU64,
     pub kongying_video_index: Arc<KongyingVideoIndex>,
     pub label_catalog: HoYoLABLabelCatalog,
     pub local_catalog: Arc<LocalCatalogManager>,
@@ -5357,6 +5411,7 @@ impl AppState {
             ad_playing: false,
             paused: false,
             muted: true,
+            playback_rate_x100: 100,
             current_time_s: f64::from(video.play_from_secs()),
             duration_s: 0.0,
             frame: None,
@@ -5797,6 +5852,90 @@ impl AppState {
                     false,
                 );
             }
+            GuideVideoControlAction::FollowPlayTogglePause => {
+                self.dispatch_video_follow_control(
+                    gh_core::follow_play::FollowPlayControlAction::PlayPause,
+                );
+            }
+            GuideVideoControlAction::FollowPlaySeekDelta { delta_secs } => {
+                let act = if delta_secs < 0 {
+                    gh_core::follow_play::FollowPlayControlAction::SeekBack5
+                } else {
+                    gh_core::follow_play::FollowPlayControlAction::SeekForward5
+                };
+                self.dispatch_video_follow_control(act);
+            }
+            GuideVideoControlAction::SeekDelta { delta_secs } => {
+                let sid = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if sid == 0 {
+                    return;
+                }
+                let mut target_opt = None;
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid && !v.ad_playing {
+                        let target = v.clamped_seek_delta_target_s(delta_secs);
+                        v.jump_to(target);
+                        target_opt = Some(target);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Some(target_s) = target_opt {
+                    self.server.broadcast(
+                        json!({
+                            "type": "GUIDE_VIDEO_CMD",
+                            "action": "seek_abs",
+                            "session_id": sid,
+                            "time_secs": target_s,
+                            "final": true,
+                        }),
+                        false,
+                        false,
+                    );
+                }
+            }
+            GuideVideoControlAction::CyclePlaybackRate => {
+                let sid = self
+                    .guide_video_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_session_id;
+                if sid == 0 {
+                    return;
+                }
+                let mut next_rate_opt = None;
+                self.nav_hud.mutate_guide_video_state(|v| {
+                    if v.active && v.session_id == sid {
+                        let next_rate = gh_hud::nav_hud::next_guide_video_rate_x100(
+                            v.effective_rate_x100(),
+                        );
+                        v.playback_rate_x100 = next_rate;
+                        v.control_override_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(650));
+                        next_rate_opt = Some(next_rate);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Some(rate_x100) = next_rate_opt {
+                    self.server.broadcast(
+                        json!({
+                            "type": "GUIDE_VIDEO_CMD",
+                            "action": "set_rate",
+                            "session_id": sid,
+                            "rate": f64::from(rate_x100) / 100.0,
+                        }),
+                        false,
+                        false,
+                    );
+                }
+            }
             GuideVideoControlAction::RestartTimestamp => {
                 let (sid, start_t) = {
                     let st = self
@@ -5932,8 +6071,868 @@ impl AppState {
             meta.paused,
             meta.muted,
             ad_playing,
+            meta.playback_rate_x100,
         );
         Ok(json!({ "ok": accepted }))
+    }
+
+    pub fn is_video_follow_enabled(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .video_follow_enabled
+    }
+
+    /// Drops the lazy video minimap tracker and resets the Follow-Play FSM (zero overhead when off).
+    pub fn reset_video_follow(&self) {
+        let was_active = {
+            let mut vf = self
+                .video_follow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = vf.last_broadcast_active;
+            vf.engine.reset();
+            vf.tracker = None;
+            vf.active_tab_id = 0;
+            vf.owner_browser_id = None;
+            vf.owner_last_seen_s = 0.0;
+            vf.owner_verified = false;
+            vf.lost_streak = 0;
+            vf.last_cooldown_s = 0;
+            vf.last_span_world = 315.0;
+            vf.last_tp_hint = None;
+            vf.last_web_broadcast_s = -10.0;
+            vf.last_broadcast_active = false;
+            vf.last_video_telemetry = None;
+            prev
+        };
+        self.nav_hud
+            .set_video_follow_state(gh_hud::VideoFollowHudState::default());
+        if self.video_overlay_active.load(Ordering::Acquire)
+            && let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.update_follow_state(gh_hud::VideoFollowHudState::default());
+        }
+        if was_active {
+            self.server.broadcast(
+                json!({
+                    "type": "VIDEO_FOLLOW_STREAMER",
+                    "active": false,
+                }),
+                false,
+                false,
+            );
+            self.refresh_world_map_if_open();
+        }
+    }
+
+    /// Dispatches a hands-free Video Follow-Play control (`play_pause` / `seek_rel ±5s`) to the
+    /// active followed YouTube/Bilibili browser tab over `/poll` (`VIDEO_FOLLOW_CMD`).
+    pub fn dispatch_video_follow_control(
+        &self,
+        action: gh_core::follow_play::FollowPlayControlAction,
+    ) -> Value {
+        if !self.is_video_follow_enabled() {
+            return json!({ "ok": false, "error": "video_follow_disabled" });
+        }
+        let now_s = self.start_instant.elapsed().as_secs_f64();
+        let (tab_id, owner_browser_id) = {
+            let mut vf = self
+                .video_follow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if action == gh_core::follow_play::FollowPlayControlAction::PlayPause
+                && vf.engine.state() == gh_core::follow_play::FollowPlayState::Paused
+            {
+                vf.engine.on_manual_resume(now_s);
+                vf.last_cooldown_s = vf
+                    .engine
+                    .config()
+                    .manual_cooldown_s
+                    .ceil()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            (vf.active_tab_id, vf.owner_browser_id.clone())
+        };
+        let cmd_seq = self.video_follow_cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut ev = json!({
+            "type": "VIDEO_FOLLOW_CMD",
+            "cmd_seq": cmd_seq,
+            "action": action.as_command_action(),
+            "tab_id": tab_id,
+        });
+        if let Some(ref bid) = owner_browser_id {
+            ev["browser_id"] = json!(bid);
+        }
+        if let Some(delta_s) = action.seek_delta_s() {
+            ev["delta_s"] = json!(delta_s);
+        }
+        let ws_sent = self.server.push_video_follow_ws_cmd(&ev);
+        if ws_sent == 0 {
+            self.server.broadcast(ev, false, false);
+        }
+        json!({
+            "ok": true,
+            "action": action.as_command_action(),
+            "delta_s": action.seek_delta_s(),
+            "tab_id": tab_id,
+        })
+    }
+
+    pub fn is_video_overlay_enabled(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .video_overlay_enabled
+    }
+
+    pub fn is_video_overlay_active(&self) -> bool {
+        self.video_overlay_active.load(Ordering::Acquire)
+    }
+
+    pub fn is_video_overlay_dwm_attached(&self) -> bool {
+        if !self.video_overlay_active.load(Ordering::Acquire) {
+            return false;
+        }
+        self.video_overlay
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.is_dwm_attached()))
+            .unwrap_or(false)
+    }
+
+    pub fn video_overlay_raw_hwnd(&self) -> Option<isize> {
+        if !self.video_overlay_active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.video_overlay
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|c| c.raw_hwnd()))
+    }
+
+    /// Lazily spawns or completely tears down the 60 FPS Zero-Copy DWM floating video overlay.
+    pub fn apply_video_overlay_enabled(self: &Arc<Self>, enabled: bool) {
+        if !enabled {
+            self.shutdown_video_overlay();
+            return;
+        }
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut slot = self.video_overlay.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            self.video_overlay_active.store(true, Ordering::Release);
+            return;
+        }
+        let st_cmd = Arc::downgrade(self);
+        let on_command: gh_hud::VideoOverlayCommandCallback = Arc::new(move |cmd| {
+            if let Some(st) = st_cmd.upgrade() {
+                st.handle_video_overlay_command(cmd);
+            }
+        });
+        let st_lay = Arc::downgrade(self);
+        let on_layout: gh_hud::VideoOverlayLayoutCallback = Arc::new(move |rel_rect| {
+            if let Some(st) = st_lay.upgrade() {
+                let _ = st.mutate_and_save_config(|c| {
+                    c.video_overlay_rect = Some(rel_rect);
+                    c.normalize();
+                });
+            }
+        });
+        let ctrl = gh_hud::VideoOverlayController::start_with_offset(
+            cfg.video_overlay_rect,
+            cfg.video_overlay_opacity,
+            cfg.nav_hud_capture_visible,
+            self.radar_screen_offset,
+            Some(on_command),
+            Some(on_layout),
+        );
+        if self.nav_hud.is_edit_mode() {
+            ctrl.set_edit_mode(true);
+        }
+        if let Some(cached_tel) = self
+            .video_follow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_video_telemetry
+            .clone()
+        {
+            ctrl.update_telemetry(cached_tel);
+        }
+        if let Some(rect) = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect
+        {
+            ctrl.update_game_window(rect, true, gh_hud::VIDEO_OVERLAY_LEASE_MS);
+        }
+        *slot = Some(ctrl);
+        drop(slot);
+        self.video_overlay_active.store(true, Ordering::Release);
+    }
+
+    pub fn shutdown_video_overlay(&self) {
+        self.video_overlay_active.store(false, Ordering::Release);
+        self.video_follow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_video_telemetry = None;
+        let ctrl_opt = self
+            .video_overlay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(ctrl) = ctrl_opt {
+            ctrl.stop();
+        }
+    }
+
+    pub fn set_video_overlay_edit_mode(&self, enabled: bool) {
+        if !self.video_overlay_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.set_edit_mode(enabled);
+        }
+    }
+
+    pub fn sync_video_overlay_game_window(&self, game_rect: gh_core::frame::RectI32, visible: bool) {
+        if !self.video_overlay_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.update_game_window(game_rect, visible, gh_hud::VIDEO_OVERLAY_LEASE_MS);
+        }
+    }
+
+    pub fn hide_video_overlay(&self) {
+        if !self.video_overlay_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            let rect = self
+                .game_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rect
+                .unwrap_or(gh_core::frame::RectI32 {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                });
+            ctrl.update_game_window(rect, false, 0);
+        }
+    }
+
+    pub fn handle_video_follow_ws_message(self: &Arc<Self>, browser_id: &str, msg: &Value) {
+        let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "telemetry" {
+            return;
+        }
+        let telemetry = gh_core::follow_play::FollowPlayVideoTelemetry::from_json_value(
+            msg,
+            browser_id,
+        );
+        {
+            let mut vf = self
+                .video_follow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if vf.owner_browser_id.is_none() || vf.owner_browser_id.as_deref() == Some(browser_id) {
+                if telemetry.tab_id > 0 {
+                    vf.owner_browser_id = Some(browser_id.to_owned());
+                    vf.owner_last_seen_s = self.start_instant.elapsed().as_secs_f64();
+                    vf.active_tab_id = telemetry.tab_id as u64;
+                }
+                vf.last_video_telemetry = Some(telemetry.clone());
+            }
+        }
+        if !self.video_overlay_active.load(Ordering::Acquire) {
+            // Saved as on but not running: the app was restarted. Come back only while a browser
+            // really mirrors a video, so no empty window covers the game.
+            if telemetry.mirror_active && self.is_video_overlay_enabled() {
+                self.apply_video_overlay_enabled(true);
+            }
+            return;
+        }
+        if let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.update_telemetry(telemetry);
+        }
+    }
+
+    pub fn handle_video_follow_ws_disconnect(&self, browser_id: &str) {
+        if !self.video_overlay_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            let cur = ctrl.current_telemetry();
+            if cur.browser_id == browser_id {
+                // Keep `title_token` attached across transient MV3 SW WS reconnects so the live
+                // 60 FPS DWM thumbnail never flashes black; if the browser popup actually closed,
+                // `IsWindow(src_hwnd)` automatically detaches the thumbnail cleanly.
+                let mut next = cur;
+                next.mirror_active = false;
+                ctrl.update_telemetry(next);
+            }
+        }
+    }
+
+    pub fn handle_video_overlay_command(
+        self: &Arc<Self>,
+        cmd: gh_core::follow_play::FollowPlayOverlayCommand,
+    ) {
+        let now_s = self.start_instant.elapsed().as_secs_f64();
+        let (tab_id, owner_browser_id) = {
+            let mut vf = self
+                .video_follow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                cmd,
+                gh_core::follow_play::FollowPlayOverlayCommand::PlayPause
+                    | gh_core::follow_play::FollowPlayOverlayCommand::SeekTo(_)
+            ) && vf.engine.state() == gh_core::follow_play::FollowPlayState::Paused
+            {
+                vf.engine.on_manual_resume(now_s);
+                vf.last_cooldown_s = vf
+                    .engine
+                    .config()
+                    .manual_cooldown_s
+                    .ceil()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            (vf.active_tab_id as i64, vf.owner_browser_id.clone())
+        };
+        let cmd_seq = self.video_follow_cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut ev = cmd.to_json(tab_id, owner_browser_id.as_deref());
+        ev["cmd_seq"] = json!(cmd_seq);
+        let ws_sent = self.server.push_video_follow_ws_cmd(&ev);
+        if ws_sent == 0 {
+            self.server.broadcast(ev, false, false);
+        }
+        if cmd == gh_core::follow_play::FollowPlayOverlayCommand::CloseOverlay {
+            let _ = self.mutate_and_save_config(|c| {
+                c.video_overlay_enabled = false;
+            });
+            self.shutdown_video_overlay();
+        }
+    }
+
+    fn nearest_teleport_area_hint(&self, map_id: i32, wx: f64, wy: f64) -> Option<String> {
+        let db = self.maps_db();
+        let wps = db.waypoints_for_map(map_id);
+        let nearest = wps.iter().min_by(|a, b| {
+            let da = (a.x_pos - wx).hypot(a.y_pos - wy);
+            let db_ = (b.x_pos - wx).hypot(b.y_pos - wy);
+            da.total_cmp(&db_)
+        });
+        if let Some(wp) = nearest {
+            let areas = db.area_names_map();
+            if let Some(name) = areas.get(&wp.area_id).filter(|s| !s.trim().is_empty()) {
+                return Some(name.trim().to_owned());
+            }
+        }
+        db.map_name(map_id).map(str::to_owned)
+    }
+
+    /// Returns the fresh Streamer Beacon marker for Live Radar & Native World Map when enabled.
+    pub fn active_video_follow_streamer(&self) -> Option<RadarStreamerMarker> {
+        if !self.is_video_follow_enabled() {
+            return None;
+        }
+        let now_s = self.start_instant.elapsed().as_secs_f64();
+        let (marker, should_clear_stale) = {
+            let mut vf = self
+                .video_follow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = vf.engine.active_streamer(now_s) {
+                (
+                    Some(RadarStreamerMarker {
+                        map_id: s.map_id,
+                        world_x: s.world_x,
+                        world_y: s.world_y,
+                        heading_deg: s.heading_deg,
+                        paused: vf.engine.state()
+                            == gh_core::follow_play::FollowPlayState::Paused,
+                        cooldown_s: if vf.engine.state()
+                            == gh_core::follow_play::FollowPlayState::Cooldown
+                        {
+                            vf.last_cooldown_s
+                        } else {
+                            0
+                        },
+                        distance_m: vf.engine.last_distance_m(),
+                        is_underground: s.is_underground,
+                        nearest_tp_label: vf.last_tp_hint.clone(),
+                        trail: vf.engine.active_streamer_trail(now_s),
+                    }),
+                    false,
+                )
+            } else {
+                let clear = vf.last_broadcast_active;
+                if clear {
+                    vf.last_broadcast_active = false;
+                    vf.last_tp_hint = None;
+                }
+                (None, clear)
+            }
+        };
+        if should_clear_stale {
+            self.nav_hud
+                .set_video_follow_state(gh_hud::VideoFollowHudState::default());
+            self.server.broadcast(
+                json!({
+                    "type": "VIDEO_FOLLOW_STREAMER",
+                    "active": false,
+                }),
+                false,
+                false,
+            );
+        }
+        marker
+    }
+
+    /// Processes a single YouTube/Bilibili minimap crop from `POST /video_follow_frame`, runs
+    /// `HybridMinimapTracker::step_array3` (reusing shared global relocator, multimap DB,
+    /// `ug_provider` cave overlays, and `hd_provider` city tiles — 0 MB extra cache), falls back
+    /// to strictly verified player-vicinity city/cave relocation on cold-start miss, and evaluates
+    /// the 4-state `FollowPlayEngine` against the live player position.
+    pub fn ingest_video_follow_frame(
+        &self,
+        meta: &Value,
+        jpeg_bytes: &[u8],
+    ) -> CoreResult<Value> {
+        if !self.is_video_follow_enabled() {
+            return Ok(json!({
+                "ok": true,
+                "enabled": false,
+                "action": "none",
+                "state": "idle",
+                "locked": false,
+                "span_world": Value::Null,
+                "span_adjust": Value::Null,
+                "distance_m": Value::Null,
+                "map_mismatch": false,
+                "cooldown_remaining_s": 0.0,
+                "reason": "disabled",
+                "tp_hint": Value::Null,
+                "streamer": Value::Null,
+            }));
+        }
+
+        let now_s = self.start_instant.elapsed().as_secs_f64();
+        let tab_id = meta.get("tab_id").and_then(Value::as_u64).unwrap_or(0);
+        let browser_id: Option<String> = meta
+            .get("browser_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect());
+        let video_paused = meta
+            .get("paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let manual_resume = meta
+            .get("manual_resume")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cut = meta.get("cut").and_then(Value::as_bool).unwrap_or(false);
+
+        // Multi-browser single-owner lock: prevent two open browsers (e.g. Chrome + Edge)
+        // from interleaving frames and resetting each other's Follow-Play tracker.
+        if let Some(ref bid) = browser_id {
+            let mut vf = self
+                .video_follow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cur_owner) = vf.owner_browser_id
+                && cur_owner != bid
+            {
+                let age_s = (now_s - vf.owner_last_seen_s).max(0.0);
+                let ttl_s = if vf.owner_verified
+                    || vf.engine.state() == gh_core::follow_play::FollowPlayState::Paused
+                {
+                    5.0
+                } else {
+                    2.0
+                };
+                if age_s < ttl_s {
+                    return Ok(json!({
+                        "ok": true,
+                        "enabled": true,
+                        "action": "none",
+                        "state": vf.engine.state().as_str(),
+                        "locked": false,
+                        "ignored_non_owner": true,
+                        "span_world": Value::Null,
+                        "span_adjust": Value::Null,
+                        "distance_m": Value::Null,
+                        "map_mismatch": false,
+                        "cooldown_remaining_s": 0.0,
+                        "reason": "other_browser_owner",
+                        "tp_hint": Value::Null,
+                        "streamer": Value::Null,
+                    }));
+                }
+                // Previous owner went silent past TTL -> clean takeover.
+                vf.owner_browser_id = Some(bid.clone());
+                vf.owner_verified = false;
+                vf.active_tab_id = 0;
+                vf.lost_streak = 0;
+                if let Some(tr) = vf.tracker.as_mut() {
+                    tr.reset_for_video_cut(None);
+                }
+            } else if vf.owner_browser_id.is_none() {
+                vf.owner_browser_id = Some(bid.clone());
+                vf.owner_verified = false;
+            }
+            vf.owner_last_seen_s = now_s;
+        }
+
+        let player_sample = {
+            let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            gs.last_pos.as_ref().and_then(|lp| {
+                let wx = lp.get("world_x").and_then(Value::as_f64)?;
+                let wy = lp.get("world_y").and_then(Value::as_f64)?;
+                let map_id = lp.get("map_id").and_then(Value::as_i64).unwrap_or(2) as i32;
+                let is_underground = lp
+                    .get("is_underground")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let floor_id = lp
+                    .get("floor_id")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32);
+                let age_s = gs
+                    .last_pos_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                Some(gh_core::follow_play::WorldPoseSample {
+                    map_id,
+                    world_x: wx,
+                    world_y: wy,
+                    heading_deg: lp.get("heading").and_then(Value::as_f64),
+                    is_underground,
+                    floor_id,
+                    confidence: 1.0,
+                    timestamp_s: (now_s - age_s).max(0.0),
+                })
+            })
+        };
+        let target_map_id = player_sample.map(|p| p.map_id).unwrap_or(2);
+
+        let decoded_bgr = if jpeg_bytes.is_empty() {
+            None
+        } else {
+            let Some(dec) = decode_video_follow_jpeg_bgr(jpeg_bytes) else {
+                return Err(CoreError::InvalidArgument(
+                    "invalid or oversized video follow JPEG frame".to_owned(),
+                ));
+            };
+            Some(dec)
+        };
+
+        let mut frame_locked = false;
+        let mut frame_span_world: Option<f64> = None;
+        let mut frame_span_adjust: Option<f64> = None;
+
+        let (outcome, active_streamer, tp_hint, should_broadcast_web, hud_strip) = {
+            let mut vf = self
+                .video_follow
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            let streamer_sample = if let Some((w, h, bgr)) = decoded_bgr {
+                // Lazily instantiate video tracker reusing shared read-only maps_db, ug_provider,
+                // hd_provider, terrain_data, and global_relocator (0 MB extra cache).
+                if vf.tracker.is_none() {
+                    let assets = self.live_assets.read().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref loc) = assets.locator {
+                        let cache = Arc::new(
+                            gh_cv::tile_cache::LruTerrainTileCache::from_config(
+                                gh_cv::tile_cache::TileCacheConfig {
+                                    max_tiles: 48,
+                                    tile_size: 256,
+                                    npz_path: None,
+                                    use_default_npz: false,
+                                    disk_cache_dir: Some(self.paths.tiles_dir.clone()),
+                                    terrain_data: loc.terrain_data().clone(),
+                                    tile_provider: Some(
+                                        Arc::clone(&assets.hd_provider)
+                                            as Arc<dyn gh_core::traits::TileProvider>,
+                                    ),
+                                    async_fetch: true,
+                                },
+                            )
+                            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?,
+                        );
+                        let mut tcfg =
+                            gh_cv::minimap_tracker::MinimapTrackerConfig::production_defaults();
+                        tcfg.hold_on_phase_exhausted = false;
+                        tcfg.max_phase_fallback_frames = 2;
+                        tcfg.lost_timeout_seconds = 1.5;
+                        // Runs beside the game: `try_video_vicinity_lock` covers cities and caves.
+                        tcfg.enable_waypoint_search = false;
+                        let mut tr = HybridMinimapTracker::new(cache, tcfg)
+                            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?
+                            .with_multimap_db(Arc::clone(&assets.maps_db))
+                            .with_ug_provider(
+                                Arc::clone(&assets.ug_provider)
+                                    as Arc<dyn gh_core::traits::UndergroundOverlaySource>,
+                            );
+                        if let Some(reloc) = loc.global_relocator() {
+                            if target_map_id != 2 && reloc.has_map(target_map_id) {
+                                reloc.warmup_map_async(target_map_id);
+                            }
+                            tr = tr.with_global_relocator(reloc);
+                        }
+                        tr.reset_for_video_cut(Some(target_map_id));
+                        vf.active_map_id = target_map_id;
+                        vf.tracker = Some(tr);
+                    }
+                }
+
+                let switched_tab =
+                    tab_id != 0 && vf.active_tab_id != 0 && vf.active_tab_id != tab_id;
+                if tab_id != 0 {
+                    vf.active_tab_id = tab_id;
+                }
+                let switched_map = vf.active_map_id != target_map_id;
+                if cut || switched_tab || switched_map {
+                    vf.active_map_id = target_map_id;
+                    vf.lost_streak = 0;
+                    if switched_map
+                        && target_map_id != 2
+                        && let Some(ref loc) =
+                            self.live_assets.read().unwrap_or_else(|e| e.into_inner()).locator
+                        && let Some(reloc) = loc.global_relocator()
+                        && reloc.has_map(target_map_id)
+                    {
+                        reloc.warmup_map_async(target_map_id);
+                    }
+                    if let Some(tr) = vf.tracker.as_mut() {
+                        tr.reset_for_video_cut(Some(target_map_id));
+                    }
+                }
+
+                let vf_ref = &mut *vf;
+                if let Some(tr) = vf_ref.tracker.as_mut()
+                    && let Ok(view) =
+                        ndarray::ArrayView3::from_shape((h as usize, w as usize, 3), &bgr)
+                {
+                    use gh_cv::minimap_tracker::TrackerState;
+                    // A look around one place takes a few milliseconds and works in cities and on every
+                    // floor, where the search of the whole map is slow and finds nothing.
+                    let near = |tr: &mut HybridMinimapTracker, p: Option<gh_core::follow_play::WorldPoseSample>| {
+                        let p = p.filter(|p| p.map_id == target_map_id)?;
+                        let floor = p.floor_id.filter(|_| p.is_underground);
+                        tr.try_video_vicinity_lock(target_map_id, p.world_x, p.world_y, floor, view, now_s)
+                    };
+                    let was_tracking = tr.state() == TrackerState::Tracking;
+                    let guide = vf_ref.engine.active_streamer(now_s);
+                    // Following by movement alone slowly drifts off among streets and floors: there every
+                    // picture is matched with the map again.
+                    let detailed = guide.is_some_and(|g| g.is_underground)
+                        || tr.zoom_regime() == gh_cv::minimap_tracker::ZoomRegime::City;
+                    let minimap = HybridMinimapTracker::video_shows_minimap(view);
+                    let mut locked_pose = if !minimap || (was_tracking && !detailed) {
+                        None
+                    } else {
+                        near(tr, guide.filter(|_| !cut)).or_else(|| near(tr, player_sample))
+                    };
+                    if minimap && locked_pose.is_none() {
+                        locked_pose = tr.step_array3(Some(view), Some(now_s), None).ok().filter(|p| {
+                            p.state == TrackerState::Tracking && p.world_x.is_some() && p.world_y.is_some()
+                        });
+                        if locked_pose.is_none() && was_tracking && !detailed {
+                            locked_pose = near(tr, player_sample);
+                        }
+                    }
+                    if let Some(pose) = locked_pose.take() {
+                        vf_ref.lost_streak = 0;
+                        vf_ref.owner_verified = true;
+                        let span_w = tr.confirmed_span_world();
+                        vf_ref.last_span_world = span_w;
+                        frame_locked = true;
+                        frame_span_world = Some(span_w);
+                        if !pose.is_underground
+                            && pose.zoom_regime
+                                == gh_cv::minimap_tracker::ZoomRegime::OpenWorld
+                            && (245.0..=395.0).contains(&span_w)
+                        {
+                            let ratio = (315.0 / span_w).clamp(0.84, 1.18);
+                            if (ratio - 1.0).abs() >= 0.05 {
+                                frame_span_adjust = Some((ratio * 1000.0).round() / 1000.0);
+                            }
+                        }
+                        Some(gh_core::follow_play::WorldPoseSample {
+                            map_id: pose.map_id.unwrap_or(target_map_id),
+                            world_x: pose.world_x.unwrap(),
+                            world_y: pose.world_y.unwrap(),
+                            heading_deg: pose.body_heading.or(pose.camera_heading),
+                            is_underground: pose.is_underground,
+                            floor_id: pose.floor_id,
+                            confidence: pose.confidence,
+                            timestamp_s: now_s,
+                        })
+                    } else {
+                        vf_ref.lost_streak = vf_ref.lost_streak.saturating_add(1);
+                        // Keep multi-frame vote bins & cave/city continuity alive for ~3.2s
+                        // before hard-resetting after prolonged cutscenes/Map M.
+                        if vf_ref.lost_streak >= 8 {
+                            tr.reset_for_video_cut(Some(target_map_id));
+                            vf_ref.lost_streak = 0;
+                            vf_ref.owner_verified = false;
+                        }
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if manual_resume {
+                vf.engine.active_streamer(now_s)
+            } else {
+                None
+            };
+
+            let prev_state = vf.engine.state();
+            let outcome = vf.engine.step(gh_core::follow_play::FollowPlayStepInput {
+                now_s,
+                player: player_sample,
+                streamer: streamer_sample,
+                video_paused,
+                manual_resume,
+            });
+            vf.last_cooldown_s = outcome.cooldown_remaining_s.ceil().clamp(0.0, 255.0) as u8;
+            let active = vf.engine.active_streamer(now_s);
+
+            let tp_hint = if let Some(s) = active
+                && (outcome.map_mismatch
+                    || outcome
+                        .distance_m
+                        .is_some_and(|d| d >= gh_core::follow_play::TELEPORT_HINT_MIN_DIST_M))
+            {
+                self.nearest_teleport_area_hint(s.map_id, s.world_x, s.world_y)
+            } else {
+                None
+            };
+            vf.last_tp_hint = tp_hint.clone();
+
+            let state_changed = vf.engine.state() != prev_state;
+            let active_now = active.is_some();
+            let should_bcast = state_changed
+                || active_now != vf.last_broadcast_active
+                || (active_now && (now_s - vf.last_web_broadcast_s) >= 0.35);
+            if should_bcast {
+                vf.last_web_broadcast_s = now_s;
+                vf.last_broadcast_active = active_now;
+            }
+
+            let hud_strip = if let Some(s) = active {
+                gh_hud::VideoFollowHudState {
+                    active: true,
+                    paused: vf.engine.state() == gh_core::follow_play::FollowPlayState::Paused,
+                    cooldown_s: if vf.engine.state()
+                        == gh_core::follow_play::FollowPlayState::Cooldown
+                    {
+                        vf.last_cooldown_s
+                    } else {
+                        0
+                    },
+                    distance_m: vf.engine.last_distance_m(),
+                    is_underground: s.is_underground,
+                    tp_hint: tp_hint.clone().unwrap_or_default(),
+                }
+            } else {
+                gh_hud::VideoFollowHudState::default()
+            };
+
+            (outcome, active, tp_hint, should_bcast, hud_strip)
+        };
+
+        self.nav_hud.set_video_follow_state(hud_strip.clone());
+        if self.video_overlay_active.load(Ordering::Acquire)
+            && let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.update_follow_state(hud_strip);
+        }
+        if should_broadcast_web {
+            if let Some(s) = active_streamer {
+                self.server.broadcast(
+                    json!({
+                        "type": "VIDEO_FOLLOW_STREAMER",
+                        "active": true,
+                        "map_id": s.map_id,
+                        "lat": s.world_y,
+                        "lng": s.world_x,
+                        "world_x": s.world_x,
+                        "world_y": s.world_y,
+                        "heading_deg": s.heading_deg,
+                        "is_underground": s.is_underground,
+                        "floor_id": s.floor_id,
+                        "state": outcome.state.as_str(),
+                        "paused": outcome.state == gh_core::follow_play::FollowPlayState::Paused,
+                        "cooldown_s": outcome.cooldown_remaining_s.ceil().clamp(0.0, 255.0) as u8,
+                        "distance_m": outcome.distance_m,
+                        "tp_hint": tp_hint,
+                    }),
+                    false,
+                    false,
+                );
+            } else {
+                self.server.broadcast(
+                    json!({
+                        "type": "VIDEO_FOLLOW_STREAMER",
+                        "active": false,
+                    }),
+                    false,
+                    false,
+                );
+            }
+            self.refresh_world_map_if_open();
+        }
+
+        let streamer_json = active_streamer.map(|s| {
+            json!({
+                "map_id": s.map_id,
+                "world_x": s.world_x,
+                "world_y": s.world_y,
+                "heading_deg": s.heading_deg,
+                "is_underground": s.is_underground,
+                "floor_id": s.floor_id,
+                "confidence": s.confidence,
+            })
+        });
+
+        Ok(json!({
+            "ok": true,
+            "enabled": true,
+            "action": outcome.decision.as_str(),
+            "state": outcome.state.as_str(),
+            "locked": frame_locked,
+            "span_world": frame_span_world,
+            "span_adjust": frame_span_adjust,
+            "distance_m": outcome.distance_m,
+            "map_mismatch": outcome.map_mismatch,
+            "cooldown_remaining_s": outcome.cooldown_remaining_s,
+            "reason": outcome.reason,
+            "tp_hint": tp_hint,
+            "streamer": streamer_json,
+        }))
     }
 
     fn find_nearby_appsample_guide_pin(&self, pin: &NavPin) -> Option<(String, String, String)> {
@@ -6534,7 +7533,9 @@ impl AppState {
             self.nav_hud.set_edit_mode(false);
             self.nav_hud.set_guide_open(false, None);
             self.set_radar_edit_mode(false);
+            self.set_video_overlay_edit_mode(false);
             self.hide_radar();
+            self.hide_video_overlay();
             self.state_machine
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -6963,7 +7964,11 @@ impl AppState {
             edit_req_toggle: bool,
             edit_req_set: Option<bool>,
             capture_visible_set: Option<bool>,
+            combat_auto_fade_disabled: bool,
             guide_video_disabled: bool,
+            video_follow_disabled: bool,
+            video_overlay_opacity_set: Option<f64>,
+            video_overlay_reset: bool,
             guide_zoom_set: Option<String>,
             guide_source_set: Option<String>,
             hide_mmap: bool,
@@ -7038,6 +8043,14 @@ impl AppState {
                 plan.capture_visible_set = Some(vis);
             }
 
+            if let Some(cf_req) = req.get("combat_auto_fade").filter(|v| !v.is_null()) {
+                let en = json_truthy(Some(cf_req), true);
+                cfg.combat_auto_fade = en;
+                if !en {
+                    plan.combat_auto_fade_disabled = true;
+                }
+            }
+
             if let Some(gv_req) = req
                 .get("guide_video_enabled")
                 .or_else(|| req.get("nav_hud_guide_video_enabled"))
@@ -7048,6 +8061,39 @@ impl AppState {
                 if !en {
                     plan.guide_video_disabled = true;
                 }
+            }
+
+            if let Some(vf_req) = req.get("video_follow_enabled").filter(|v| !v.is_null()) {
+                let en = json_truthy(Some(vf_req), false);
+                cfg.video_follow_enabled = en;
+                if !en {
+                    plan.video_follow_disabled = true;
+                    cfg.video_overlay_enabled = false;
+                }
+            }
+
+            if let Some(vo_req) = req.get("video_overlay_enabled").filter(|v| !v.is_null()) {
+                let en = json_truthy(Some(vo_req), false);
+                cfg.video_overlay_enabled = en;
+                if en {
+                    cfg.video_follow_enabled = true;
+                }
+            }
+
+            if let Some(op_req) = req.get("video_overlay_opacity").and_then(Value::as_f64)
+                && op_req.is_finite()
+            {
+                let clamped = op_req.clamp(
+                    gh_core::config::VIDEO_OVERLAY_OPACITY_MIN,
+                    gh_core::config::VIDEO_OVERLAY_OPACITY_MAX,
+                );
+                cfg.video_overlay_opacity = clamped;
+                plan.video_overlay_opacity_set = Some(clamped);
+            }
+
+            if json_truthy(req.get("video_overlay_reset"), false) {
+                cfg.video_overlay_rect = None;
+                plan.video_overlay_reset = true;
             }
 
             if let Some(zoom_req) = req
@@ -7099,9 +8145,11 @@ impl AppState {
         if plan.edit_req_toggle {
             let editing = self.nav_hud.toggle_edit_mode();
             self.set_radar_edit_mode(editing);
+            self.set_video_overlay_edit_mode(editing);
         } else if let Some(want) = plan.edit_req_set {
             self.nav_hud.set_edit_mode(want);
             self.set_radar_edit_mode(want);
+            self.set_video_overlay_edit_mode(want);
         }
         if let Some(vis) = plan.capture_visible_set {
             self.nav_hud.set_capture_visible(vis);
@@ -7112,16 +8160,43 @@ impl AppState {
             {
                 ctrl.set_capture_visible(vis);
             }
+            if self.video_overlay_active.load(Ordering::Acquire)
+                && let Ok(guard) = self.video_overlay.lock()
+                && let Some(ref ctrl) = *guard
+            {
+                ctrl.set_capture_visible(vis);
+            }
             if !vis {
                 self.mmap_overlay.set_capture_visible(false);
                 self.capturer.release_window_capture();
             }
         }
+        if let Some(op) = plan.video_overlay_opacity_set
+            && self.video_overlay_active.load(Ordering::Acquire)
+            && let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.set_opacity(op);
+        }
+        if plan.video_overlay_reset
+            && self.video_overlay_active.load(Ordering::Acquire)
+            && let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.reset_layout();
+        }
         if let Some(ref gz) = plan.guide_zoom_set {
             self.nav_hud.set_guide_zoom_mode(gz);
         }
+        if plan.combat_auto_fade_disabled || !cfg_clone.nav_hud_enabled {
+            self.set_overlays_combat_faded(false);
+        }
         if plan.guide_video_disabled || !cfg_clone.nav_hud_enabled {
             self.stop_guide_video(true, true);
+        }
+        if plan.video_follow_disabled {
+            self.reset_video_follow();
+            self.shutdown_video_overlay();
         }
         if plan.hide_mmap {
             self.mmap_overlay.hide();
@@ -7141,8 +8216,13 @@ impl AppState {
             "edit_mode": edit_mode,
             "capture_visible": cfg_clone.nav_hud_capture_visible,
             "nav_hud_capture_visible": cfg_clone.nav_hud_capture_visible,
+            "combat_auto_fade": cfg_clone.combat_auto_fade,
             "guide_video_enabled": cfg_clone.nav_hud_guide_video_enabled,
             "nav_hud_guide_video_enabled": cfg_clone.nav_hud_guide_video_enabled,
+            "video_follow_enabled": cfg_clone.video_follow_enabled,
+            "video_overlay_enabled": cfg_clone.video_overlay_enabled,
+            "video_overlay_opacity": cfg_clone.video_overlay_opacity,
+            "video_overlay_rect": cfg_clone.video_overlay_rect,
             "guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "nav_hud_guide_zoom_mode": cfg_clone.nav_hud_guide_zoom_mode,
             "guide_source": cfg_clone.nav_hud_guide_source,
@@ -8395,6 +9475,7 @@ impl AppState {
         }
         self.nav_hud.set_edit_mode(false);
         self.set_radar_edit_mode(false);
+        self.set_video_overlay_edit_mode(false);
         let _ = self.hotkey_mgr.set_enabled("edit_mode_cancel", false);
         self.nav_flash("hud.edit.saved", HudPalette::Success, 2.0, &[]);
     }
@@ -8402,6 +9483,7 @@ impl AppState {
     pub fn handle_nav_layout_hotkey(&self) {
         let editing = self.nav_hud.toggle_edit_mode();
         self.set_radar_edit_mode(editing);
+        self.set_video_overlay_edit_mode(editing);
         self.sync_edit_mode_escape_hotkey();
         if !editing {
             self.nav_flash("hud.edit.saved", HudPalette::Success, 2.0, &[]);
@@ -8530,6 +9612,22 @@ impl AppState {
             && let Some(ref ctrl) = *guard
         {
             ctrl.hide();
+        }
+    }
+
+    pub fn set_overlays_combat_faded(&self, faded: bool) {
+        self.nav_hud.set_combat_faded(faded);
+        if self.radar_active.load(Ordering::Acquire)
+            && let Ok(guard) = self.radar_map.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.set_combat_faded(faded);
+        }
+        if self.video_overlay_active.load(Ordering::Acquire)
+            && let Ok(guard) = self.video_overlay.lock()
+            && let Some(ref ctrl) = *guard
+        {
+            ctrl.set_combat_faded(faded);
         }
     }
 
@@ -12882,6 +13980,7 @@ impl AppState {
             target_display_name,
             route_anchor: overlay.route_anchor,
             route_legs,
+            streamer: self.active_video_follow_streamer(),
             selected_pin_detail,
             manual_floor_locked,
             manual_floor_label,
@@ -12901,6 +14000,8 @@ impl AppState {
             guide_source: cfg.nav_hud_guide_source,
             mmap_overlay_mode: cfg.mmap_overlay_mode,
             capture_visible: cfg.nav_hud_capture_visible,
+            combat_auto_fade: cfg.combat_auto_fade,
+            video_follow_enabled: cfg.video_follow_enabled,
             radar_enabled: cfg.radar_enabled,
             radar_zoom: cfg.radar_zoom,
             radar_opacity: (cfg.radar_opacity.clamp(0.2, 1.0) * 100.0).round() as i32,
@@ -13911,6 +15012,30 @@ impl AppState {
                     .unwrap_or_else(|e| e.into_inner())
                     .nav_hud_capture_visible;
                 if let Ok(res) = self.set_nav_hud(&json!({ "capture_visible": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::ToggleCombatAutoFade => {
+                let next = !self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .combat_auto_fade;
+                if let Ok(res) = self.set_nav_hud(&json!({ "combat_auto_fade": next })) {
+                    let mut m = res.as_object().cloned().unwrap_or_default();
+                    m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
+                    self.server.broadcast(Value::Object(m), false, false);
+                }
+            }
+            WorldMapAction::ToggleVideoFollow => {
+                let next = !self
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .video_follow_enabled;
+                if let Ok(res) = self.set_nav_hud(&json!({ "video_follow_enabled": next })) {
                     let mut m = res.as_object().cloned().unwrap_or_default();
                     m.insert("type".to_owned(), Value::String("NAV_HUD_UPDATED".to_owned()));
                     self.server.broadcast(Value::Object(m), false, false);
@@ -15225,6 +16350,7 @@ impl AppState {
             )
         };
         let edit_hint = self.cached_radar_edit_hint();
+        let streamer = self.active_video_follow_streamer();
 
         if let Ok(guard) = self.radar_map.lock()
             && let Some(ref ctrl) = *guard
@@ -15250,6 +16376,7 @@ impl AppState {
                 target,
                 route_anchor,
                 route_legs,
+                streamer,
                 capture_visible,
                 edit_hint,
             });
@@ -15611,6 +16738,10 @@ fn make_test_state_full(
         guide_fetcher: custom_guide_fetcher
             .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),
         guide_video_state: Mutex::new(GuideVideoRuntimeState::default()),
+        video_follow: Mutex::new(VideoFollowRuntime::default()),
+        video_overlay: Mutex::new(None),
+        video_overlay_active: AtomicBool::new(false),
+        video_follow_cmd_seq: AtomicU64::new(initial_video_follow_cmd_seq()),
         kongying_video_index: Arc::new(KongyingVideoIndex::new()),
         label_catalog: test_label_catalog,
         local_catalog: Arc::new(LocalCatalogManager::new(
@@ -19858,6 +20989,30 @@ mod tests {
         assert_eq!(next_video_cmd(port, &mut seq).await["time_secs"], json!(42.0));
         assert_eq!(state.nav_hud.guide_video_time_s(), 42.0);
 
+        // Quick seek ±5s stays clamped within the pin's segment [42, 55 - 0.5] and broadcasts seek_abs.
+        state.nav_hud.mutate_guide_video_state(|v| {
+            v.duration_s = 180.0;
+            v.segment_s = Some((42.0, 55.0));
+            v.current_time_s = 44.0;
+            true
+        });
+        state.handle_guide_video_control_action(GuideVideoControlAction::SeekDelta { delta_secs: 5 });
+        let ev = next_video_cmd(port, &mut seq).await;
+        assert_eq!((&ev["action"], &ev["time_secs"], &ev["final"]), (&json!("seek_abs"), &json!(49.0), &json!(true)));
+        state.handle_guide_video_control_action(GuideVideoControlAction::SeekDelta { delta_secs: 10 });
+        let ev = next_video_cmd(port, &mut seq).await;
+        assert_eq!(ev["time_secs"], json!(54.5), "+5/+10 must clamp 0.5s before pin segment end");
+        state.handle_guide_video_control_action(GuideVideoControlAction::SeekDelta { delta_secs: -20 });
+        let ev = next_video_cmd(port, &mut seq).await;
+        assert_eq!(ev["time_secs"], json!(42.0), "-5/-20 must clamp at pin segment start");
+
+        // Playback speed cycle: 1x -> 1.5x -> 2x -> 0.75x -> 1x.
+        for expected_rate in [1.5, 2.0, 0.75, 1.0] {
+            state.handle_guide_video_control_action(GuideVideoControlAction::CyclePlaybackRate);
+            let ev = next_video_cmd(port, &mut seq).await;
+            assert_eq!((&ev["action"], &ev["session_id"], &ev["rate"]), (&json!("set_rate"), &json!(sid), &json!(expected_rate)));
+        }
+
         // Three pictures, 150 ms between the last two: one stall, seen by nobody but the stats.
         let picture = json!({ "session_id": sid, "state": "playing", "buf": 41.5, "block": 9.0, "end": 55.0 });
         let mut jpeg = std::io::Cursor::new(Vec::new());
@@ -22740,6 +23895,269 @@ mod tests {
             );
         }
 
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_follow_default_off_rejects_bad_jpeg_and_drives_pause_cooldown_and_radar_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_video_follow_state_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let state = make_test_state(&root);
+
+        // 1. Default OFF = zero-overhead no-op, no tracker allocated, no radar marker.
+        assert!(!state.is_video_follow_enabled());
+        let off = state
+            .ingest_video_follow_frame(&json!({ "tab_id": 1 }), b"not-a-jpeg")
+            .expect("disabled ingest returns ok=true enabled=false");
+        assert_eq!(off["enabled"], json!(false));
+        assert_eq!(off["reason"], json!("disabled"));
+        assert!(state.video_follow.lock().unwrap().tracker.is_none());
+        assert!(state.active_video_follow_streamer().is_none());
+
+        // 2. Enable via set_nav_hud -> bad JPEG is rejected with InvalidArgument.
+        let res = state
+            .set_nav_hud(&json!({ "video_follow_enabled": true }))
+            .expect("enable video_follow");
+        assert_eq!(res["video_follow_enabled"], json!(true));
+        assert!(state.is_video_follow_enabled());
+        assert!(
+            state
+                .ingest_video_follow_frame(&json!({ "tab_id": 1 }), b"corrupt-jpeg")
+                .is_err()
+        );
+
+        // 3. Drive FollowPlayEngine + active_video_follow_streamer + manual_resume cooldown.
+        {
+            let mut gs = state.game_state.lock().unwrap();
+            gs.last_pos = Some(json!({ "map_id": 2, "world_x": 0.0, "world_y": 0.0, "heading": 0.0 }));
+            gs.last_pos_at = Some(Instant::now());
+        }
+        let now_s = state.start_instant.elapsed().as_secs_f64();
+        {
+            let mut vf = state.video_follow.lock().unwrap();
+            for i in 0..3 {
+                let ts = (now_s - 0.8 + f64::from(i) * 0.4).max(0.0);
+                let _ = vf.engine.step(gh_core::follow_play::FollowPlayStepInput {
+                    now_s: ts,
+                    player: Some(gh_core::follow_play::WorldPoseSample {
+                        map_id: 2,
+                        world_x: 0.0,
+                        world_y: 0.0,
+                        heading_deg: Some(0.0),
+                        is_underground: false,
+                        floor_id: None,
+                        confidence: 1.0,
+                        timestamp_s: ts,
+                    }),
+                    streamer: Some(gh_core::follow_play::WorldPoseSample {
+                        map_id: 2,
+                        world_x: 80.0,
+                        world_y: 0.0,
+                        heading_deg: Some(90.0),
+                        is_underground: true,
+                        floor_id: Some(101),
+                        confidence: 0.9,
+                        timestamp_s: ts,
+                    }),
+                    video_paused: false,
+                    manual_resume: false,
+                });
+            }
+        }
+        let marker = state
+            .active_video_follow_streamer()
+            .expect("streamer marker must be active for Live Radar");
+        assert_eq!(marker.map_id, 2);
+        assert!(marker.paused);
+        assert!(marker.is_underground);
+        assert!((marker.world_x - 80.0).abs() < 1e-6);
+
+        // Hands-free command broadcasts VIDEO_FOLLOW_CMD and enters cooldown when paused.
+        let cmd_res = state
+            .dispatch_video_follow_control(gh_core::follow_play::FollowPlayControlAction::SeekBack5);
+        assert_eq!(cmd_res["ok"], json!(true));
+        assert_eq!(cmd_res["action"], json!("seek_rel"));
+        assert_eq!(cmd_res["delta_s"], json!(-5.0));
+
+        // Empty-body manual_resume frame transitions Paused -> Cooldown cleanly and claims browser ownership.
+        let cd = state
+            .ingest_video_follow_frame(
+                &json!({ "tab_id": 1, "browser_id": "chrome-a", "paused": false, "manual_resume": true }),
+                &[],
+            )
+            .expect("manual_resume ok");
+        assert_eq!(cd["state"], json!("cooldown"));
+        assert_eq!(cd["action"], json!("none"));
+
+        // Second browser while chrome-a is active is politely ignored without clobbering state.
+        let ignored = state
+            .ingest_video_follow_frame(
+                &json!({ "tab_id": 99, "browser_id": "edge-b", "paused": false }),
+                &[],
+            )
+            .expect("non-owner returns ok ignored");
+        assert_eq!(ignored["ignored_non_owner"], json!(true));
+        assert_eq!(ignored["reason"], json!("other_browser_owner"));
+        assert_eq!(
+            state.video_follow.lock().unwrap().owner_browser_id.as_deref(),
+            Some("chrome-a")
+        );
+
+        // Once previous owner goes silent past TTL (>5s), second browser cleanly takes over.
+        {
+            let mut vf = state.video_follow.lock().unwrap();
+            vf.owner_last_seen_s = (vf.owner_last_seen_s - 6.0).max(-10.0);
+        }
+        let took_over = state
+            .ingest_video_follow_frame(
+                &json!({ "tab_id": 99, "browser_id": "edge-b", "paused": false }),
+                &[],
+            )
+            .expect("ttl takeover ok");
+        assert!(took_over.get("ignored_non_owner").is_none());
+        assert_eq!(
+            state.video_follow.lock().unwrap().owner_browser_id.as_deref(),
+            Some("edge-b")
+        );
+
+        // 4. Disabling immediately resets FSM, owner & drops Radar marker.
+        let _ = state
+            .set_nav_hud(&json!({ "video_follow_enabled": false }))
+            .expect("disable video_follow");
+        assert!(state.active_video_follow_streamer().is_none());
+        assert_eq!(
+            state.video_follow.lock().unwrap().engine.state(),
+            gh_core::follow_play::FollowPlayState::Idle
+        );
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_overlay_zero_overhead_lifecycle_ws_telemetry_and_commands() {
+        let root = std::env::temp_dir().join(format!(
+            "gh_video_overlay_state_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let state = make_test_state(&root);
+
+        // 1. Default OFF = strict zero overhead (None controller).
+        assert!(!state.is_video_overlay_enabled());
+        assert!(!state.is_video_overlay_active());
+        assert!(state.video_overlay.lock().unwrap().is_none());
+
+        // 1b. Early WS telemetry arriving BEFORE overlay spawns is cached and immediately seeded.
+        state.handle_video_follow_ws_message(
+            "chrome-ov",
+            &json!({
+                "type": "telemetry",
+                "tab_id": 77,
+                "title_token": "GH-VF-early1234567",
+                "current_time_s": 42.0,
+                "duration_s": 1200.0,
+                "paused": true,
+                "muted": false,
+                "playback_rate": 1.0,
+                "video_res": [1920, 1080],
+                "mirror_active": true
+            }),
+        );
+
+        // 2. Enabling video_overlay via set_nav_hud + apply_video_overlay_enabled spawns controller.
+        let res = state
+            .set_nav_hud(&json!({ "video_overlay_enabled": true, "video_overlay_opacity": 0.92 }))
+            .expect("enable video_overlay");
+        assert_eq!(res["video_overlay_enabled"], json!(true));
+        assert_eq!(res["video_follow_enabled"], json!(true));
+        state.apply_video_overlay_enabled(true);
+        assert!(state.is_video_overlay_active());
+        assert!(state.video_overlay.lock().unwrap().is_some());
+        {
+            let guard = state.video_overlay.lock().unwrap();
+            let seeded = guard.as_ref().unwrap().current_telemetry();
+            assert_eq!(seeded.title_token.as_deref(), Some("GH-VF-early1234567"));
+            assert!((seeded.current_time_s - 42.0).abs() < 0.01);
+        }
+
+        // 3. WS telemetry updates overlay controller and active_tab_id cleanly.
+        state.handle_video_follow_ws_message(
+            "chrome-ov",
+            &json!({
+                "type": "telemetry",
+                "tab_id": 77,
+                "title_token": "GH-VF-a1b2",
+                "current_time_s": 88.5,
+                "duration_s": 1200.0,
+                "paused": false,
+                "muted": false,
+                "playback_rate": 1.0,
+                "video_rect_css": [0.0, 56.0, 1280.0, 720.0],
+                "viewport_css": [1280.0, 776.0],
+                "dpr": 1.0,
+                "video_res": [1920, 1080],
+                "tab_capture_active": true,
+                "mirror_active": true
+            }),
+        );
+        {
+            let guard = state.video_overlay.lock().unwrap();
+            let tel = guard.as_ref().unwrap().current_telemetry();
+            assert_eq!(tel.title_token.as_deref(), Some("GH-VF-a1b2"));
+            assert_eq!(tel.video_res, Some([1920, 1080]));
+            assert!((tel.current_time_s - 88.5).abs() < 0.01);
+        }
+
+        // 3b. App restart: saved as on, controller gone. Only a browser that mirrors brings it back.
+        let telemetry = |mirror: bool| {
+            json!({ "type": "telemetry", "tab_id": 77, "title_token": "GH-VF-a1b2", "mirror_active": mirror })
+        };
+        state.shutdown_video_overlay();
+        assert!(state.is_video_overlay_enabled());
+        state.handle_video_follow_ws_message("chrome-ov", &telemetry(false));
+        assert!(!state.is_video_overlay_active());
+        state.handle_video_follow_ws_message("chrome-ov", &telemetry(true));
+        assert!(state.is_video_overlay_active());
+
+        // 4. Overlay CloseOverlay command persists off & tears down controller to None.
+        state.handle_video_overlay_command(gh_core::follow_play::FollowPlayOverlayCommand::SeekTo(120.0));
+        state.handle_video_overlay_command(gh_core::follow_play::FollowPlayOverlayCommand::CloseOverlay);
+        assert!(!state.is_video_overlay_enabled());
+        assert!(!state.is_video_overlay_active());
+        assert!(state.video_overlay.lock().unwrap().is_none());
+
+        // 5. Closed by the player: late telemetry must not open it again.
+        state.handle_video_follow_ws_message("chrome-ov", &telemetry(true));
+        assert!(!state.is_video_overlay_active());
+
+        // 6. The extension ignores a cmd_seq that is not above the last one it saw, also across an
+        //    app restart, and reads it as a JS number.
+        let last_seq = state.video_follow_cmd_seq.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1));
+        let next_run = initial_video_follow_cmd_seq();
+        assert!(next_run > last_seq && next_run < (1 << 53));
+
+        state.shutdown_video_overlay();
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

@@ -166,9 +166,16 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnHudEdit = document.getElementById('btn-hud-edit');
   const toggleHudCapture = document.getElementById('toggle-hud-capture');
   const toggleHudGuideVideo = document.getElementById('toggle-hud-guide-video');
+  const toggleHudCombatFade = document.getElementById('toggle-hud-combat-fade');
+  const toggleVideoFollow = document.getElementById('toggle-video-follow');
+  const btnVfOverlay = document.getElementById('btn-vf-overlay');
+  const btnVfPinTab = document.getElementById('btn-vf-pin-tab');
+  let vfTabsCache = { activeTabId: null, pinnedTabId: null, overlayEnabled: false, tabs: [] };
   let hudEditBusy = false;
   let guideVideoPermitted = true; // until the browser answers
   let guideVideoPermissionHinted = false;
+  let videoFollowPermitted = true; // until the browser answers
+  let videoFollowPermissionHinted = false;
   let localControlEditGen = 0;
   let audioVolumeDragging = false;
   let gpRecordOpSeq = 0;
@@ -602,6 +609,8 @@ document.addEventListener('DOMContentLoaded', () => {
       if (btnHudEdit) btnHudEdit.disabled = true;
       if (toggleHudCapture) toggleHudCapture.disabled = true;
       if (toggleHudGuideVideo) toggleHudGuideVideo.disabled = true;
+      if (toggleHudCombatFade) toggleHudCombatFade.disabled = true;
+      if (toggleVideoFollow) toggleVideoFollow.disabled = true;
     } else {
       syncHudSubGroupState();
     }
@@ -645,6 +654,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnHudEdit) btnHudEdit.disabled = !enabled || hudEditBusy;
     if (toggleHudCapture) toggleHudCapture.disabled = !enabled;
     if (toggleHudGuideVideo) toggleHudGuideVideo.disabled = !enabled;
+    if (toggleHudCombatFade) toggleHudCombatFade.disabled = !enabled;
+    if (toggleVideoFollow) toggleVideoFollow.disabled = !enabled;
   }
 
   function renderLangToggleUI(lang) {
@@ -994,7 +1005,7 @@ document.addEventListener('DOMContentLoaded', () => {
       mapTabStatus.textContent = baseTabText;
     }
 
-    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.16.1';
+    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.17.0';
     const curVerText = verRaw.startsWith('v') ? verRaw : `v${verRaw}`;
     const updSummary = (currentUpdateState && typeof currentUpdateState === 'object')
       ? currentUpdateState
@@ -1158,7 +1169,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (toggleHudCapture && typeof currentLastStatus.nav_hud_capture_visible === 'boolean' && !isControlBusy('hud_capture')) {
         toggleHudCapture.checked = currentLastStatus.nav_hud_capture_visible;
       }
+      if (toggleHudCombatFade && typeof currentLastStatus.combat_auto_fade === 'boolean' && !isControlBusy('hud_combat_fade')) {
+        toggleHudCombatFade.checked = currentLastStatus.combat_auto_fade;
+      }
       syncGuideVideoToggle();
+      syncVideoFollowToggle();
       if (selectHudGuideZoom && typeof currentLastStatus.nav_hud_guide_zoom_mode === 'string' && document.activeElement !== selectHudGuideZoom && !isControlBusy('hud_guide_zoom')) {
         const zmode = currentLastStatus.nav_hud_guide_zoom_mode;
         if (Array.from(selectHudGuideZoom.options).some((o) => o.value === zmode)) {
@@ -2908,6 +2923,12 @@ document.addEventListener('DOMContentLoaded', () => {
     'https://m.youtube.com/*',
     'https://player.bilibili.com/*'
   ];
+  const VIDEO_FOLLOW_ORIGINS = [
+    'https://www.youtube.com/*',
+    'https://m.youtube.com/*',
+    'https://www.bilibili.com/*',
+    'https://m.bilibili.com/*'
+  ];
 
   // The switch is on only when videos really work here: the app setting AND this browser's
   // permission. Without the permission it shows off, so switching it on asks for it.
@@ -2921,21 +2942,106 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function renderVideoFollowTabPin() {
+    const enabled = Boolean(
+      currentLastStatus && currentLastStatus.video_follow_enabled && videoFollowPermitted
+    );
+    const tabs = Array.isArray(vfTabsCache.tabs) ? vfTabsCache.tabs : [];
+    const overlayOn = Boolean(
+      vfTabsCache.overlayEnabled || (currentLastStatus && currentLastStatus.video_overlay_active)
+    );
+    if (btnVfOverlay) {
+      if (!enabled && !overlayOn) {
+        btnVfOverlay.hidden = true;
+        btnVfOverlay.classList.remove('is-active');
+      } else {
+        btnVfOverlay.hidden = false;
+        btnVfOverlay.classList.toggle('is-active', overlayOn);
+      }
+    }
+    if (!btnVfPinTab) return;
+    if (!enabled || tabs.length === 0) {
+      btnVfPinTab.hidden = true;
+      btnVfPinTab.classList.remove('is-pinned');
+      return;
+    }
+    btnVfPinTab.hidden = false;
+    const pinned = tabs.find((x) => x.id === vfTabsCache.pinnedTabId) || null;
+    const active = pinned || tabs.find((x) => x.id === vfTabsCache.activeTabId) || tabs[0];
+    btnVfPinTab.classList.toggle('is-pinned', Boolean(pinned));
+    const titleText = pinned
+      ? t('popup.nav_hud.video_follow_pin_locked', { title: pinned.title })
+      : t('popup.nav_hud.video_follow_pin_auto', { title: active ? active.title : '' });
+    btnVfPinTab.title = titleText;
+    btnVfPinTab.setAttribute('aria-label', titleText);
+  }
+
+  let videoFollowFrozenHinted = false;
+
+  function refreshVideoFollowTabPin() {
+    if (!btnVfPinTab && !btnVfOverlay) return;
+    const enabled = Boolean(
+      currentLastStatus && currentLastStatus.video_follow_enabled && videoFollowPermitted
+    );
+    if (!enabled) {
+      if (btnVfPinTab) btnVfPinTab.hidden = true;
+      if (btnVfOverlay && !(currentLastStatus && currentLastStatus.video_overlay_active)) {
+        btnVfOverlay.hidden = true;
+      }
+      videoFollowFrozenHinted = false;
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage({ kind: 'GH_VF_GET_TABS' }, (resp) => {
+        void (chrome.runtime && chrome.runtime.lastError);
+        if (resp && resp.ok) {
+          vfTabsCache = {
+            activeTabId: resp.activeTabId || null,
+            pinnedTabId: resp.pinnedTabId || null,
+            overlayEnabled: Boolean(resp.overlayEnabled),
+            tabs: Array.isArray(resp.tabs) ? resp.tabs : []
+          };
+          if (resp.frozen) {
+            if (!videoFollowFrozenHinted) {
+              videoFollowFrozenHinted = true;
+              showFeedback(t('popup.nav_hud.video_follow_frozen_hint'), 'warning', 6000);
+            }
+          } else {
+            videoFollowFrozenHinted = false;
+          }
+        }
+        renderVideoFollowTabPin();
+      });
+    } catch (e) {}
+  }
+
+  function syncVideoFollowToggle() {
+    const enabled = currentLastStatus && currentLastStatus.video_follow_enabled;
+    if (!toggleVideoFollow || isControlBusy('video_follow') || typeof enabled !== 'boolean') return;
+    toggleVideoFollow.checked = enabled && videoFollowPermitted;
+    if (enabled && !videoFollowPermitted && !videoFollowPermissionHinted) {
+      videoFollowPermissionHinted = true;
+      showFeedback(t('popup.nav_hud.video_follow_perm_denied'), 'warning');
+    }
+    refreshVideoFollowTabPin();
+  }
+
   async function refreshGuideVideoPermission() {
     try {
       const api = (typeof browser !== 'undefined' && browser && browser.permissions) ? browser : chrome;
       guideVideoPermitted = Boolean(await api.permissions.contains({ origins: GUIDE_VIDEO_ORIGINS }));
+      videoFollowPermitted = Boolean(await api.permissions.contains({ origins: VIDEO_FOLLOW_ORIGINS }));
     } catch (e) {
       return;
     }
     syncGuideVideoToggle();
+    syncVideoFollowToggle();
   }
   refreshGuideVideoPermission();
 
   // Firefox MV3 requires calling permissions.request() synchronously inside the user gesture
   // without awaiting anything beforehand.
-  function requestGuideVideoOriginPermissions() {
-    const origins = GUIDE_VIDEO_ORIGINS;
+  function requestOriginPermissions(origins) {
     try {
       if (typeof browser !== 'undefined' && browser && browser.permissions && typeof browser.permissions.request === 'function') {
         return Promise.resolve(browser.permissions.request({ origins }))
@@ -2958,6 +3064,10 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     } catch (e) {}
     return Promise.resolve(false);
+  }
+
+  function requestGuideVideoOriginPermissions() {
+    return requestOriginPermissions(GUIDE_VIDEO_ORIGINS);
   }
 
   if (toggleHudGuideVideo) {
@@ -3023,6 +3133,184 @@ document.addEventListener('DOMContentLoaded', () => {
           showFeedback(t('popup.modes.offline_error'), 'error');
         }
       });
+    });
+  }
+
+  if (toggleHudCombatFade) {
+    toggleHudCombatFade.addEventListener('change', () => {
+      const want = Boolean(toggleHudCombatFade.checked);
+      showFeedback('');
+      runControlSerialized('hud_combat_fade', want, async (w, hasMore) => {
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          combat_auto_fade: w
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.combat_auto_fade === 'boolean'
+            ? res.data.combat_auto_fade
+            : w;
+          toggleHudCombatFade.checked = nextVal;
+        } else {
+          toggleHudCombatFade.checked = !w;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      });
+    });
+  }
+
+  if (toggleVideoFollow) {
+    toggleVideoFollow.addEventListener('change', () => {
+      const want = Boolean(toggleVideoFollow.checked);
+      showFeedback('');
+      const permPromise = want ? requestOriginPermissions(VIDEO_FOLLOW_ORIGINS) : Promise.resolve(true);
+      runControlSerialized('video_follow', { want, permPromise }, async (cur, hasMore) => {
+        const granted = await cur.permPromise.catch(() => false);
+        if (hasMore()) return;
+        if (cur.want && !granted) {
+          toggleVideoFollow.checked = false;
+          showFeedback(t('popup.nav_hud.video_follow_perm_denied'), 'warning');
+          return;
+        }
+        if (cur.want) videoFollowPermitted = true;
+        const res = await apiRequest('/set_nav_hud', 'POST', {
+          video_follow_enabled: cur.want
+        });
+        if (hasMore()) return;
+        if (res && res.ok && res.data) {
+          const nextVal = typeof res.data.video_follow_enabled === 'boolean'
+            ? res.data.video_follow_enabled
+            : cur.want;
+          toggleVideoFollow.checked = nextVal;
+          try { chrome.runtime.sendMessage({ kind: 'GH_VF_SYNC', enabled: nextVal }); } catch (e) {}
+          if (currentLastStatus) currentLastStatus.video_follow_enabled = nextVal;
+          setTimeout(refreshVideoFollowTabPin, 120);
+        } else {
+          toggleVideoFollow.checked = !cur.want;
+          showFeedback(t('popup.modes.offline_error'), 'error');
+        }
+      });
+    });
+  }
+
+  let vfOverlayBusy = false;
+  if (btnVfOverlay) {
+    btnVfOverlay.addEventListener('click', () => {
+      if (vfOverlayBusy) return;
+      vfOverlayBusy = true;
+      btnVfOverlay.disabled = true;
+      const want = !(
+        vfTabsCache.overlayEnabled || (currentLastStatus && currentLastStatus.video_overlay_active)
+      );
+      const sendToggle = (preferredTabId, streamId = null) => {
+        try {
+          chrome.runtime.sendMessage(
+            {
+              kind: 'GH_VF_TOGGLE_OVERLAY',
+              enabled: want,
+              tabId: preferredTabId || null,
+              streamId: streamId || null
+            },
+            (resp) => {
+              void (chrome.runtime && chrome.runtime.lastError);
+              vfOverlayBusy = false;
+              btnVfOverlay.disabled = false;
+              if (resp && resp.ok) {
+                vfTabsCache.overlayEnabled = Boolean(resp.enabled);
+                if (currentLastStatus) currentLastStatus.video_overlay_active = Boolean(resp.enabled);
+                renderVideoFollowTabPin();
+                if (resp.enabled && resp.tabCaptureActive === false) {
+                  showFeedback(t('popup.nav_hud.video_follow_overlay_on_no_capture'), 'warning', 6500);
+                } else {
+                  showFeedback(
+                    resp.enabled
+                      ? t('popup.nav_hud.video_follow_overlay_on')
+                      : t('popup.nav_hud.video_follow_overlay_off'),
+                    resp.enabled ? 'success' : 'info'
+                  );
+                }
+              } else if (resp && resp.reason === 'no_video_tab') {
+                showFeedback(t('popup.nav_hud.video_follow_overlay_no_tab'), 'warning');
+              }
+              refreshVideoFollowTabPin();
+            }
+          );
+        } catch (e) {
+          vfOverlayBusy = false;
+          btnVfOverlay.disabled = false;
+        }
+      };
+      if (want && chrome.tabs && typeof chrome.tabs.query === 'function') {
+        try {
+          chrome.tabs.query({ active: true, currentWindow: true }, (curTabs) => {
+            void (chrome.runtime && chrome.runtime.lastError);
+            const cur = Array.isArray(curTabs) && curTabs[0] ? curTabs[0] : null;
+            const isVideo = cur && typeof cur.url === 'string' &&
+              (/^https:\/\/(?:www|m)\.youtube\.com\/(?:watch\b|live\/)/.test(cur.url) ||
+                /^https:\/\/(?:www|m)\.bilibili\.com\/(?:[a-z]{2}\/)?(?:video\/|list\/)/.test(cur.url));
+            const tabCaptureApi = chrome.tabCapture;
+            if (isVideo && tabCaptureApi && typeof tabCaptureApi.getMediaStreamId === 'function') {
+              try {
+                // Capture media streamId directly in popup click turn to preserve MV3 activeTab gesture.
+                tabCaptureApi.getMediaStreamId({ targetTabId: cur.id }, (streamId) => {
+                  const err = chrome.runtime && chrome.runtime.lastError;
+                  sendToggle(cur.id, !err && streamId ? streamId : null);
+                });
+                return;
+              } catch (e) {}
+            }
+            sendToggle(isVideo ? cur.id : null, null);
+          });
+          return;
+        } catch (e) {}
+      }
+      sendToggle(null, null);
+    });
+  }
+
+  if (btnVfPinTab) {
+    btnVfPinTab.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const tabs = Array.isArray(vfTabsCache.tabs) ? vfTabsCache.tabs : [];
+      if (tabs.length === 0) {
+        refreshVideoFollowTabPin();
+        return;
+      }
+      // Cycle: auto -> tab[0] -> tab[1] -> ... -> auto (unpinned).
+      let nextTabId = null;
+      if (vfTabsCache.pinnedTabId === null) {
+        const activeIdx = tabs.findIndex((x) => x.id === vfTabsCache.activeTabId);
+        nextTabId = tabs[activeIdx >= 0 ? activeIdx : 0].id;
+      } else {
+        const curIdx = tabs.findIndex((x) => x.id === vfTabsCache.pinnedTabId);
+        if (curIdx >= 0 && curIdx + 1 < tabs.length) {
+          nextTabId = tabs[curIdx + 1].id;
+        } else {
+          nextTabId = null;
+        }
+      }
+      try {
+        chrome.runtime.sendMessage({ kind: 'GH_VF_PIN_TAB', tabId: nextTabId }, (resp) => {
+          void (chrome.runtime && chrome.runtime.lastError);
+          if (resp && resp.ok) {
+            vfTabsCache = {
+              activeTabId: resp.activeTabId || null,
+              pinnedTabId: resp.pinnedTabId || null,
+              tabs: Array.isArray(resp.tabs) ? resp.tabs : []
+            };
+            renderVideoFollowTabPin();
+            const picked = vfTabsCache.tabs.find((x) => x.id === vfTabsCache.pinnedTabId);
+            showFeedback(
+              picked
+                ? t('popup.nav_hud.video_follow_pin_locked', { title: picked.title })
+                : t('popup.nav_hud.video_follow_pin_auto', {
+                    title: (vfTabsCache.tabs.find((x) => x.id === vfTabsCache.activeTabId) || vfTabsCache.tabs[0] || {}).title || ''
+                  }),
+              'info'
+            );
+          }
+        });
+      } catch (e) {}
     });
   }
 
@@ -4182,10 +4470,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function formatDiscordReportTemplate(bundle) {
     const zipName = (bundle && (bundle.zip_name || (bundle.folder_name ? `${bundle.folder_name}.zip` : ''))) || 'diag_bundle.zip';
     const summary = (bundle && bundle.summary && typeof bundle.summary === 'object') ? bundle.summary : {};
-    const appVer = summary.app_version || '5.16.1';
-    let extVer = '5.16.1';
+    const appVer = summary.app_version || '5.17.0';
+    let extVer = '5.17.0';
     try {
-      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.16.1';
+      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.17.0';
     } catch (e) {}
     const catLabel = getSelectedDiagCategoryLabel() || t('popup.diag.cat_other');
     const noteText = (bundle && bundle.user_note) || (diagNoteInput ? diagNoteInput.value.trim() : '') || '-';
@@ -4313,7 +4601,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const curVer = String(
       st.current_version ||
       (currentLastStatus && currentLastStatus.version) ||
-      '5.16.1'
+      '5.17.0'
     ).replace(/^v/i, '');
     const latestVer = String(st.latest_version || summary.latest_version || '').replace(/^v/i, '');
     const phase = String(st.phase || summary.phase || 'idle');

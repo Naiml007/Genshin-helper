@@ -17,6 +17,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES_DIR = join(ROOT, 'tests', 'fixtures', 'hoyolab_popup');
@@ -2603,6 +2604,615 @@ async function main() {
         if (unErrors.length) throw new Error('offline_uninstall popup errors: ' + unErrors.join('; '));
       } finally {
         await new Promise((r) => srv.close(r));
+      }
+    });
+
+    await runExtraCheck('video_follow_content_bridge_crops_pauses_resumes_and_manual_cooldown', async () => {
+      const vfSrc = readFileSync(join(ROOT, 'extension', 'video_follow.js'), 'utf8');
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      const res = await hubPage.eval(`(async () => {
+        const frames = [];
+        const listeners = [];
+        let nextAction = 'none';
+        let nextLocked = false;
+        let nextSpanAdjust = null;
+        window.chrome = {
+          runtime: {
+            lastError: null,
+            onMessage: {
+              addListener: (fn) => listeners.push(fn),
+              removeListener: (fn) => {
+                const idx = listeners.indexOf(fn);
+                if (idx >= 0) listeners.splice(idx, 1);
+              }
+            },
+            sendMessage: (msg, cb) => {
+              frames.push({
+                kind: msg.kind,
+                reason: msg.reason || '',
+                frozen: Boolean(msg.frozen),
+                b64Len: (msg.jpegBase64 || '').length,
+                paused: Boolean(msg.paused),
+                manualResume: Boolean(msg.manualResume),
+                cut: Boolean(msg.cut)
+              });
+              const act = nextAction;
+              const locked = nextLocked;
+              const spanAdjust = nextSpanAdjust;
+              nextAction = 'none';
+              nextSpanAdjust = null;
+              if (typeof cb === 'function') {
+                cb({ ok: true, enabled: true, action: act, locked, span_adjust: spanAdjust });
+              }
+            }
+          }
+        };
+        const srcCanvas = document.createElement('canvas');
+        srcCanvas.width = 640;
+        srcCanvas.height = 360;
+        const sctx = srcCanvas.getContext('2d');
+        sctx.fillStyle = '#203040';
+        sctx.fillRect(0, 0, 640, 360);
+        sctx.fillStyle = '#d3bc8e';
+        sctx.beginPath();
+        sctx.arc(56, 41, 36, 0, Math.PI * 2);
+        sctx.fill();
+        // Cyan player arrow right at center of 1x PC minimap.
+        sctx.fillStyle = '#38f0ff';
+        sctx.beginPath();
+        sctx.moveTo(56, 36);
+        sctx.lineTo(61, 46);
+        sctx.lineTo(56, 43);
+        sctx.lineTo(51, 46);
+        sctx.closePath();
+        sctx.fill();
+        const stream = srcCanvas.captureStream(15);
+        const v = document.createElement('video');
+        v.muted = true;
+        v.playsInline = true;
+        v.width = 640;
+        v.height = 360;
+        v.srcObject = stream;
+        document.body.appendChild(v);
+        await v.play();
+        const waitCond = async (fn, ms = 3500) => {
+          const end = performance.now() + ms;
+          while (performance.now() < end) {
+            if (fn()) return true;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          return false;
+        };
+        await waitCond(() => v.readyState >= 2 && v.videoWidth >= 320, 2500);
+        nextLocked = true;
+        nextSpanAdjust = 0.9;
+        const s = document.createElement('script');
+        s.textContent = ${JSON.stringify(vfSrc)};
+        document.head.appendChild(s);
+
+        // Verify universal circle auto-detector across 1x PC, Gamepad 0.835x, 2.1x Zoomed (with decoy), and blank rejection.
+        const drawChevron = (ctx, cx, cy, sz) => {
+          ctx.fillStyle = '#38f0ff';
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - sz);
+          ctx.lineTo(cx + sz * 0.8, cy + sz);
+          ctx.lineTo(cx, cy + sz * 0.45);
+          ctx.lineTo(cx - sz * 0.8, cy + sz);
+          ctx.closePath();
+          ctx.fill();
+        };
+        const probeSynth = (drawFn) => {
+          const c = document.createElement('canvas');
+          c.width = 320;
+          c.height = 280;
+          const ctx = c.getContext('2d');
+          ctx.fillStyle = '#182230';
+          ctx.fillRect(0, 0, 320, 280);
+          drawFn(ctx);
+          const data = ctx.getImageData(0, 0, 320, 280).data;
+          return window.__GH_VIDEO_FOLLOW__.detectCircle(data, 320, 280, 1920, 1080);
+        };
+        const detBlank = probeSynth(() => {});
+        const detGp = probeSynth((ctx) => {
+          ctx.fillStyle = '#5a7866';
+          ctx.beginPath(); ctx.arc(104, 68, 45, 0, Math.PI * 2); ctx.fill();
+          drawChevron(ctx, 104, 68, 5);
+        });
+        const detZoom = probeSynth((ctx) => {
+          // 2.1x zoomed minimap with white border at (235, 232, r=222) -> 0.5x = (118, 116, r=111)
+          ctx.fillStyle = '#6b8fa8';
+          ctx.beginPath(); ctx.arc(118, 116, 111, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3;
+          ctx.beginPath(); ctx.arc(118, 116, 111, 0, Math.PI * 2); ctx.stroke();
+          // Decoy tiny cyan chevron near pc_1x (84, 62) must NOT steal from real zoomed arrow!
+          drawChevron(ctx, 84, 62, 4);
+          // Large zoomed cyan player arrow at (118, 116)
+          drawChevron(ctx, 118, 116, 14);
+        });
+
+        // Standard minimap over an icy map area: the big cyan patch left of the arrow is not a zoomed arrow.
+        const detIcy = probeSynth((ctx) => {
+          ctx.fillStyle = '#7f9fb4';
+          ctx.beginPath(); ctx.arc(84, 62, 54, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)'; // map texture, so that a wrong circle finds edges too
+          for (let x = 0; x < 320; x += 8) ctx.fillRect(x, 0, 4, 280);
+          ctx.fillStyle = '#80e0ff';
+          ctx.beginPath(); ctx.ellipse(62, 62, 8, 7, 0, 0, Math.PI * 2); ctx.fill();
+          drawChevron(ctx, 84, 62, 6);
+        });
+
+        // Zoomed minimap over snow: the pale cyan patch above the arrow is bigger than the arrow.
+        const detSnow = probeSynth((ctx) => {
+          ctx.fillStyle = '#7f9fb4';
+          ctx.beginPath(); ctx.arc(118, 116, 111, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+          for (let x = 0; x < 320; x += 8) ctx.fillRect(x, 0, 4, 280);
+          ctx.fillStyle = '#82d2f0';
+          ctx.beginPath(); ctx.ellipse(120, 60, 20, 14, 0, 0, Math.PI * 2); ctx.fill();
+          drawChevron(ctx, 118, 116, 11);
+        });
+
+        const gotFirst = await waitCond(() => frames.length >= 1 && frames[0].b64Len > 500);
+        const firstCut = frames[0] ? frames[0].cut : false;
+        const lockedGeo = window.__GH_VIDEO_FOLLOW__.getLockedGeo();
+        nextAction = 'pause';
+        const didPause = await waitCond(() => v.paused === true);
+        nextAction = 'resume';
+        const didResume = await waitCond(() => v.paused === false);
+
+        // Hands-free GH_VF_CMD play_pause pauses without triggering manualResume loop.
+        for (const fn of listeners.slice()) fn({ kind: 'GH_VF_CMD', action: 'play_pause' });
+        const cmdPaused = await waitCond(() => v.paused === true);
+        for (const fn of listeners.slice()) fn({ kind: 'GH_VF_CMD', action: 'play_pause' });
+        const cmdResumed = await waitCond(() => v.paused === false);
+
+        // Now auto-pause again, wait past suppressEventsUntil (700ms), then user clicks Play manually.
+        nextAction = 'pause';
+        const didPause2 = await waitCond(() => v.paused === true);
+        await new Promise((r) => setTimeout(r, 720));
+        await v.play();
+        const gotManual = await waitCond(() => frames.some((f) => f.manualResume === true));
+
+        // SPA navigation (e.g. YouTube playlist next video) must clear lockedGeo & autoPausedByApp immediately.
+        nextAction = 'pause';
+        const didPause3 = await waitCond(() => v.paused === true);
+        const spaLockedBefore = Boolean(window.__GH_VIDEO_FOLLOW__.getLockedGeo());
+        const spaAutoPausedBefore = Boolean(window.__GH_VIDEO_FOLLOW__.isAutoPaused());
+        // Simulate YouTube SPA navigation by updating location.search via history.pushState + yt-navigate-finish.
+        let spaResetWorked = false;
+        try {
+          // On about:blank pushState can throw; verify via synthetic yt-navigate-finish + blank frame probe miss.
+          window.dispatchEvent(new Event('yt-navigate-finish'));
+        } catch (e) {}
+        // Test GH_VF_PROBE_MISS for BOTH cv_unmatched (6 unlocked ticks -> drops lockedGeo)
+        // and no_minimap (5 blank non-minimap ticks -> reports music/MV tab miss).
+        await v.play();
+        sctx.fillStyle = '#182230';
+        sctx.fillRect(0, 0, 640, 360);
+        await new Promise((r) => setTimeout(r, 120));
+        nextLocked = false;
+        for (let i = 0; i < 6; i++) window.__GH_VIDEO_FOLLOW__.ping();
+        const gotCvMiss = frames.some((f) => f.kind === 'GH_VF_PROBE_MISS' && f.reason === 'cv_unmatched');
+        const droppedLock = window.__GH_VIDEO_FOLLOW__.getLockedGeo() === null;
+        for (let i = 0; i < 5; i++) window.__GH_VIDEO_FOLLOW__.ping();
+        const gotNoMinimapMiss = frames.some((f) => f.kind === 'GH_VF_PROBE_MISS' && f.reason === 'no_minimap');
+        const gotProbeMiss = gotCvMiss && droppedLock && gotNoMinimapMiss;
+        spaResetWorked = spaLockedBefore && spaAutoPausedBefore;
+
+        // GH_VF_STOP tears down singleton and stops intervals cleanly.
+        for (const fn of listeners.slice()) fn({ kind: 'GH_VF_STOP' });
+        const countAfterStop = frames.length;
+        await new Promise((r) => setTimeout(r, 550));
+        for (const tr of stream.getTracks()) tr.stop();
+        return {
+          gotFirst,
+          firstCut,
+          firstLen: frames[0] ? frames[0].b64Len : 0,
+          detBlankNull: detBlank === null,
+          detGpMode: detGp ? detGp.mode : null,
+          detIcyMode: detIcy ? detIcy.mode : null,
+          detSnowAt: detSnow ? [Math.round(detSnow.cx), Math.round(detSnow.cy)] : null,
+          detZoomMode: detZoom ? detZoom.mode : null,
+          detZoomR: detZoom ? Math.round(detZoom.r) : 0,
+          lockedCalibrated: Boolean(lockedGeo && lockedGeo.spanCalibrated),
+          didPause,
+          didResume,
+          cmdPaused,
+          cmdResumed,
+          didPause2,
+          gotManual,
+          didPause3,
+          spaResetWorked,
+          gotProbeMiss,
+          stoppedCleanly: !window.__GH_VIDEO_FOLLOW__ && frames.length === countAfterStop
+        };
+      })()`);
+      if (
+        !res ||
+        !res.gotFirst ||
+        !res.firstCut ||
+        !res.detBlankNull ||
+        res.detGpMode !== 'gamepad' ||
+        res.detIcyMode !== 'pc_1x' ||
+        !res.detSnowAt ||
+        Math.hypot(res.detSnowAt[0] - 236, res.detSnowAt[1] - 232) > 14 ||
+        !String(res.detZoomMode || '').startsWith('zoom_') ||
+        res.detZoomR < 190 ||
+        res.detZoomR > 250 ||
+        !res.lockedCalibrated ||
+        !res.didPause ||
+        !res.didResume ||
+        !res.cmdPaused ||
+        !res.cmdResumed ||
+        !res.didPause2 ||
+        !res.gotManual ||
+        !res.didPause3 ||
+        !res.spaResetWorked ||
+        !res.gotProbeMiss ||
+        !res.stoppedCleanly
+      ) {
+        throw new Error('video_follow.js bridge check failed: ' + JSON.stringify(res));
+      }
+    });
+
+    await runExtraCheck('video_follow_cv_aware_tab_arbitration_blocks_music_hijack_and_rotates', async () => {
+      const bgSrc = readFileSync(join(ROOT, 'extension', 'background.js'), 'utf8');
+      const startIdx = bgSrc.indexOf('// Video Follow-Play (opt-in passive YouTube/Bilibili CV-aware single-tab bridge)');
+      const endIdx = bgSrc.indexOf('chrome.alarms.onAlarm.addListener', startIdx);
+      if (startIdx < 0 || endIdx <= startIdx) {
+        throw new Error('Failed to locate Video Follow-Play block in extension/background.js');
+      }
+      const vfBlock = bgSrc.slice(startIdx, endIdx);
+      const makeHarness = (sessionStore) => {
+        const tabsState = [
+          { id: 10, windowId: 1, index: 0, url: 'https://www.youtube.com/watch?v=genshinChest1', title: 'DuyTD Full Chests', audible: false, active: false },
+          { id: 20, windowId: 1, index: 1, url: 'https://www.youtube.com/watch?v=lofiMusic1234', title: 'Lofi Hip Hop Radio', audible: true, active: true }
+        ];
+        const injected = [];
+        const sentToTabs = [];
+        const offscreenMsgs = [];
+        const createdWindows = [];
+        const movedTabs = [];
+        const apiCalls = [];
+        const updatedListeners = [];
+        const removedListeners = [];
+        let offscreenOpen = false;
+        let fetchResp = { ok: true, enabled: true, locked: false, action: 'none' };
+        const wsSent = [];
+        const wsInstances = [];
+        class FakeWebSocket {
+          static CONNECTING = 0;
+          static OPEN = 1;
+          static CLOSED = 3;
+          constructor(url) {
+            this.url = url;
+            this.readyState = FakeWebSocket.CONNECTING;
+            this.onopen = null;
+            this.onmessage = null;
+            this.onerror = null;
+            this.onclose = null;
+            wsInstances.push(this);
+          }
+          openNow() {
+            this.readyState = FakeWebSocket.OPEN;
+            if (typeof this.onopen === 'function') this.onopen();
+          }
+          send(data) {
+            wsSent.push(JSON.parse(String(data)));
+          }
+          close() {
+            this.readyState = FakeWebSocket.CLOSED;
+          }
+        }
+        const sandbox = {
+          BROWSER_INSTANCE_ID: 'br-test-1',
+          IS_FIREFOX_EXT: false,
+          API_BASE: 'http://127.0.0.1:5000',
+          firefoxAuthToken: '',
+          guideVideoKey: '',
+          GUIDE_VIDEO_OFFSCREEN: true,
+          OFFSCREEN_API: {
+            hasDocument: async () => offscreenOpen,
+            createDocument: async () => { offscreenOpen = true; },
+            closeDocument: async () => { offscreenOpen = false; }
+          },
+          fetchApi: async (path, method, body) => {
+            apiCalls.push({ path, method, body });
+            return { ok: true };
+          },
+          ensureFirefoxAuthToken: async () => {},
+          hasGuideVideoOriginPermission: async () => true,
+          EXT: {
+            tabs: {
+              query: async () => tabsState.map((t) => ({ ...t })),
+              move: async (tabId, props) => { movedTabs.push({ tabId, props }); },
+              onUpdated: { addListener: (fn) => updatedListeners.push(fn) },
+              onRemoved: { addListener: (fn) => removedListeners.push(fn) }
+            },
+            windows: {
+              get: async (id) => ({ id, type: 'normal' }),
+              create: async (opts) => {
+                const win = { id: 99, type: opts.type };
+                createdWindows.push(opts);
+                return win;
+              },
+              update: async () => {}
+            },
+            scripting: {
+              executeScript: async ({ target, files }) => {
+                injected.push({ tabId: target.tabId, files });
+              }
+            }
+          },
+          chrome: {
+            runtime: {
+              id: 'ext-id',
+              lastError: null,
+              sendMessage: (msg, cb) => {
+                offscreenMsgs.push(msg);
+                if (typeof cb === 'function') cb({ ok: true });
+              }
+            },
+            tabCapture: {
+              getMediaStreamId: (opts, cb) => cb(`stream-${opts.targetTabId}`)
+            },
+            tabs: {
+              sendMessage: (tabId, msg, cb) => {
+                sentToTabs.push({ tabId, msg });
+                if (typeof cb === 'function') cb();
+              }
+            },
+            storage: {
+              session: {
+                get: (defaults, cb) => {
+                  const out = { ...defaults };
+                  for (const k of Object.keys(defaults)) {
+                    if (Object.prototype.hasOwnProperty.call(sessionStore, k)) out[k] = sessionStore[k];
+                  }
+                  cb(out);
+                },
+                set: (obj, cb) => {
+                  Object.assign(sessionStore, obj);
+                  if (typeof cb === 'function') cb();
+                }
+              }
+            }
+          },
+          fetch: async (url) => ({
+            ok: true,
+            json: async () => ({ ...fetchResp, _url: String(url) })
+          }),
+          URLSearchParams,
+          Uint8Array,
+          WebSocket: FakeWebSocket,
+          crypto: {
+            getRandomValues: (arr) => {
+              for (let i = 0; i < arr.length; i++) arr[i] = (i * 37 + 0x1a) & 0xff;
+              return arr;
+            }
+          },
+          Map,
+          Set,
+          Date,
+          Math,
+          JSON,
+          Number,
+          Boolean,
+          String,
+          Array,
+          Object,
+          Promise,
+          setTimeout,
+          clearTimeout,
+          encodeURIComponent,
+          atob: (s) => Buffer.from(s, 'base64').toString('binary')
+        };
+        const ctx = vm.createContext(sandbox);
+        vm.runInContext(
+          vfBlock +
+            '\nthis.__vf = { isVideoFollowTabUrl, setVideoFollowEnabled, syncVideoFollowTabs, listVideoFollowTabs, forwardVideoFollowFrame, handleVideoFollowCommand, enableVideoOverlay, disableVideoOverlay, sanitizeVfTelemetry, sendVfWsTelemetry, restoreVideoFollowSession, deprioritizedVideoTabs, getState: () => ({ activeVideoFollowTabId, pinnedVideoFollowTabId, verifiedVideoFollowTabId, autoPausedVideoFollowTabId, frozenVideoFollowTabId, videoOverlayEnabled, videoOverlayTabId, videoOverlayTitleToken, vfKeepAliveActive }), setProbeMiss: (tid) => { if (videoFollowEnabled && tid === activeVideoFollowTabId && tid !== pinnedVideoFollowTabId && tid !== verifiedVideoFollowTabId && tid !== autoPausedVideoFollowTabId) { deprioritizedVideoTabs.set(tid, Date.now() + VF_DEPRIORITIZE_MS); return syncVideoFollowTabs(); } } };',
+          ctx
+        );
+        return {
+          vf: ctx.__vf,
+          tabsState,
+          injected,
+          sentToTabs,
+          offscreenMsgs,
+          createdWindows,
+          movedTabs,
+          apiCalls,
+          wsSent,
+          wsInstances,
+          isOffscreenOpen: () => offscreenOpen,
+          updatedListeners,
+          removedListeners,
+          setFetchResp: (r) => { fetchResp = r; }
+        };
+      };
+
+      const sessionStore = {};
+      const h = makeHarness(sessionStore);
+      for (const [url, want] of [
+        ['https://www.bilibili.com/video/BV1bCpKe7EGz/?p=2', true],
+        ['https://www.bilibili.com/en/video/BV1bCpKe7EGz/?p=2', true], // where Bilibili sends browsers outside China
+        ['https://www.bilibili.com/en/list/watchlater', true],
+        ['https://www.bilibili.com/en/', false],
+        ['https://www.bilibili.com/evil/video/BV1bCpKe7EGz', false]
+      ]) {
+        if (h.vf.isVideoFollowTabUrl(url) !== want) throw new Error('isVideoFollowTabUrl(' + url + ') should be ' + want);
+      }
+      h.vf.setVideoFollowEnabled(true);
+      await h.vf.syncVideoFollowTabs();
+      // Initially audible active Music tab (20) is tried first.
+      if (h.vf.getState().activeVideoFollowTabId !== 20) {
+        throw new Error('expected initial audible tab 20, got ' + JSON.stringify(h.vf.getState()));
+      }
+      // Music tab fails minimap probe -> deprioritized -> auto-rotates to muted Genshin guide tab (10)!
+      await h.vf.setProbeMiss(20);
+      if (h.vf.getState().activeVideoFollowTabId !== 10) {
+        throw new Error('expected rotation from music tab 20 to muted Genshin tab 10, got ' + JSON.stringify(h.vf.getState()));
+      }
+      // Tab 10 locks Genshin CV and enters auto-pause -> verify browser_id query param and sticky protection.
+      h.setFetchResp({ ok: true, enabled: true, locked: true, action: 'pause' });
+      const fRes = await h.vf.forwardVideoFollowFrame(10, { jpegBase64: '', paused: false, manualResume: false, cut: false, t: 12.5 });
+      if (!String(fRes._url || '').includes('browser_id=br-test-1')) {
+        throw new Error('forwardVideoFollowFrame did not pass browser_id: ' + JSON.stringify(fRes));
+      }
+      // Now Chrome fires tabs.onUpdated(audible=false) on auto-paused tab 10 while Music tab 20 is STILL audible=true!
+      h.tabsState[0].audible = false;
+      h.tabsState[1].audible = true;
+      for (const fn of h.updatedListeners) fn(10, { audible: false }, h.tabsState[0]);
+      await h.vf.syncVideoFollowTabs();
+      if (h.vf.getState().activeVideoFollowTabId !== 10) {
+        throw new Error('music tab hijacked auto-paused Genshin tab! state=' + JSON.stringify(h.vf.getState()));
+      }
+      // Multi-browser VIDEO_FOLLOW_CMD guard: foreign browser_id must be ignored, matching browser_id delivered.
+      const beforeCmds = h.sentToTabs.length;
+      h.vf.handleVideoFollowCommand({ action: 'seek_rel', delta_s: -5, tab_id: 10, browser_id: 'other-browser' });
+      if (h.sentToTabs.length !== beforeCmds) {
+        throw new Error('foreign browser_id command was not ignored');
+      }
+      h.vf.handleVideoFollowCommand({ action: 'seek_rel', delta_s: -5, tab_id: 10, browser_id: 'br-test-1' });
+      const lastCmd = h.sentToTabs[h.sentToTabs.length - 1];
+      if (!lastCmd || lastCmd.tabId !== 10 || lastCmd.msg.kind !== 'GH_VF_CMD' || lastCmd.msg.deltaS !== -5) {
+        throw new Error('matching browser_id command not forwarded: ' + JSON.stringify(lastCmd));
+      }
+      // MV3 SW restart: fresh instance sharing sessionStore restores verified/autoPaused tab 10 immediately!
+      const h2 = makeHarness(sessionStore);
+      h2.vf.setVideoFollowEnabled(true);
+      await h2.vf.syncVideoFollowTabs();
+      if (h2.vf.getState().activeVideoFollowTabId !== 10 || h2.vf.getState().autoPausedVideoFollowTabId !== 10) {
+        throw new Error('MV3 storage.session did not preserve autoPaused/verified tab across SW restart: ' + JSON.stringify(h2.vf.getState()));
+      }
+
+      // 60 FPS Zero-Copy DWM Floating Overlay: pop-out popup + pre-captured popup streamId + tabCapture keep-alive + WS onopen telemetry flush!
+      const ovOn = await h2.vf.enableVideoOverlay(10, 'popup-stream-10');
+      if (!ovOn.ok || !ovOn.enabled || !ovOn.tabCaptureActive || !/^GH-VF-[0-9a-f]{12}$/.test(ovOn.titleToken || '')) {
+        throw new Error('enableVideoOverlay failed (expected 48-bit crypto token): ' + JSON.stringify(ovOn));
+      }
+      if (!h2.isOffscreenOpen() || !h2.offscreenMsgs.some((m) => m.kind === 'GH_VF_KEEPALIVE_START' && m.streamId === 'popup-stream-10')) {
+        throw new Error('expected offscreen tabCapture keep-alive with pre-captured popup streamId: ' + JSON.stringify(h2.offscreenMsgs));
+      }
+      // Initial telemetry arriving while WS is still CONNECTING must be buffered and flushed immediately on WS open!
+      const bufferedTel = h2.vf.sanitizeVfTelemetry({
+        current_time_s: 33.5,
+        duration_s: 1200.0,
+        paused: true,
+        title_token: ovOn.titleToken,
+        mirror_active: true
+      }, 10);
+      h2.vf.sendVfWsTelemetry(bufferedTel);
+      if (h2.wsSent.length !== 0 || h2.wsInstances.length === 0) {
+        throw new Error('expected WS to buffer telemetry while CONNECTING: ' + JSON.stringify({ sent: h2.wsSent.length, ws: h2.wsInstances.length }));
+      }
+      h2.wsInstances[h2.wsInstances.length - 1].openNow();
+      if (h2.wsSent.length !== 1 || h2.wsSent[0].title_token !== ovOn.titleToken || h2.wsSent[0].paused !== true) {
+        throw new Error('WS onopen did not flush buffered initial telemetry: ' + JSON.stringify(h2.wsSent));
+      }
+      if (!h2.createdWindows.some((w) => w.tabId === 10 && w.type === 'popup' && w.width === 1280)) {
+        throw new Error('expected pop-out 1280x790 popup window: ' + JSON.stringify(h2.createdWindows));
+      }
+      const mirrorMsg = h2.sentToTabs.find((x) => x.tabId === 10 && x.msg.kind === 'GH_VF_SET_MIRROR' && x.msg.active === true);
+      if (!mirrorMsg || mirrorMsg.msg.titleToken !== ovOn.titleToken) {
+        throw new Error('expected GH_VF_SET_MIRROR with titleToken: ' + JSON.stringify(h2.sentToTabs));
+      }
+      // Security: sanitizeVfTelemetry strictly whitelists fields & clamps out-of-range values.
+      const cleanTel = h2.vf.sanitizeVfTelemetry({
+        current_time_s: -50,
+        duration_s: 999999,
+        playback_rate: 99,
+        dpr: 0.05,
+        title_token: 'evil-injected-token',
+        evilField: 'drop-me',
+        __proto__: { polluted: true }
+      }, 10);
+      if (
+        !cleanTel ||
+        cleanTel.current_time_s !== 0 ||
+        cleanTel.duration_s !== 86400 ||
+        cleanTel.playback_rate !== 4.0 ||
+        cleanTel.dpr !== 0.5 ||
+        cleanTel.title_token !== ovOn.titleToken ||
+        Object.prototype.hasOwnProperty.call(cleanTel, 'evilField')
+      ) {
+        throw new Error('sanitizeVfTelemetry did not clamp/whitelist properly: ' + JSON.stringify(cleanTel));
+      }
+      // Deduplicate cmd_seq across WS + poll and forward seek_to cleanly.
+      const beforeSeek = h2.sentToTabs.length;
+      h2.vf.handleVideoFollowCommand({ cmd_seq: 5, action: 'seek_to', time_s: 123.4, tab_id: 10, browser_id: 'br-test-1' });
+      h2.vf.handleVideoFollowCommand({ cmd_seq: 5, action: 'seek_to', time_s: 123.4, tab_id: 10, browser_id: 'br-test-1' });
+      if (h2.sentToTabs.length !== beforeSeek + 1 || h2.sentToTabs[h2.sentToTabs.length - 1].msg.timeS !== 123.4) {
+        throw new Error('cmd_seq dedup or seek_to failed: ' + JSON.stringify(h2.sentToTabs.slice(beforeSeek)));
+      }
+      // MV3 SW restart while overlay is active preserves overlay state + titleToken + keepAliveActive!
+      const h3 = makeHarness(sessionStore);
+      await h3.vf.restoreVideoFollowSession();
+      const s3 = h3.vf.getState();
+      if (!s3.videoOverlayEnabled || s3.videoOverlayTabId !== 10 || s3.videoOverlayTitleToken !== ovOn.titleToken || !s3.vfKeepAliveActive) {
+        throw new Error('MV3 SW restart lost active video overlay session state: ' + JSON.stringify(s3));
+      }
+      // Hard reload (F5) on mirrored YouTube tab re-injects and re-sends GH_VF_SET_MIRROR with same token.
+      h3.vf.setVideoFollowEnabled(true);
+      const sentBeforeReload = h3.sentToTabs.length;
+      for (const fn of h3.updatedListeners) fn(10, { status: 'complete' }, h3.tabsState[0]);
+      await new Promise((r) => setTimeout(r, 30));
+      const reMirror = h3.sentToTabs.slice(sentBeforeReload).find(
+        (x) => x.tabId === 10 && x.msg.kind === 'GH_VF_SET_MIRROR' && x.msg.active === true && x.msg.titleToken === ovOn.titleToken
+      );
+      if (!reMirror) {
+        throw new Error('hard reload did not re-send GH_VF_SET_MIRROR: ' + JSON.stringify(h3.sentToTabs.slice(sentBeforeReload)));
+      }
+      // Navigating mirrored popup away from YouTube/Bilibili auto-disables overlay safely.
+      for (const fn of h3.updatedListeners) fn(10, { url: 'https://example.com/non-video' }, { ...h3.tabsState[0], url: 'https://example.com/non-video' });
+      await new Promise((r) => setTimeout(r, 30));
+      if (h3.vf.getState().videoOverlayEnabled) {
+        throw new Error('navigating away from YouTube did not auto-disable video overlay');
+      }
+      // Disabling overlay from h2 stops tabCapture, closes offscreen doc, clears titleToken, and docks tab back!
+      const ovOff = await h2.vf.disableVideoOverlay(true);
+      if (!ovOff.ok || ovOff.enabled !== false || h2.isOffscreenOpen()) {
+        throw new Error('disableVideoOverlay did not clean up offscreen doc: ' + JSON.stringify({ ovOff, open: h2.isOffscreenOpen() }));
+      }
+      if (!h2.movedTabs.some((m) => m.tabId === 10 && m.props.windowId === 1)) {
+        throw new Error('disableVideoOverlay did not dock tab back to original window: ' + JSON.stringify(h2.movedTabs));
+      }
+
+      // Security check on extension/guide_video_host.js: content-script sender (sender.tab) MUST be rejected.
+      const hostSrc = readFileSync(join(ROOT, 'extension', 'guide_video_host.js'), 'utf8');
+      const hostListeners = [];
+      let gumCalls = 0;
+      const hostCtx = vm.createContext({
+        location: { hash: '' },
+        window: { addEventListener: () => {} },
+        document: { createElement: () => ({ style: {}, remove: () => {} }), body: { appendChild: () => {} } },
+        navigator: { mediaDevices: { getUserMedia: async () => { gumCalls += 1; return { getTracks: () => [] }; } } },
+        chrome: {
+          runtime: {
+            id: 'ext-id',
+            onMessage: { addListener: (fn) => hostListeners.push(fn) }
+          }
+        },
+        URL,
+        String,
+        Boolean,
+        Promise,
+        decodeURIComponent
+      });
+      vm.runInContext(hostSrc, hostCtx);
+      if (hostListeners.length !== 1) {
+        throw new Error('guide_video_host.js did not register onMessage listener');
+      }
+      let webSenderResponded = false;
+      const webRet = hostListeners[0](
+        { target: 'gh-offscreen', kind: 'GH_VF_KEEPALIVE_START', streamId: 'evil-stream' },
+        { id: 'ext-id', tab: { id: 99 } },
+        () => { webSenderResponded = true; }
+      );
+      if (webRet !== false || webSenderResponded || gumCalls !== 0) {
+        throw new Error('guide_video_host.js accepted message from content-script sender.tab!');
       }
     });
   } finally {

@@ -210,6 +210,8 @@ pub struct HudFonts {
     used_system_fallback: bool,
     cjk_loaded: bool,
     sc_loaded: bool,
+    /// A font for characters that Yu Gothic lacks was added (see [`Self::fill_han_gap`]).
+    han_gap_filled: bool,
     sans_serif_family: String,
     loaded_families: HashSet<String>,
     /// `SEMIBOLD`, or `MEDIUM` when the UI family has no 600 face (e.g. Arch `noto-fonts`),
@@ -285,6 +287,7 @@ impl HudFonts {
             used_system_fallback,
             cjk_loaded,
             sc_loaded: used_system_fallback,
+            han_gap_filled: used_system_fallback,
             sans_serif_family,
             loaded_families,
             semibold_weight,
@@ -340,6 +343,18 @@ impl HudFonts {
             for (family_name, _) in &face.families {
                 self.loaded_families.insert(family_name.clone());
             }
+        }
+    }
+
+    /// Adds a font with the simplified characters that Yu Gothic lacks, for Chinese names in another UI language.
+    fn fill_han_gap(&mut self, text: &str) {
+        self.han_gap_filled = true;
+        if gh_core::i18n::get_language() == "ja" {
+            // SimSun is tried after Yu Gothic; YaHei would come first and give every kanji its Chinese shape.
+            self.loaded_files +=
+                load_font_files_into_db(self.font_system.db_mut(), &self.fonts_dir, &["simsun.ttc"]);
+        } else {
+            self.ensure_cjk_fonts(text, true);
         }
     }
 
@@ -413,14 +428,23 @@ impl HudFonts {
             (size_px * 1.25).round().max(1.0)
         };
         let metrics = Metrics::new(size_px, line_height_px);
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_wrap(wrap);
-        buffer.set_ellipsize(ellipsize);
-        buffer.set_size(sanitize_max_width(max_width), None);
-        let attrs = self.build_attrs(&style);
-        buffer.set_text(text, &attrs, Shaping::Advanced, Some(align));
-        buffer.shape_until_scroll(&mut self.font_system, false);
-        buffer
+        loop {
+            let mut buffer = Buffer::new(&mut self.font_system, metrics);
+            buffer.set_wrap(wrap);
+            buffer.set_ellipsize(ellipsize);
+            buffer.set_size(sanitize_max_width(max_width), None);
+            let attrs = self.build_attrs(&style);
+            buffer.set_text(text, &attrs, Shaping::Advanced, Some(align));
+            buffer.shape_until_scroll(&mut self.font_system, false);
+            if self.sc_loaded
+                || self.han_gap_filled
+                || !contains_cjk_or_kana(text)
+                || !buffer.layout_runs().any(|run| run.glyphs.iter().any(|g| g.glyph_id == 0))
+            {
+                return buffer;
+            }
+            self.fill_han_gap(text);
+        }
     }
 
     fn inspect_buffer_metrics(&mut self, buffer: &Buffer) -> TextMetricsBox {
@@ -1439,6 +1463,46 @@ mod tests {
             }
         }
         assert!(glyphs > 20);
+    }
+
+    /// BetterGI route files keep their Chinese names in every UI language, and Yu Gothic lacks 纳, 侧 and 岛.
+    #[test]
+    fn simplified_route_names_have_no_boxes_in_any_ui_language() {
+        for lang in ["vi", "en", "ru", "ja", "zh-hans"] {
+            gh_core::i18n::set_language(Some(lang), None);
+            let mut fonts = HudFonts::new();
+            if !fonts.fonts_dir.join("msyh.ttc").is_file() || !fonts.fonts_dir.join("YuGothR.ttc").is_file() {
+                return;
+            }
+            for weight in [FontWeightRole::Regular, FontWeightRole::Semibold, FontWeightRole::Bold] {
+                let style = TextStyle::new(14.0, weight, [255, 255, 255, 255]);
+                let mut shape = |text: &str| {
+                    let buffer = fonts.shape_buffer(text, style, None, Align::Left, Wrap::None, Ellipsize::None);
+                    let mut boxes = String::new();
+                    let mut families = HashSet::new();
+                    for run in buffer.layout_runs() {
+                        for g in run.glyphs {
+                            if g.glyph_id == 0 {
+                                boxes.push_str(&run.text[g.start..g.end]);
+                            }
+                            let face = fonts.font_system.db().face(g.font_id).expect("face of a shaped glyph");
+                            families.insert(face.families[0].0.clone());
+                        }
+                    }
+                    (boxes, families)
+                };
+                let (boxes, _) = shape("[S1 #1/4] F095纳塔涌流地南侧小岛 • 16m");
+                assert_eq!(boxes, "", "{lang} {weight:?}: characters shown as boxes");
+                if lang == "ja" {
+                    let (boxes, families) = shape("璃月地霊壇直角");
+                    assert_eq!(boxes, "");
+                    assert!(
+                        families.iter().all(|f| f.starts_with("Yu Gothic")),
+                        "kanji must keep their Japanese shapes after a Chinese name: {families:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

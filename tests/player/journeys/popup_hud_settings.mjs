@@ -7,7 +7,7 @@ import { closePopup, openConnected, photographPopup, pick, textOf } from '../lib
 export const id = 'popup-hud-settings';
 export const title = 'Bật, tắt, dời, chỉnh cỡ Mini-HUD, bật Radar, cho quay phim thấy HUD: trong game đổi theo và nhớ lại';
 export const covers = ['popup:toggle-nav-hud', 'popup:select-hud-position', 'popup:btn-hud-edit', 'popup:toggle-hud-capture',
-  'popup:toggle-radar-enabled', 'route:POST /set_nav_hud', 'route:POST /set_radar', 'callback:on_set_nav_hud', 'callback:on_set_radar'];
+  'popup:toggle-hud-combat-fade', 'popup:toggle-radar-enabled', 'route:POST /set_nav_hud', 'route:POST /set_radar', 'callback:on_set_nav_hud', 'callback:on_set_radar'];
 // Snezhnaya, nothing chosen on the web map: the Mini-HUD says so and its text never changes.
 export const world = { session: 'sess_20261127_011306' };
 
@@ -129,14 +129,25 @@ export async function run(w, t) {
   const bigger = await until('nav_hud', (o) => o && o.w > size.w * 1.15, 4000, 'the bigger Mini-HUD');
   t.check('its new size stays', Math.abs(bigger.w / size.w - 1.25) < 0.08, { size, bigger });
 
+  await visit(async () => {
+    await flip('toggle-hud-combat-fade');
+    await untilPage(popup, `document.querySelector('#toggle-hud-combat-fade').checked === false`, 2000, 'combat auto-fade toggled off');
+  });
+  t.check('combat auto-fade off is written to config', app.config().combat_auto_fade === false, app.config().combat_auto_fade);
+  await visit(async () => {
+    await flip('toggle-hud-combat-fade');
+    await untilPage(popup, `document.querySelector('#toggle-hud-combat-fade').checked === true`, 2000, 'combat auto-fade toggled back on');
+  });
+  t.check('combat auto-fade back on is written to config', app.config().combat_auto_fade === true, app.config().combat_auto_fade);
+
   // The popup remembers it all, and so does the settings file.
   popup = await openConnected(w);
-  const saved = await popup.eval(`[...document.querySelectorAll('#toggle-nav-hud, #select-hud-position, #toggle-hud-capture, #toggle-radar-enabled')]
+  const saved = await popup.eval(`[...document.querySelectorAll('#toggle-nav-hud, #select-hud-position, #toggle-hud-capture, #toggle-hud-combat-fade, #toggle-radar-enabled')]
     .map((e) => (e.type === 'checkbox' ? e.checked : e.value)).join()`);
-  t.check('the popup shows the chosen settings again', saved === 'true,under_minimap,false,false', saved);
-  const { nav_hud_enabled, nav_hud_position, nav_hud_scale, nav_hud_capture_visible, radar_enabled } = app.config();
-  const file = { nav_hud_enabled, nav_hud_position, nav_hud_scale, nav_hud_capture_visible, radar_enabled };
-  t.check('the settings file holds the same', Object.values(file).join() === 'true,under_minimap,1.25,false,false', file);
+  t.check('the popup shows the chosen settings again', saved === 'true,under_minimap,false,true,false', saved);
+  const { nav_hud_enabled, nav_hud_position, nav_hud_scale, nav_hud_capture_visible, combat_auto_fade, radar_enabled } = app.config();
+  const file = { nav_hud_enabled, nav_hud_position, nav_hud_scale, nav_hud_capture_visible, combat_auto_fade, radar_enabled };
+  t.check('the settings file holds the same', Object.values(file).join() === 'true,under_minimap,1.25,false,true,false', file);
   await photographPopup(popup, t.dir, 'popup');
   t.check('no script error in the popup', !popup.errors.length, popup.errors);
 }

@@ -1,5 +1,10 @@
-# Single pinned Rust toolchain for local dev, CI, and release builds.
-# Update intentionally in its own PR so compiler/clippy updates never break builds unexpectedly.
+# One Rust version for this PC, every contributor and GitHub. GitHub used to take the newest one by itself, so a new
+# Rust release (new clippy rules) broke CI on code that had passed here. Raise it on purpose, in its own commit, after
+# the full gate passed with it; the caches of the old version are dead then.
+#
+# Fork note (Naiml007): kept on 1.100.1, a patch release over upstream's 1.100.0. It is the toolchain already
+# installed and used for the Fedora/Linux builds; patch releases add no new lints, so CI output matches 1.100.0.
 [toolchain]
 channel = "1.100.1"
+profile = "minimal"
 components = ["clippy", "rustfmt"]

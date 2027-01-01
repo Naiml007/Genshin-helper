@@ -53,6 +53,15 @@ impl StarDartStyle {
         core: [26, 30, 40, 255],
         halo_width_scale: 1.0,
     };
+
+    /// Vibrant rose-magenta dart for Video Follow-Play streamer beacon on Live Radar.
+    pub const STREAMER: Self = Self {
+        fill: [244, 114, 182, 255],
+        halo: [20, 24, 34, 245],
+        trim: [255, 228, 242, 235],
+        core: [245, 217, 155, 255],
+        halo_width_scale: 1.0,
+    };
 }
 
 // Reference coordinate unit around center (16, 16) in viewBox 0..32:

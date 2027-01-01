@@ -1,5 +1,6 @@
 import { EXT_ID, waitUntil } from '../lib/cdp.mjs';
 import { click, untilPage } from '../lib/pages.mjs';
+import { untilReads } from '../lib/pins.mjs';
 import { closePopup, flip, openConnected, pick, popupIsOpen, shown, untilSurface, waitReq } from '../lib/popup.mjs';
 
 export const id = 'popup-links-tray';
@@ -10,7 +11,7 @@ export const covers = ['popup:btn-guide-open', 'popup:btn-discord-open', 'popup:
   'popup:btn-paimon-timeline', 'popup:btn-paimon-achievement', 'popup:btn-switch-game',
   'popup:toggle-autostart', 'route:POST /set_autostart', 'callback:on_set_autostart',
   'event:AUTOSTART_UPDATED', 'route:POST /quick_switch', 'callback:on_quick_switch',
-  'tray:on_open_world_map', 'tray:on_toggle_engine', 'tray:on_quit'];
+  'tray:on_open_world_map', 'tray:on_launch_borderless', 'tray:on_toggle_engine', 'tray:on_quit'];
 // Offline browser: external URLs create targets whose URL we inspect, without ever loading them.
 export const world = { session: 'sess_20261127_011306', url: null, offline: true };
 
@@ -166,6 +167,19 @@ export async function run(w, t) {
     await app.tray('open_world_map');
     t.check('tray open_world_map opens the World Map surface',
       Boolean(await until('world_map', (o) => o, 5000, 'World Map opened by tray')));
+
+    // The game already runs here, so the launch item must say so and start nothing.
+    await app.tray('launch_borderless');
+    t.check('tray launch_borderless answers that the game already runs',
+      await untilReads(app, 'toast', 'đang chạy sẵn', 3000));
+    // With the game closed, the same item starts it.
+    await app.desktop({ game_open: false, focus: 'other' });
+    const sinceLaunch = app.mark();
+    await app.tray('launch_borderless');
+    const launched = await app.waitEvent((e) => e.ev === 'opened', 3000, 'the game started by the tray', sinceLaunch);
+    t.check('tray launch_borderless starts the game when it is closed', launched.target === 'genshin-borderless', launched);
+    await app.desktop({ game_open: true, focus: 'game' });
+    await until('nav_hud', (o) => o, 8000, 'the Mini-HUD after the game is open again');
 
     // Tray Engine toggle (Standby / Resume).
     await app.tray('toggle_engine');

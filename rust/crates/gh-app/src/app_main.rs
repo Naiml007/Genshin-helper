@@ -774,6 +774,12 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             runtime: Some(tokio::runtime::Handle::current()),
             ..Default::default()
         }),
+        video_follow: Mutex::new(crate::state::VideoFollowRuntime::default()),
+        video_overlay: Mutex::new(None),
+        video_overlay_active: AtomicBool::new(false),
+        video_follow_cmd_seq: std::sync::atomic::AtomicU64::new(
+            crate::state::initial_video_follow_cmd_seq(),
+        ),
         kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog,
         local_catalog,
@@ -1102,6 +1108,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
     let tray_callbacks = {
         let st_toggle = Arc::clone(&state);
         let st_wm = Arc::clone(&state);
+        let st_borderless = Arc::clone(&state);
         let st_quit = Arc::clone(&state);
         let st_stop_rec = Arc::clone(&state);
         TrayCallbacks {
@@ -1119,6 +1126,13 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
             })),
             on_open_world_map: Some(Arc::new(move || {
                 st_wm.open_world_map();
+            })),
+            on_launch_borderless: Some(Arc::new(move || {
+                if let Err(err) = AppServerCallbacks::new(Arc::clone(&st_borderless))
+                    .on_launch_borderless(&serde_json::json!({}))
+                {
+                    tracing::warn!("[Tray] Borderless launch failed: {err}");
+                }
             })),
             on_quit: Some(Arc::new(move || {
                 let _ = st_quit.stop_tx.send(true);
@@ -1352,6 +1366,7 @@ async fn async_main(args: CliArgs, overrides: RunOverrides) {
 
     state.updater.cancel_download();
     state.shutdown_radar();
+    state.shutdown_video_overlay();
     state.close_world_map();
     state.drain_wm_action_worker_bounded(Duration::from_secs(2));
     state.flush_sync_journal_sync();

@@ -24,6 +24,7 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 - Runs as a Manifest V3 browser extension (Chrome, Edge, Brave, and Mozilla-signed Firefox `140+` `.xpi`) talking strictly to the local pure-Rust desktop companion (`GenshinHelper.exe` + `GenshinHelperHost.exe`, 7-crate Cargo workspace in `rust/`) over `http://127.0.0.1:8765` and Native Messaging (`com.genshinhelper.host`).
 - Browser popup sits directly above the HoYoLAB Interactive Map (`https://act.hoyolab.com/ys/app/interactive-map/*`); Chromium caps popup height at 600 px while permitting up to 800 px width.
 - Operated alongside Genshin Impact in Borderless Windowed mode on 1080p/1440p/4K displays (including Map 37 Temple of Space, Dynamic Focus Mode `★` stars, 16 auto-TSP Oculi packs + character-name search, and browser-local Overwolf Travel Guide `.ldb`/`.log`/`.json` import), often in low-light gaming environments (dark surface context).
+- Opt-in, experimental Video Follow-Play: follow a YouTube or Bilibili guide video whose minimap the app reads, with auto-pause/resume, the guide shown on Radar and Map, and a click-through floating video window over the game. Combat Auto-Fade (on by default) dims the Mini-HUD, Radar and video window during fights.
 - 5-language runtime switching (`VI | EN | JA | RU | 简`) synchronized live across the Extension Popup, Route Center, Multi-Way Importer, injected map scripts, localized pin labels, System Tray, and in-game Win32 Mini-HUD (`tiny-skia` + `cosmic-text`).
 
 ## Capabilities and Constraints
@@ -34,14 +35,14 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 
 ## Brand Commitments
 
-- Name: **Genshin Helper** (`v5.16.1`), 100% free and open-source (MIT) with zero ads; support (`Ko-fi` and `MoMo / VietQR`) is strictly voluntary and framed respectfully.
+- Name: **Genshin Helper** (`v5.17.0`), 100% free and open-source (MIT) with zero ads; support (`Ko-fi` and `MoMo / VietQR`) is strictly voluntary and framed respectfully.
 - Existing official assets to preserve: original cat mascot icon (`extension/icons/icon48.png`) and MoMo VietQR image (`extension/icons/momo_qr.jpg`).
 - Dark-surface operating context confirmed for gaming use alongside Genshin Impact and HoYoLAB Interactive Map.
 
 ## Evidence on Hand
 
 - Extension source: `extension/popup.html`, `extension/popup.css`, `extension/popup.js`, `extension/routes.{html,css,js}`, `extension/importer.{html,css,js}`, `extension/paimon_bridge.js`, `extension/background.js`, `extension/i18n.js`, `extension/i18n_bridge.js`, `extension/locales/{vi,en,ja,ru,zh-hans}.json`.
-- Pure-Rust backend (`rust/crates/gh-{core,win32,net,cv,hud,host,app}`): measured release footprint with `0` external DLLs (`~8.1 MB` Inno Setup installer), `< 0.4 ms` pre-baked Mini-HUD rendering, `< 3 ms/frame` `heading360` tracking, and 60 Hz heading / 20 Hz full minimap loop (`0%` CPU in Standby).
+- Pure-Rust backend (`rust/crates/gh-{core,win32,net,cv,hud,host,app}`): measured release footprint with `0` external DLLs (`~8.2 MB` Inno Setup installer), `< 0.4 ms` pre-baked Mini-HUD rendering, `< 3 ms/frame` `heading360` tracking, and 60 Hz heading / 20 Hz full minimap loop (`0%` CPU in Standby).
 - Official icons and assets: `extension/icons/icon16.png`, `icon32.png`, `icon48.png`, `icon128.png`, `extension/icons/momo_qr.jpg`.
 - Verification suites: `cargo nextest run --manifest-path rust/Cargo.toml --workspace`, `tests/test_blackbox_contracts.py --backend rust`, `tests/verify_i18n_and_ext_v5.py`, `scripts/audit_release.py --strict-ip`.
 - No fabricated metrics, testimonials, or unverified claims permitted.
@@ -56,4 +57,4 @@ Strictly 100% passive Computer Vision architecture: zero game memory reads/write
 ## Accessibility & Inclusion
 
 - Keyboard-accessible tablist (`role="tablist"`), native language dropdowns, `aria-labelledby` + tooltips across all 34 KB/GP hotkey slots, focus-trapped/inert drawers, global `:focus-visible` rings, and `@media (prefers-reduced-motion: reduce)` across Popup, Route Center, Importer, WebMap, Paimon Bar, Mobile LAN Companion, and Illustrated Encyclopedia.
-- Full 5-language `VI | EN | JA | RU | 简` UI switching synchronized live across the Extension, Built-in World Map (`Alt + M`), minimal 4-item System Tray (Status, World Map, Pause/Resume, Quit), synced **Start with Windows** toggle (Popup Tab 2 & World Map Settings), and in-game Win32 overlays (`tiny-skia` + `cosmic-text` with CJK fallback).
+- Full 5-language `VI | EN | JA | RU | 简` UI switching synchronized live across the Extension, Built-in World Map (`Alt + M`), minimal 5-item System Tray (Status, World Map, Launch Genshin, Pause/Resume, Quit), synced **Start with Windows** toggle (Popup Tab 2 & World Map Settings), and in-game Win32 overlays (`tiny-skia` + `cosmic-text` with CJK fallback).

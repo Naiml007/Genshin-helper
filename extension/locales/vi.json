@@ -304,6 +304,15 @@
   "popup.nav_hud.capture_tooltip": "Khi bật, Mini-HUD xuất hiện trong ảnh chụp / OBS / Share Screen (vẫn tự ẩn khi bạn Alt+Tab sang trình duyệt hoặc app khác đè lên game trên cùng 1 màn hình). Để NVIDIA Alt+F9 quay được overlay: Alt+Z → Cài đặt → Quyền riêng tư → bật Desktop Capture.",
   "popup.nav_hud.guide_video_title": "Video hướng dẫn",
   "popup.nav_hud.guide_video_tooltip": "Mặc định tắt. Khi bật: Alt+H ưu tiên phát video đã xác thực (nếu ghim có), giữ Alt để bấm điều khiển, bấm Alt+N chuyển về ảnh chuẩn. Dùng 1 trình phát ẩn duy nhất và tự đóng khi ngừng xem.",
+  "popup.nav_hud.combat_fade_title": "Mờ HUD khi đánh quái",
+  "popup.nav_hud.combat_fade_tooltip": "Tự động làm mờ Mini-HUD và Live Radar khi đang đánh quái (nhấn Q/R, nhấp chuột trái liên tục hoặc giữ trọng kích; bỏ qua phím E chạy map) và hiện rõ lại sau 3 giây.",
+  "popup.nav_hud.video_follow_title": "Video Follow-Play",
+  "popup.nav_hud.video_follow_tooltip": "Mặc định tắt. Khi bật: tự dò góc minimap (kể cả phóng to/Gamepad) trên tab YouTube/Bilibili để vẽ vị trí streamer lên Radar & Bản đồ, tự Pause/Play theo khoảng cách; giữ Alt bấm ⏸/-5/+5 trên HUD.",
+  "popup.nav_hud.video_follow_perm_denied": "Cần cấp quyền YouTube/Bilibili để bật Video Follow-Play.",
+  "popup.nav_hud.video_follow_pin_btn_title": "Chọn / Ghim tab video theo dõi",
+  "popup.nav_hud.video_follow_pin_auto": "Tự chọn tab video: {title} (bấm để ghim)",
+  "popup.nav_hud.video_follow_pin_locked": "Đã ghim tab video: {title} (bấm để đổi/bỏ ghim)",
+  "popup.nav_hud.video_follow_frozen_hint": "Tab video đang bị trình duyệt tạm dừng giải mã nền — hãy bật PiP hoặc tách tab video ra cửa sổ riêng.",
   "popup.nav_hud.guide_video_perm_denied": "Cần cấp quyền YouTube/Bilibili để phát video hướng dẫn trong game.",
   "popup.nav_hud.guide_zoom_label": "Thẻ ảnh",
   "popup.nav_hud.guide_zoom_tooltip": "Cách phím tắt Thẻ hướng dẫn (mặc định Alt+H) hoạt động: Xoay vòng nhấn 1 lần mở nhỏ → lần 2 phóng to rõ → lần 3 đóng",
@@ -956,5 +965,10 @@
   "popup.autostart.unsupported_hint": "Chỉ bản cài đặt chuẩn (Setup)",
   "popup.autostart.on_ok": "Đã bật khởi động cùng Windows",
   "popup.autostart.off_ok": "Đã tắt khởi động cùng Windows",
-  "popup.autostart.failed": "Không thể đổi khởi động cùng Windows: {error}"
+  "popup.autostart.failed": "Không thể đổi khởi động cùng Windows: {error}",
+  "popup.nav_hud.video_follow_overlay_btn_title": "Mở / Đóng cửa sổ video nổi 60 FPS xuyên chuột trong game (kéo timeline đồng bộ 2 chiều)",
+  "popup.nav_hud.video_follow_overlay_on": "Đã bật cửa sổ video nổi 60 FPS trong game (giữ Alt kéo timeline · Alt+F3 đổi vị trí/cỡ).",
+  "popup.nav_hud.video_follow_overlay_off": "Đã tắt cửa sổ video nổi 60 FPS và trả tab về trình duyệt.",
+  "popup.nav_hud.video_follow_overlay_no_tab": "Hãy mở một tab video YouTube hoặc Bilibili trước khi bật cửa sổ nổi 60 FPS.",
+  "popup.nav_hud.video_follow_overlay_on_no_capture": "Đã bật video nổi (cần mở Popup ngay trên tab YouTube/Bilibili rồi bấm lại để chống đóng băng trên 1 màn hình Fullscreen)."
 }

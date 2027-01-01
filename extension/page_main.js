@@ -19,8 +19,8 @@
         ? 'https://api-takumi.mihoyo.com/common/map_user/ys_obc'
         : 'https://sg-public-api.hoyolab.com/common/map_user/ys_obc';
 
-    const SCRIPT_VERSION = 'v5.16.1';
-    const SCRIPT_BUILD = '5.16.1-r1';
+    const SCRIPT_VERSION = 'v5.17.0';
+    const SCRIPT_BUILD = '5.17.0-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -1271,6 +1271,74 @@
                 will-change: transform;
                 filter: drop-shadow(0 2px 6px rgba(20, 24, 34, 0.88));
                 pointer-events: none;
+            }
+            .gh-streamer-leaflet-icon {
+                background: transparent !important;
+                border: 0 !important;
+                pointer-events: none !important;
+                overflow: visible !important;
+            }
+            .gh-streamer-marker-wrap {
+                position: relative;
+                width: 40px;
+                height: 40px;
+                pointer-events: none;
+                --gh-sdir: 0deg;
+            }
+            .gh-streamer-marker-wrap::before {
+                content: '';
+                position: absolute;
+                left: 50%;
+                top: 50%;
+                width: 24px;
+                height: 24px;
+                transform: translate(-50%, -50%);
+                border-radius: 50%;
+                background: rgba(20, 14, 28, 0.88);
+                border: 2px solid #F472B6;
+                box-shadow: 0 0 0 3px rgba(244, 114, 182, 0.36), 0 2px 10px rgba(8, 10, 16, 0.65);
+                pointer-events: none;
+            }
+            .gh-streamer-pulse-ring {
+                position: absolute;
+                left: 50%;
+                top: 50%;
+                width: 32px;
+                height: 32px;
+                border-radius: 50%;
+                border: 2px solid #F472B6;
+                background: rgba(244, 114, 182, 0.18);
+                animation: gh-player-pulse 2.0s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
+            }
+            .gh-streamer-arrow-svg {
+                position: absolute;
+                left: 50%;
+                top: 50%;
+                width: 26px;
+                height: 26px;
+                transform-origin: 50% 50%;
+                transform: translate(-50%, -50%) rotate(var(--gh-sdir, 0deg));
+                filter: drop-shadow(0 2px 5px rgba(20, 14, 28, 0.9));
+                pointer-events: none;
+            }
+            .gh-streamer-pill {
+                position: absolute;
+                left: 50%;
+                bottom: calc(100% + 2px);
+                transform: translateX(-50%);
+                white-space: nowrap;
+                padding: 2px 7px;
+                border-radius: 6px;
+                background: rgba(14, 18, 28, 0.9);
+                border: 1px solid rgba(244, 114, 182, 0.78);
+                color: #FBCFE8;
+                font: 700 10.5px/13px system-ui, -apple-system, sans-serif;
+                box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+                pointer-events: none;
+            }
+            .gh-streamer-marker-wrap.is-paused .gh-streamer-pill {
+                border-color: rgba(251, 191, 36, 0.85);
+                color: #FDE68A;
             }
 
             /* --- TSP Smart Route SVG Overlay (overlayPane) --- */
@@ -4715,6 +4783,11 @@
             return;
         }
 
+        if (data.type === 'VIDEO_FOLLOW_STREAMER') {
+            handleVideoFollowStreamerEvent(data);
+            return;
+        }
+
         if (data.type === 'NAV_MARK_PIN') {
             const rawPid = (data.pin_id !== undefined && data.pin_id !== null) ? String(data.pin_id) : '';
             if (rawPid.includes(':') || !isEventForThisHoyolabTab(data)) {
@@ -4896,6 +4969,174 @@
             }
         };
         pendingMinimapPosTimer = setTimeout(retry, 200);
+    }
+
+    // --- Video Follow-Play Streamer Beacon on HoYoLAB Web Map ---
+    let streamerMarkerLayer = null;
+    let streamerMarkerMapRef = null;
+    let streamerDomEl = null;
+    let streamerDomMapRef = null;
+    let streamerLastLl = null;
+    let streamerStaleTimer = null;
+
+    function _formatStreamerPillText(data) {
+        const cd = Number(data && data.cooldown_s) || 0;
+        const dist = (data && typeof data.distance_m === 'number' && Number.isFinite(data.distance_m))
+            ? `${Math.round(data.distance_m)}m`
+            : '';
+        let base = cd > 0 ? `⏳ ${cd}s` : (data && data.paused ? `⏸ ${dist}`.trim() : `▶ ${dist}`.trim());
+        const tp = data && typeof data.tp_hint === 'string' ? data.tp_hint.trim() : '';
+        if (tp) base = `${base} ↗ ${tp}`;
+        else if (data && data.is_underground) base = `${base} · UG`;
+        return base;
+    }
+
+    function _buildStreamerMarkerDom() {
+        const wrap = document.createElement('div');
+        wrap.className = 'gh-streamer-marker-wrap';
+        const pulse = document.createElement('div');
+        pulse.className = 'gh-streamer-pulse-ring';
+        wrap.appendChild(pulse);
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('class', 'gh-streamer-arrow-svg');
+        svg.setAttribute('viewBox', '0 0 32 32');
+        svg.setAttribute('aria-hidden', 'true');
+        const poly = document.createElementNS(svgNS, 'path');
+        poly.setAttribute('d', 'M16 3 L26 26 L16 20.5 L6 26 Z');
+        poly.setAttribute('fill', '#F472B6');
+        poly.setAttribute('stroke', '#FDF2F8');
+        poly.setAttribute('stroke-width', '1.8');
+        poly.setAttribute('stroke-linejoin', 'round');
+        svg.appendChild(poly);
+        wrap.appendChild(svg);
+        const pill = document.createElement('span');
+        pill.className = 'gh-streamer-pill';
+        wrap.appendChild(pill);
+        return wrap;
+    }
+
+    function _repositionStreamerDom() {
+        if (!streamerDomEl || !streamerDomMapRef || !streamerLastLl) return;
+        try {
+            if (typeof streamerDomMapRef.latLngToLayerPoint === 'function') {
+                const pt = streamerDomMapRef.latLngToLayerPoint(streamerLastLl);
+                if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+                    streamerDomEl.style.transform = `translate3d(${(pt.x - 20).toFixed(1)}px, ${(pt.y - 20).toFixed(1)}px, 0)`;
+                }
+            }
+        } catch (e) {}
+    }
+
+    function clearStreamerMarker() {
+        if (streamerStaleTimer) {
+            clearTimeout(streamerStaleTimer);
+            streamerStaleTimer = null;
+        }
+        if (streamerMarkerLayer) {
+            try { streamerMarkerLayer.remove(); } catch (e) {}
+            streamerMarkerLayer = null;
+            streamerMarkerMapRef = null;
+        }
+        if (streamerDomEl) {
+            if (streamerDomMapRef && typeof streamerDomMapRef.off === 'function') {
+                try { streamerDomMapRef.off('move zoom viewreset zoomend', _repositionStreamerDom); } catch (e) {}
+            }
+            try { streamerDomEl.remove(); } catch (e) {}
+            streamerDomEl = null;
+            streamerDomMapRef = null;
+        }
+        streamerLastLl = null;
+    }
+
+    function handleVideoFollowStreamerEvent(data) {
+        try {
+            if (!data || data.active === false || typeof data.lat !== 'number' || typeof data.lng !== 'number') {
+                clearStreamerMarker();
+                return;
+            }
+            const ctx = findMapContext();
+            if (!ctx || !ctx.map) return;
+            const targetMapId = data.map_id ? parseInt(data.map_id, 10) : 2;
+            if (targetMapId !== getCurrentWebMapId()) {
+                clearStreamerMarker();
+                return;
+            }
+            if (streamerStaleTimer) clearTimeout(streamerStaleTimer);
+            streamerStaleTimer = setTimeout(clearStreamerMarker, 7500);
+
+            const ll = [data.lat, data.lng];
+            streamerLastLl = ll;
+            const dir = Number.isFinite(Number(data.heading_deg)) ? Number(data.heading_deg) : 0;
+            const pillText = _formatStreamerPillText(data);
+            const paused = Boolean(data.paused);
+
+            const applyProps = (rootEl) => {
+                const wrap = rootEl && rootEl.classList && rootEl.classList.contains('gh-streamer-marker-wrap')
+                    ? rootEl
+                    : (rootEl ? rootEl.querySelector('.gh-streamer-marker-wrap') : null);
+                if (!wrap) return;
+                wrap.style.setProperty('--gh-sdir', `${dir.toFixed(1)}deg`);
+                wrap.classList.toggle('is-paused', paused);
+                const pill = wrap.querySelector('.gh-streamer-pill');
+                if (pill) pill.textContent = pillText;
+            };
+
+            const playerPane = _ensurePlayerPane(ctx.map);
+            if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
+                if (streamerDomEl) {
+                    if (streamerDomMapRef && typeof streamerDomMapRef.off === 'function') {
+                        try { streamerDomMapRef.off('move zoom viewreset zoomend', _repositionStreamerDom); } catch (e) {}
+                    }
+                    streamerDomEl.remove();
+                    streamerDomEl = null;
+                    streamerDomMapRef = null;
+                }
+                if (streamerMarkerLayer && streamerMarkerMapRef !== ctx.map) {
+                    try { streamerMarkerLayer.remove(); } catch (e) {}
+                    streamerMarkerLayer = null;
+                }
+                if (!streamerMarkerLayer) {
+                    const icon = window.L.divIcon({
+                        className: 'gh-streamer-leaflet-icon',
+                        html: '<div class="gh-streamer-marker-wrap"><div class="gh-streamer-pulse-ring"></div><svg class="gh-streamer-arrow-svg" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 L26 26 L16 20.5 L6 26 Z" fill="#F472B6" stroke="#FDF2F8" stroke-width="1.8" stroke-linejoin="round"/></svg><span class="gh-streamer-pill"></span></div>',
+                        iconSize: [40, 40],
+                        iconAnchor: [20, 20]
+                    });
+                    const opts = { icon, interactive: false, zIndexOffset: 8900 };
+                    if (playerPane) opts.pane = PLAYER_PANE_NAME;
+                    streamerMarkerLayer = window.L.marker(ll, opts).addTo(ctx.map);
+                    streamerMarkerMapRef = ctx.map;
+                } else {
+                    streamerMarkerLayer.setLatLng(ll);
+                }
+                applyProps(typeof streamerMarkerLayer.getElement === 'function' ? streamerMarkerLayer.getElement() : null);
+                return;
+            }
+
+            const pane = playerPane
+                || ((typeof ctx.map.getPanes === 'function' && ctx.map.getPanes() && ctx.map.getPanes().markerPane)
+                    ? ctx.map.getPanes().markerPane
+                    : (typeof ctx.map.getContainer === 'function' ? ctx.map.getContainer() : null));
+            if (!pane) return;
+            if (!streamerDomEl || !streamerDomEl.isConnected || streamerDomMapRef !== ctx.map) {
+                if (streamerDomMapRef && typeof streamerDomMapRef.off === 'function') {
+                    try { streamerDomMapRef.off('move zoom viewreset zoomend', _repositionStreamerDom); } catch (e) {}
+                }
+                if (streamerDomEl) streamerDomEl.remove();
+                streamerDomEl = document.createElement('div');
+                streamerDomEl.id = 'gh-streamer-marker-dom';
+                streamerDomEl.style.cssText = 'position:absolute;left:0;top:0;width:40px;height:40px;z-index:8900;pointer-events:none;will-change:transform;';
+                streamerDomEl.appendChild(_buildStreamerMarkerDom());
+                pane.appendChild(streamerDomEl);
+                streamerDomMapRef = ctx.map;
+                if (typeof ctx.map.on === 'function') {
+                    ctx.map.on('move zoom viewreset zoomend', _repositionStreamerDom);
+                }
+            }
+            applyProps(streamerDomEl);
+            _repositionStreamerDom();
+        } catch (e) {}
     }
 
     function handleContinuousMinimapUpdate(data) {

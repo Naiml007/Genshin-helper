@@ -18,33 +18,46 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Four jobs side by side, so the answer takes as long as the slowest one, not the sum. Run the same on your PC before a
+# push: `pwsh -NoProfile -File scripts/check.ps1 -Tier full` (static and Linux parts: the very files used below).
 jobs:
-  verify:
-    name: Windows Verification & Audit
-    runs-on: windows-latest
-    timeout-minutes: 35
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../gh-cargo-target
-    defaults:
-      run:
-        shell: pwsh
+  seen:
+    name: Already checked?
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.look.outputs.passed }}
+    steps:
+      # A release commit passes on its release/ branch first; main then gets the very same commit. It still runs when main
+      # has no saved build yet: the release build from a tag can only use what main saved.
+      - name: Look for a green run of this commit
+        id: look
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count() { gh api "repos/$GITHUB_REPOSITORY/actions/$1&per_page=1" --jq .total_count || echo 0; }
+          green=$(count "workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success")
+          saved=$(count "caches?ref=$GITHUB_REF&key=v0-rust-windows-release")
+          echo "Green CI runs of $GITHUB_SHA: $green. Saved release builds: $saved."
+          if [ "$green" -gt 0 ] && [ "$saved" -gt 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; fi
 
+  static:
+    name: Scripts, extension & licences
+    needs: seen
+    if: needs.seen.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      npm_config_ignore_scripts: "true"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: clippy, rustfmt
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: "rust -> ../../gh-cargo-target"
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@3823b5ea9591600c17b76a66e90cd604c935272c # cargo-nextest
+      - name: Set up the Rust version of rust-toolchain.toml
+        uses: ./.github/actions/rust
 
       - name: Set up Python 3.12 (stdlib tooling)
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -56,94 +69,57 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Run cargo clippy
-        run: cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
-
-      - name: Run Rust workspace unit & integration tests (cargo-nextest)
-        run: cargo nextest run --manifest-path rust/Cargo.toml --locked --workspace
-
-      - name: Build release binaries for black-box contract suite
-        run: cargo build --manifest-path rust/Cargo.toml --locked --release -p gh-app -p gh-host
-
-      - name: Compile-check retained Python scripts & contract tests
-        run: |
-          $env:PYTHONUTF8 = "1"
-          $files = @(Get-ChildItem -Recurse -Include *.py -Path scripts, tests)
-          foreach ($file in $files) {
-            python -m py_compile $file.FullName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          Write-Host "Compiled $($files.Count) Python files successfully."
-
-      - name: Syntax-check Extension JS and CRLF invariants
-        run: |
-          $jsFiles = @(Get-ChildItem -Recurse -Filter *.js -Path extension)
-          if ($jsFiles.Count -eq 0) { throw "No .js files found under extension/" }
-          foreach ($file in $jsFiles) {
-            node --check $file.FullName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          Write-Host "Syntax-checked $($jsFiles.Count) extension JS files successfully."
-          python -c "b=open('extension/page_main.js','rb').read(); assert b.count(b'\r\n') == b.count(b'\n'); assert b'setIcon(' not in b"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run version, locale key, feature coverage & multimap unit guards
-        run: |
-          $env:PYTHONUTF8 = "1"
-          python scripts/bump_version.py --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/check_locale_keys.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/check_feature_coverage.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/multimap_unit.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run Travel Guide import unit tests
-        run: node tests/travel_guide_import.test.mjs
-
-      - name: Verify bilingual i18n & Extension v5
-        run: |
-          $env:PYTHONUTF8 = "1"
-          python tests/verify_i18n_and_ext_v5.py
-
-      - name: Run Black-Box Contract Test Suite against Rust EXEs
-        timeout-minutes: 5
-        run: |
-          $env:PYTHONUTF8 = "1"
-          $env:GH_TEST_HOST_COLD_LAUNCH = "1"
-          $env:GH_HOST_SKIP_SCHTASKS = "1"
-          $TargetDir = ((cargo metadata --manifest-path rust/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json).target_directory)
-          $ServerExe = Join-Path $TargetDir "release\GenshinHelper.exe"
-          $HostExe = Join-Path $TargetDir "release\GenshinHelperHost.exe"
-          python tests/test_blackbox_contracts.py --backend rust --server-exe $ServerExe --host-exe $HostExe -v
-
-      - name: Run release privacy & strict IP audit
-        run: |
-          $env:PYTHONUTF8 = "1"
-          python scripts/audit_release.py --strict-ip
-          python scripts/audit_release.py --dir rust --strict-ip
-
-      - name: Audit Cargo dependency licenses (strict)
-        run: |
-          $env:PYTHONUTF8 = "1"
-          python scripts/collect_licenses.py --cargo-manifest rust/Cargo.toml --strict
+      - name: Run the static checks
+        shell: pwsh
+        run: ./scripts/ci/static.ps1 -Here
 
   linux:
     name: Linux Verification
+    needs: seen
+    if: needs.seen.outputs.passed != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../gh-cargo-target
-
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Set up the Rust version of rust-toolchain.toml
+        uses: ./.github/actions/rust
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          components: clippy
+          workspaces: "rust -> ../../gh-cargo-target"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@3823b5ea9591600c17b76a66e90cd604c935272c # cargo-nextest
+
+      - name: Run the Linux checks
+        run: bash scripts/ci/linux.sh
+
+  windows-tests:
+    name: Windows Tests
+    needs: seen
+    if: needs.seen.outputs.passed != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../gh-cargo-target
+      CARGO_INCREMENTAL: "0"
+      # Rust's own linker: the test programs link much faster than with the Visual Studio one.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up the Rust version of rust-toolchain.toml
+        uses: ./.github/actions/rust
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -156,15 +132,52 @@ jobs:
       - name: Run cargo clippy
         run: cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
-      # No display server here: tests that need X11, Wayland or Hyprland are #[ignore]d.
-      - name: Run Rust workspace tests (cargo-nextest)
-        run: cargo nextest run --manifest-path rust/Cargo.toml --locked --workspace
+      - name: Run Rust workspace unit & integration tests (cargo-nextest)
+        run: cargo nextest run --manifest-path rust/Cargo.toml --locked --workspace --profile ci
 
-      - name: Run release privacy & strict IP audit
+  windows-release:
+    name: Windows Release Build & Black-Box
+    needs: seen
+    if: needs.seen.outputs.passed != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../gh-cargo-target
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up the Rust version of rust-toolchain.toml
+        uses: ./.github/actions/rust
+
+      # Shared with release.yml, which can only read it.
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "rust -> ../../gh-cargo-target"
+          shared-key: windows-release
+
+      - name: Set up Python 3.12 (stdlib tooling)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # The script of the release, with its compiler flags: CI checks the very program people will get, and a release can
+      # use what this job saved.
+      - name: Build the app as it is released
         run: |
-          python3 scripts/audit_release.py --strict-ip
-          python3 scripts/audit_release.py --dir rust --strict-ip
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHON_EXE = (Get-Command python).Source
+          pwsh -NoProfile -ExecutionPolicy Bypass -File installer/build_release.ps1 -ExeOnly
 
-      # The Windows job audits the Windows dependency graph only; this covers Linux-only crates.
-      - name: Audit Cargo dependency licenses for Linux (strict)
-        run: python3 scripts/collect_licenses.py --cargo-manifest rust/Cargo.toml --target x86_64-unknown-linux-gnu --strict
+      - name: Run Black-Box Contract Test Suite against Rust EXEs
+        timeout-minutes: 5
+        run: |
+          $env:PYTHONUTF8 = "1"
+          $env:GH_TEST_HOST_COLD_LAUNCH = "1"
+          $env:GH_HOST_SKIP_SCHTASKS = "1"
+          python tests/test_blackbox_contracts.py --backend rust --server-exe dist/GenshinHelper/GenshinHelper.exe --host-exe dist/GenshinHelper/GenshinHelperHost.exe -v

@@ -201,6 +201,11 @@ pub trait ServerCallbacks: Send + Sync {
     fn on_guide_video_frame(&self, _meta: &Value, _jpeg_bytes: &[u8]) -> CoreResult<Value> {
         Ok(serde_json::json!({"ok": false, "error": "guide_video_unconfigured"}))
     }
+    fn on_video_follow_frame(&self, _meta: &Value, _jpeg_bytes: &[u8]) -> CoreResult<Value> {
+        Ok(serde_json::json!({"ok": false, "error": "video_follow_unconfigured"}))
+    }
+    fn on_video_follow_ws_message(&self, _browser_id: &str, _msg: &Value) {}
+    fn on_video_follow_ws_disconnect(&self, _browser_id: &str) {}
     fn on_local_sync(&self, _method: &str, _payload: &Value) -> CoreResult<Value> {
         Ok(serde_json::json!({"ok": false, "error": "local_sync_unconfigured"}))
     }

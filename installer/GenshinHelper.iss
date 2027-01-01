@@ -3,7 +3,7 @@
   #error "Inno Setup 6.7+ required for RedirectionGuard"
 #endif
 #define MyAppName "Genshin Helper"
-#define MyAppVersion "5.16.1"
+#define MyAppVersion "5.17.0"
 #define MyAppPublisher "Genshin-Helper Contributors"
 #define MyAppExeName "GenshinHelper.exe"
 #define MyHostExeName "GenshinHelperHost.exe"
@@ -1198,11 +1198,13 @@ begin
     TaskAction.WorkingDirectory := AppDir;
 
     // 6 = TASK_CREATE_OR_UPDATE, 3 = TASK_LOGON_INTERACTIVE_TOKEN
-    RootFolder.RegisterTaskDefinition('{#ElevatedTaskName}', TaskDef, 6, '', '', 3, '');
+    // As text, not RegisterTaskDefinition with TaskDef itself: older Inno Setup releases a COM object that is
+    // passed to a method once too often, and Setup crashed here in 9 of 240 installs.
+    RootFolder.RegisterTask('{#ElevatedTaskName}', TaskDef.XmlText, 6, '', '', 3, '');
     Result := True;
     Exit;
   except
-    Log('Schedule.Service RegisterTaskDefinition failed: ' + GetExceptionMessage());
+    Log('Schedule.Service RegisterTask failed: ' + GetExceptionMessage());
   end;
 
   if WizardIsTaskSelected('autostart') then

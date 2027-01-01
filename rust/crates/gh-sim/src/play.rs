@@ -1609,6 +1609,7 @@ impl Host {
         let cb = match action {
             "toggle_engine" => &t.on_toggle_engine,
             "open_world_map" => &t.on_open_world_map,
+            "launch_borderless" => &t.on_launch_borderless,
             "stop_session_rec" => &t.on_stop_session_rec,
             "quit" => &t.on_quit,
             _ => return Err(format!("unknown tray action {action}")),
@@ -1996,6 +1997,9 @@ impl Host {
 
 /// `GenshinHelperNavMiniHud_3` -> `nav_hud`.
 fn short_name(class_name: &str) -> &'static str {
+    if class_name == "GH_VideoFollowOverlay60" {
+        return "video_overlay";
+    }
     match class_name.rsplit_once('_').map_or(class_name, |(p, _)| p) {
         "GenshinHelperNavMiniHud" => "nav_hud",
         "GenshinHelperHudToast" => "toast",

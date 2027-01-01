@@ -6,6 +6,7 @@
   "tray.tooltip.offline": "Genshin Helper — オフライン",
   "tray.menu.pause": "同期を一時停止 (Standby)",
   "tray.menu.resume": "同期を再開 (Active)",
+  "tray.menu.launch_borderless": "原神を起動 (ボーダーレス)",
   "tray.menu.quit": "Genshin Helper を終了",
   "hud.title": "ミニHUDナビ",
   "hud.state.arrived": "目的地に到着！",
@@ -190,6 +191,8 @@
   "ui.cc.ctrl.hud_pos": "HUD位置",
   "ui.cc.ctrl.guide_card": "動画ガイド",
   "ui.cc.ctrl.capture_visible": "OBS/録画に表示",
+  "ui.cc.ctrl.combat_auto_fade": "戦闘中HUDを自動半透明",
+  "ui.cc.ctrl.video_follow": "動画フォロー再生 (自動一時停止/再開)",
   "ui.cc.ctrl.live_radar": "ライブレーダー",
   "ui.cc.ctrl.reset_layout": "配置リセット",
   "ui.cc.ctrl.section_audio": "璃月サウンド効果",
@@ -428,5 +431,9 @@
   "ui.wm.ctrl.autostart": "Windows起動時に自動起動",
   "ui.wm.toast.autostart_on": "Windows自動起動を有効にしました",
   "ui.wm.toast.autostart_off": "Windows自動起動を無効にしました",
-  "ui.wm.toast.autostart_unsupported": "標準インストーラー版でのみ利用可能です"
+  "ui.wm.toast.autostart_unsupported": "標準インストーラー版でのみ利用可能です",
+  "video_overlay.minimized_hint": "動画ウィンドウが最小化されています — Altを押しながら下の復元をクリック",
+  "video_overlay.connecting_hint": "60 FPS 動画サーフェスを接続中...",
+  "video_overlay.waiting_hint": "YouTube / Bilibili タブでポップアップの 60 FPS オーバーレイボタンを押してください",
+  "video_overlay.restore_btn": "復元"
 }

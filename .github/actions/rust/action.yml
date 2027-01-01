@@ -1,0 +1,15 @@
+name: Rust of rust-toolchain.toml
+description: Installs the one Rust version this repository uses, trying again when a download fails.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        RUSTUP_PERMIT_COPY_RENAME: "1"
+      run: |
+        for attempt in 1 2 3 4; do
+          if rustup toolchain install --no-self-update; then rustc -vV; exit 0; fi
+          echo "::warning::rustup failed (attempt $attempt of 4)"
+          sleep $((attempt * 15))
+        done
+        exit 1

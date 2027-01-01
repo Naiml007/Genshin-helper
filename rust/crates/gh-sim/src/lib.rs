@@ -9,6 +9,8 @@ pub mod compact;
 pub mod compositor;
 pub mod frame_cache;
 pub mod frames;
+#[cfg(windows)]
+pub mod game_fps;
 pub mod import_diag;
 pub mod ocr_cache;
 #[cfg(windows)]

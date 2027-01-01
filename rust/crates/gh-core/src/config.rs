@@ -57,6 +57,9 @@ pub fn clamp_nav_hud_scale(scale: f64) -> f64 {
 pub const DEFAULT_RADAR_OPACITY: f64 = 0.94;
 pub const RADAR_OPACITY_MIN: f64 = 0.45;
 pub const RADAR_OPACITY_MAX: f64 = 1.0;
+pub const DEFAULT_VIDEO_OVERLAY_OPACITY: f64 = 1.0;
+pub const VIDEO_OVERLAY_OPACITY_MIN: f64 = 0.45;
+pub const VIDEO_OVERLAY_OPACITY_MAX: f64 = 1.0;
 
 pub const DEFAULT_HOYOLAB_BASE_API: &str = "https://sg-public-api.hoyolab.com/common/map_user/ys_obc";
 pub const DEFAULT_HOYOLAB_TILE_BASE: &str = "https://act-webstatic.hoyoverse.com/map_manage/map";
@@ -423,6 +426,9 @@ pub struct AppConfig {
     pub minimap_tracking: bool,
     pub nav_hud_enabled: bool,
     pub nav_hud_capture_visible: bool,
+    /// Passively dims Mini-HUD and Live Radar during active combat (Q/R/LMB while cursor hidden).
+    #[serde(default = "default_true")]
+    pub combat_auto_fade: bool,
     pub nav_hud_position: String,
     pub nav_hud_custom_pos: Option<[f64; 2]>,
     /// Size of the Mini-HUD and its cards (`0.8..=2.0`, default `1.0`).
@@ -432,6 +438,17 @@ pub struct AppConfig {
     pub nav_hud_guide_source: String,
     /// Opt-in in-game Pin Video Guide inside `Alt+H` (default `false` = zero extra browser/HUD work).
     pub nav_hud_guide_video_enabled: bool,
+    /// Opt-in Video Follow-Play: tracks streamer minimap on YouTube/Bilibili tabs to auto-pause/play.
+    #[serde(default)]
+    pub video_follow_enabled: bool,
+    /// Opt-in 60 FPS Zero-Copy DWM floating video overlay (`false` by default = strict zero-overhead).
+    #[serde(default)]
+    pub video_overlay_enabled: bool,
+    /// Optional relative `[x_rel, y_rel, w_rel, h_rel]` inside the game client viewport.
+    #[serde(default)]
+    pub video_overlay_rect: Option<[f64; 4]>,
+    /// Floating video overlay opacity (`0.45..=1.0`, default `1.0` opaque for peak Win11 DWM/MPO FPS).
+    pub video_overlay_opacity: f64,
     pub mmap_overlay_mode: String,
     /// Opt-in Native Floating Live Radar Map (`false` by default = strict zero-overhead).
     pub radar_enabled: bool,
@@ -499,12 +516,17 @@ impl Default for AppConfig {
             minimap_tracking: true,
             nav_hud_enabled: true,
             nav_hud_capture_visible: false,
+            combat_auto_fade: true,
             nav_hud_position: "under_minimap".to_owned(),
             nav_hud_custom_pos: None,
             nav_hud_scale: 1.0,
             nav_hud_guide_zoom_mode: "cycle".to_owned(),
             nav_hud_guide_source: "auto".to_owned(),
             nav_hud_guide_video_enabled: false,
+            video_follow_enabled: false,
+            video_overlay_enabled: false,
+            video_overlay_rect: None,
+            video_overlay_opacity: DEFAULT_VIDEO_OVERLAY_OPACITY,
             mmap_overlay_mode: "full".to_owned(),
             radar_enabled: false,
             radar_rect: None,
@@ -656,6 +678,7 @@ impl AppConfig {
             map.get("nav_hud_capture_visible"),
             cfg.nav_hud_capture_visible,
         );
+        cfg.combat_auto_fade = parse_bool_or(map.get("combat_auto_fade"), cfg.combat_auto_fade);
         cfg.nav_hud_position = parse_string_or(map.get("nav_hud_position"), &cfg.nav_hud_position);
         cfg.nav_hud_custom_pos = parse_custom_pos(map.get("nav_hud_custom_pos"));
         cfg.nav_hud_scale = parse_f64_or(map.get("nav_hud_scale"), cfg.nav_hud_scale);
@@ -671,6 +694,13 @@ impl AppConfig {
             map.get("nav_hud_guide_video_enabled"),
             cfg.nav_hud_guide_video_enabled,
         );
+        cfg.video_follow_enabled =
+            parse_bool_or(map.get("video_follow_enabled"), cfg.video_follow_enabled);
+        cfg.video_overlay_enabled =
+            parse_bool_or(map.get("video_overlay_enabled"), cfg.video_overlay_enabled);
+        cfg.video_overlay_rect = parse_radar_rect(map.get("video_overlay_rect"));
+        cfg.video_overlay_opacity =
+            parse_f64_or(map.get("video_overlay_opacity"), cfg.video_overlay_opacity);
         cfg.mmap_overlay_mode = parse_string_or(
             map.get("mmap_overlay_mode"),
             &cfg.mmap_overlay_mode,
@@ -843,6 +873,36 @@ impl AppConfig {
                 / 100.0
         } else {
             DEFAULT_RADAR_OPACITY
+        };
+        self.video_overlay_rect = self.video_overlay_rect.and_then(|[x, y, w, h]| {
+            if x.is_finite()
+                && y.is_finite()
+                && w.is_finite()
+                && h.is_finite()
+                && (-0.5..=1.5).contains(&x)
+                && (-0.5..=1.5).contains(&y)
+                && (0.10..=0.85).contains(&w)
+                && (0.08..=0.85).contains(&h)
+            {
+                Some([
+                    (x * 10_000.0).round() / 10_000.0,
+                    (y * 10_000.0).round() / 10_000.0,
+                    (w * 10_000.0).round() / 10_000.0,
+                    (h * 10_000.0).round() / 10_000.0,
+                ])
+            } else {
+                None
+            }
+        });
+        self.video_overlay_opacity = if self.video_overlay_opacity.is_finite() {
+            ((self
+                .video_overlay_opacity
+                .clamp(VIDEO_OVERLAY_OPACITY_MIN, VIDEO_OVERLAY_OPACITY_MAX))
+                * 100.0)
+                .round()
+                / 100.0
+        } else {
+            DEFAULT_VIDEO_OVERLAY_OPACITY
         };
 
         if self.instructions.trim().is_empty() {
@@ -1173,6 +1233,8 @@ mod tests {
         assert_eq!(cfg.lan_companion_port, 8766);
         assert!(!cfg.lan_companion_enabled);
         assert!(!cfg.nav_hud_capture_visible);
+        assert!(cfg.combat_auto_fade);
+        assert!(!cfg.video_follow_enabled);
         assert_eq!(cfg.mmap_overlay_mode, "full");
         assert!(cfg.hotkey_suppress_conflicts);
         assert_eq!(cfg.hoyolab_sync.rpc_map_version, "4.5");

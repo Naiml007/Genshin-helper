@@ -1,6 +1,7 @@
 // The whole setup a player has: the app with the game on screen, plus a browser with the extension
 // on the web map. One call starts it, one call takes it down.
 import http from 'node:http';
+import net from 'node:net';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { App, ROOT } from './app.mjs';
@@ -117,7 +118,7 @@ function startLink(app = null) {
           }
           res.writeHead(r.statusCode, r.headers);
           // What the app told the page and when, to tell a slow app from a slow page.
-          if (req.url.startsWith('/poll')) {
+          if (req.url.startsWith('/poll') || req.url.startsWith('/video_follow_frame')) {
             entry.reply = '';
             r.on('data', (c) => { if (entry.reply.length < 20000) entry.reply += c.toString('utf8'); });
             r.on('end', () => { entry.done = Date.now(); });
@@ -151,6 +152,23 @@ function startLink(app = null) {
       }
     });
   });
+  // The extension's WebSocket (/ws/video_follow) is passed on too; it drops when the app quits.
+  const tunnels = new Set();
+  server.on('upgrade', (req, sock, head) => {
+    sock.on('error', () => {});
+    if (aborted || target === null) { sock.destroy(); return; }
+    log.push({ t: Date.now(), method: 'WS', path: req.url, body: '', status: 101 });
+    const out = net.connect(target, '127.0.0.1', () => {
+      const headers = Object.entries({ ...req.headers, host: `127.0.0.1:${target}` }).map(([k, v]) => `${k}: ${v}\r\n`).join('');
+      out.write(`GET ${req.url} HTTP/1.1\r\n${headers}\r\n`);
+      out.write(head);
+      out.pipe(sock).pipe(out);
+    });
+    out.on('error', () => {});
+    out.on('close', () => { tunnels.delete(sock); sock.destroy(); });
+    sock.on('close', () => out.destroy());
+    tunnels.add(sock);
+  });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     log,
     port: server.address().port,
@@ -173,6 +191,7 @@ function startLink(app = null) {
       resolveTarget(null);
       for (const t of delayTimers) clearTimeout(t);
       delayTimers.clear();
+      for (const s of tunnels) s.destroy();
       server.closeAllConnections();
       server.close();
     },

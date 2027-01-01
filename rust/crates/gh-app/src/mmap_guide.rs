@@ -516,6 +516,7 @@ pub fn build_single_pin_route_doc(db: &MultimapDb, pin: &NavPin, map_name: &str)
             edges: Vec::new(),
             ..Default::default()
         }],
+        ..Default::default()
     }
 }
 

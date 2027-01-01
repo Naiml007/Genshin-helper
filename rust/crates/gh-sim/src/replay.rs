@@ -962,6 +962,10 @@ fn build_offline_replay_state_with_ocr_cache(
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),
         guide_video_state: Mutex::new(gh_app::state::GuideVideoRuntimeState::default()),
+        video_follow: Mutex::new(gh_app::state::VideoFollowRuntime::default()),
+        video_overlay: Mutex::new(None),
+        video_overlay_active: AtomicBool::new(false),
+        video_follow_cmd_seq: AtomicU64::new(0),
         kongying_video_index: Arc::new(gh_net::guide_video::KongyingVideoIndex::new()),
         label_catalog: offline_catalog,
         local_catalog: Arc::new(gh_net::local_catalog::LocalCatalogManager::new(

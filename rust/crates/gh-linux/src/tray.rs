@@ -71,6 +71,8 @@ pub type TrayCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct TrayCallbacks {
     pub on_toggle_engine: Option<TrayCallback>,
     pub on_open_world_map: Option<TrayCallback>,
+    /// Windows only: no menu entry here, games start from their own launcher on Linux.
+    pub on_launch_borderless: Option<TrayCallback>,
     pub on_quit: Option<TrayCallback>,
     pub on_stop_session_rec: Option<TrayCallback>,
 }

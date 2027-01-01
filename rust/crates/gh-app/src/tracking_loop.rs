@@ -424,6 +424,8 @@ pub struct LoopRuntimeState {
     web_map_id: Option<i32>,
     last_work_area: Option<CachedWorkArea>,
     last_web_tab_visible: bool,
+    combat_detector: gh_hud::CombatFadeDetector,
+    last_combat_faded: bool,
 }
 
 impl LoopRuntimeState {
@@ -2015,6 +2017,7 @@ fn apply_tick_output_inner(
                     {
                         let mut gs = state.game_state.lock().unwrap_or_else(|e| e.into_inner());
                         gs.last_pos = Some(pos_info);
+                        gs.last_pos_at = Some(Instant::now());
                     }
 
                     if state.has_active_route_doc() {
@@ -2212,6 +2215,14 @@ fn apply_tick_output_inner(
                         if emit_ui {
                             state.hide_radar();
                         }
+                    } else if emit_ui
+                        && radar_active
+                        && matches!(pose.match_method.as_str(), "gate_hold" | "gate_rejected")
+                    {
+                        // Keep the Radar lease alive during the 1-2 tick transient grace window so
+                        // slow/busy ticks (>200 ms) do not expire RADAR_LEASE_MS (400 ms) and cause
+                        // visible flicker before `gate_reject_streak >= 3` hides overlays cleanly.
+                        state.renew_radar_lease();
                     }
                 } else {
                     rt.gate_reject_streak = 0;
@@ -2575,6 +2586,29 @@ fn sync_unfocused_overlays(
     } else {
         state.hide_radar();
     }
+}
+
+/// Evaluates passive combat dimming for Mini-HUD and Live Radar, posting updates only on state
+/// transitions (`false <-> true`).
+pub(crate) fn update_combat_auto_fade(
+    rt: &mut LoopRuntimeState,
+    state: &AppState,
+    enabled: bool,
+    game_foreground: bool,
+    now_s: f64,
+    sample: gh_hud::CombatInputSample,
+) -> bool {
+    let want_faded = if enabled && game_foreground {
+        rt.combat_detector.step(now_s, sample)
+    } else {
+        rt.combat_detector.reset();
+        false
+    };
+    if want_faded != rt.last_combat_faded {
+        rt.last_combat_faded = want_faded;
+        state.set_overlays_combat_faded(want_faded);
+    }
+    want_faded
 }
 
 async fn sleep_or_shutdown(dur: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
@@ -3026,8 +3060,17 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             capture_pacer.reset();
             state.pause_minimap_tracker("window_lost");
             state.hotkey_mgr.set_chat_ui_open(false);
+            update_combat_auto_fade(
+                &mut rt,
+                &state,
+                false,
+                false,
+                0.0,
+                gh_hud::CombatInputSample::default(),
+            );
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
+            state.hide_video_overlay();
             // Game closed (e.g. Alt+F4 with M-Map open): the M-Map overlay windows are
             // independent topmost windows and would otherwise linger over the desktop.
             hide_mmap_overlay();
@@ -3085,8 +3128,17 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             rt.clear_pending_verify();
             state.pause_minimap_tracker("window_small");
             state.hotkey_mgr.set_chat_ui_open(false);
+            update_combat_auto_fade(
+                &mut rt,
+                &state,
+                false,
+                false,
+                0.0,
+                gh_hud::CombatInputSample::default(),
+            );
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
+            state.hide_video_overlay();
             rt.reset_mmap_overlay_state();
             hide_mmap_overlay();
             let now_idle = Instant::now();
@@ -3192,6 +3244,10 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             state.trim_minimap_ug_overlay_cache(0);
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
+            if state.is_video_overlay_active() {
+                let fg_now = WindowFinder::is_window_foreground(hwnd);
+                state.sync_video_overlay_game_window(game_rect, fg_now);
+            }
             rt.reset_mmap_overlay_state();
             hide_mmap_overlay();
             if let Some(engine) = state.mmap_view.as_ref() {
@@ -3247,6 +3303,14 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         if !is_fg && sm_state != MapState::Settling && !rt.has_pending_verify() {
             state.pause_minimap_tracker("background");
             state.hotkey_mgr.set_chat_ui_open(false);
+            update_combat_auto_fade(
+                &mut rt,
+                &state,
+                false,
+                false,
+                0.0,
+                gh_hud::CombatInputSample::default(),
+            );
             hires_timer.set(false);
             rt.reset_mmap_overlay_state();
             hide_mmap_overlay();
@@ -3290,16 +3354,23 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             {
                 hud_hwnds.push(rh);
             }
+            if let Some(vh) = state.video_overlay_raw_hwnd() {
+                hud_hwnds.push(vh);
+            }
             let nav_hud_shown =
                 rt.nav_hud_visible() || state.nav_hud.is_visible() || state.nav_hud.want_visible();
             let radar_active = state.is_radar_active();
-            let game_visible = (nav_hud_shown || radar_active)
+            let video_ov_active = state.is_video_overlay_active();
+            let game_visible = (nav_hud_shown || radar_active || video_ov_active)
                 && WindowFinder::is_game_visible_unfocused(
                     hwnd,
                     (left, top, width, height),
                     &hud_hwnds,
                     true,
                 );
+            if video_ov_active {
+                state.sync_video_overlay_game_window(game_rect, game_visible);
+            }
             let (keep_nav_hud, keep_radar) = unfocused_overlay_keep_flags(
                 game_visible,
                 cfg_snap.nav_hud_enabled,
@@ -3314,6 +3385,10 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 break;
             }
             continue;
+        }
+
+        if state.is_video_overlay_active() {
+            state.sync_video_overlay_game_window(game_rect, true);
         }
 
         if !want_mmap_probe && sm_state != MapState::Closed {
@@ -3333,6 +3408,20 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             .unwrap_or_else(|e| e.into_inner())
             .state()
             == MapState::Closed;
+        let combat_now_s = state.start_instant.elapsed().as_secs_f64();
+        let combat_sample = if cfg_snap.combat_auto_fade && is_fg && in_closed_state {
+            gh_hud::poll_combat_input_sample()
+        } else {
+            gh_hud::CombatInputSample::default()
+        };
+        update_combat_auto_fade(
+            &mut rt,
+            &state,
+            cfg_snap.combat_auto_fade,
+            is_fg && in_closed_state,
+            combat_now_s,
+            combat_sample,
+        );
         let recorder_active = state
             .minimap_recorder
             .lock()
@@ -6439,6 +6528,231 @@ mod tests {
             .as_ref()
             .is_some_and(|c| c.has_live_scene());
         assert!(!after_hide, "keep_hud=false must hide radar immediately");
+
+        state.shutdown_radar();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn radar_lease_survives_transient_gate_hold_grace_and_hides_on_third_reject() {
+        use gh_cv::minimap_tracker::{MinimapMode, MinimapPose, TrackerState, ZoomRegime};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_radar_gate_hold_lease_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let state = crate::state::make_test_state(&tmp);
+        state.apply_radar_enabled(true);
+        let game_rect = RectI32 {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        state.push_radar_frame(
+            game_rect,
+            2,
+            100.0,
+            -50.0,
+            Some(0.0),
+            Some(0.0),
+            false,
+            None,
+            "G".to_owned(),
+            false,
+        );
+
+        let mk_gate_pose = |ts: f64, method: &str| MinimapPose {
+            state: TrackerState::Lost,
+            map_id: Some(2),
+            world_x: None,
+            world_y: None,
+            lat: None,
+            lng: None,
+            confidence: 0.0,
+            timestamp: ts,
+            hdr_clipped: false,
+            is_underground: false,
+            floor_id: None,
+            floor_name: "G".to_owned(),
+            camera_heading: None,
+            body_heading: None,
+            view_heading: None,
+            minimap_mode: MinimapMode::LockDirection,
+            zoom_regime: ZoomRegime::OpenWorld,
+            span_world: 180.0,
+            map_rotation_deg: 0.0,
+            match_method: method.to_owned(),
+            reason: None,
+            paimon_score: 0.2,
+            sift_inliers: 0,
+            zoom_tier: -1,
+            cal_dx_px: 0,
+            cal_dy_px: 0,
+            stationary: false,
+            should_broadcast_web: false,
+        };
+
+        let mut rt = LoopRuntimeState::new();
+        let mut hide_mmap_overlay = || {};
+        let ctx = PostTickContext {
+            game_rect,
+            route_needs_mmap: false,
+            overlay_mode: MMapOverlayMode::Off,
+            session_rec_active: false,
+            enable_ui_side_effects: true,
+        };
+        let cfg = state.config.read().unwrap().clone();
+
+        // Two slow transient gate_hold/gate_rejected ticks (230 ms apart = 460 ms > 400 ms
+        // RADAR_LEASE_MS) must keep the live Radar scene alive without flickering off.
+        for (i, method) in ["gate_hold", "gate_rejected"].into_iter().enumerate() {
+            std::thread::sleep(Duration::from_millis(230));
+            let _ = apply_tick_output(
+                &state,
+                &mut rt,
+                &cfg,
+                &ctx,
+                TickOutput {
+                    mode: TickMode::Minimap,
+                    full_frame: None,
+                    map_pre_state: None,
+                    step_res: None,
+                    pose: Some(mk_gate_pose(1.0 + (i as f64) * 0.23, method)),
+                    view: None,
+                    overlay_capture_safe: false,
+                    tick_ts: 1.0 + (i as f64) * 0.23,
+                    session_frame: None,
+                    session_capture_path: None,
+                    active_gamepad_hud: Some(false),
+                },
+                None,
+                &mut hide_mmap_overlay,
+            );
+            let still_live = state
+                .radar_map
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.has_live_scene());
+            assert!(
+                still_live,
+                "radar must stay live during transient grace tick {} ({method})",
+                i + 1
+            );
+        }
+
+        // The 3rd consecutive reject hits `gate_reject_streak >= 3` and hides Radar immediately.
+        let _ = apply_tick_output(
+            &state,
+            &mut rt,
+            &cfg,
+            &ctx,
+            TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(mk_gate_pose(1.6, "gate_hold")),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 1.6,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            },
+            None,
+            &mut hide_mmap_overlay,
+        );
+        let after_third = state
+            .radar_map
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.has_live_scene());
+        assert!(
+            !after_third,
+            "radar must hide once gate_reject_streak reaches 3"
+        );
+
+        state.shutdown_radar();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn combat_auto_fade_dims_and_restores_hud_and_radar_and_respects_toggle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_combat_auto_fade_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let state = crate::state::make_test_state(&tmp);
+        state.apply_radar_enabled(true);
+        let mut rt = LoopRuntimeState::new();
+
+        let q_press = gh_hud::CombatInputSample {
+            cursor_hidden: true,
+            q_down: true,
+            r_down: false,
+            lmb_down: false,
+        };
+        let idle_hidden = gh_hud::CombatInputSample {
+            cursor_hidden: true,
+            q_down: false,
+            r_down: false,
+            lmb_down: false,
+        };
+
+        assert!(!update_combat_auto_fade(&mut rt, &state, true, true, 1.0, idle_hidden));
+        assert!(!state.nav_hud.is_combat_faded());
+
+        // Pressing Q while cursor hidden dims both Mini-HUD and Live Radar.
+        assert!(update_combat_auto_fade(&mut rt, &state, true, true, 2.0, q_press));
+        assert!(state.nav_hud.is_combat_faded());
+        assert!(
+            state
+                .radar_map
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.is_combat_faded())
+        );
+
+        // Cooldown expires after 3.0s -> restores full opacity on both overlays.
+        assert!(!update_combat_auto_fade(&mut rt, &state, true, true, 5.1, idle_hidden));
+        assert!(!state.nav_hud.is_combat_faded());
+        assert!(
+            !state
+                .radar_map
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.is_combat_faded())
+        );
+
+        // Toggling combat_auto_fade off via set_nav_hud immediately clears active combat fade.
+        assert!(update_combat_auto_fade(&mut rt, &state, true, true, 6.0, q_press));
+        assert!(state.nav_hud.is_combat_faded());
+        let res = state
+            .set_nav_hud(&json!({ "combat_auto_fade": false }))
+            .expect("set_nav_hud combat_auto_fade=false");
+        assert_eq!(res["combat_auto_fade"], json!(false));
+        assert!(!state.nav_hud.is_combat_faded());
 
         state.shutdown_radar();
         state.nav_hud.close();

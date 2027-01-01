@@ -45,7 +45,7 @@
           <svg class="ui-ico version-badge-ico vico-ready" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path fill-rule="evenodd" d="M8.3 3H15.7L21 8.3V15.7L15.7 21H8.3L3 15.7V8.3ZM16.8 9.2L15.2 7.6L10.6 12.2L8.6 10.2L7.0 11.8L10.6 15.4Z"/>
           </svg>
-          <span class="btn-label">v5.16.1</span>
+          <span class="btn-label">v5.17.0</span>
         </button>
       </div>
 
@@ -351,6 +351,53 @@
                   </span>
                 </span>
               </label>
+            </div>
+
+            <div class="t3-hud-tray-row hud-toggle-pair">
+              <label class="hud-cap-row hud-cap-row--half" for="toggle-hud-combat-fade" data-i18n-title="popup.nav_hud.combat_fade_tooltip" title="Tự làm mờ Mini-HUD và Live Radar khi đang đánh quái (nhấn Q/R, nhấp chuột trái liên tục hoặc giữ trọng kích; bỏ qua phím E chạy map) và hiện rõ lại sau 3 giây.">
+                <span class="hud-cap-left">
+                  <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M19.8 3.2L14.5 4.4L5.6 13.3L3.8 11.5L2.4 12.9L6.5 17.0L3.2 20.3L4.7 21.8L8.0 18.5L12.1 22.6L13.5 21.2L11.7 19.4L20.6 10.5L21.8 5.2Z"/>
+                  </svg>
+                  <span class="hud-cap-title" data-i18n="popup.nav_hud.combat_fade_title">Mờ HUD khi đánh quái</span>
+                </span>
+                <span class="switch switch--sm">
+                  <input id="toggle-hud-combat-fade" type="checkbox" checked>
+                  <span class="switch-track">
+                    <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                    <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                    <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                  </span>
+                </span>
+              </label>
+              <div class="hud-cap-row hud-cap-row--half" data-i18n-title="popup.nav_hud.video_follow_tooltip" title="Mặc định tắt. Khi bật: tự dò góc minimap (kể cả phóng to/Gamepad) trên tab YouTube/Bilibili để vẽ streamer lên Radar/Bản đồ và tự Pause/Play; giữ Alt bấm ⏸/-5/+5 trên HUD.">
+                <label class="hud-cap-left hud-cap-left--click" for="toggle-video-follow">
+                  <svg class="ui-ico ui-ico--brass" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M5 4.5H9V19.5H5ZM12 4.5L20.5 12L12 19.5Z"/>
+                  </svg>
+                  <span class="hud-cap-title" data-i18n="popup.nav_hud.video_follow_title">Video Follow-Play</span>
+                </label>
+                <span class="vf-row-controls">
+                  <button id="btn-vf-overlay" type="button" class="radar-reset-ico-btn vf-overlay-ico-btn" data-i18n-title="popup.nav_hud.video_follow_overlay_btn_title" data-i18n-aria-label="popup.nav_hud.video_follow_overlay_btn_title" title="Mở / Đóng cửa sổ video nổi 60 FPS trong game" hidden>
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M3 4.5C3 3.67 3.67 3 4.5 3H19.5C20.33 3 21 3.67 21 4.5V16.5C21 17.33 20.33 18 19.5 18H14V19.5H16.5V21H7.5V19.5H10V18H4.5C3.67 18 3 17.33 3 16.5V4.5ZM5 5V16H19V5H5ZM10 7.5L15.5 10.5L10 13.5V7.5Z"/>
+                    </svg>
+                  </button>
+                  <button id="btn-vf-pin-tab" type="button" class="radar-reset-ico-btn vf-pin-ico-btn" data-i18n-title="popup.nav_hud.video_follow_pin_btn_title" data-i18n-aria-label="popup.nav_hud.video_follow_pin_btn_title" title="Chọn / Ghim tab video theo dõi" hidden>
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M14.5 3L21 9.5L19.4 11.1L17.9 10.6L13.6 14.9L14.4 17.6L12.8 19.2L8.9 15.3L4.2 20L3 18.8L7.7 14.1L3.8 10.2L5.4 8.6L8.1 9.4L12.4 5.1L11.9 3.6Z"/>
+                    </svg>
+                  </button>
+                  <span class="switch switch--sm">
+                    <input id="toggle-video-follow" type="checkbox">
+                    <span class="switch-track">
+                      <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                      <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                      <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                    </span>
+                  </span>
+                </span>
+              </div>
             </div>
           </div>
 
@@ -1423,9 +1470,9 @@
       <div class="update-ver-row">
         <div class="update-ver-pair">
           <span class="update-ver-label" data-i18n="popup.update.current_label">Hiện tại</span>
-          <code id="update-ver-current" class="update-ver-code">v5.16.1</code>
+          <code id="update-ver-current" class="update-ver-code">v5.17.0</code>
           <span id="update-ver-arrow" class="update-ver-arrow" hidden>→</span>
-          <code id="update-ver-latest" class="update-ver-code update-ver-code--new" hidden>v5.16.1</code>
+          <code id="update-ver-latest" class="update-ver-code update-ver-code--new" hidden>v5.17.0</code>
         </div>
         <span id="update-sha-pill" class="update-sha-pill" hidden>SHA-256</span>
       </div>

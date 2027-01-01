@@ -32,6 +32,7 @@ pub const WM_APP_CLOSE: u32 = WM_APP + 11;
 
 pub const ID_TOGGLE_ENGINE: u32 = 1001;
 pub const ID_QUIT: u32 = 1005;
+pub const ID_LAUNCH_BORDERLESS: u32 = 1006;
 pub const ID_STOP_SESSION_REC: u32 = 1009;
 pub const ID_STATUS_HEADER: u32 = 1010;
 pub const ID_OPEN_WORLD_MAP: u32 = 1013;
@@ -196,7 +197,7 @@ fn append_uipi_warning(base: String, lang: Option<&str>, uipi_warning: bool) -> 
     base
 }
 
-/// Returns localized minimal tray menu entries (status header, World Map, pause/resume, quit).
+/// Returns localized minimal tray menu entries (status header, World Map, launch game, pause/resume, quit).
 pub fn build_menu_items(engine_active: bool, lang: Option<&str>) -> Vec<TrayMenuItem> {
     build_menu_items_full(&TrayMenuState {
         engine_active,
@@ -205,7 +206,7 @@ pub fn build_menu_items(engine_active: bool, lang: Option<&str>) -> Vec<TrayMenu
     })
 }
 
-/// Builds the minimal 4-item tray menu (status header, World Map, pause/resume, quit).
+/// Builds the minimal 5-item tray menu (status header, World Map, launch game, pause/resume, quit).
 pub fn build_menu_items_full(st: &TrayMenuState<'_>) -> Vec<TrayMenuItem> {
     let ver = st.app_version.trim().trim_start_matches(['v', 'V']);
     let header_key = if st.engine_active {
@@ -230,6 +231,10 @@ pub fn build_menu_items_full(st: &TrayMenuState<'_>) -> Vec<TrayMenuItem> {
         TrayMenuItem::item(
             ID_OPEN_WORLD_MAP,
             t_lang("tray.menu.open_world_map", st.lang, &[]),
+        ),
+        TrayMenuItem::item(
+            ID_LAUNCH_BORDERLESS,
+            t_lang("tray.menu.launch_borderless", st.lang, &[]),
         ),
         TrayMenuItem::item(ID_TOGGLE_ENGINE, toggle_label),
         TrayMenuItem::sep(),
@@ -338,6 +343,7 @@ pub type TrayCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct TrayCallbacks {
     pub on_toggle_engine: Option<TrayCallback>,
     pub on_open_world_map: Option<TrayCallback>,
+    pub on_launch_borderless: Option<TrayCallback>,
     pub on_quit: Option<TrayCallback>,
     pub on_stop_session_rec: Option<TrayCallback>,
 }
@@ -636,6 +642,9 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 ID_OPEN_WORLD_MAP => {
                     TrayShared::dispatch_cb(shared.callbacks.on_open_world_map.as_ref());
+                }
+                ID_LAUNCH_BORDERLESS => {
+                    TrayShared::dispatch_cb(shared.callbacks.on_launch_borderless.as_ref());
                 }
                 ID_STOP_SESSION_REC => {
                     TrayShared::dispatch_cb(shared.callbacks.on_stop_session_rec.as_ref());
@@ -1008,8 +1017,8 @@ mod tests {
             let active_items = build_menu_items(true, lang);
             let paused_items = build_menu_items(false, lang);
 
-            assert_eq!(active_items.len(), 6);
-            assert_eq!(paused_items.len(), 6);
+            assert_eq!(active_items.len(), 7);
+            assert_eq!(paused_items.len(), 7);
 
             assert_eq!(active_items[0].cmd_id, ID_STATUS_HEADER);
             assert!(active_items[0].is_disabled);
@@ -1021,18 +1030,21 @@ mod tests {
                 .enumerate()
                 .filter_map(|(i, it)| it.is_separator.then_some(i))
                 .collect();
-            assert_eq!(seps, vec![1, 4]);
+            assert_eq!(seps, vec![1, 5]);
 
             assert_eq!(active_items[2].cmd_id, ID_OPEN_WORLD_MAP);
             assert!(!active_items[2].label.is_empty());
 
-            assert_eq!(active_items[3].cmd_id, ID_TOGGLE_ENGINE);
-            assert_eq!(paused_items[3].cmd_id, ID_TOGGLE_ENGINE);
-            assert_ne!(active_items[3].label, paused_items[3].label);
-            assert!(!active_items[3].label.is_empty());
+            assert_eq!(active_items[3].cmd_id, ID_LAUNCH_BORDERLESS);
+            assert!(active_items[3].label.contains("Genshin") || active_items[3].label.contains("原神"));
 
-            assert_eq!(active_items[5].cmd_id, ID_QUIT);
-            assert!(!active_items[5].label.is_empty());
+            assert_eq!(active_items[4].cmd_id, ID_TOGGLE_ENGINE);
+            assert_eq!(paused_items[4].cmd_id, ID_TOGGLE_ENGINE);
+            assert_ne!(active_items[4].label, paused_items[4].label);
+            assert!(!active_items[4].label.is_empty());
+
+            assert_eq!(active_items[6].cmd_id, ID_QUIT);
+            assert!(!active_items[6].label.is_empty());
         }
     }
 

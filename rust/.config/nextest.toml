@@ -34,3 +34,13 @@ status-level = "pass"
 [[profile.cv-heavy.overrides]]
 filter = 'test(/^e[45]_/)'
 slow-timeout = { period = "60s", terminate-after = 60 }
+
+# GitHub's machines are slow and shared, so a test that depends on timing can fail there without a bug. Such a test is
+# run again up to twice; nextest lists it as FLAKY and scripts/ci_watch.mjs reports it, to be fixed. A real error fails
+# all three times. Locally (`default` profile) nothing is repeated.
+[profile.ci]
+retries = { backoff = "fixed", count = 2, delay = "2s" }
+slow-timeout = { period = "30s", terminate-after = 4 }
+fail-fast = false
+status-level = "retry"
+final-status-level = "flaky"

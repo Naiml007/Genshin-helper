@@ -612,6 +612,8 @@ fn is_drawer_hover(t: &WorldMapHitTarget) -> bool {
             | WorldMapHitTarget::CycleGuideSource
             | WorldMapHitTarget::CycleMmapMode
             | WorldMapHitTarget::ToggleCaptureVisible
+            | WorldMapHitTarget::ToggleCombatAutoFade
+            | WorldMapHitTarget::ToggleVideoFollow
             | WorldMapHitTarget::ToggleLiveRadar
             | WorldMapHitTarget::RadarZoomStep(_)
             | WorldMapHitTarget::RadarOpacityStep(_)
@@ -795,6 +797,20 @@ fn hash_floating_controls(
     snap.focused_label_ids.hash(&mut h);
     snap.target.as_ref().map(|t| (&t.id, t.is_locked)).hash(&mut h);
     snap.target_display_name.hash(&mut h);
+    if let Some(ref st) = snap.streamer {
+        true.hash(&mut h);
+        st.map_id.hash(&mut h);
+        st.world_x.round().to_bits().hash(&mut h);
+        st.world_y.round().to_bits().hash(&mut h);
+        st.heading_deg.map(|d| d.round() as i32).hash(&mut h);
+        st.paused.hash(&mut h);
+        st.cooldown_s.hash(&mut h);
+        st.distance_m.map(|d| d.round() as i32).hash(&mut h);
+        st.is_underground.hash(&mut h);
+        st.nearest_tp_label.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
     snap.show_waypoints.hash(&mut h);
     snap.active_route_title.hash(&mut h);
     snap.route_section_idx.hash(&mut h);
@@ -1103,6 +1119,8 @@ fn hash_right_drawer(
                     snap.guide_zoom_mode.hash(&mut h);
                     snap.guide_source.hash(&mut h);
                     snap.mmap_overlay_mode.hash(&mut h);
+                    snap.combat_auto_fade.hash(&mut h);
+                    snap.video_follow_enabled.hash(&mut h);
                     ((snap.radar_zoom * 100.0).round() as i32).hash(&mut h);
                     snap.radar_opacity.hash(&mut h);
                     snap.uipi_mismatch.hash(&mut h);
@@ -2438,6 +2456,124 @@ pub(crate) fn render_world_map(
             draw_hint_beacon(&mut pm, cam, anc, 15.0);
         }
 
+        // Video Follow-Play Streamer Beacon on Native World Map (rose-magenta tether + dart + pill).
+        if let Some(ref st) = snap.streamer
+            && st.map_id == snap.viewed_map_id
+        {
+            let (sx, sy) = cam.world_to_px(st.world_x, st.world_y);
+            let player_on_map = (snap.viewed_map_id == live_mid)
+                .then(|| {
+                    ui.smooth_player
+                        .filter(|(smid, ..)| *smid == snap.viewed_map_id)
+                        .map(|(_, wx, wy, _, _)| (wx, wy))
+                        .or(live_pos)
+                })
+                .flatten();
+            if let Some((pwx, pwy)) = player_on_map {
+                let (px, py) = cam.world_to_px(pwx, pwy);
+                let mut tp = PathBuilder::new();
+                tp.move_to(px, py);
+                tp.line_to(sx, sy);
+                if let Some(tether) = tp.finish() {
+                    let mut lp = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    lp.set_color_rgba8(244, 114, 182, 150);
+                    let ls = tiny_skia::Stroke {
+                        width: (1.7 * dpi).clamp(1.2, 2.8),
+                        dash: tiny_skia::StrokeDash::new(vec![6.0 * dpi, 4.5 * dpi], 0.0),
+                        ..tiny_skia::Stroke::default()
+                    };
+                    pm.stroke_path(&tether, &lp, &ls, Transform::identity(), None);
+                }
+            }
+            if sx >= -40.0 && sx <= pw as f32 + 40.0 && sy >= -40.0 && sy <= ph as f32 + 40.0 {
+                if let Some(ring) = PathBuilder::from_circle(sx, sy, 13.5 * dpi) {
+                    let mut gp = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    gp.set_color_rgba8(244, 114, 182, 76);
+                    pm.fill_path(&ring, &gp, FillRule::Winding, Transform::identity(), None);
+                }
+                let ang = st
+                    .heading_deg
+                    .map(|deg| (deg as f32).to_radians())
+                    .unwrap_or(0.0);
+                crate::star_dart::draw_star_dart(
+                    &mut pm,
+                    sx,
+                    sy,
+                    11.5 * dpi,
+                    ang,
+                    crate::star_dart::StarDartStyle::STREAMER,
+                    Transform::identity(),
+                    None,
+                );
+                let pill_txt = if st.cooldown_s > 0 {
+                    format!("⏳ {}s", st.cooldown_s)
+                } else if st.paused {
+                    match st.distance_m {
+                        Some(d) => format!("⏸ {}m", d.round() as i32),
+                        None => "⏸".to_owned(),
+                    }
+                } else {
+                    match st.distance_m {
+                        Some(d) => format!("▶ {}m", d.round() as i32),
+                        None => "▶".to_owned(),
+                    }
+                };
+                let pill_txt = if st.is_underground {
+                    format!("{pill_txt} · UG")
+                } else {
+                    pill_txt
+                };
+                let accent = if st.cooldown_s > 0 {
+                    [245, 217, 155, 248]
+                } else if st.paused {
+                    [251, 191, 36, 250]
+                } else {
+                    [244, 114, 182, 250]
+                };
+                let fs = (10.5 * dpi).max(10.5);
+                let st_txt = TextStyle::new(fs, FontWeightRole::Bold, accent)
+                    .with_line_height((13.0 * dpi).max(13.0));
+                let m = fonts.measure_text(&pill_txt, st_txt, None, Wrap::None, Ellipsize::None);
+                let bw = (m.width + 12.0 * dpi).clamp(36.0 * dpi, 140.0 * dpi);
+                let bh = (18.0 * dpi).round();
+                let bx = (sx - bw * 0.5).clamp(8.0 * dpi, (pw as f32 - bw - 8.0 * dpi).max(8.0));
+                let by = (sy - 16.0 * dpi - bh).clamp(8.0 * dpi, (ph as f32 - bh - 8.0 * dpi).max(8.0));
+                if let Some(bg) = build_rounded_rect_path(bx, by, bw, bh, 6.0 * dpi) {
+                    let mut p = Paint { anti_alias: true, ..Default::default() };
+                    p.set_color_rgba8(14, 18, 28, 224);
+                    pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
+                    let mut rim = Paint { anti_alias: true, ..Default::default() };
+                    rim.set_color_rgba8(accent[0], accent[1], accent[2], 195);
+                    pm.stroke_path(
+                        &bg,
+                        &rim,
+                        &tiny_skia::Stroke { width: (1.1 * dpi).max(1.0), ..tiny_skia::Stroke::default() },
+                        Transform::identity(),
+                        None,
+                    );
+                }
+                let ty = by + (bh - m.visual_height.max(fs * 0.72)) * 0.5 - m.visual_top_offset;
+                let _ = fonts.draw_text(
+                    &mut pm.as_mut(),
+                    &pill_txt,
+                    bx,
+                    ty,
+                    Some(bw),
+                    TextAlign::Center,
+                    Wrap::None,
+                    Ellipsize::End(cosmic_text::EllipsizeHeightLimit::Lines(1)),
+                    st_txt,
+                    TextEffect::None,
+                );
+            }
+        }
+
         // Save static map+pins+routes scene BEFORE drawing player arrow so future player-only
         // glide ticks can copy back just the ~88x88 dirty patch. Skip the 15-33 MB memcpy when
         // Layer 1 inputs haven't changed since the cached snapshot.
@@ -2531,6 +2667,20 @@ pub(crate) fn render_world_map(
                         .hash(&mut h);
                 }
                 ui.selected_pin_id.hash(&mut h);
+                if let Some(ref st) = snap.streamer {
+                    true.hash(&mut h);
+                    st.map_id.hash(&mut h);
+                    st.world_x.round().to_bits().hash(&mut h);
+                    st.world_y.round().to_bits().hash(&mut h);
+                    st.heading_deg.map(|d| d.round() as i32).hash(&mut h);
+                    st.paused.hash(&mut h);
+                    st.cooldown_s.hash(&mut h);
+                    st.distance_m.map(|d| d.round() as i32).hash(&mut h);
+                    st.is_underground.hash(&mut h);
+                    st.nearest_tp_label.hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
                 h.finish()
             };
             let already_fresh = wm_cache.static_scene_layer1_key == Some(layer1_key)
@@ -6663,7 +6813,7 @@ fn render_control_tab(c: &mut UiCtx<'_>, snap: &WorldMapSnapshot, x: f32, w: f32
     }
 
     // Sheet 1: Tracking & Overlays
-    let s1_h = 468.0;
+    let s1_h = 528.0;
     {
         let mut pm_mut = c.pm.as_mut();
         draw_double_bevel_sheet(&mut pm_mut, x * d, body_y * d, w * d, s1_h * d, d);
@@ -6743,6 +6893,10 @@ fn render_control_tab(c: &mut UiCtx<'_>, snap: &WorldMapSnapshot, x: f32, w: f32
     );
     ry += 30.0;
     render_switch_row(c, rx, ry, row_w, &tr(lang, "ui.cc.ctrl.capture_visible"), snap.capture_visible, WorldMapHitTarget::ToggleCaptureVisible);
+    ry += 30.0;
+    render_switch_row(c, rx, ry, row_w, &tr(lang, "ui.cc.ctrl.combat_auto_fade"), snap.combat_auto_fade, WorldMapHitTarget::ToggleCombatAutoFade);
+    ry += 30.0;
+    render_switch_row(c, rx, ry, row_w, &tr(lang, "ui.cc.ctrl.video_follow"), snap.video_follow_enabled, WorldMapHitTarget::ToggleVideoFollow);
     ry += 30.0;
     render_switch_row(c, rx, ry, row_w, &tr(lang, "ui.cc.ctrl.live_radar"), snap.radar_enabled, WorldMapHitTarget::ToggleLiveRadar);
     ry += 30.0;

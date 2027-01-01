@@ -35,6 +35,7 @@
   let queuedSeekSecs = null;
   let userPaused = false;
   let soundOn = false;
+  let playbackRate = 1.0;
   let lastPlayTryAt = 0;
 
   let video = null;
@@ -83,11 +84,13 @@
     video = next;
     if (!next) return;
     if (!soundOn) next.muted = true;
+    applyPlaybackRate();
     const onChange = () => {
       if (mode === 'idle') {
         if (!next.paused) next.pause();
         return;
       }
+      if (Math.abs((next.playbackRate || 1) - playbackRate) > 0.01) applyPlaybackRate();
       forcePicture = true;
       tick();
       if (queuedSeekSecs !== null && !next.seeking) {
@@ -96,7 +99,7 @@
         userSeek(target);
       }
     };
-    const events = ['loadeddata', 'seeked', 'play', 'pause', 'volumechange'];
+    const events = ['loadeddata', 'seeked', 'play', 'pause', 'volumechange', 'ratechange'];
     for (const ev of events) next.addEventListener(ev, onChange, { passive: true });
     unbindVideo = () => {
       for (const ev of events) next.removeEventListener(ev, onChange);
@@ -107,6 +110,15 @@
     if (!ON_YOUTUBE) return false;
     const player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
     return Boolean(player && (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')));
+  }
+
+  function applyPlaybackRate() {
+    if (!video) return;
+    const clamped = Math.max(0.5, Math.min(2.5, playbackRate));
+    try {
+      if (Math.abs((video.playbackRate || 1) - clamped) > 0.01) video.playbackRate = clamped;
+      if (ON_YOUTUBE) document.dispatchEvent(new CustomEvent('gh-guide-video-rate', { detail: clamped }));
+    } catch (e) {}
   }
 
   function seekTo(secs) {
@@ -150,6 +162,7 @@
       dur: (video && Number.isFinite(video.duration) ? video.duration : 0).toFixed(2),
       paused: String(userPaused || Boolean(video && video.ended)),
       muted: String(!video || video.muted || video.volume === 0),
+      rate: playbackRate.toFixed(2),
       end: endSecs.toFixed(2),
       block: longestBlockMs.toFixed(0),
       buf: bufferedSecs().toFixed(1),
@@ -169,7 +182,7 @@
 
   // Status without a picture: on every change, else at most once per `everyMs`.
   function sendStatus(state, everyMs, now) {
-    const key = `${state}:${userPaused}:${soundOn}`;
+    const key = `${state}:${userPaused}:${soundOn}:${playbackRate.toFixed(2)}`;
     if (key === lastStatusKey && now - lastStatusAt < everyMs) return;
     lastStatusKey = key;
     lastStatusAt = now;
@@ -333,7 +346,7 @@
       clockSecs = secs;
       clockAt = now;
     }
-    return secs + Math.min(0.04, (now - clockAt) / 1000);
+    return secs + Math.min(0.04, (now - clockAt) / 1000) * playbackRate;
   }
 
   function tick() {
@@ -426,7 +439,11 @@
     forcePicture = true;
     userPaused = false;
     soundOn = false;
-    if (video) video.muted = true;
+    playbackRate = 1.0;
+    if (video) {
+      video.muted = true;
+      applyPlaybackRate();
+    }
     if (Number.isFinite(msg.startSecs)) {
       startSecs = msg.startSecs;
       pinSecs = Number(msg.pinSecs) || 0;
@@ -460,6 +477,13 @@
       video.muted = !video.muted;
       if (!video.muted && video.volume === 0) video.volume = 0.7;
       soundOn = !video.muted;
+    } else if (action === 'set_rate') {
+      const rate = Number(msg.rate);
+      if (!Number.isFinite(rate) || rate <= 0) return;
+      playbackRate = Math.max(0.5, Math.min(2.5, Math.round(rate * 100) / 100));
+      applyPlaybackRate();
+      forcePicture = true;
+      tick();
     } else if (action === 'seek_abs') {
       const target = Number(msg.timeSecs);
       if (!Number.isFinite(target) || target < 0 || isYouTubeAdShowing()) return;
