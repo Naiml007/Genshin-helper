@@ -230,6 +230,7 @@
     "popup:rec-box-world_map_toggle": {"tests": ["blackbox:test_08_set_hotkey_single_and_action", "blackbox:test_09_set_hotkeys_batch_alias"], "level": "part", "hand_checks": []},
     "popup:btn-save-hotkeys": {"tests": ["blackbox:test_09_set_hotkeys_batch_alias"], "level": "part", "hand_checks": []},
     "popup:btn-reset-hotkeys": {"tests": ["blackbox:test_09_set_hotkeys_batch_alias"], "level": "part", "hand_checks": []},
+    "popup:btn-kde-hotkeys-preset": {"tests": [], "level": "none", "hand_checks": ["untested_extension"]},
     "popup:gp-enabled-toggle": {"tests": ["rust:gh-app::set_gamepad_record_and_conflicts_roundtrip", "rust:gh-net::gamepad_routes_roundtrip_and_broadcast_updates", "journey:gamepad-play"], "level": "e2e", "hand_checks": ["controller"]},
     "popup:gp-safe-area-toggle": {"tests": ["rust:gh-app::set_gamepad_record_and_conflicts_roundtrip", "rust:gh-net::gamepad_routes_roundtrip_and_broadcast_updates", "journey:popup-gamepad"], "level": "e2e", "hand_checks": []},
     "popup:gp-glyph-select": {"tests": ["rust:gh-app::set_gamepad_record_and_conflicts_roundtrip", "journey:popup-gamepad"], "level": "e2e", "hand_checks": []},
