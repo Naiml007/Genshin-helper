@@ -144,7 +144,9 @@ impl CombatFadeDetector {
 /// desktop tests or non-Windows platforms).
 #[cfg(windows)]
 pub fn poll_combat_input_sample() -> CombatInputSample {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_MENU,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
 
     // Never leak host desktop keyboard/mouse state into virtual-desktop test runs.
@@ -172,8 +174,10 @@ pub fn poll_combat_input_sample() -> CombatInputSample {
     const VK_Q: i32 = 0x51;
     const VK_R: i32 = 0x52;
     // SAFETY: Read-only Win32 key-state queries.
-    let (q_down, r_down, lmb_down) = unsafe {
+    let (alt_or_ctrl, q_down, r_down, lmb_down) = unsafe {
         (
+            GetAsyncKeyState(i32::from(VK_MENU.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0,
             GetAsyncKeyState(VK_Q) < 0,
             GetAsyncKeyState(VK_R) < 0,
             GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0,
@@ -181,8 +185,8 @@ pub fn poll_combat_input_sample() -> CombatInputSample {
     };
     CombatInputSample {
         cursor_hidden,
-        q_down,
-        r_down,
+        q_down: q_down && !alt_or_ctrl,
+        r_down: r_down && !alt_or_ctrl,
         lmb_down,
     }
 }

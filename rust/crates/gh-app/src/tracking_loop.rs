@@ -2215,13 +2215,11 @@ fn apply_tick_output_inner(
                         if emit_ui {
                             state.hide_radar();
                         }
-                    } else if emit_ui
-                        && radar_active
-                        && matches!(pose.match_method.as_str(), "gate_hold" | "gate_rejected")
-                    {
-                        // Keep the Radar lease alive during the 1-2 tick transient grace window so
-                        // slow/busy ticks (>200 ms) do not expire RADAR_LEASE_MS (400 ms) and cause
-                        // visible flicker before `gate_reject_streak >= 3` hides overlays cleanly.
+                    } else if emit_ui && radar_active {
+                        // Keep the Radar lease alive during the 1-2 tick transient grace window
+                        // across all pause/gate methods so slow/busy ticks (>200 ms) do not
+                        // expire RADAR_LEASE_MS (400 ms) and flicker Radar before
+                        // `gate_reject_streak >= 3` hides Mini-HUD and Radar together.
                         state.renew_radar_lease();
                     }
                 } else {
@@ -3511,6 +3509,18 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         };
         idle_capture_since = None;
         captures_released_idle = false;
+        if in_closed_state
+            && minimap_active
+            && !heading_fast_ok
+            && state.is_radar_active()
+            && rt.gate_reject_streak < 3
+        {
+            // Give an active Radar scene headroom across legitimate full-tick CV work
+            // (e.g., 450-700 ms post-teleport or cave relocation) so its 400 ms lease never
+            // expires mid-tick and blinks off before `apply_tick_output_inner` refreshes or
+            // explicitly hides it.
+            state.renew_radar_lease();
+        }
         let mmap_scratch_in = recycled_mmap.take();
         let (mut tick_out, capture_ms) = if let Some(ref w) = worker {
             match w
@@ -6612,9 +6622,10 @@ mod tests {
         };
         let cfg = state.config.read().unwrap().clone();
 
-        // Two slow transient gate_hold/gate_rejected ticks (230 ms apart = 460 ms > 400 ms
-        // RADAR_LEASE_MS) must keep the live Radar scene alive without flickering off.
-        for (i, method) in ["gate_hold", "gate_rejected"].into_iter().enumerate() {
+        // Two slow transient pause/gate ticks (230 ms apart = 460 ms > 400 ms
+        // RADAR_LEASE_MS) must keep the live Radar scene alive without flickering off
+        // (including paimon_pause, not just gate_hold/gate_rejected).
+        for (i, method) in ["paimon_pause", "gate_rejected"].into_iter().enumerate() {
             std::thread::sleep(Duration::from_millis(230));
             let _ = apply_tick_output(
                 &state,
