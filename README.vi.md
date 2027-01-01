@@ -208,7 +208,7 @@ Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực ti�
 
 - **Thụ động 100% — Nói thẳng về rủi ro:** Chính tác giả dùng hằng ngày trên tài khoản cá nhân với nguyên tắc **0 đọc/ghi RAM**, **0 inject DLL**, **0 hook DirectX** và **0 `SendInput`**. Dù vậy, đây vẫn là **phần mềm bên thứ ba không chính thức** không liên kết với HoYoverse — không ai cam kết 0% rủi ro; **bạn tự cân nhắc và chịu trách nhiệm khi sử dụng.**
 - **Không thu thập tài khoản / Không telemetry:** Không bao giờ đọc mật khẩu hay cookie ngoài thao tác đồng bộ bản đồ do bạn kích hoạt; chỉ mở server cục bộ `127.0.0.1:8765`; gói chẩn đoán (`Alt + F12`) tự động làm mờ góc UID.
-- **Mã nguồn mở & SmartScreen:** File `.exe` mã nguồn mở chưa ký chữ ký thương mại có dùng phím tắt toàn cục (`WH_KEYBOARD_LL`) có thể gặp cảnh báo SmartScreen. Mọi bản phát hành đều kèm `SHA256SUMS.txt` + chứng thực build GitHub và có thể tự kiểm tra / build từ nguồn.
+- **Mã nguồn mở, Ký số & SmartScreen:** File `.exe` mã nguồn mở có dùng phím tắt toàn cục (`WH_KEYBOARD_LL`) có thể gặp cảnh báo SmartScreen hoặc nhận diện nhầm từ Defender khi chưa ký số. Mọi bản phát hành đều kèm `SHA256SUMS.txt` + chứng thực build GitHub và có thể tự kiểm tra / build từ nguồn. Xem [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) để biết chính sách ký số, vai trò đội ngũ và quyền riêng tư.
 
 <details>
 <summary><strong>📋 Bảng tương thích chi tiết, Miễn trừ đầy đủ &amp; Kiến trúc hệ thống</strong></summary>
@@ -237,7 +237,7 @@ Tổ hợp `Alt` tay trái không dùng `Shift/Ctrl` — tùy chỉnh trực ti�
 ```
 
 - **Cộng đồng (Discord):** [Tham gia Server Discord](https://discord.gg/DdA4qyvqH3)
-- **Tài liệu:** [extension/README.md](extension/README.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- **Tài liệu:** [extension/README.md](extension/README.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 </details>
 

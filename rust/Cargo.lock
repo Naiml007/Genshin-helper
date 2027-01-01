@@ -758,6 +758,7 @@ version = "5.17.0"
 dependencies = [
  "gh-core",
  "serde_json",
+ "winresource",
 ]
 
 [[package]]

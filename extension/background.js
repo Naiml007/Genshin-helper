@@ -1484,9 +1484,15 @@ async function handleSetEnginePower(active) {
   // HTTP failed (Desktop App completely closed) -> launch via Native Messaging Host
   const nativeRes = await sendNativeHostMessage({ cmd: 'start_server' });
   if (!nativeRes || !nativeRes.ok) {
+    const hostResponded = Boolean(
+      nativeRes && !nativeRes.lastError && typeof nativeRes.host_version === 'string'
+    );
+    const errorCode =
+      nativeRes && typeof nativeRes.error_code === 'string' ? nativeRes.error_code : '';
     return {
       ok: false,
-      needNativeHost: true,
+      needNativeHost: !hostResponded,
+      errorCode: errorCode || (hostResponded ? 'server_launch_failed' : 'native_host_missing'),
       error: (nativeRes && nativeRes.error) ? nativeRes.error : 'Native host unavailable'
     };
   }

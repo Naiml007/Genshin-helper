@@ -31,6 +31,7 @@
   "popup.power.starting": "Запуск...",
   "popup.power.stopping": "Пауза...",
   "popup.power.native_host_banner": "Не удалось автозапустить (отсутствует Native Host). Запустите установщик Setup или откройте GenshinHelper вручную.",
+  "popup.power.av_blocked_banner": "GenshinHelper.exe не найден или заблокирован Windows Defender / антивирусом. Восстановите его в журнале защиты или переустановите Setup.",
   "popup.power.feedback.started_native": "Приложение запущено, движок активен!",
   "popup.power.feedback.resumed": "Движок возобновлён!",
   "popup.power.feedback.start_failed": "Не удалось запустить приложение.",

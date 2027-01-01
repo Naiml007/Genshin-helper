@@ -2754,8 +2754,23 @@ document.addEventListener('DOMContentLoaded', () => {
         'success',
         2600
       );
-    } else if (res && res.needNativeHost) {
+    } else if (
+      res &&
+      (res.needNativeHost ||
+        res.errorCode === 'server_missing' ||
+        res.errorCode === 'server_blocked_av')
+    ) {
       applyState({ connected: false, engineActive: false });
+      const bannerKey =
+        !res.needNativeHost &&
+        (res.errorCode === 'server_missing' || res.errorCode === 'server_blocked_av')
+          ? 'popup.power.av_blocked_banner'
+          : 'popup.power.native_host_banner';
+      const bannerLabel = nativeHostBanner.querySelector('span[data-i18n]');
+      if (bannerLabel) {
+        bannerLabel.setAttribute('data-i18n', bannerKey);
+        bannerLabel.textContent = t(bannerKey);
+      }
       nativeHostBanner.hidden = false;
     } else {
       await refreshFromBg();

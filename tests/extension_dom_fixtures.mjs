@@ -2452,6 +2452,9 @@ async function main() {
                   if (mode === 'offline_native' && msg.active === true) {
                     return reply({ ok: false, needNativeHost: true });
                   }
+                  if (mode === 'offline_av_blocked' && msg.active === true) {
+                    return reply({ ok: false, needNativeHost: false, errorCode: 'server_blocked_av' });
+                  }
                   return reply({ ok: false });
                 }
                 if (msg.kind === 'API_REQUEST') {
@@ -2543,6 +2546,15 @@ async function main() {
         }
         const nhErrors = await popupPage.eval(`window.__ghMockErrors`);
         if (nhErrors.length) throw new Error('offline_native popup errors: ' + nhErrors.join('; '));
+
+        // 1b. AV-blocked / quarantined GenshinHelper.exe shows specific AV banner instead of Native Host missing
+        await loadMode('offline_av_blocked');
+        await popupPage.eval(`document.getElementById('btn-power-toggle').click()`);
+        await waitPopup(`!document.getElementById('native-host-banner').hidden`, 'av-blocked banner visible');
+        const avBannerKey = await popupPage.eval(`document.querySelector('#native-host-banner span[data-i18n]')?.getAttribute('data-i18n')`);
+        if (avBannerKey !== 'popup.power.av_blocked_banner') {
+          throw new Error('Expected popup.power.av_blocked_banner for server_blocked_av, got: ' + avBannerKey);
+        }
 
         // 2. popup:btn-uipi-help & 3. popup:btn-uipi-dismiss & 4. popup:btn-sync-map-data
         await loadMode('connected_uipi');
