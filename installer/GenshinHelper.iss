@@ -3,7 +3,7 @@
   #error "Inno Setup 6.7+ required for RedirectionGuard"
 #endif
 #define MyAppName "Genshin Helper"
-#define MyAppVersion "5.17.0"
+#define MyAppVersion "5.17.1"
 #define MyAppPublisher "Genshin-Helper Contributors"
 #define MyAppExeName "GenshinHelper.exe"
 #define MyHostExeName "GenshinHelperHost.exe"
