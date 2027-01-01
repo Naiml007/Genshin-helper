@@ -31,6 +31,7 @@
   "popup.power.starting": "Starting...",
   "popup.power.stopping": "Pausing...",
   "popup.power.native_host_banner": "Cannot auto-launch app (Native Host missing). Please run the Setup installer or open GenshinHelper manually.",
+  "popup.power.av_blocked_banner": "GenshinHelper.exe is missing or blocked by Windows Defender / antivirus. Restore it in Protection history, or reinstall Setup.",
   "popup.power.feedback.started_native": "Desktop App launched & Engine active!",
   "popup.power.feedback.resumed": "Engine resumed!",
   "popup.power.feedback.start_failed": "Failed to start Desktop App.",

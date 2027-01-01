@@ -2,9 +2,16 @@
 .SYNOPSIS
     Builds Genshin Helper pure-Rust Windows binaries (gh-app + gh-host) and Setup Installer (Inno Setup 6) with SHA-256 checksums.
 #>
-param([switch]$ExeOnly)
+param(
+    [switch]$ExeOnly,
+    [switch]$PackageOnly
+)
 
 $ErrorActionPreference = "Stop"
+
+if ($ExeOnly -and $PackageOnly) {
+    throw "Cannot specify both -ExeOnly and -PackageOnly."
+}
 
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
@@ -68,79 +75,90 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "  Version & pinned Extension ID verified: v$AppVersion" -ForegroundColor Green
 
-Write-Host "[2/5] Checking Rust toolchain (cargo & rustc) and resolving TargetDir..." -ForegroundColor Cyan
-$CargoCmd = Get-Command "cargo" -ErrorAction SilentlyContinue
-$RustcCmd = Get-Command "rustc" -ErrorAction SilentlyContinue
-if (-not $CargoCmd -or -not $RustcCmd) {
-    throw "Missing Rust toolchain (cargo and rustc must be on PATH)."
-}
-$RustManifest = Join-Path $RootDir "rust\Cargo.toml"
-if ($env:CARGO_TARGET_DIR -and $env:CARGO_TARGET_DIR.Trim()) {
-    $TargetDir = $env:CARGO_TARGET_DIR.Trim()
-} else {
-    $MetaJson = & $CargoCmd.Source metadata --manifest-path $RustManifest --no-deps --format-version 1
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $TargetDir = [string](($MetaJson | ConvertFrom-Json).target_directory)
-}
-if (-not $TargetDir) {
-    throw "Failed to resolve Cargo target_directory."
-}
-Write-Host "  Cargo target directory: $TargetDir" -ForegroundColor DarkGray
+$DistAppDir = Join-Path $RootDir "dist\GenshinHelper"
 
-Write-Host "[3/5] Building release binaries (gh-app + gh-host) with IP-clean path remapping & +crt-static..." -ForegroundColor Cyan
-$CargoHome = if ($env:CARGO_HOME -and $env:CARGO_HOME.Trim()) { $env:CARGO_HOME.Trim() } else { Join-Path $env:USERPROFILE ".cargo" }
-$RustupHome = if ($env:RUSTUP_HOME -and $env:RUSTUP_HOME.Trim()) { $env:RUSTUP_HOME.Trim() } else { Join-Path $env:USERPROFILE ".rustup" }
-
-$FlagList = New-Object System.Collections.Generic.List[string]
-$FlagList.Add("--remap-path-prefix=$RootDir=/src")
-$FlagList.Add("--remap-path-prefix=$CargoHome=/cargo")
-$FlagList.Add("--remap-path-prefix=$RustupHome=/rustup")
-if ($env:USERPROFILE -and $env:USERPROFILE.Trim()) {
-    $FlagList.Add("--remap-path-prefix=$($env:USERPROFILE.Trim())=/user")
-}
-$FlagList.Add("-C")
-$FlagList.Add("link-arg=/PDBALTPATH:%_PDB%")
-$FlagList.Add("-C")
-$FlagList.Add("target-feature=+crt-static")
-
-$PrevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
-try {
-    $env:CARGO_ENCODED_RUSTFLAGS = $FlagList -join ([char]0x1F)
-    & $CargoCmd.Source build --manifest-path $RustManifest --locked --release -p gh-app -p gh-host
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-} finally {
-    if ($null -eq $PrevEncodedRustflags) {
-        Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+if (-not $PackageOnly) {
+    Write-Host "[2/5] Checking Rust toolchain (cargo & rustc) and resolving TargetDir..." -ForegroundColor Cyan
+    $CargoCmd = Get-Command "cargo" -ErrorAction SilentlyContinue
+    $RustcCmd = Get-Command "rustc" -ErrorAction SilentlyContinue
+    if (-not $CargoCmd -or -not $RustcCmd) {
+        throw "Missing Rust toolchain (cargo and rustc must be on PATH)."
+    }
+    $RustManifest = Join-Path $RootDir "rust\Cargo.toml"
+    if ($env:CARGO_TARGET_DIR -and $env:CARGO_TARGET_DIR.Trim()) {
+        $TargetDir = $env:CARGO_TARGET_DIR.Trim()
     } else {
-        $env:CARGO_ENCODED_RUSTFLAGS = $PrevEncodedRustflags
+        $MetaJson = & $CargoCmd.Source metadata --manifest-path $RustManifest --no-deps --format-version 1
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $TargetDir = [string](($MetaJson | ConvertFrom-Json).target_directory)
+    }
+    if (-not $TargetDir) {
+        throw "Failed to resolve Cargo target_directory."
+    }
+    Write-Host "  Cargo target directory: $TargetDir" -ForegroundColor DarkGray
+
+    Write-Host "[3/5] Building release binaries (gh-app + gh-host) with IP-clean path remapping & +crt-static..." -ForegroundColor Cyan
+    $CargoHome = if ($env:CARGO_HOME -and $env:CARGO_HOME.Trim()) { $env:CARGO_HOME.Trim() } else { Join-Path $env:USERPROFILE ".cargo" }
+    $RustupHome = if ($env:RUSTUP_HOME -and $env:RUSTUP_HOME.Trim()) { $env:RUSTUP_HOME.Trim() } else { Join-Path $env:USERPROFILE ".rustup" }
+
+    $FlagList = New-Object System.Collections.Generic.List[string]
+    $FlagList.Add("--remap-path-prefix=$RootDir=/src")
+    $FlagList.Add("--remap-path-prefix=$CargoHome=/cargo")
+    $FlagList.Add("--remap-path-prefix=$RustupHome=/rustup")
+    if ($env:USERPROFILE -and $env:USERPROFILE.Trim()) {
+        $FlagList.Add("--remap-path-prefix=$($env:USERPROFILE.Trim())=/user")
+    }
+    $FlagList.Add("-C")
+    $FlagList.Add("link-arg=/PDBALTPATH:%_PDB%")
+    $FlagList.Add("-C")
+    $FlagList.Add("target-feature=+crt-static")
+
+    $PrevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $env:CARGO_ENCODED_RUSTFLAGS = $FlagList -join ([char]0x1F)
+        & $CargoCmd.Source build --manifest-path $RustManifest --locked --release -p gh-app -p gh-host
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally {
+        if ($null -eq $PrevEncodedRustflags) {
+            Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+        } else {
+            $env:CARGO_ENCODED_RUSTFLAGS = $PrevEncodedRustflags
+        }
+    }
+
+    if (Test-Path (Join-Path $RootDir "rust\target")) {
+        throw "Unexpected rust\target directory created; Cargo target-dir hygiene violated."
+    }
+
+    $ReleaseDir = Join-Path $TargetDir "release"
+    $AppExe = Join-Path $ReleaseDir "GenshinHelper.exe"
+    $HostExe = Join-Path $ReleaseDir "GenshinHelperHost.exe"
+    if (-not (Test-Path -LiteralPath $AppExe -PathType Leaf)) {
+        throw "Missing built binary: $AppExe"
+    }
+    if (-not (Test-Path -LiteralPath $HostExe -PathType Leaf)) {
+        throw "Missing built binary: $HostExe"
+    }
+
+    Write-Host "[4/5] Staging dist\GenshinHelper, bundling Cargo licenses, and auditing..." -ForegroundColor Cyan
+    if (Test-Path -LiteralPath $DistAppDir) {
+        Remove-Item -LiteralPath $DistAppDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $DistAppDir -Force | Out-Null
+
+    Copy-Item -LiteralPath $AppExe, $HostExe, (Join-Path $RootDir "LICENSE"), (Join-Path $RootDir "THIRD_PARTY_NOTICES.md") -Destination $DistAppDir -Force
+
+    & $PyExe scripts/collect_licenses.py --cargo-manifest rust/Cargo.toml --output dist/GenshinHelper/THIRD_PARTY_LICENSES.md --copy-dir dist/GenshinHelper/licenses --strict
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+    Write-Host "[2-4/5] PackageOnly mode: verifying staged dist\GenshinHelper binaries and licenses..." -ForegroundColor Cyan
+    foreach ($Req in @("GenshinHelper.exe", "GenshinHelperHost.exe", "THIRD_PARTY_LICENSES.md")) {
+        $ReqPath = Join-Path $DistAppDir $Req
+        if (-not (Test-Path -LiteralPath $ReqPath -PathType Leaf)) {
+            throw "PackageOnly missing required staged file: $ReqPath"
+        }
     }
 }
-
-if (Test-Path (Join-Path $RootDir "rust\target")) {
-    throw "Unexpected rust\target directory created; Cargo target-dir hygiene violated."
-}
-
-$ReleaseDir = Join-Path $TargetDir "release"
-$AppExe = Join-Path $ReleaseDir "GenshinHelper.exe"
-$HostExe = Join-Path $ReleaseDir "GenshinHelperHost.exe"
-if (-not (Test-Path -LiteralPath $AppExe -PathType Leaf)) {
-    throw "Missing built binary: $AppExe"
-}
-if (-not (Test-Path -LiteralPath $HostExe -PathType Leaf)) {
-    throw "Missing built binary: $HostExe"
-}
-
-Write-Host "[4/5] Staging dist\GenshinHelper, bundling Cargo licenses, and auditing..." -ForegroundColor Cyan
-$DistAppDir = Join-Path $RootDir "dist\GenshinHelper"
-if (Test-Path -LiteralPath $DistAppDir) {
-    Remove-Item -LiteralPath $DistAppDir -Recurse -Force
-}
-New-Item -ItemType Directory -Path $DistAppDir -Force | Out-Null
-
-Copy-Item -LiteralPath $AppExe, $HostExe, (Join-Path $RootDir "LICENSE"), (Join-Path $RootDir "THIRD_PARTY_NOTICES.md") -Destination $DistAppDir -Force
-
-& $PyExe scripts/collect_licenses.py --cargo-manifest rust/Cargo.toml --output dist/GenshinHelper/THIRD_PARTY_LICENSES.md --copy-dir dist/GenshinHelper/licenses --strict
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $ForbiddenInternal = Get-ChildItem -LiteralPath $DistAppDir -Recurse -Directory -Filter "_internal"
 if ($ForbiddenInternal) {

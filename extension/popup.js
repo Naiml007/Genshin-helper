@@ -1005,7 +1005,7 @@ document.addEventListener('DOMContentLoaded', () => {
       mapTabStatus.textContent = baseTabText;
     }
 
-    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.17.0';
+    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.17.1';
     const curVerText = verRaw.startsWith('v') ? verRaw : `v${verRaw}`;
     const updSummary = (currentUpdateState && typeof currentUpdateState === 'object')
       ? currentUpdateState
@@ -2761,8 +2761,23 @@ document.addEventListener('DOMContentLoaded', () => {
         'success',
         2600
       );
-    } else if (res && res.needNativeHost) {
+    } else if (
+      res &&
+      (res.needNativeHost ||
+        res.errorCode === 'server_missing' ||
+        res.errorCode === 'server_blocked_av')
+    ) {
       applyState({ connected: false, engineActive: false });
+      const bannerKey =
+        !res.needNativeHost &&
+        (res.errorCode === 'server_missing' || res.errorCode === 'server_blocked_av')
+          ? 'popup.power.av_blocked_banner'
+          : 'popup.power.native_host_banner';
+      const bannerLabel = nativeHostBanner.querySelector('span[data-i18n]');
+      if (bannerLabel) {
+        bannerLabel.setAttribute('data-i18n', bannerKey);
+        bannerLabel.textContent = t(bannerKey);
+      }
       nativeHostBanner.hidden = false;
     } else {
       await refreshFromBg();
@@ -4470,10 +4485,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function formatDiscordReportTemplate(bundle) {
     const zipName = (bundle && (bundle.zip_name || (bundle.folder_name ? `${bundle.folder_name}.zip` : ''))) || 'diag_bundle.zip';
     const summary = (bundle && bundle.summary && typeof bundle.summary === 'object') ? bundle.summary : {};
-    const appVer = summary.app_version || '5.17.0';
-    let extVer = '5.17.0';
+    const appVer = summary.app_version || '5.17.1';
+    let extVer = '5.17.1';
     try {
-      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.17.0';
+      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.17.1';
     } catch (e) {}
     const catLabel = getSelectedDiagCategoryLabel() || t('popup.diag.cat_other');
     const noteText = (bundle && bundle.user_note) || (diagNoteInput ? diagNoteInput.value.trim() : '') || '-';
@@ -4601,7 +4616,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const curVer = String(
       st.current_version ||
       (currentLastStatus && currentLastStatus.version) ||
-      '5.17.0'
+      '5.17.1'
     ).replace(/^v/i, '');
     const latestVer = String(st.latest_version || summary.latest_version || '').replace(/^v/i, '');
     const phase = String(st.phase || summary.phase || 'idle');

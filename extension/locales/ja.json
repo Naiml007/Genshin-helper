@@ -31,6 +31,7 @@
   "popup.power.starting": "起動中...",
   "popup.power.stopping": "停止中...",
   "popup.power.native_host_banner": "アプリを自動起動できません (Native Host未登録)。インストーラーを実行するか GenshinHelper を手動で起動してください。",
+  "popup.power.av_blocked_banner": "GenshinHelper.exe が見つからないか、Windows Defender 等のウイルス対策にブロックされています。保護の履歴から復元するか、Setup を再インストールしてください。",
   "popup.power.feedback.started_native": "デスクトップアプリを起動し、エンジンが稼働しました！",
   "popup.power.feedback.resumed": "エンジンを再開しました！",
   "popup.power.feedback.start_failed": "デスクトップアプリの起動に失敗しました。",

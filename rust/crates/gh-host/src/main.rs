@@ -233,6 +233,10 @@ fn write_native_json<W: Write>(writer: &mut W, resp: &NativeResponse) -> io::Res
 }
 
 fn make_error_response(error: String) -> NativeResponse {
+    make_error_response_with_code(None, error)
+}
+
+fn make_error_response_with_code(code: Option<&str>, error: String) -> NativeResponse {
     NativeResponse {
         ok: false,
         host_version: HOST_VERSION.to_owned(),
@@ -244,6 +248,7 @@ fn make_error_response(error: String) -> NativeResponse {
         acknowledged: None,
         firefox_token: None,
         error: Some(error),
+        error_code: code.map(str::to_owned),
     }
 }
 
@@ -847,7 +852,17 @@ fn resolve_system32_dir() -> PathBuf {
     PathBuf::from(r"C:\Windows\System32")
 }
 
-fn launch_desktop_app(env: &HostEnv) -> bool {
+const WIN32_ERROR_VIRUS_INFECTED: i32 = 225;
+const WIN32_ERROR_VIRUS_DELETED: i32 = 226;
+
+fn classify_spawn_os_error(raw_os_error: Option<i32>) -> &'static str {
+    match raw_os_error {
+        Some(WIN32_ERROR_VIRUS_INFECTED | WIN32_ERROR_VIRUS_DELETED) => "server_blocked_av",
+        _ => "server_launch_failed",
+    }
+}
+
+fn launch_desktop_app(env: &HostEnv) -> Result<(), (&'static str, String)> {
     #[cfg(windows)]
     if !env.skip_schtasks {
         let sys32 = resolve_system32_dir();
@@ -865,7 +880,7 @@ fn launch_desktop_app(env: &HostEnv) -> bool {
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         if status.success() {
-                            return true;
+                            return Ok(());
                         }
                         break;
                     }
@@ -893,16 +908,41 @@ fn launch_desktop_app(env: &HostEnv) -> bool {
         candidates.push(dir.join(SERVER_EXE_NAME));
     }
 
+    let mut saw_existing_exe = false;
+    let mut last_spawn_err: Option<io::Error> = None;
     for exe_path in candidates {
         if !exe_path.is_file() {
             continue;
         }
-        if spawn_detached_server(&exe_path, env.port) {
-            return true;
+        saw_existing_exe = true;
+        match spawn_detached_server(&exe_path, env.port) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_spawn_err = Some(err),
         }
     }
 
-    false
+    if saw_existing_exe {
+        let raw_code = last_spawn_err.as_ref().and_then(io::Error::raw_os_error);
+        let err_code = classify_spawn_os_error(raw_code);
+        let msg = if err_code == "server_blocked_av" {
+            format!(
+                "Could not launch {SERVER_EXE_NAME}: blocked by Windows Defender or antivirus (OS error {}).",
+                raw_code.unwrap_or(WIN32_ERROR_VIRUS_INFECTED)
+            )
+        } else if let Some(err) = last_spawn_err {
+            format!("Could not launch {SERVER_EXE_NAME} ({err}).")
+        } else {
+            format!("Could not launch {SERVER_EXE_NAME} or scheduled task.")
+        };
+        return Err((err_code, msg));
+    }
+
+    Err((
+        "server_missing",
+        format!(
+            "Could not launch {SERVER_EXE_NAME}: file not found (it may have been removed by Windows Defender or antivirus)."
+        ),
+    ))
 }
 
 fn build_detached_server_args(port: u16) -> Vec<String> {
@@ -914,7 +954,7 @@ fn build_detached_server_args(port: u16) -> Vec<String> {
     args
 }
 
-fn spawn_detached_server(exe_path: &Path, port: u16) -> bool {
+fn spawn_detached_server(exe_path: &Path, port: u16) -> io::Result<()> {
     let mut cmd = Command::new(exe_path);
     cmd.args(build_detached_server_args(port))
         .stdin(Stdio::null())
@@ -930,7 +970,7 @@ fn spawn_detached_server(exe_path: &Path, port: u16) -> bool {
     // Own process group, so the server outlives the browser killing the host's group on disconnect.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    cmd.spawn().is_ok()
+    cmd.spawn().map(|_| ())
 }
 
 fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> NativeResponse {
@@ -963,6 +1003,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     acknowledged: None,
                     firefox_token: fetch_firefox_token(env),
                     error: None,
+                    error_code: None,
                 }
             } else {
                 NativeResponse {
@@ -976,6 +1017,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     acknowledged: None,
                     firefox_token: None,
                     error: None,
+                    error_code: None,
                 }
             }
         }
@@ -1006,6 +1048,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                         acknowledged: None,
                         firefox_token,
                         error: None,
+                        error_code: None,
                     };
                 }
                 return NativeResponse {
@@ -1019,13 +1062,12 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     acknowledged: None,
                     firefox_token,
                     error: None,
+                    error_code: None,
                 };
             }
 
-            if !launch_desktop_app(env) {
-                return make_error_response(
-                    "Could not launch GenshinHelper executable or scheduled task.".to_owned(),
-                );
+            if let Err((code, msg)) = launch_desktop_app(env) {
+                return make_error_response_with_code(Some(code), msg);
             }
 
             let timeout = env.launch_timeout.max(Duration::from_millis(500));
@@ -1057,12 +1099,16 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                         acknowledged: None,
                         firefox_token: fetch_firefox_token(env),
                         error: None,
+                        error_code: None,
                     };
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
 
-            make_error_response("Timed out waiting for GenshinHelper server on localhost.".to_owned())
+            make_error_response_with_code(
+                Some("server_start_timeout"),
+                "Timed out waiting for GenshinHelper server on localhost.".to_owned(),
+            )
         }
         "stop_server" => {
             let mode = msg
@@ -1097,6 +1143,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     acknowledged: Some(res.is_some()),
                     firefox_token: None,
                     error: None,
+                    error_code: None,
                 };
             }
 
@@ -1125,6 +1172,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     acknowledged: None,
                     firefox_token: None,
                     error: None,
+                    error_code: None,
                 }
             } else {
                 NativeResponse {
@@ -1138,6 +1186,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     acknowledged: None,
                     firefox_token: None,
                     error: None,
+                    error_code: None,
                 }
             }
         }
@@ -1152,6 +1201,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
             acknowledged: None,
             firefox_token: None,
             error: Some(format!("Unknown command: {cmd}")),
+            error_code: Some("unknown_command".to_owned()),
         },
     }
 }
@@ -1271,6 +1321,7 @@ mod tests {
             acknowledged: None,
             firefox_token: None,
             error: None,
+            error_code: None,
         };
         let mut out = Vec::new();
         write_native_json(&mut out, &resp).unwrap();
@@ -1340,12 +1391,17 @@ mod tests {
         let r_start = handle_message_bytes(br#"{"cmd":"start_server"}"#, &env);
         assert!(!r_start.ok);
         assert!(!r_start.server_running);
+        assert_eq!(r_start.error_code.as_deref(), Some("server_missing"));
         assert!(
             r_start
                 .error
                 .as_deref()
                 .is_some_and(|e| e.contains("Could not launch"))
         );
+        assert_eq!(classify_spawn_os_error(Some(225)), "server_blocked_av");
+        assert_eq!(classify_spawn_os_error(Some(226)), "server_blocked_av");
+        assert_eq!(classify_spawn_os_error(Some(5)), "server_launch_failed");
+        assert_eq!(classify_spawn_os_error(None), "server_launch_failed");
     }
 
     #[test]

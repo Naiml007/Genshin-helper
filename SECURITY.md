@@ -23,6 +23,7 @@ Genshin-Helper is designed as a **strictly passive, local-only companion tool**:
    - Diagnostic bundles (`Alt+F12`) automatically blur the in-game UID region in captured screenshots.
    - Release binaries (`GenshinHelper.exe` & `GenshinHelperHost.exe`) are compiled with static CRT (`+crt-static`), stripped symbols (`strip = "symbols"`), `/PDBALTPATH:%_PDB%`, and `--remap-path-prefix` so local developer paths never leak into released executables.
    - `scripts/audit_release.py --strict-ip` scans git-tracked files, `rust/`, and compiled `dist/GenshinHelper` binaries to block accidental leaks of cookies, private keys, 9-10 digit UIDs, personal filesystem paths, HoYoLAB `.npz` assets, or `scratch/` dumps.
+7. **Code Signing & Build Provenance:** Release signing scope, CI-only build provenance, governance roles, and privacy guarantees are documented in [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
 
 ---
 

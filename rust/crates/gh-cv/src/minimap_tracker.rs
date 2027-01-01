@@ -95,6 +95,12 @@ const PAIMON_LESS_MIN_STREAK: u8 = 5;
 const PAIMON_LESS_MIN_DURATION_S: f64 = 0.25;
 const PAIMON_MISSING_ALT_PROBE_INITIAL: u32 = 2;
 const PAIMON_MISSING_ALT_PROBE_PERIOD: u32 = 6;
+/// Position tolerances around `lay.paimon_rect` in 1080p canvas pixels.
+/// Vertical tolerance (`15.0`) sits safely above real same-layout drift (`<= 4` px) and strictly
+/// below cross-layout Desktop<->Gamepad matches (`>= 19` px), which share nearly the same X on
+/// ultrawide (`97` vs `89` canvas px) and would otherwise pass a wider Y gate (`25` px).
+const PAIMON_POS_TOL_X_1080: f64 = 45.0;
+const PAIMON_POS_TOL_Y_1080: f64 = 15.0;
 
 #[derive(Debug, Clone, Copy)]
 struct PhaseCorrelatePeak {
@@ -2522,6 +2528,9 @@ pub struct HybridMinimapTracker {
     paimon_hidden_live_streak: u8,
     paimon_hidden_live_since_ts: Option<f64>,
     paimon_hidden_live_miss_streak: u8,
+    paimon_less_verified: bool,
+    paimon_less_probe_backoff_until_ts: Option<f64>,
+    paimon_less_fail_count: u8,
     last_tick_gate_held: bool,
 
     layout_cache: HashMap<(u32, u32, bool), UiLayout>,
@@ -2737,6 +2746,9 @@ impl HybridMinimapTracker {
             paimon_hidden_live_streak: 0,
             paimon_hidden_live_since_ts: None,
             paimon_hidden_live_miss_streak: 0,
+            paimon_less_verified: false,
+            paimon_less_probe_backoff_until_ts: None,
+            paimon_less_fail_count: 0,
             last_tick_gate_held: false,
             layout_cache: HashMap::new(),
             hud_frame_size: None,
@@ -3728,8 +3740,8 @@ impl HybridMinimapTracker {
             {
                 let px_phys = pmx as i32 + (lx as f64 * eff_scale).round_ties_even() as i32;
                 let py_phys = pmy as i32 + (ly as f64 * eff_scale).round_ties_even() as i32;
-                let lim_x = (45.0 * lay.scale_ui).round_ties_even() as i32;
-                let lim_y = (25.0 * lay.scale_ui).round_ties_even() as i32;
+                let lim_x = (PAIMON_POS_TOL_X_1080 * lay.scale_ui).round_ties_even() as i32;
+                let lim_y = (PAIMON_POS_TOL_Y_1080 * lay.scale_ui).round_ties_even() as i32;
                 if (px_phys - lay.paimon_rect.x).abs() <= lim_x
                     && (py_phys - lay.paimon_rect.y).abs() <= lim_y
                 {
@@ -4115,6 +4127,33 @@ impl HybridMinimapTracker {
         self.paimon_bootstrap_sift_confirmed = false;
     }
 
+    fn is_verified_overworld_match_method(method: &str) -> bool {
+        matches!(
+            method,
+            "hd_sift"
+                | "hd_sift_reacquire"
+                | "hd_sift_tier2"
+                | "hd_sobel_fast"
+                | "hd_sobel"
+                | "hd_sobel_resume"
+                | "global"
+                | "global_teyvat_relocate"
+                | "city_wp_relocate"
+                | "ug_wp_relocate"
+                | "ug_layered_sift"
+                | "layer_switch_sift"
+                | "layer_switch_composite"
+                | "teleport_target"
+                | "teleport_target_trusted"
+        )
+    }
+
+    fn clear_paimon_less_probe_state(&mut self) {
+        self.paimon_less_verified = false;
+        self.paimon_less_probe_backoff_until_ts = None;
+        self.paimon_less_fail_count = 0;
+    }
+
     fn clear_paimon_heal_state(&mut self) {
         self.paimon_heal_streak = 0;
         self.paimon_heal_since_ts = None;
@@ -4139,6 +4178,7 @@ impl HybridMinimapTracker {
         self.paimon_hidden_live_streak = 0;
         self.paimon_hidden_live_since_ts = None;
         self.paimon_hidden_live_miss_streak = 0;
+        self.clear_paimon_less_probe_state();
         self.last_tick_gate_held = false;
         self.gate.reset_keyframe();
         self.clear_phase_keyframe();
@@ -4202,6 +4242,7 @@ impl HybridMinimapTracker {
         self.last_ug_cell_pending = false;
         self.pause_start_ts = None;
         self.long_pause_pending = false;
+        self.clear_paimon_less_probe_state();
         self.clear_relocating_hold();
         self.just_resumed_from_pause = false;
         self.resume_frames_left = 0;
@@ -4512,6 +4553,7 @@ impl HybridMinimapTracker {
             self.paimon_hidden_live_streak = 0;
             self.paimon_hidden_live_since_ts = None;
             self.paimon_hidden_live_miss_streak = 0;
+            self.clear_paimon_less_probe_state();
             self.clear_paimon_heal_state();
         }
         self.last_tick_gate_held = false;
@@ -4557,6 +4599,7 @@ impl HybridMinimapTracker {
         self.paimon_hidden_live_streak = 0;
         self.paimon_hidden_live_since_ts = None;
         self.paimon_hidden_live_miss_streak = 0;
+        self.clear_paimon_less_probe_state();
         self.last_tick_gate_held = false;
         self.stationary_settled = true;
         self.pending_layer_key = None;
@@ -10398,8 +10441,8 @@ impl HybridMinimapTracker {
         };
         let mut p_score = pm_res.score;
         let mut paimon_phys_xy = pm_res.phys_xy;
-        let cur_lim_x = (45.0 * lay.scale_ui).round_ties_even() as i32;
-        let cur_lim_y = (25.0 * lay.scale_ui).round_ties_even() as i32;
+        let cur_lim_x = (PAIMON_POS_TOL_X_1080 * lay.scale_ui).round_ties_even() as i32;
+        let cur_lim_y = (PAIMON_POS_TOL_Y_1080 * lay.scale_ui).round_ties_even() as i32;
         let mut cur_pos_ok = paimon_phys_xy.is_none_or(|(px, py)| {
             (px - lay.paimon_rect.x).abs() <= cur_lim_x
                 && (py - lay.paimon_rect.y).abs() <= cur_lim_y
@@ -10421,8 +10464,8 @@ impl HybridMinimapTracker {
                     && (lay_alt.minimap_rect.y + lay_alt.minimap_rect.height) <= hud_hh as i32
                 {
                     let alt_res = self.check_paimon_for_mode(hud_view, &lay_alt, alt_gp, false);
-                    let lim_x = (45.0 * lay_alt.scale_ui).round_ties_even() as i32;
-                    let lim_y = (25.0 * lay_alt.scale_ui).round_ties_even() as i32;
+                    let lim_x = (PAIMON_POS_TOL_X_1080 * lay_alt.scale_ui).round_ties_even() as i32;
+                    let lim_y = (PAIMON_POS_TOL_Y_1080 * lay_alt.scale_ui).round_ties_even() as i32;
                     let pos_ok = alt_res.phys_xy.is_some_and(|(ax, ay)| {
                         (ax - lay_alt.paimon_rect.x).abs() <= lim_x
                             && (ay - lay_alt.paimon_rect.y).abs() <= lim_y
@@ -10551,8 +10594,8 @@ impl HybridMinimapTracker {
                     let desk_res = self.check_paimon_for_mode(hud_view, &lay, false, true);
                     p_score = desk_res.score;
                     paimon_phys_xy = desk_res.phys_xy;
-                    let dlx = (45.0 * lay.scale_ui).round_ties_even() as i32;
-                    let dly = (25.0 * lay.scale_ui).round_ties_even() as i32;
+                    let dlx = (PAIMON_POS_TOL_X_1080 * lay.scale_ui).round_ties_even() as i32;
+                    let dly = (PAIMON_POS_TOL_Y_1080 * lay.scale_ui).round_ties_even() as i32;
                     cur_pos_ok = paimon_phys_xy.is_none_or(|(px, py)| {
                         (px - lay.paimon_rect.x).abs() <= dlx
                             && (py - lay.paimon_rect.y).abs() <= dly
@@ -10570,6 +10613,7 @@ impl HybridMinimapTracker {
                 self.paimon_hidden_live_streak = 0;
                 self.paimon_hidden_live_since_ts = None;
                 self.paimon_hidden_live_miss_streak = 0;
+                self.clear_paimon_less_probe_state();
                 if p_score >= 0.72 {
                     self.paimon_good_hits_session =
                         self.paimon_good_hits_session.saturating_add(1);
@@ -10582,6 +10626,7 @@ impl HybridMinimapTracker {
             self.paimon_hidden_live_streak = 0;
             self.paimon_hidden_live_since_ts = None;
             self.paimon_hidden_live_miss_streak = 0;
+            self.clear_paimon_less_probe_state();
         }
 
         if self.has_paimon_tpl
@@ -10591,8 +10636,8 @@ impl HybridMinimapTracker {
         {
             let raw_dx = px_phys - lay.paimon_rect.x;
             let raw_dy = py_phys - lay.paimon_rect.y;
-            let lim_x = (45.0 * lay.scale_ui).round_ties_even() as i32;
-            let lim_y = (25.0 * lay.scale_ui).round_ties_even() as i32;
+            let lim_x = (PAIMON_POS_TOL_X_1080 * lay.scale_ui).round_ties_even() as i32;
+            let lim_y = (PAIMON_POS_TOL_Y_1080 * lay.scale_ui).round_ties_even() as i32;
             if raw_dx.abs() <= lim_x && raw_dy.abs() <= lim_y {
                 self.cal_offset_samples.push((raw_dx, raw_dy));
                 let dxs: Vec<i32> = self.cal_offset_samples.iter().map(|s| s.0).collect();
@@ -10648,9 +10693,17 @@ impl HybridMinimapTracker {
                     self.paimon_hidden_live_streak = 0;
                     self.paimon_hidden_live_since_ts = None;
                     self.paimon_hidden_live_miss_streak = 0;
+                    self.clear_paimon_less_probe_state();
                     return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false, false));
                 }
                 self.blank_since_ts = None;
+                if !self.paimon_less_verified
+                    && self
+                        .paimon_less_probe_backoff_until_ts
+                        .is_some_and(|until| ts < until && (until - ts) <= 20.0)
+                {
+                    return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false, false));
+                }
                 let live_mm = mm_bgr_opt
                     .is_some_and(|bgr| self.is_live_minimap_without_paimon(bgr));
                 if live_mm {
@@ -10680,17 +10733,62 @@ impl HybridMinimapTracker {
                     self.paimon_hidden_live_streak = 0;
                     self.paimon_hidden_live_since_ts = None;
                     self.paimon_hidden_live_miss_streak = 0;
+                    self.paimon_less_verified = false;
                     return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false, false));
                 }
             }
 
-            let mut pose = self.step_core(
+            // While Paimon is missing and overworld terrain has not been verified (e.g., inside a
+            // Domain / Abyss where the minimap ring + arrow still render over transparent 3D),
+            // preserve pause origin and avoid repeating all-core waypoint sweeps on backoff retries.
+            let prev_pause_start_ts = self.pause_start_ts;
+            let saved_wp_search = self.config.enable_waypoint_search;
+            if paimon_less_active && !self.paimon_less_verified && self.paimon_less_fail_count > 0 {
+                self.config.enable_waypoint_search = false;
+            }
+            let step_core_res = self.step_core(
                 mm_gray_opt,
                 mm_bgr_opt,
                 p_score,
                 ts,
                 underground_overlay,
-            )?;
+            );
+            self.config.enable_waypoint_search = saved_wp_search;
+            let mut pose = step_core_res?;
+
+            if paimon_less_active {
+                let verified_match = pose.state == TrackerState::Tracking
+                    && Self::is_verified_overworld_match_method(&pose.match_method);
+                if verified_match {
+                    self.paimon_less_verified = true;
+                    self.paimon_less_fail_count = 0;
+                    self.paimon_less_probe_backoff_until_ts = None;
+                } else {
+                    let drop_verified = pose.state != TrackerState::Tracking
+                        || matches!(
+                            pose.match_method.as_str(),
+                            "relocating_hold"
+                                | "relocating_hold_timeout"
+                                | "anchor_hold_timeout"
+                                | "gate_rejected"
+                                | "none"
+                                | "lost"
+                        );
+                    if !self.paimon_less_verified || drop_verified {
+                        self.paimon_less_verified = false;
+                        self.paimon_less_fail_count =
+                            self.paimon_less_fail_count.saturating_add(1);
+                        let backoff_s = match self.paimon_less_fail_count {
+                            1 => 3.0,
+                            2 => 6.0,
+                            _ => 12.0,
+                        };
+                        self.paimon_less_probe_backoff_until_ts = Some(ts + backoff_s);
+                        self.pause_start_ts = prev_pause_start_ts.or(Some(ts));
+                        return Ok((self.pause(Some(ts), "paimon_hidden", p_score)?, false, false));
+                    }
+                }
+            }
 
             // Post-step_core stuck-in-Gamepad escape: covers poisoned crops that spuriously score
             // >= paimon_thresh while Gamepad minimap rect lacks a circular border or arrow.
@@ -10746,13 +10844,17 @@ impl HybridMinimapTracker {
 
             // Case B (pre-bootstrap): probe alternate layout's minimap ring + centered cyan arrow.
             if !self.has_paimon_tpl {
-                if self.fsm.state != TrackerState::Tracking && pose.state != TrackerState::Tracking {
+                let cur_cyan = mm_bgr_opt
+                    .map_or(0.0, Self::center_cyan_arrow_frac);
+                let try_case_b = (self.fsm.state != TrackerState::Tracking
+                    && pose.state != TrackerState::Tracking)
+                    || matches!(pose.match_method.as_str(), "gate_rejected" | "gate_hold")
+                    || (mm_bgr_opt.is_some() && cur_cyan < 0.03);
+                if try_case_b {
                     let cur_has_strong_arrow = mm_bgr_opt.is_some_and(|b| {
                         let a = extract_player_arrow_360(b);
                         a.heading_deg.is_some() && a.confidence >= 0.55
                     });
-                    let cur_cyan = mm_bgr_opt
-                        .map_or(0.0, Self::center_cyan_arrow_frac);
                     let cur_coh = mm_bgr_opt
                         .map_or(0.0, |b| self.gate.check_border_stateless(b).1);
                     let border_ok_for_switch = pose.match_method == "gate_rejected" || cur_cyan < 0.03;
@@ -10832,7 +10934,7 @@ impl HybridMinimapTracker {
 
         if !self.has_paimon_tpl && self.paimon_cache_path.is_some() {
             let mut bootstrap_layout_ok = true;
-            if lay.is_gamepad && !gamepad_mode {
+            if lay.is_gamepad {
                 let (_, cur_bgr) = crop_frame_view_gray_and_bgr(
                     hud_view,
                     lay.minimap_rect.x.max(0) as usize,
@@ -11021,6 +11123,7 @@ impl HybridMinimapTracker {
                     self.paimon_hidden_live_streak = 0;
                     self.paimon_hidden_live_since_ts = None;
                     self.paimon_hidden_live_miss_streak = 0;
+                    self.clear_paimon_less_probe_state();
                 }
             } else {
                 self.clear_paimon_heal_state();
@@ -14837,6 +14940,151 @@ mod tests {
         assert!(!tracker.active_gamepad_hud(), "must auto-switch back to Desktop HUD");
         assert_ne!(pose_desk_back.match_method, "paimon_pause");
         assert_eq!(pose_desk_back.state, TrackerState::Tracking);
+    }
+
+    #[test]
+    fn ultrawide_3440x1440_desktop_auto_switches_to_gamepad_and_back() {
+        use gh_core::ui_layout::compute_tracker_hud_crop_union;
+
+        let (fw, fh) = (3440u32, 1440u32);
+        let lay_desk = compute_ui_layout(fw, fh, false).unwrap();
+        let lay_gp = compute_ui_layout(fw, fh, true).unwrap();
+        assert_eq!(lay_desk.hud_inset_x_canvas(), 72);
+        assert_eq!(lay_gp.hud_inset_x_canvas(), 0);
+        // On 21:9 ultrawide, Gamepad safe-area sits further LEFT than Desktop (+72 inset).
+        assert!(lay_gp.minimap_rect.x < lay_desk.minimap_rect.x);
+        assert!(lay_gp.paimon_rect.x < lay_desk.paimon_rect.x);
+
+        let (hud_w, hud_h) = compute_tracker_hud_crop_union(fw, fh).unwrap();
+        assert_eq!((hud_w, hud_h), (530, 348));
+
+        for cfg_gamepad_hint in [false, true] {
+            let tmp = TempDirGuard::new(&format!("gh_mt_uw_gp_switch_{cfg_gamepad_hint}"));
+            let paimon_path = tmp.0.join("paimon_tpl.npz");
+            let cache = make_textured_terrain_cache(&tmp.0);
+            let mut tracker = HybridMinimapTracker::new(
+                cache,
+                MinimapTrackerConfig::production_defaults(),
+            )
+            .unwrap()
+            .with_paimon_cache_path(paimon_path);
+
+            let badge = make_bimodal_paimon_badge_bgr();
+            let (mut t, wx0, wy0) = (10.0, 1024.0, 1024.0);
+            tracker
+                .set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t))
+                .unwrap();
+
+            let paint_hud = |tr: &HybridMinimapTracker, is_gp: bool, step: usize| {
+                let lay = if is_gp { lay_gp } else { lay_desk };
+                let mw = lay.minimap_rect.width as usize;
+                let (patch_opt, _) = tr.tile_cache.extract_local_patch(
+                    2,
+                    wx0 + step as f64 * 4.0,
+                    wy0 + step as f64 * 3.0,
+                    180.0,
+                    mw as f64 / 360.0,
+                );
+                let mm_sq =
+                    resize_u8(patch_opt.unwrap().view(), mw, mw, Interpolation::Linear).unwrap();
+                let mut mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+                draw_cyan_player_arrow(&mut mm_bgr);
+                let mut hud = Array3::<u8>::from_elem((hud_h as usize, hud_w as usize, 3), 24);
+                let mx = lay.minimap_rect.x as usize;
+                let my = lay.minimap_rect.y as usize;
+                hud.slice_mut(s![my..my + mw, mx..mx + mw, ..]).assign(&mm_bgr);
+                let pw = lay.paimon_rect.width as usize;
+                let ph = lay.paimon_rect.height as usize;
+                let badge_scaled = resize_u8_hwc(
+                    badge.view(),
+                    pw,
+                    ph,
+                    if pw > 68 {
+                        Interpolation::Linear
+                    } else {
+                        Interpolation::Area
+                    },
+                )
+                .unwrap();
+                let px = lay.paimon_rect.x as usize;
+                let py = lay.paimon_rect.y as usize;
+                hud.slice_mut(s![py..py + ph, px..px + pw, ..])
+                    .assign(&badge_scaled);
+                hud
+            };
+
+            // 1. Bootstrap on Desktop 3440x1440 (even when config hud_safe_area is enabled).
+            for i in 1..=9 {
+                t += 0.2;
+                let hud = paint_hud(&tracker, false, i);
+                let pose = tracker
+                    .step_from_hud_array3(
+                        Some(hud.view()),
+                        fw,
+                        fh,
+                        Some(t),
+                        cfg_gamepad_hint,
+                        None,
+                    )
+                    .unwrap();
+                if i >= 6 {
+                    assert_eq!(
+                        pose.state,
+                        TrackerState::Tracking,
+                        "hint={cfg_gamepad_hint} step={i}: {}",
+                        pose.match_method
+                    );
+                }
+            }
+            assert!(tracker.has_paimon_tpl(), "hint={cfg_gamepad_hint}: must bootstrap Paimon");
+            assert!(!tracker.active_gamepad_hud(), "hint={cfg_gamepad_hint}: must be on Desktop HUD");
+
+            // 2. Hot-switch to Controller HUD on 3440x1440 -> immediate Gamepad tracking (no pause).
+            for i in 10..=13 {
+                t += 0.2;
+                let hud_gp = paint_hud(&tracker, true, i);
+                let pose_gp = tracker
+                    .step_from_hud_array3(
+                        Some(hud_gp.view()),
+                        fw,
+                        fh,
+                        Some(t),
+                        cfg_gamepad_hint,
+                        None,
+                    )
+                    .unwrap();
+                assert!(
+                    tracker.active_gamepad_hud(),
+                    "hint={cfg_gamepad_hint} step={i}: must switch to Gamepad HUD on 3440x1440 (state={:?}, method={}, p_score={:.3}, last_xy={:?})",
+                    pose_gp.state,
+                    pose_gp.match_method,
+                    tracker.last_paimon_score(),
+                    tracker.paimon_last_xy_1080
+                );
+                assert_ne!(pose_gp.match_method, "paimon_pause");
+                assert_eq!(pose_gp.state, TrackerState::Tracking);
+            }
+
+            // 3. Hot-switch back to Desktop HUD on 3440x1440 -> immediate Desktop tracking.
+            t += 0.2;
+            let hud_desk = paint_hud(&tracker, false, 14);
+            let pose_desk = tracker
+                .step_from_hud_array3(
+                    Some(hud_desk.view()),
+                    fw,
+                    fh,
+                    Some(t),
+                    cfg_gamepad_hint,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                !tracker.active_gamepad_hud(),
+                "hint={cfg_gamepad_hint}: must switch back to Desktop HUD on 3440x1440"
+            );
+            assert_ne!(pose_desk.match_method, "paimon_pause");
+            assert_eq!(pose_desk.state, TrackerState::Tracking);
+        }
     }
 
     #[test]
@@ -20904,5 +21152,113 @@ mod tests {
                 "non-minimap crop {k} must never lock via try_video_vicinity_lock"
             );
         }
+    }
+
+    #[test]
+    fn domain_paimon_less_unmatched_minimap_stays_paused_and_backs_off() {
+        let tmp = TempDirGuard::new("gh_mt_domain_paimon_less");
+        let paimon_path = tmp.0.join("paimon_tpl.npz");
+        let cache = make_textured_terrain_cache(&tmp.0);
+        let mut tracker = HybridMinimapTracker::new(
+            cache,
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap()
+        .with_paimon_cache_path(paimon_path);
+
+        let badge = make_bimodal_paimon_badge_bgr();
+        let lay = compute_ui_layout(1920, 1080, false).unwrap();
+        let (mut t, wx0, wy0) = (10.0, 1024.0, 1024.0);
+        tracker
+            .set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t))
+            .unwrap();
+        let hud_w = (lay.minimap_rect.x + lay.minimap_rect.width + 48) as usize;
+        let hud_h = (lay.minimap_rect.y + lay.minimap_rect.height + 28) as usize;
+
+        let make_overworld_hud = |tr: &HybridMinimapTracker, step: usize| -> Array3<u8> {
+            let (patch_opt, _) = tr.tile_cache.extract_local_patch(
+                2,
+                wx0 + step as f64 * 4.0,
+                wy0 + step as f64 * 3.0,
+                180.0,
+                218.0 / 360.0,
+            );
+            let mm_sq =
+                resize_u8(patch_opt.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+            let mut mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+            draw_cyan_player_arrow(&mut mm_bgr);
+            let mut hud = Array3::<u8>::from_elem((hud_h, hud_w, 3), 24);
+            let (mx, my) = (lay.minimap_rect.x as usize, lay.minimap_rect.y as usize);
+            hud.slice_mut(s![my..my + 218, mx..mx + 218, ..]).assign(&mm_bgr);
+            let (px, py) = (lay.paimon_rect.x as usize, lay.paimon_rect.y as usize);
+            hud.slice_mut(s![py..py + 77, px..px + 68, ..]).assign(&badge);
+            hud
+        };
+
+        // 1. Bootstrap Paimon cleanly in overworld.
+        for i in 1..=5 {
+            t += 0.2;
+            let hud = make_overworld_hud(&tracker, i);
+            let pose = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+            assert_eq!(pose.state, TrackerState::Tracking);
+        }
+        assert!(tracker.has_paimon_tpl());
+
+        // 2. Loading screen entering an Artifact Domain.
+        t += 0.2;
+        let blank_hud = Array3::<u8>::zeros((hud_h, hud_w, 3));
+        let p_load = tracker
+            .step_from_hud_array3(Some(blank_hud.view()), 1920, 1080, Some(t), false, None)
+            .unwrap();
+        assert_eq!(p_load.match_method, "paimon_pause");
+        assert!(tracker.long_pause_pending);
+
+        // 3. Domain HUD: no Paimon icon, circular minimap ring + cyan arrow over unmatched
+        // translucent 3D-like scene (smooth diagonal gradient with zero overworld terrain match).
+        let mut domain_gray = Array2::<u8>::zeros((218, 218));
+        for y in 0..218usize {
+            for x in 0..218usize {
+                domain_gray[[y, x]] = (95 + ((x + y) / 6).min(70)) as u8;
+            }
+        }
+        let mut domain_mm = make_circular_minimap_from_gray(domain_gray.view());
+        draw_cyan_player_arrow(&mut domain_mm);
+        let mut domain_hud = Array3::<u8>::from_elem((hud_h, hud_w, 3), 24);
+        let (mx, my) = (lay.minimap_rect.x as usize, lay.minimap_rect.y as usize);
+        domain_hud
+            .slice_mut(s![my..my + 218, mx..mx + 218, ..])
+            .assign(&domain_mm);
+
+        // Feed 25 domain frames across 2.5 s (well past PAIMON_LESS_MIN_STREAK=5 & 0.25 s).
+        // Must NEVER escape into `relocating_hold` or un-hide overlays, and must back off probes.
+        let calls_before = tracker.matcher_calls();
+        for f in 0..25usize {
+            t += 0.1;
+            let pose = tracker
+                .step_from_hud_array3(Some(domain_hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+            assert_eq!(
+                pose.match_method, "paimon_pause",
+                "domain frame {f} must remain in paimon_pause instead of flashing {}",
+                pose.match_method
+            );
+            assert!(!pose.should_broadcast_web);
+        }
+        let domain_matcher_calls = tracker.matcher_calls() - calls_before;
+        assert!(
+            domain_matcher_calls <= 2,
+            "failed Paimon-less domain probe must back off instead of hammering matcher (calls={domain_matcher_calls})"
+        );
+
+        // 4. Exit Domain back to Overworld (Paimon badge returns) -> immediately resumes tracking.
+        t += 0.2;
+        let back_hud = make_overworld_hud(&tracker, 6);
+        let back_pose = tracker
+            .step_from_hud_array3(Some(back_hud.view()), 1920, 1080, Some(t), false, None)
+            .unwrap();
+        assert_eq!(back_pose.state, TrackerState::Tracking);
+        assert_ne!(back_pose.match_method, "paimon_pause");
     }
 }

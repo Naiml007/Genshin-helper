@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "5.17.0"
+version = "5.17.1"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -93,35 +93,13 @@ strip = "none"
 debug = "line-tables-only"
 panic = "unwind"
 
+# DECISION: Keep opt-level = 3, lto = "thin", codegen-units = 16 (zero Defender ML flags);
+# switching to opt-level = "s" + lto = "fat" + codegen-units = 1 triggered Wacatac.B!ml
+# Severe quarantines on unsigned release binaries.
 [profile.release]
-opt-level = "s"
-lto = "fat"
-codegen-units = 1
+opt-level = 3
+lto = "thin"
+codegen-units = 16
 strip = "symbols"
 debug = false
 panic = "abort"
-
-# Keep hot CV/HUD math and raster crates at opt-level = 3 under size-optimized release builds.
-[profile.release.package.gh-cv]
-opt-level = 3
-
-[profile.release.package.gh-hud]
-opt-level = 3
-
-[profile.release.package.tiny-skia]
-opt-level = 3
-
-[profile.release.package.rustfft]
-opt-level = 3
-
-[profile.release.package.ndarray]
-opt-level = 3
-
-[profile.release.package.image]
-opt-level = 3
-
-[profile.release.package.zune-jpeg]
-opt-level = 3
-
-[profile.release.package.zlib-rs]
-opt-level = 3

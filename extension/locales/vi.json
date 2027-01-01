@@ -31,6 +31,7 @@
   "popup.power.starting": "Đang bật...",
   "popup.power.stopping": "Đang nghỉ...",
   "popup.power.native_host_banner": "Không thể tự mở app (thiếu Native Host). Hãy chạy Bộ cài Setup hoặc mở GenshinHelper trên máy.",
+  "popup.power.av_blocked_banner": "Không tìm thấy hoặc bị Windows Defender / diệt virus chặn GenshinHelper.exe. Hãy khôi phục trong Protection history hoặc cài lại Setup.",
   "popup.power.feedback.started_native": "Đã khởi động Desktop App và bật Engine!",
   "popup.power.feedback.resumed": "Engine đã hoạt động trở lại!",
   "popup.power.feedback.start_failed": "Không thể bật Desktop App.",

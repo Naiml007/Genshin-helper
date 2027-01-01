@@ -301,7 +301,14 @@ pub fn compute_ui_layout(w: u32, h: u32, is_gamepad: bool) -> CoreResult<UiLayou
     } else if aspect > REF_ASPECT_16_9 {
         let s = h as f64 / REF_CANVAS_H as f64;
         let cw_exact = (w as f64) / s;
-        let inset = ultrawide_hud_inset_x_canvas(aspect, cw_exact);
+        // Measured on real 3440x1440 Controller capture (#ticket-0024): Genshin's Gamepad
+        // safe-area HUD replaces Desktop's +72 canvas px ultrawide margin rather than stacking
+        // on top of it (Paimon sits at canvas x=89, minimap at x=117 — identical to 16:9 Gamepad).
+        let inset = if is_gamepad {
+            0
+        } else {
+            ultrawide_hud_inset_x_canvas(aspect, cw_exact)
+        };
         (s, cw_exact as u32, REF_CANVAS_H, inset)
     } else {
         let s = w as f64 / REF_CANVAS_W as f64;
@@ -327,7 +334,7 @@ pub fn compute_ui_layout(w: u32, h: u32, is_gamepad: bool) -> CoreResult<UiLayou
         ..base_paimon
     };
 
-    let maybe_ref_w = if inset_x_canvas > 0 {
+    let maybe_ref_w = if aspect > REF_ASPECT_16_9 + 1e-6 {
         REF_CANVAS_W as f64
     } else {
         canvas_w as f64
@@ -982,12 +989,13 @@ mod tests {
         assert!(241.0 + 106.5 <= crop_d2560.0 as f64);
         assert!(124.0 + 106.5 <= crop_d2560.1 as f64);
 
-        // 2560x1080 gamepad
+        // 2560x1080 gamepad (Gamepad safe-area replaces Desktop's +72 ultrawide inset)
         let g2560 = compute_ui_layout(2560, 1080, true).unwrap();
+        assert_eq!(g2560.hud_inset_x_canvas(), 0);
         assert_eq!(
             g2560.minimap_rect,
             RectI32 {
-                x: 189,
+                x: 117,
                 y: 45,
                 width: 182,
                 height: 182
@@ -996,15 +1004,24 @@ mod tests {
         assert_eq!(
             g2560.paimon_rect,
             RectI32 {
-                x: 161,
+                x: 89,
                 y: 42,
                 width: 57,
                 height: 64
             }
         );
+        assert_eq!(
+            g2560.paimon_maybe_rect,
+            RectI32 {
+                x: 0,
+                y: 0,
+                width: 192,
+                height: 108
+            }
+        );
         assert_rect_inside(g2560.paimon_rect, g2560.paimon_maybe_rect, "2560x1080 gamepad paimon");
         assert_rect_inside(g2560.minimap_rect, g2560.minimap_maybe_rect, "2560x1080 gamepad minimap");
-        assert_eq!(compute_tracker_hud_crop(&g2560), (419, 255));
+        assert_eq!(compute_tracker_hud_crop(&g2560), (347, 255));
 
         // 3440x1440 desktop (measured inset 72 canvas px: capped, not the linear 74)
         let d3440 = compute_ui_layout(3440, 1440, false).unwrap();
@@ -1067,12 +1084,14 @@ mod tests {
         assert_rect_inside(d3440.minimap_rect, d3440.minimap_maybe_rect, "3440x1440 desktop minimap");
         assert_eq!(compute_tracker_hud_crop(&d3440), (530, 348));
 
-        // 3440x1440 gamepad
+        // 3440x1440 gamepad (measured on real #ticket-0024 capture: inset_x_canvas = 0,
+        // minimap circle cx=276.5 cy=181.0 r=117.0, Paimon at (118, 56, 76, 86))
         let g3440 = compute_ui_layout(3440, 1440, true).unwrap();
+        assert_eq!(g3440.hud_inset_x_canvas(), 0);
         assert_eq!(
             g3440.minimap_rect,
             RectI32 {
-                x: 252,
+                x: 156,
                 y: 60,
                 width: 243,
                 height: 243
@@ -1081,15 +1100,28 @@ mod tests {
         assert_eq!(
             g3440.paimon_rect,
             RectI32 {
-                x: 215,
+                x: 119,
                 y: 56,
                 width: 76,
                 height: 85
             }
         );
+        assert_eq!(
+            g3440.paimon_maybe_rect,
+            RectI32 {
+                x: 0,
+                y: 0,
+                width: 256,
+                height: 144
+            }
+        );
+        assert!(276.5 - 117.0 >= g3440.minimap_rect.x as f64);
+        assert!(276.5 + 117.0 <= (g3440.minimap_rect.x + g3440.minimap_rect.width) as f64);
+        assert!(181.0 - 117.0 >= g3440.minimap_rect.y as f64);
+        assert!(181.0 + 117.0 <= (g3440.minimap_rect.y + g3440.minimap_rect.height) as f64);
         assert_rect_inside(g3440.paimon_rect, g3440.paimon_maybe_rect, "3440x1440 gamepad paimon");
         assert_rect_inside(g3440.minimap_rect, g3440.minimap_maybe_rect, "3440x1440 gamepad minimap");
-        assert_eq!(compute_tracker_hud_crop(&g3440), (559, 340));
+        assert_eq!(compute_tracker_hud_crop(&g3440), (463, 340));
     }
 
     #[test]
@@ -1122,8 +1154,9 @@ mod tests {
         assert!((ultrawide_hud_inset_x_px(3840, 1200) - 80.0).abs() < 1e-9);
 
         let g = compute_ui_layout(3840, 1200, true).unwrap();
-        assert_eq!(g.hud_inset_x_canvas(), 72);
+        assert_eq!(g.hud_inset_x_canvas(), 0);
         assert_eq!(compute_ui_layout(5120, 1440, false).unwrap().hud_inset_x_canvas(), 72);
+        assert_eq!(compute_ui_layout(5120, 1440, true).unwrap().hud_inset_x_canvas(), 0);
     }
 
     #[test]
@@ -1261,7 +1294,8 @@ mod tests {
         for (w, h, exp_union) in [
             (1920u32, 1080u32, (347, 261)),
             (2560u32, 1440u32, (463, 348)),
-            (2560u32, 1080u32, (419, 261)),
+            (2560u32, 1080u32, (397, 261)),
+            (3440u32, 1440u32, (530, 348)),
             (1600u32, 1200u32, (290, 217)),
         ] {
             let (uw, uh) = compute_tracker_hud_crop_union(w, h).expect("union crop");

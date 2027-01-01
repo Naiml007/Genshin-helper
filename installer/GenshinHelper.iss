@@ -3,7 +3,7 @@
   #error "Inno Setup 6.7+ required for RedirectionGuard"
 #endif
 #define MyAppName "Genshin Helper"
-#define MyAppVersion "5.17.0"
+#define MyAppVersion "5.17.1"
 #define MyAppPublisher "Genshin-Helper Contributors"
 #define MyAppExeName "GenshinHelper.exe"
 #define MyHostExeName "GenshinHelperHost.exe"
@@ -28,8 +28,13 @@ OutputDir=..\dist\installer
 OutputBaseFilename=GenshinHelper-Setup-v{#MyAppVersion}
 SetupIconFile=..\assets\icons\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
-Compression=lzma2/ultra64
-LZMAUseSeparateProcess=yes
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoDescription={#MyAppName} Setup
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
+VersionInfoCopyright=Copyright (c) {#MyAppPublisher} (MIT License)
+Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin

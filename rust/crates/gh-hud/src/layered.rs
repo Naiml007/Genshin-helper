@@ -1464,7 +1464,18 @@ impl<'a> LayeredWindowCtx<'a> {
             Some((x + ox, y + oy))
         };
         let show_topmost = !self.inner.visible.get();
-        if self.inner.visible.get() && self.inner.should_arm_hover_timer() {
+        if show_topmost
+            && self.inner.combat_faded.get()
+            && self.inner.click_through.get()
+            && !self.inner.edit_mode.get()
+        {
+            // Start directly at combat-dimmed alpha when re-showing during active combat so
+            // hidden -> visible transitions never flash 1 frame at 100% brightness before fading.
+            let target = crate::combat_fade::COMBAT_FADE_MIN_ALPHA;
+            self.inner.hover_alpha.set(target);
+            self.inner.hover_alpha_f.set(f32::from(target));
+            self.inner.hover_settled.set(true);
+        } else if self.inner.visible.get() && self.inner.should_arm_hover_timer() {
             self.inner.step_hover_fade_now(self.hwnd, false);
         }
         self.inner.base_alpha.set(global_alpha);
@@ -3933,6 +3944,77 @@ mod tests {
         assert!(
             host.wait_until_state(Duration::from_secs(2), || !host.is_hover_timer_armed()),
             "clearing combat fade when hover fade is disabled must disarm timer after restore"
+        );
+
+        host.close();
+    }
+
+    #[test]
+    fn layered_host_reshow_during_combat_fade_starts_dimmed_without_full_alpha_flash() {
+        const MSG_TEST_HIDE: u32 = WM_APP + 0x22;
+
+        struct FlashProbe {
+            ack_tx: mpsc::Sender<(&'static str, u8)>,
+        }
+
+        impl LayeredHandler for FlashProbe {
+            fn on_app_message(
+                &mut self,
+                ctx: &mut LayeredWindowCtx<'_>,
+                msg: u32,
+                wparam: usize,
+                lparam: isize,
+            ) -> Option<isize> {
+                match msg {
+                    MSG_TEST_PRESENT => {
+                        let w = wparam as i32;
+                        let h = lparam as i32;
+                        let pm = vec![180u8; (w * h * 4) as usize];
+                        let _ = ctx.present_premultiplied_rgba(10, 20, w, h, &pm, 255, false);
+                        let _ = self.ack_tx.send(("present", ctx.effective_alpha()));
+                        Some(0)
+                    }
+                    MSG_TEST_HIDE => {
+                        ctx.hide();
+                        let _ = self.ack_tx.send(("hide", ctx.effective_alpha()));
+                        Some(0)
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let host = LayeredWindowHost::new(LayeredWindowConfig {
+            class_prefix: "GhHudCombatReshowTest",
+            window_title: "GhHudCombatReshowTest",
+            thread_name: "GH_CombatReshowTest",
+            screen_offset: OFFSCREEN_TEST_OFFSET,
+            enable_wda: false,
+            hover_fade_enabled: true,
+            hover_fade_min_alpha: 64,
+            ..LayeredWindowConfig::default()
+        });
+        let (tx, rx) = mpsc::channel();
+        let _hwnd = host
+            .ensure_started(move || FlashProbe { ack_tx: tx })
+            .expect("flash probe must start");
+
+        assert!(host.post_message(MSG_TEST_PRESENT, 64, 32));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("present", 255));
+
+        assert!(host.set_combat_faded(true));
+        assert!(host.post_message(MSG_TEST_HIDE, 0, 0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().0, "hide");
+
+        // Re-showing while combat_faded=true must present directly at COMBAT_FADE_MIN_ALPHA
+        // instead of flashing frame 1 at 255 before the fade timer ticks.
+        assert!(host.post_message(MSG_TEST_PRESENT, 64, 32));
+        let (kind, alpha) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(kind, "present");
+        assert_eq!(
+            alpha,
+            crate::combat_fade::COMBAT_FADE_MIN_ALPHA,
+            "re-show during active combat must start dimmed instead of flashing 255"
         );
 
         host.close();

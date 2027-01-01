@@ -96,13 +96,13 @@ jobs:
           python scripts/audit_release.py --dir rust --strict-ip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build, Bundle Licenses, Audit & Package Windows Setup Installer
+      - name: Build, Bundle Licenses & Audit Windows Binaries
         run: |
           $env:PYTHONUTF8 = "1"
           $env:PYTHON_EXE = (Get-Command python).Source
-          pwsh -NoProfile -ExecutionPolicy Bypass -File installer/build_release.ps1
+          pwsh -NoProfile -ExecutionPolicy Bypass -File installer/build_release.ps1 -ExeOnly
 
-      - name: Verify Black-Box Contract Test Suite against packaged release EXEs
+      - name: Verify Black-Box Contract Test Suite against compiled release EXEs
         timeout-minutes: 5
         run: |
           $env:PYTHONUTF8 = "1"
@@ -110,14 +110,17 @@ jobs:
           $env:GH_HOST_SKIP_SCHTASKS = "1"
           python tests/test_blackbox_contracts.py --backend rust --server-exe dist/GenshinHelper/GenshinHelper.exe --host-exe dist/GenshinHelper/GenshinHelperHost.exe -v
 
-      # Opt-in SignPath Foundation OSS Code Signing (distilled from Scighost/Starward MIT pattern).
+      # Opt-in SignPath Foundation OSS Code Signing (2-stage: inner EXEs -> Inno Setup -> Setup.exe).
       # To enable on tagged releases (`v*`), configure all four GitHub Actions repository secrets:
       #   - SIGNPATH_API_TOKEN
       #   - SIGNPATH_ORGANIZATION_ID
       #   - SIGNPATH_PROJECT_SLUG
       #   - SIGNPATH_SIGNING_POLICY_SLUG
-      # When any secret is unset, signing is skipped cleanly and the existing unsigned release flow
-      # (with SHA256SUMS.txt from installer/build_release.ps1) runs unchanged.
+      # Optional repository variables (defaults match `.signpath/artifact-configurations/*.xml`):
+      #   - SIGNPATH_BINARIES_ARTIFACT_CONFIG_SLUG (default: app-binaries)
+      #   - SIGNPATH_INSTALLER_ARTIFACT_CONFIG_SLUG (default: windows-installer)
+      # When any required secret is unset, signing is skipped cleanly and the existing unsigned
+      # release flow (with SHA256SUMS.txt + GitHub Build Provenance) runs unchanged.
       - name: Check SignPath OSS code signing configuration
         id: signpath_gate
         if: startsWith(github.ref, 'refs/tags/v')
@@ -126,6 +129,8 @@ jobs:
           SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
           SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
           SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_BINARIES_ARTIFACT_CONFIG_SLUG: ${{ vars.SIGNPATH_BINARIES_ARTIFACT_CONFIG_SLUG }}
+          SIGNPATH_INSTALLER_ARTIFACT_CONFIG_SLUG: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIG_SLUG }}
         run: |
           $enabled = (
             -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -and
@@ -134,17 +139,83 @@ jobs:
             -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_SIGNING_POLICY_SLUG)
           )
           if ($enabled) {
-            $setup = Get-ChildItem -Path "dist/installer/GenshinHelper-Setup-v*.exe" | Select-Object -First 1
-            if (-not $setup) {
-              throw "Missing Setup installer under dist/installer/ for SignPath signing."
-            }
+            $binCfg = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_BINARIES_ARTIFACT_CONFIG_SLUG)) { "app-binaries" } else { $env:SIGNPATH_BINARIES_ARTIFACT_CONFIG_SLUG.Trim() }
+            $instCfg = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_INSTALLER_ARTIFACT_CONFIG_SLUG)) { "windows-installer" } else { $env:SIGNPATH_INSTALLER_ARTIFACT_CONFIG_SLUG.Trim() }
             "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            "setup_name=$($setup.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            Write-Host "SignPath code signing enabled for $($setup.Name)."
+            "binaries_config=$binCfg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "installer_config=$instCfg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "SignPath 2-stage code signing enabled (binaries=$binCfg, installer=$instCfg)."
           } else {
             "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             Write-Host "SignPath secrets not configured; proceeding with unsigned release build."
           }
+
+      - name: Upload unsigned app binaries for SignPath provenance
+        id: upload_unsigned_binaries
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath_gate.outputs.enabled == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-app-binaries-for-signpath
+          path: |
+            dist/GenshinHelper/GenshinHelper.exe
+            dist/GenshinHelper/GenshinHelperHost.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign Windows app binaries via SignPath Foundation
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath_gate.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ steps.signpath_gate.outputs.binaries_config }}
+          github-artifact-id: ${{ steps.upload_unsigned_binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/app-signed
+
+      - name: Verify signed app binaries & stage before Inno Setup packaging
+        id: verify_signed_binaries
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath_gate.outputs.enabled == 'true'
+        run: |
+          $SignedDir = "dist/app-signed"
+          $SignedZip = Get-ChildItem -Path $SignedDir -Recurse -File -Filter "*.zip" | Select-Object -First 1
+          if ($SignedZip) {
+            $ExtractDir = Join-Path $SignedDir "extracted"
+            Expand-Archive -LiteralPath $SignedZip.FullName -DestinationPath $ExtractDir -Force
+          }
+          $Subjects = @()
+          foreach ($BinName in @("GenshinHelper.exe", "GenshinHelperHost.exe")) {
+            $SignedExe = Get-ChildItem -Path $SignedDir -Recurse -File -Filter $BinName | Select-Object -First 1
+            if (-not $SignedExe) {
+              throw "SignPath did not produce expected signed binary: $BinName"
+            }
+            $Sig = Get-AuthenticodeSignature -FilePath $SignedExe.FullName
+            if ($Sig.Status -ne "Valid") {
+              throw "Authenticode signature verification failed for $($SignedExe.Name): $($Sig.Status) ($($Sig.StatusMessage))"
+            }
+            $Subj = [string]$Sig.SignerCertificate.Subject
+            $Subjects += $Subj
+            Copy-Item -LiteralPath $SignedExe.FullName -Destination (Join-Path "dist/GenshinHelper" $BinName) -Force
+            Write-Host "Verified signed binary: $BinName (Subject: $Subj)"
+          }
+          if ($Subjects[0] -ne $Subjects[1]) {
+            throw "Signer subject mismatch between GenshinHelper.exe ($($Subjects[0])) and GenshinHelperHost.exe ($($Subjects[1]))."
+          }
+          "signer_subject=$($Subjects[0])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Package Windows Setup Installer (Inno Setup 6)
+        id: package_setup
+        run: |
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHON_EXE = (Get-Command python).Source
+          pwsh -NoProfile -ExecutionPolicy Bypass -File installer/build_release.ps1 -PackageOnly
+          $Setup = Get-ChildItem -Path "dist/installer/GenshinHelper-Setup-v*.exe" | Select-Object -First 1
+          if (-not $Setup) {
+            throw "Missing Setup installer under dist/installer/ after packaging."
+          }
+          "setup_name=$($Setup.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload unsigned Setup installer for SignPath provenance
         id: upload_unsigned_setup
@@ -164,14 +235,16 @@ jobs:
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ steps.signpath_gate.outputs.installer_config }}
           github-artifact-id: ${{ steps.upload_unsigned_setup.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: dist/installer-signed
 
-      - name: Verify Authenticode signature & recompute SHA256SUMS.txt
+      - name: Verify Setup Authenticode signature, signer parity & recompute SHA256SUMS.txt
         if: startsWith(github.ref, 'refs/tags/v') && steps.signpath_gate.outputs.enabled == 'true'
         env:
-          SETUP_NAME: ${{ steps.signpath_gate.outputs.setup_name }}
+          SETUP_NAME: ${{ steps.package_setup.outputs.setup_name }}
+          APP_SIGNER_SUBJECT: ${{ steps.verify_signed_binaries.outputs.signer_subject }}
         run: |
           $SetupName = $env:SETUP_NAME
           $SignedDir = "dist/installer-signed"
@@ -191,12 +264,16 @@ jobs:
           if ($Sig.Status -ne "Valid") {
             throw "Authenticode signature verification failed for $($SignedExe.Name): $($Sig.Status) ($($Sig.StatusMessage))"
           }
+          $SetupSubj = [string]$Sig.SignerCertificate.Subject
+          if ($env:APP_SIGNER_SUBJECT -and ($SetupSubj -ne $env:APP_SIGNER_SUBJECT)) {
+            throw "Signer subject mismatch between Setup ($SetupSubj) and GenshinHelper.exe ($($env:APP_SIGNER_SUBJECT))."
+          }
           $TargetExe = Join-Path "dist/installer" $SetupName
           Copy-Item -LiteralPath $SignedExe.FullName -Destination $TargetExe -Force
           $Hash = (Get-FileHash -Path $TargetExe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$Hash  $SetupName" | Out-File -FilePath "$TargetExe.sha256" -Encoding utf8
           "$Hash  $SetupName" | Out-File -FilePath "dist/installer/SHA256SUMS.txt" -Encoding utf8
-          Write-Host "Signed installer verified and SHA256SUMS.txt recomputed: $Hash  $SetupName"
+          Write-Host "Signed installer verified (Subject: $SetupSubj) and SHA256SUMS.txt recomputed: $Hash  $SetupName"
 
       - name: Smoke-test final Windows installer (install, launch, upgrade, uninstall)
         timeout-minutes: 5

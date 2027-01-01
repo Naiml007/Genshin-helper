@@ -31,6 +31,7 @@
   "popup.power.starting": "正在启动...",
   "popup.power.stopping": "正在暂停...",
   "popup.power.native_host_banner": "无法自动启动应用（缺少 Native Host）。请运行安装程序，或手动打开 GenshinHelper。",
+  "popup.power.av_blocked_banner": "找不到 GenshinHelper.exe 或已被 Windows Defender / 杀毒软件拦截。请在保护历史记录中恢复，或重新运行安装程序。",
   "popup.power.feedback.started_native": "桌面应用已启动，引擎运行中！",
   "popup.power.feedback.resumed": "引擎已恢复！",
   "popup.power.feedback.start_failed": "桌面应用启动失败。",
