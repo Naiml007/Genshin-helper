@@ -34,12 +34,14 @@ All project accounts participating in repository administration, release approva
 
 ## Privacy Policy
 
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
 Genshin-Helper is a **strictly passive, local-only, ad-free open-source tool**:
 
 - **No telemetry, analytics, or user tracking:** Genshin-Helper does not collect, store, or transmit usage analytics, crash telemetry, hardware identifiers, or personal user data to any developer-operated server.
 - **No credential collection:** Genshin-Helper never asks for, stores, or transmits game or third-party account passwords or session cookies.
 - **Local-only operation:** The desktop companion server binds to `127.0.0.1:8765` (with an explicit, opt-in, PIN-protected LAN Companion mode on `0.0.0.0:8766`).
-- **On-demand public network requests only:** Network traffic is limited to user-requested or opt-in checks against public endpoints (GitHub Releases for app updates, public HoYoLAB/Miyoushe/AppSample/Kongying map metadata and pin guides, and public community route packs). Automatic startup update checks can be disabled in settings.
+- **On-demand third-party services:** When explicitly requested by the user (or when opt-in startup update checks are enabled, which can be turned off in settings), the app or browser extension contacts public endpoints operated by third parties, each governed by its own privacy policy: **GitHub Releases** (app update checks and downloads), **HoYoLAB / Miyoushe**, **AppSample**, **Kongying Tavern** (public map metadata, pin guides, and user-initiated pin sync), **YouTube / Bilibili** (user-opened pin video guides), and **Paimon.moe** (explicit user-triggered local wish history import).
 - **Privacy-safe diagnostics:** Diagnostic bundles (`Alt + F12`) are created locally only when requested by the user and automatically blur the in-game UID corner in captured frames.
 
 For full security architecture details and vulnerability reporting instructions, see [SECURITY.md](SECURITY.md).
