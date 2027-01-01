@@ -4596,7 +4596,7 @@ mod tests {
         assert_eq!((hud_w, hud_h), (397, 261));
         let (union_w, union_h) =
             compute_tracker_hud_crop_union(full_w, full_h).expect("ultrawide union crop");
-        assert_eq!((union_w, union_h), (419, 261));
+        assert_eq!((union_w, union_h), (397, 261));
         assert!(union_w >= hud_w && union_h >= hud_h);
         assert!(
             (hud_w as f64) >= 241.0 + 106.5 && (hud_h as f64) >= 124.0 + 106.5,

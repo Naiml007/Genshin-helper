@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "name": "21x9_3440x1440_gamepad_hud",
+  "description": "3440x1440 (21:9 UWQHD) borderless gameplay capture in Controller mode showing Gamepad HUD safe-area replaces Desktop's +72 canvas px ultrawide inset (inset_x_canvas = 0).",
+  "notes": "From Discord #ticket-0024 (3440x1440 controller mode video). Only the top-left 620x360 HUD area is kept; the rest is blacked out for privacy. Measured inner bezel crest circle: cx=276.5, cy=181.0, r=117.0 (1080p canvas cx=207.4, cy=135.8, r=87.8 -> MINIMAP_RECT_GAMEPAD_1080P x=117, y=45, w=182, h=182 with zero ultrawide inset) and Paimon badge at (118, 56, 76, 86) (1080p canvas 88.5, 42.0, 57.0, 64.5 -> PAIMON_RECT_GAMEPAD_1080P). Adding Desktop's +72 inset shifted the crop +96 px too far right, failing Paimon position check and hiding overlays in controller mode.",
+  "image": "scratch/frame_fixtures/ultrawide_21x9_3440x1440_gamepad_hud.png",
+  "width": 3440,
+  "height": 1440,
+  "is_gamepad": true,
+  "expected_minimap_rect": {
+    "x": 156,
+    "y": 60,
+    "width": 243,
+    "height": 243
+  },
+  "expected_paimon_rect": {
+    "x": 119,
+    "y": 56,
+    "width": 76,
+    "height": 85
+  },
+  "tolerance_px": 4,
+  "true_minimap_circle": {
+    "cx": 276.5,
+    "cy": 181.0,
+    "radius": 117.0
+  },
+  "expect_circle_in_crop": true
+}
